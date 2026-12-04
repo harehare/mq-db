@@ -29,7 +29,7 @@ sha2 = "0.11"
 base64 = "0.23"
 regex = "1.13.1"
 fs2 = "0.4"
-saphyr = "0.3.4"
+saphyr = "0.4.1"
 ureq = { version = "3", features = ["json"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
@@ -37,7 +37,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage
 
 [dev-dependencies]
 tempfile = "3"
-rstest = "0.28"
+rstest = "0.29"
 rusqlite = { version = "0.43", features = ["bundled", "functions"] }
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 proptest = "1.12.0"
