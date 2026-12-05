@@ -15,7 +15,7 @@ pub(super) fn value_to_expr(v: &Value) -> Expr {
         Value::Int(n) => Expr::Value(SqlValue::Number(n.to_string(), false).with_empty_span()),
         Value::Float(n) => Expr::Value(SqlValue::Number(format!("{n:e}"), false).with_empty_span()),
         Value::Bool(b) => Expr::Value(SqlValue::Boolean(*b).with_empty_span()),
-        Value::Str(s) => Expr::Value(SqlValue::SingleQuotedString(s.clone()).with_empty_span()),
+        Value::Str(s) => Expr::Value(SqlValue::SingleQuotedString(s.to_string()).with_empty_span()),
         Value::Null => Expr::Value(SqlValue::Null.with_empty_span()),
     }
 }

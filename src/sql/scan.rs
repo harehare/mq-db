@@ -1,15 +1,17 @@
 //! Table and view row materialisation with index hints.
 
+use super::compiled::CompiledExpr;
 use super::engine::SqlEngine;
-use super::expr::eval_expr;
 use super::external::resolve_table_function;
-use super::join::{combine_rows, cross_join, hash_equi_join, null_extend_row, output_to_rows};
+use super::join::{
+    combine_rows, combined_columns, cross_join, hash_equi_join, null_extend_row, output_to_rows,
+};
 use super::output::QueryOutput;
 use super::plan::{find_equi_join_exprs, zone_map_skip};
 use super::rewrite::fold_constants;
 use super::rows::{
-    ColumnNeeds, QUERY_NEEDS, block_anchors, block_to_row, doc_to_row, ident_value, link_rows,
-    qualified_block_columns, qualify_row,
+    BlockRowBuilder, ColumnNeeds, QUERY_NEEDS, block_anchors, doc_to_row, ident_value, link_rows,
+    qualify_row,
 };
 use super::value::{Row, Value};
 use crate::MqdbError;
@@ -59,11 +61,15 @@ impl<'a> SqlEngine<'a> {
                         ),
                         None => {
                             let mut combined = Vec::new();
+                            let predicate = CompiledExpr::new(
+                                &resolved,
+                                &combined_columns(&left_cols, &right_cols),
+                            );
                             for l in &rows {
                                 let mut matched = false;
                                 for r in &right {
                                     let row = combine_rows(l, r);
-                                    if eval_expr(&resolved, &row).is_truthy() {
+                                    if predicate.is_truthy(&row) {
                                         matched = true;
                                         combined.push(row);
                                     }
@@ -163,8 +169,7 @@ impl<'a> SqlEngine<'a> {
     ) -> Result<Vec<Row>, MqdbError> {
         match table_name {
             "blocks" => {
-                let prefix = alias.unwrap_or("blocks");
-                let columns = qualified_block_columns(prefix);
+                let mut builder = BlockRowBuilder::new(alias.unwrap_or("blocks"));
                 let mut rows = Vec::new();
                 let mut global_idx: u32 = 0;
 
@@ -177,7 +182,7 @@ impl<'a> SqlEngine<'a> {
                         global_idx += doc.blocks.len() as u32;
                         continue;
                     }
-                    let anchors = if QUERY_NEEDS.with(std::cell::Cell::get).anchor {
+                    let anchors = if builder.needs_anchor() {
                         block_anchors(doc)
                     } else {
                         Vec::new()
@@ -189,8 +194,7 @@ impl<'a> SqlEngine<'a> {
                         for local_i in local_indices {
                             if let Some(block) = doc.blocks.get(local_i as usize) {
                                 let block_global_idx = global_idx + local_i;
-                                rows.push(block_to_row(
-                                    &columns,
+                                rows.push(builder.row(
                                     doc.id,
                                     block,
                                     block_global_idx,
@@ -201,8 +205,7 @@ impl<'a> SqlEngine<'a> {
                     } else {
                         // FullScan
                         for (i, block) in doc.blocks.iter().enumerate() {
-                            rows.push(block_to_row(
-                                &columns,
+                            rows.push(builder.row(
                                 doc.id,
                                 block,
                                 global_idx + i as u32,
@@ -254,7 +257,7 @@ impl<'a> SqlEngine<'a> {
                                     columns: state.columns.clone().into(),
                                     values: row_vals
                                         .iter()
-                                        .map(|v| Value::Str(v.clone()))
+                                        .map(|v| Value::str(v.clone()))
                                         .collect(),
                                 },
                                 prefix,

@@ -21,7 +21,8 @@ use sqlparser::parser::Parser;
 pub struct SqlEngine<'a> {
     pub(super) store: &'a DocumentStore,
     /// One `DocumentIndex` per document, in the same order as `store.documents()`.
-    pub(super) indexes: Vec<DocumentIndex>,
+    /// Borrowed from the store when it has them cached, so no clone per engine.
+    pub(super) indexes: Vec<std::borrow::Cow<'a, DocumentIndex>>,
     /// Stack of CTE scopes from `WITH` clauses, one frame per nested
     /// `exec_query` call. Looked up innermost-first so a nested subquery's
     /// own `WITH` shadows an outer CTE of the same name.
@@ -49,11 +50,10 @@ impl<'a> SqlEngine<'a> {
             .documents()
             .iter()
             .enumerate()
-            .map(|(i, doc)| {
-                if let Some(idx) = store.get_doc_index(i) {
-                    idx.clone()
-                } else {
-                    DocumentIndex::build(&doc.blocks, store.tokenizer())
+            .map(|(i, doc)| match store.get_doc_index(i) {
+                Some(idx) => std::borrow::Cow::Borrowed(idx),
+                None => {
+                    std::borrow::Cow::Owned(DocumentIndex::build(&doc.blocks, store.tokenizer()))
                 }
             })
             .collect();
@@ -69,7 +69,10 @@ impl<'a> SqlEngine<'a> {
     pub(super) fn documents_with_indexes(
         &self,
     ) -> impl Iterator<Item = (&Document, &DocumentIndex)> {
-        self.store.documents().iter().zip(self.indexes.iter())
+        self.store
+            .documents()
+            .iter()
+            .zip(self.indexes.iter().map(|i| &**i))
     }
 
     /// Execute a SQL statement against the store.

@@ -1,6 +1,6 @@
 //! Row-level join helpers.
 
-use super::expr::eval_expr;
+use super::compiled::CompiledExpr;
 use super::output::QueryOutput;
 use super::rows::qualify_row;
 use super::value::{JoinKey, Row, Value, value_join_key};
@@ -15,7 +15,7 @@ pub(super) fn parse_display_value(s: &str) -> Value {
     } else if let Ok(f) = s.parse::<f64>() {
         Value::Float(f)
     } else {
-        Value::Str(s.to_string())
+        Value::str(s.to_string())
     }
 }
 
@@ -44,7 +44,7 @@ thread_local! {
     static LAST_COMBINED: RefCell<Option<(Columns, Columns, Columns)>> = const { RefCell::new(None) };
 }
 
-fn combined_columns(l: &Columns, r: &Columns) -> Columns {
+pub(super) fn combined_columns(l: &Columns, r: &Columns) -> Columns {
     LAST_COMBINED.with(|cell| {
         if let Some((cl, cr, out)) = cell.borrow().as_ref()
             && Arc::ptr_eq(cl, l)
@@ -104,9 +104,25 @@ pub(super) fn hash_equi_join(
     outer: bool,
     right_cols: &[String],
 ) -> Vec<Row> {
+    let (Some(first_l), Some(first_r)) = (left.first(), right.first()) else {
+        return if outer {
+            left.iter()
+                .map(|l| null_extend_row(l, right_cols))
+                .collect()
+        } else {
+            Vec::new()
+        };
+    };
+    let left_key = CompiledExpr::new(left_key_expr, &first_l.columns);
+    let right_key = CompiledExpr::new(right_key_expr, &first_r.columns);
+    let predicate = CompiledExpr::new(
+        full_predicate,
+        &combined_columns(&first_l.columns, &first_r.columns),
+    );
+
     let mut buckets: FxHashMap<JoinKey, Vec<usize>> = FxHashMap::default();
     for (i, r) in right.iter().enumerate() {
-        if let Some(key) = value_join_key(&eval_expr(right_key_expr, r)) {
+        if let Some(key) = value_join_key(&right_key.eval(r)) {
             buckets.entry(key).or_default().push(i);
         }
     }
@@ -114,12 +130,12 @@ pub(super) fn hash_equi_join(
     let mut out = Vec::new();
     for l in &left {
         let mut matched = false;
-        if let Some(key) = value_join_key(&eval_expr(left_key_expr, l))
+        if let Some(key) = value_join_key(&left_key.eval(l))
             && let Some(candidates) = buckets.get(&key)
         {
             for &i in candidates {
                 let combined = combine_rows(l, &right[i]);
-                if eval_expr(full_predicate, &combined).is_truthy() {
+                if predicate.is_truthy(&combined) {
                     matched = true;
                     out.push(combined);
                 }

@@ -2,7 +2,8 @@
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
-    Str(String),
+    /// Shared so cloning a cell (column reads, joins, sort keys) never copies text.
+    Str(std::sync::Arc<str>),
     Int(i64),
     Float(f64),
     Bool(bool),
@@ -10,6 +11,9 @@ pub enum Value {
 }
 
 impl Value {
+    pub(super) fn str(s: impl Into<std::sync::Arc<str>>) -> Value {
+        Value::Str(s.into())
+    }
     pub(super) fn as_str(&self) -> Option<&str> {
         if let Value::Str(s) = self {
             Some(s)
@@ -42,7 +46,7 @@ impl Value {
     }
     pub(super) fn display(&self) -> String {
         match self {
-            Value::Str(s) => s.clone(),
+            Value::Str(s) => s.to_string(),
             Value::Int(n) => n.to_string(),
             Value::Float(f) => f.to_string(),
             Value::Bool(b) => b.to_string(),
@@ -168,7 +172,7 @@ pub(super) fn value_join_key(v: &Value) -> Option<JoinKey> {
     match v {
         Value::Str(s) => Some(match canonical_int(s) {
             Some(i) => JoinKey::Int(i),
-            None => JoinKey::Str(s.clone()),
+            None => JoinKey::Str(s.to_string()),
         }),
         Value::Int(i) => Some(JoinKey::Int(*i)),
         Value::Bool(b) => Some(JoinKey::Bool(*b)),
@@ -189,25 +193,23 @@ pub(super) struct Row {
 
 impl Row {
     pub(super) fn get(&self, col: &str) -> Option<&Value> {
-        if let Some(i) = self
-            .columns
-            .iter()
-            .position(|c| c.eq_ignore_ascii_case(col))
-        {
-            return self.values.get(i);
-        }
-        let short = col.rsplit('.').next().unwrap_or(col);
-        self.columns
-            .iter()
-            .position(|c| {
-                c.eq_ignore_ascii_case(col)
-                    || c.rsplit('.')
-                        .next()
-                        .unwrap_or(c)
-                        .eq_ignore_ascii_case(short)
-            })
-            .and_then(|i| self.values.get(i))
+        resolve_column(&self.columns, col).and_then(|i| self.values.get(i))
     }
+}
+
+/// The index [`Row::get`] reads for `col`: an exact (case-insensitive) name
+/// first, else the first column whose unqualified name matches.
+pub(super) fn resolve_column(columns: &[String], col: &str) -> Option<usize> {
+    if let Some(i) = columns.iter().position(|c| c.eq_ignore_ascii_case(col)) {
+        return Some(i);
+    }
+    let short = col.rsplit('.').next().unwrap_or(col);
+    columns.iter().position(|c| {
+        c.rsplit('.')
+            .next()
+            .unwrap_or(c)
+            .eq_ignore_ascii_case(short)
+    })
 }
 
 #[cfg(test)]
@@ -216,7 +218,7 @@ mod tests {
     use std::cmp::Ordering::*;
 
     fn s(x: &str) -> Value {
-        Value::Str(x.to_string())
+        Value::Str(x.into())
     }
 
     #[test]

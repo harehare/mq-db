@@ -1,10 +1,13 @@
 //! Projection, `GROUP BY`, aggregates and `HAVING`.
 
 use super::analysis::{validate_expr_columns, value_to_expr};
+use super::compiled::CompiledExpr;
 use super::engine::SqlEngine;
 use super::expr::eval_expr;
 use super::output::QueryOutput;
-use super::result_ops::{apply_limit_offset, apply_order_by_exprs, expr_structurally_eq};
+use super::result_ops::{
+    apply_limit_offset, apply_order_by_exprs, expr_structurally_eq, limit_offset_counts,
+};
 use super::rows::{eval_sql_value, ident_value};
 use super::value::{Row, Value};
 use crate::MqdbError;
@@ -13,6 +16,7 @@ use sqlparser::ast::{
     DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
     GroupByExpr, OrderByExpr, OrderByKind, OrderBySort, Select, SelectItem,
 };
+use std::sync::Arc;
 
 /// `known_columns` is the pre-WHERE FROM schema, so a wildcard keeps its
 /// names when WHERE filters out every row.
@@ -52,40 +56,68 @@ fn projection_col_name(item: &SelectItem, idx: usize) -> String {
     }
 }
 
-fn project_row(projection: &[SelectItem], row: &Row) -> Vec<String> {
-    if projection.len() == 1 && matches!(projection[0], SelectItem::Wildcard(_)) {
-        return row.values.iter().map(|v| v.display()).collect();
-    }
-    projection
-        .iter()
-        .map(|item| match item {
-            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
-                eval_expr(e, row).display()
-            }
-            SelectItem::ExprWithAliases { expr: e, .. } => eval_expr(e, row).display(),
-            SelectItem::Wildcard(_) => row
-                .values
+enum ProjItem<'e> {
+    Expr(CompiledExpr<'e>),
+    Other(&'e SelectItem),
+}
+
+struct Projector<'e> {
+    wildcard_only: bool,
+    items: Vec<ProjItem<'e>>,
+}
+
+impl<'e> Projector<'e> {
+    fn new(projection: &'e [SelectItem], columns: &Arc<[String]>) -> Self {
+        Self {
+            wildcard_only: projection.len() == 1
+                && matches!(projection[0], SelectItem::Wildcard(_)),
+            items: projection
                 .iter()
-                .map(|v| v.display())
-                .collect::<Vec<_>>()
-                .join(","),
-            SelectItem::QualifiedWildcard(kind, _) => {
-                let prefix = match kind {
-                    sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(name) => {
-                        name.0.last().map(ident_value).unwrap_or("").to_string()
+                .map(|item| match item {
+                    SelectItem::UnnamedExpr(e)
+                    | SelectItem::ExprWithAlias { expr: e, .. }
+                    | SelectItem::ExprWithAliases { expr: e, .. } => {
+                        ProjItem::Expr(CompiledExpr::new(e, columns))
                     }
-                    _ => String::new(),
-                };
-                row.columns
+                    other => ProjItem::Other(other),
+                })
+                .collect(),
+        }
+    }
+
+    fn project(&self, row: &Row) -> Vec<String> {
+        if self.wildcard_only {
+            return row.values.iter().map(Value::display).collect();
+        }
+        self.items
+            .iter()
+            .map(|item| match item {
+                ProjItem::Expr(e) => e.eval(row).display(),
+                ProjItem::Other(SelectItem::QualifiedWildcard(kind, _)) => {
+                    let prefix = match kind {
+                        sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(name) => {
+                            name.0.last().map(ident_value).unwrap_or("").to_string()
+                        }
+                        _ => String::new(),
+                    };
+                    let prefix = format!("{prefix}.");
+                    row.columns
+                        .iter()
+                        .zip(row.values.iter())
+                        .filter(|(c, _)| c.starts_with(&prefix))
+                        .map(|(_, v)| v.display())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                }
+                ProjItem::Other(_) => row
+                    .values
                     .iter()
-                    .zip(row.values.iter())
-                    .filter(|(c, _)| c.starts_with(&format!("{}.", prefix)))
-                    .map(|(_, v)| v.display())
+                    .map(Value::display)
                     .collect::<Vec<_>>()
-                    .join(",")
-            }
-        })
-        .collect()
+                    .join(","),
+            })
+            .collect()
+    }
 }
 
 fn has_aggregate(projection: &[SelectItem]) -> bool {
@@ -165,16 +197,37 @@ fn eval_agg_row(
         .collect()
 }
 
-fn agg_arg(f: &Function, row: &Row) -> Value {
-    match &f.args {
-        FunctionArguments::List(al) => al.args.iter().find_map(|a| match a {
-            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(eval_expr(e, row)),
-            FunctionArg::Unnamed(FunctionArgExpr::Wildcard) => Some(Value::Int(1)),
-            _ => None,
-        }),
-        _ => None,
+enum AggArg<'e> {
+    Expr(CompiledExpr<'e>),
+    Star,
+    Missing,
+}
+
+impl<'e> AggArg<'e> {
+    fn new(f: &'e Function, first: Option<&&Row>) -> Self {
+        let FunctionArguments::List(al) = &f.args else {
+            return AggArg::Missing;
+        };
+        al.args
+            .iter()
+            .find_map(|a| match a {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(match first {
+                    Some(r) => AggArg::Expr(CompiledExpr::new(e, &r.columns)),
+                    None => AggArg::Missing,
+                }),
+                FunctionArg::Unnamed(FunctionArgExpr::Wildcard) => Some(AggArg::Star),
+                _ => None,
+            })
+            .unwrap_or(AggArg::Missing)
     }
-    .unwrap_or(Value::Null)
+
+    fn eval(&self, row: &Row) -> Value {
+        match self {
+            AggArg::Expr(e) => e.eval(row),
+            AggArg::Star => Value::Int(1),
+            AggArg::Missing => Value::Null,
+        }
+    }
 }
 
 fn eval_aggregate(f: &Function, group_rows: &[&Row]) -> Value {
@@ -185,6 +238,8 @@ fn eval_aggregate(f: &Function, group_rows: &[&Row]) -> Value {
         .map(ident_value)
         .unwrap_or("")
         .to_lowercase();
+    let arg = AggArg::new(f, group_rows.first());
+    let agg_arg = |_: &Function, r: &Row| arg.eval(r);
     match name.as_str() {
         "count" if is_distinct(f) => {
             let mut seen: Vec<Value> = Vec::new();
@@ -199,7 +254,7 @@ fn eval_aggregate(f: &Function, group_rows: &[&Row]) -> Value {
         "count" => Value::Int(group_rows.len() as i64),
         "group_concat" | "string_agg" => {
             let sep = agg_separator(f);
-            Value::Str(
+            Value::str(
                 group_rows
                     .iter()
                     .map(|r| agg_arg(f, r))
@@ -361,7 +416,7 @@ fn agg_separator(f: &Function) -> String {
         && let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(v)))) = al.args.get(1)
         && let Value::Str(s) = eval_sql_value(&v.value)
     {
-        return s;
+        return s.to_string();
     }
     ",".to_string()
 }
@@ -391,15 +446,10 @@ impl<'a> SqlEngine<'a> {
             return self.aggregate(select, rows, order_by, limit, offset, &group_by_exprs);
         }
 
-        // Plain SELECT
         let columns = projection_columns(&select.projection, rows.first(), known_columns);
-        let mut result: Vec<(Row, Vec<String>)> = rows
-            .into_iter()
-            .map(|row| {
-                let cells = project_row(&select.projection, &row);
-                (row, cells)
-            })
-            .collect();
+        let mut rows = rows;
+        let distinct = select.distinct.is_some();
+        let (skip, take) = limit_offset_counts(limit, offset);
 
         // ORDER BY: a plain identifier may name a `SELECT ... AS x` alias
         // (a computed value with no column behind it, e.g. `bm25(...) AS
@@ -419,29 +469,31 @@ impl<'a> SqlEngine<'a> {
                     validate_expr_columns(&oe.expr, known_columns)?;
                 }
             }
-            apply_order_by_exprs(&mut result, &resolved);
+            let keep = take.filter(|_| !distinct).map(|t| t.saturating_add(skip));
+            apply_order_by_exprs(&mut rows, &resolved, keep);
         }
 
-        // DISTINCT
-        let result: Vec<Vec<String>> = if select.distinct.is_some() {
+        let project = |rows: Vec<Row>| -> Vec<Vec<String>> {
+            let Some(first) = rows.first() else {
+                return Vec::new();
+            };
+            let projector = Projector::new(&select.projection, &first.columns);
+            rows.iter().map(|row| projector.project(row)).collect()
+        };
+        let result = if distinct {
             let mut seen = std::collections::HashSet::new();
-            result
+            let cells: Vec<Vec<String>> = project(rows)
                 .into_iter()
-                .filter_map(|(_, cells)| {
-                    if seen.insert(cells.clone()) {
-                        Some(cells)
-                    } else {
-                        None
-                    }
-                })
-                .collect()
+                .filter(|cells| seen.insert(cells.clone()))
+                .collect();
+            apply_limit_offset(cells, limit, offset)
         } else {
-            result.into_iter().map(|(_, cells)| cells).collect()
+            project(apply_limit_offset(rows, limit, offset))
         };
 
         Ok(QueryOutput {
             columns,
-            rows: apply_limit_offset(result, limit, offset),
+            rows: result,
         })
     }
 
@@ -489,14 +541,25 @@ impl<'a> SqlEngine<'a> {
             });
         }
 
+        let key_exprs: Vec<CompiledExpr> = match owned.first() {
+            Some(first) => group_by_exprs
+                .iter()
+                .map(|e| CompiledExpr::new(e, &first.columns))
+                .collect(),
+            None => Vec::new(),
+        };
         for row in &owned {
-            let key: Vec<Value> = group_by_exprs.iter().map(|e| eval_expr(e, row)).collect();
-            let key_str: Vec<String> = key.iter().map(|v| v.display()).collect();
-            let idx = key_index.entry(key_str.clone()).or_insert_with(|| {
-                groups.push((key, Vec::new()));
-                groups.len() - 1
-            });
-            groups[*idx].1.push(row);
+            let key: Vec<Value> = key_exprs.iter().map(|e| e.eval(row)).collect();
+            let key_str: Vec<String> = key.iter().map(Value::display).collect();
+            let idx = match key_index.get(&key_str) {
+                Some(&idx) => idx,
+                None => {
+                    groups.push((key, Vec::new()));
+                    key_index.insert(key_str, groups.len() - 1);
+                    groups.len() - 1
+                }
+            };
+            groups[idx].1.push(row);
         }
 
         let mut filtered: Vec<&(Vec<Value>, Vec<&Row>)> = groups

@@ -1,7 +1,7 @@
 //! `UPDATE`/`DELETE`/`INSERT` on `blocks` with write-back to Markdown files.
 
 use super::engine::SqlEngine;
-use super::expr::eval_expr;
+use super::expr::{eval_expr, retain_matching};
 use super::output::QueryOutput;
 use super::rewrite::fold_constants;
 use super::rows::{ident_value, ok_result, require_unqualified};
@@ -98,7 +98,7 @@ fn collect_matched_edits(
     )?;
     if let Some(sel) = selection {
         let resolved = fold_constants(&engine.resolve_subqueries(sel, None)?);
-        rows.retain(|row| eval_expr(&resolved, row).is_truthy());
+        retain_matching(&mut rows, &resolved);
     }
 
     rows.iter()

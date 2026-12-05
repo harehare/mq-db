@@ -42,6 +42,7 @@ fn pairs_to_json<'a>(pairs: impl Iterator<Item = (&'a String, &'a PropertyValue)
 /// every block.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct ColumnNeeds {
+    pub(super) content: bool,
     pub(super) content_hash: bool,
     pub(super) properties: bool,
     pub(super) anchor: bool,
@@ -49,6 +50,7 @@ pub(super) struct ColumnNeeds {
 
 impl ColumnNeeds {
     pub(super) const ALL: ColumnNeeds = ColumnNeeds {
+        content: true,
         content_hash: true,
         properties: true,
         anchor: true,
@@ -66,6 +68,7 @@ impl ColumnNeeds {
             return ColumnNeeds::ALL;
         }
         ColumnNeeds {
+            content: sql.contains("content"),
             content_hash: sql.contains("content_hash"),
             properties: sql.contains("properties"),
             anchor: sql.contains("anchor"),
@@ -74,6 +77,7 @@ impl ColumnNeeds {
 
     pub(super) fn merge(self, other: ColumnNeeds) -> ColumnNeeds {
         ColumnNeeds {
+            content: self.content || other.content,
             content_hash: self.content_hash || other.content_hash,
             properties: self.properties || other.properties,
             anchor: self.anchor || other.anchor,
@@ -176,45 +180,64 @@ pub(super) fn qualified_block_columns(prefix: &str) -> Arc<[String]> {
         .collect()
 }
 
-/// A `blocks` row whose column names are `columns` (see
-/// [`qualified_block_columns`]).
-pub(super) fn block_to_row(
-    columns: &Arc<[String]>,
-    doc_id: u32,
-    block: &Block,
-    block_idx: u32,
-    anchor: &str,
-) -> Row {
-    let needs = QUERY_NEEDS.with(std::cell::Cell::get);
-    let hash = if needs.content_hash {
-        Value::Str(content_hash(block))
-    } else {
-        Value::Null
-    };
-    let properties = if needs.properties {
-        Value::Str(properties_to_json(&block.properties))
-    } else {
-        Value::Null
-    };
-    Row {
-        columns: Arc::clone(columns),
-        values: vec![
-            Value::Int(block_idx as i64),
-            Value::Int(doc_id as i64),
-            Value::Str(block.block_type.as_str().to_string()),
-            Value::Str(block.content.clone()),
-            Value::Int(block.pre as i64),
-            Value::Int(block.post as i64),
-            Value::Int(block.heading_depth().unwrap_or(0) as i64),
-            Value::Str(block.code_lang().unwrap_or("").to_string()),
-            properties,
-            hash,
-            if needs.anchor {
-                Value::Str(anchor.to_string())
-            } else {
-                Value::Null
-            },
-        ],
+/// Builds `blocks` rows for one scan, sharing the column names and the
+/// repeated short strings (`block_type`, `lang`) across every row.
+pub(super) struct BlockRowBuilder {
+    columns: Arc<[String]>,
+    needs: ColumnNeeds,
+    interned: FxHashMap<&'static str, Arc<str>>,
+    last_lang: Arc<str>,
+}
+
+impl BlockRowBuilder {
+    pub(super) fn new(prefix: &str) -> Self {
+        Self {
+            columns: qualified_block_columns(prefix),
+            needs: QUERY_NEEDS.with(std::cell::Cell::get),
+            interned: FxHashMap::default(),
+            last_lang: Arc::from(""),
+        }
+    }
+
+    pub(super) fn needs_anchor(&self) -> bool {
+        self.needs.anchor
+    }
+
+    pub(super) fn row(&mut self, doc_id: u32, block: &Block, block_idx: u32, anchor: &str) -> Row {
+        let needs = self.needs;
+        let ty = block.block_type.as_str();
+        let block_type = self
+            .interned
+            .entry(ty)
+            .or_insert_with(|| Arc::from(ty))
+            .clone();
+        let lang = block.code_lang().unwrap_or("");
+        if *self.last_lang != *lang {
+            self.last_lang = Arc::from(lang);
+        }
+        let opt = |need: bool, f: &dyn Fn() -> String| {
+            if need { Value::str(f()) } else { Value::Null }
+        };
+        Row {
+            columns: Arc::clone(&self.columns),
+            values: vec![
+                Value::Int(block_idx as i64),
+                Value::Int(doc_id as i64),
+                Value::Str(block_type),
+                if needs.content {
+                    Value::str(block.content.as_str())
+                } else {
+                    Value::Null
+                },
+                Value::Int(block.pre as i64),
+                Value::Int(block.post as i64),
+                Value::Int(block.heading_depth().unwrap_or(0) as i64),
+                Value::Str(self.last_lang.clone()),
+                opt(needs.properties, &|| properties_to_json(&block.properties)),
+                opt(needs.content_hash, &|| content_hash(block)),
+                opt(needs.anchor, &|| anchor.to_string()),
+            ],
+        }
     }
 }
 
@@ -230,8 +253,8 @@ pub(super) fn link_rows(doc_id: u32, block: &Block, block_idx: u32) -> Vec<Row> 
                 return None;
             };
             let field = |i: usize| match fields.get(i) {
-                Some(PropertyValue::String(s)) => Value::Str(s.clone()),
-                _ => Value::Str(String::new()),
+                Some(PropertyValue::String(s)) => Value::str(s.clone()),
+                _ => Value::str(String::new()),
             };
             Some(Row {
                 columns: vec![
@@ -283,37 +306,57 @@ pub(super) fn doc_to_row(doc: &Document) -> Row {
         .into(),
         values: vec![
             Value::Int(doc.id as i64),
-            Value::Str(
+            Value::str(
                 doc.path
                     .as_ref()
                     .and_then(|p| p.to_str())
                     .unwrap_or("")
                     .to_string(),
             ),
-            Value::Str(doc.zone_maps.title.clone().unwrap_or_default()),
-            Value::Str(json_string_array(doc.zone_maps.tags.iter())),
+            Value::str(doc.zone_maps.title.clone().unwrap_or_default()),
+            Value::str(json_string_array(doc.zone_maps.tags.iter())),
             Value::Int(doc.block_count as i64),
             Value::Int(doc.zone_maps.max_heading_depth as i64),
-            Value::Str(json_string_array_sorted(
+            Value::str(json_string_array_sorted(
                 doc.zone_maps.code_languages.iter(),
             )),
-            Value::Str(json_string_array_sorted(
+            Value::str(json_string_array_sorted(
                 doc.zone_maps.frontmatter_keys.iter(),
             )),
-            Value::Str(pairs_to_json(
+            Value::str(pairs_to_json(
                 doc.zone_maps.frontmatter.iter().map(|(k, v)| (k, v)),
             )),
         ],
     }
 }
 
+/// Prefixes each column name with `prefix.`; consecutive rows of one table share the result.
 pub(super) fn qualify_row(row: Row, prefix: &str) -> Row {
-    Row {
-        columns: row
+    type Cached = (Arc<[String]>, String, Arc<[String]>);
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<Cached>> = const { std::cell::RefCell::new(None) };
+    }
+    let columns = LAST.with(|last| {
+        if let Some((input, p, out)) = last.borrow().as_ref()
+            && p == prefix
+            && (Arc::ptr_eq(input, &row.columns) || **input == *row.columns)
+        {
+            return Arc::clone(out);
+        }
+        let out: Arc<[String]> = row
             .columns
             .iter()
-            .map(|c| format!("{}.{}", prefix, c))
-            .collect(),
+            .map(|c| format!("{prefix}.{c}"))
+            .collect();
+        *last.borrow_mut() = Some((
+            Arc::clone(&row.columns),
+            prefix.to_string(),
+            Arc::clone(&out),
+        ));
+        out
+    });
+    Row {
+        columns,
         values: row.values,
     }
 }
@@ -329,7 +372,7 @@ pub(super) fn eval_sql_value(v: &SqlValue) -> Value {
                 Value::Null
             }
         }
-        SqlValue::SingleQuotedString(s) | SqlValue::DoubleQuotedString(s) => Value::Str(s.clone()),
+        SqlValue::SingleQuotedString(s) | SqlValue::DoubleQuotedString(s) => Value::str(s.clone()),
         SqlValue::Boolean(b) => Value::Bool(*b),
         SqlValue::Null => Value::Null,
         _ => Value::Null,
