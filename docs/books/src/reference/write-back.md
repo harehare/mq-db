@@ -60,5 +60,5 @@ WHERE block_type = 'table_cell' AND content = '41'
 - **Line endings are kept.** A CRLF file stays CRLF and a file without a final newline stays that way. A file that mixes `\n` and `\r\n` is refused rather than silently normalised.
 - **Writes are atomic.** The new text goes to a temporary file in the same directory, is flushed to disk, and is renamed over the original, so a crash cannot leave a half-written file. Permissions are kept, and a symlink is followed so the link survives.
 - **A statement touching several files applies to all of them or none.** Every file is checked and its new text computed before any is written; if a later write fails, the files already replaced are put back.
-- **`ROLLBACK` does not undo file changes.** It restores the store, but a file already written stays written (you are told which). Keep the Markdown under version control.
+- **`ROLLBACK` does not undo file changes.** It restores the store, but a file already written stays written (you are told which). The same holds when the process exits inside a transaction without `COMMIT`: the store keeps the old blocks, so the next write-back to that file is refused until `mq-db index` runs again. Keep the Markdown under version control.
 - Changes made in an editor that has the file open and unsaved can still be overwritten: write-back reads and replaces the file on disk.

@@ -169,7 +169,10 @@ impl SqlEngine<'_> {
             self.store.drop_vector_indexes_for_table(table);
             previous
         }; // write lock released before flush
-        if let Err(err) = self.store.append_table_rows_to_storage(table, &[]) {
+        if let Err(err) = self
+            .store
+            .append_table_rows_to_storage(table, &[], self.session_id)
+        {
             let mut guard = self.store.custom_tables.write().unwrap();
             if let Some(state) = guard.get_mut(table) {
                 (state.rows, state.first_row_page, state.last_row_page) = previous;

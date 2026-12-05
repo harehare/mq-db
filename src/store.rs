@@ -37,6 +37,8 @@ pub(crate) struct TxSnapshot {
     /// Rollback refuses to run over such a mutation rather than silently
     /// discarding it.
     pub external_write: bool,
+    /// The owner changed something whose catalog flush waits for `COMMIT`.
+    pub flush_pending: bool,
 }
 
 use mq_markdown::Markdown;

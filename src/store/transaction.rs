@@ -23,15 +23,36 @@ impl DocumentStore {
             content_hashes: self.content_hashes.clone(),
             owner: session,
             external_write: false,
+            flush_pending: false,
         });
         Ok(())
     }
 
+    /// Publishes the owner's deferred changes as one catalog commit. If that
+    /// fails the transaction stays open, so it can be retried or rolled back.
     pub(crate) fn commit_transaction(&self) -> Result<(), MqdbError> {
-        if self.tx_snapshot.lock().unwrap().take().is_none() {
-            return Err(MqdbError::SqlExec("no transaction is in progress".into()));
+        let _catalog_guard = self.catalog_commit.lock().unwrap();
+        let pending = match self.tx_snapshot.lock().unwrap().as_ref() {
+            Some(tx) => tx.flush_pending,
+            None => return Err(MqdbError::SqlExec("no transaction is in progress".into())),
+        };
+        if pending {
+            self.write_catalog(true)?;
         }
+        self.tx_snapshot.lock().unwrap().take();
         Ok(())
+    }
+
+    /// Whether `session`'s catalog flush waits for its `COMMIT`: true when it
+    /// owns the open transaction, which is then marked as having changes.
+    fn defer_to_commit(&self, session: u64) -> bool {
+        match self.tx_snapshot.lock().unwrap().as_mut() {
+            Some(tx) if tx.owner == session => {
+                tx.flush_pending = true;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Called by a catalog-mutating executor after it has actually changed
@@ -59,16 +80,20 @@ impl DocumentStore {
             .take()
             .ok_or_else(|| MqdbError::SqlExec("no transaction is in progress".into()))?;
         if snapshot.external_write {
+            // Not reverted, so publish what is still deferred.
+            if snapshot.flush_pending {
+                self.write_catalog(true)?;
+            }
             return Err(MqdbError::SqlExec(
                 "rollback aborted: another session committed catalog changes during this transaction; \
                  the transaction has been closed without reverting the catalog to avoid discarding them"
                     .into(),
             ));
         }
+        // Nothing of the transaction was published, so disk needs no undo.
         *self.custom_tables.write().unwrap() = snapshot.custom_tables;
         *self.views.write().unwrap() = snapshot.views;
         *self.vector_indexes.write().unwrap() = snapshot.vector_indexes;
-        self.flush_catalog_to_storage()?;
         Ok(())
     }
 
@@ -83,6 +108,10 @@ impl DocumentStore {
             .take()
             .ok_or_else(|| MqdbError::SqlExec("no transaction is in progress".into()))?;
         if snapshot.external_write {
+            // Not reverted, so publish what is still deferred.
+            if snapshot.flush_pending {
+                self.write_catalog(true)?;
+            }
             return Err(MqdbError::SqlExec(
                 "rollback aborted: another session committed catalog changes during this transaction; \
                  the transaction has been closed without reverting to avoid discarding them"
@@ -96,7 +125,6 @@ impl DocumentStore {
         *self.custom_tables.write().unwrap() = snapshot.custom_tables;
         *self.views.write().unwrap() = snapshot.views;
         *self.vector_indexes.write().unwrap() = snapshot.vector_indexes;
-        self.flush_catalog_to_storage()?;
         Ok(unrevertable_paths)
     }
 
@@ -112,12 +140,31 @@ impl DocumentStore {
     /// row-page chain keep their existing pages untouched; see
     /// [`append_table_rows_to_storage`](DocumentStore::append_table_rows_to_storage)
     /// for the incremental `INSERT` path.
+    ///
+    /// Inside a transaction opened by the same session only the pages are
+    /// written; the catalog is published at `COMMIT`.
     pub(crate) fn flush_catalog_to_storage(&self) -> Result<(), MqdbError> {
+        self.flush_catalog_for(self.write_session)
+    }
+
+    /// [`flush_catalog_to_storage`](Self::flush_catalog_to_storage) on behalf
+    /// of `session`.
+    pub(crate) fn flush_catalog_for(&self, session: u64) -> Result<(), MqdbError> {
+        let publish = !self.defer_to_commit(session);
+        self.write_catalog(publish)
+    }
+
+    /// Writes unsaved table rows and vector indexes; with `publish`, also a
+    /// new catalog and superblock. Unpublished pages are unreachable on disk.
+    fn write_catalog(&self, publish: bool) -> Result<(), MqdbError> {
         let mut guard = self.storage.lock().unwrap();
         if let Some(storage) = guard.as_mut() {
             let entries = self.catalog_entries();
             let custom = persist_unsaved_table_rows(storage, &self.custom_tables)?;
             let vector = persist_unsaved_vector_indexes(storage, &self.vector_indexes)?;
+            if !publish {
+                return Ok(());
+            }
             storage.flush_catalog(
                 &entries,
                 &custom,
@@ -140,7 +187,9 @@ impl DocumentStore {
         &self,
         table_name: &str,
         _new_rows: &[Vec<String>],
+        session: u64,
     ) -> Result<(), MqdbError> {
+        let publish = !self.defer_to_commit(session);
         let mut guard = self.storage.lock().unwrap();
         let storage = match guard.as_mut() {
             Some(s) => s,
@@ -174,6 +223,9 @@ impl DocumentStore {
             .collect();
         drop(ct_guard);
         let vector = persist_unsaved_vector_indexes(storage, &self.vector_indexes)?;
+        if !publish {
+            return Ok(());
+        }
         storage.flush_catalog(
             &entries,
             &custom,
