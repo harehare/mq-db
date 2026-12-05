@@ -123,7 +123,7 @@ impl SqlEngine<'_> {
         );
         self.store
             .put_vector_index(name.clone(), table, column, table_rows, index);
-        if let Err(e) = self.store.flush_catalog_to_storage() {
+        if let Err(e) = self.store.flush_catalog_for(self.session_id) {
             self.store.drop_vector_index(&name);
             return Err(e);
         }
@@ -151,7 +151,7 @@ impl SqlEngine<'_> {
         let removed = self.store.take_vector_indexes(&names);
         let dropped = removed.len();
         if dropped > 0 {
-            if let Err(e) = self.store.flush_catalog_to_storage() {
+            if let Err(e) = self.store.flush_catalog_for(self.session_id) {
                 self.store.restore_vector_indexes(removed);
                 return Err(e);
             }

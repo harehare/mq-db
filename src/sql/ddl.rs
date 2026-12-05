@@ -240,7 +240,7 @@ impl<'a> SqlEngine<'a> {
                     unique: vec![],
                 },
             );
-            if let Err(err) = self.store.flush_catalog_to_storage() {
+            if let Err(err) = self.store.flush_catalog_for(self.session_id) {
                 let mut tables = self.store.custom_tables.write().unwrap();
                 match previous {
                     Some(previous_state) => {
@@ -295,7 +295,7 @@ impl<'a> SqlEngine<'a> {
                 unique,
             },
         );
-        if let Err(err) = self.store.flush_catalog_to_storage() {
+        if let Err(err) = self.store.flush_catalog_for(self.session_id) {
             self.store
                 .custom_tables
                 .write()
@@ -381,7 +381,7 @@ impl<'a> SqlEngine<'a> {
             .write()
             .unwrap()
             .insert(view_name.clone(), sql_text);
-        if let Err(err) = self.store.flush_catalog_to_storage() {
+        if let Err(err) = self.store.flush_catalog_for(self.session_id) {
             let mut views = self.store.views.write().unwrap();
             match previous {
                 Some(previous_sql) => {
@@ -442,7 +442,7 @@ impl<'a> SqlEngine<'a> {
             }
             dropped
         };
-        if let Err(err) = self.store.flush_catalog_to_storage() {
+        if let Err(err) = self.store.flush_catalog_for(self.session_id) {
             let mut guard = self.store.views.write().unwrap();
             for (name, sql) in removed {
                 guard.insert(name, sql);
@@ -571,9 +571,9 @@ impl<'a> SqlEngine<'a> {
         // Append only the new rows to the on-disk chain instead of rewriting
         // the whole table, so INSERT cost stays proportional to the rows
         // being added rather than the table's total size.
-        if let Err(err) = self
-            .store
-            .append_table_rows_to_storage(&table_name, &new_rows)
+        if let Err(err) =
+            self.store
+                .append_table_rows_to_storage(&table_name, &new_rows, self.session_id)
         {
             self.store.rollback_appended_rows(&table_name, inserted);
             // The index already includes the rows that were just rolled back.
@@ -634,7 +634,7 @@ impl<'a> SqlEngine<'a> {
         for (name, _) in &removed {
             self.store.drop_vector_indexes_for_table(name);
         }
-        if let Err(err) = self.store.flush_catalog_to_storage() {
+        if let Err(err) = self.store.flush_catalog_for(self.session_id) {
             let mut guard = self.store.custom_tables.write().unwrap();
             for (name, state) in removed {
                 guard.insert(name, state);

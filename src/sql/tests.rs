@@ -4896,3 +4896,136 @@ fn test_sql_in_subquery_with_large_list_matches_small_list_semantics() {
         .unwrap();
     assert_eq!(and.rows[0][0], expected.rows[0][0]);
 }
+
+fn on_disk_tables(path: &std::path::Path) -> Vec<String> {
+    let store = DocumentStore::load(path).unwrap();
+    let engine = SqlEngine::new(&store).unwrap();
+    engine
+        .execute("SHOW TABLES")
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|r| r[0].clone())
+        .collect()
+}
+
+fn on_disk_count(path: &std::path::Path, table: &str) -> String {
+    let store = DocumentStore::load(path).unwrap();
+    let engine = SqlEngine::new(&store).unwrap();
+    engine
+        .execute(&format!("SELECT count(*) FROM {table}"))
+        .unwrap()
+        .rows[0][0]
+        .clone()
+}
+
+fn empty_store_file() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.mq-db");
+    DocumentStore::new().save(&path).unwrap();
+    (dir, path)
+}
+
+#[test]
+fn uncommitted_transaction_never_reaches_the_file() {
+    let (_dir, path) = empty_store_file();
+    let store = DocumentStore::open(&path).unwrap();
+    let engine = SqlEngine::new(&store).unwrap();
+    engine.execute("BEGIN").unwrap();
+    engine.execute("CREATE TABLE t (x INT)").unwrap();
+    engine.execute("INSERT INTO t VALUES (1)").unwrap();
+    assert!(!on_disk_tables(&path).contains(&"t".to_string()));
+    // Exit without COMMIT.
+    drop(engine);
+    drop(store);
+    assert!(!on_disk_tables(&path).contains(&"t".to_string()));
+}
+
+#[test]
+fn committed_transaction_is_published_at_commit() {
+    let (_dir, path) = empty_store_file();
+    let store = DocumentStore::open(&path).unwrap();
+    let engine = SqlEngine::new(&store).unwrap();
+    engine.execute("BEGIN").unwrap();
+    engine.execute("CREATE TABLE t (x INT)").unwrap();
+    engine.execute("INSERT INTO t VALUES (1)").unwrap();
+    engine.execute("INSERT INTO t VALUES (2)").unwrap();
+    engine.execute("UPDATE t SET x = 3 WHERE x = 1").unwrap();
+    engine.execute("COMMIT").unwrap();
+    assert_eq!(on_disk_count(&path, "t"), "2");
+    drop(engine);
+    drop(store);
+    let reopened = DocumentStore::open(&path).unwrap();
+    let out = SqlEngine::new(&reopened)
+        .unwrap()
+        .execute("SELECT x FROM t ORDER BY x")
+        .unwrap();
+    assert_eq!(out.rows, vec![vec!["2".to_string()], vec!["3".to_string()]]);
+}
+
+#[test]
+fn rollback_leaves_file_unchanged_and_later_commits_still_land() {
+    let (_dir, path) = empty_store_file();
+    let store = DocumentStore::open(&path).unwrap();
+    let engine = SqlEngine::new(&store).unwrap();
+    engine.execute("CREATE TABLE t (x INT)").unwrap();
+    engine.execute("INSERT INTO t VALUES (1)").unwrap();
+    engine.execute("BEGIN").unwrap();
+    engine.execute("INSERT INTO t VALUES (2)").unwrap();
+    engine.execute("DELETE FROM t WHERE x = 1").unwrap();
+    engine.execute("CREATE TABLE u (y INT)").unwrap();
+    engine.execute("ROLLBACK").unwrap();
+    assert_eq!(on_disk_count(&path, "t"), "1");
+    assert!(!on_disk_tables(&path).contains(&"u".to_string()));
+
+    engine.execute("INSERT INTO t VALUES (5)").unwrap();
+    drop(engine);
+    drop(store);
+    let reopened = DocumentStore::open(&path).unwrap();
+    let out = SqlEngine::new(&reopened)
+        .unwrap()
+        .execute("SELECT x FROM t ORDER BY x")
+        .unwrap();
+    assert_eq!(out.rows, vec![vec!["1".to_string()], vec!["5".to_string()]]);
+}
+
+#[test]
+fn another_sessions_commit_is_durable_while_a_transaction_is_open() {
+    let (_dir, path) = empty_store_file();
+    let store = DocumentStore::open(&path).unwrap();
+    let engine_a = SqlEngine::new(&store).unwrap();
+    let engine_b = SqlEngine::new(&store).unwrap();
+    engine_a.execute("BEGIN").unwrap();
+    engine_b.execute("CREATE TABLE audit (id TEXT)").unwrap();
+    assert!(on_disk_tables(&path).contains(&"audit".to_string()));
+    engine_a.execute("ROLLBACK").unwrap_err();
+}
+
+#[test]
+fn write_back_transaction_without_commit_leaves_store_file_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let md = write_md(&dir, "doc.md", "# Old Title\n\nBody text\n");
+    let path = dir.path().join("store.mq-db");
+    let mut store = DocumentStore::new();
+    store.add_file(&md).unwrap();
+    store.save(&path).unwrap();
+    drop(store);
+
+    let mut store = DocumentStore::open(&path).unwrap();
+    store.load_all_blocks().unwrap();
+    store.execute_sql_mut("BEGIN").unwrap();
+    let out = store
+        .execute_sql_mut("UPDATE blocks SET content = 'New Title' WHERE block_type = 'heading'")
+        .unwrap();
+    assert_eq!(out.rows[0][0], "1");
+    drop(store);
+
+    let mut reopened = DocumentStore::load(&path).unwrap();
+    reopened.load_all_blocks().unwrap();
+    assert!(
+        reopened.documents()[0]
+            .blocks
+            .iter()
+            .any(|b| b.content == "Old Title")
+    );
+}

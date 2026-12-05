@@ -25,6 +25,10 @@
 
 Cells are stored as text. In arithmetic a cell holding a number counts as that number (`SET age = age + 1`), and the result is stored back as text.
 
+## Transactions
+
+`BEGIN`, `COMMIT` and `ROLLBACK` group statements in one session (the REPL, or one `execute_sql_mut` caller). Nothing a transaction changes is written to the store file until `COMMIT`, which publishes all of it at once. If the process exits or crashes before `COMMIT`, the store is left as it was at `BEGIN`; `ROLLBACK` does the same deliberately. A statement outside a transaction is committed on its own as soon as it finishes.
+
 ## Examples
 
 ```bash
