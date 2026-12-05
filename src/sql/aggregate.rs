@@ -120,7 +120,15 @@ impl<'e> Projector<'e> {
     }
 }
 
-fn has_aggregate(projection: &[SelectItem]) -> bool {
+/// The `GROUP BY` expressions of `select`; empty for none or `GROUP BY ALL`.
+pub(super) fn group_by_of(select: &Select) -> Vec<Expr> {
+    match &select.group_by {
+        GroupByExpr::Expressions(exprs, _) => exprs.clone(),
+        _ => vec![],
+    }
+}
+
+pub(super) fn has_aggregate(projection: &[SelectItem]) -> bool {
     projection.iter().any(|item| match item {
         SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => is_agg_expr(e),
         _ => false,
@@ -168,7 +176,8 @@ fn eval_agg_row(
     projection: &[SelectItem],
     group_by_exprs: &[Expr],
     key_vals: &[Value],
-    group_rows: &[&Row],
+    first_row: Option<&Row>,
+    agg_value: &dyn Fn(&Function) -> Value,
 ) -> Vec<String> {
     projection
         .iter()
@@ -178,7 +187,7 @@ fn eval_agg_row(
                 _ => return String::new(),
             };
             match expr {
-                Expr::Function(f) => eval_aggregate(f, group_rows).display(),
+                Expr::Function(f) => agg_value(f).display(),
                 other => {
                     if let Some(ki) = group_by_exprs
                         .iter()
@@ -186,8 +195,7 @@ fn eval_agg_row(
                     {
                         key_vals.get(ki).map(|v| v.display()).unwrap_or_default()
                     } else {
-                        group_rows
-                            .first()
+                        first_row
                             .map(|r| eval_expr(other, r).display())
                             .unwrap_or_default()
                     }
@@ -204,17 +212,16 @@ enum AggArg<'e> {
 }
 
 impl<'e> AggArg<'e> {
-    fn new(f: &'e Function, first: Option<&&Row>) -> Self {
+    fn new(f: &'e Function, columns: &Arc<[String]>) -> Self {
         let FunctionArguments::List(al) = &f.args else {
             return AggArg::Missing;
         };
         al.args
             .iter()
             .find_map(|a| match a {
-                FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(match first {
-                    Some(r) => AggArg::Expr(CompiledExpr::new(e, &r.columns)),
-                    None => AggArg::Missing,
-                }),
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => {
+                    Some(AggArg::Expr(CompiledExpr::new(e, columns)))
+                }
                 FunctionArg::Unnamed(FunctionArgExpr::Wildcard) => Some(AggArg::Star),
                 _ => None,
             })
@@ -230,68 +237,99 @@ impl<'e> AggArg<'e> {
     }
 }
 
-fn eval_aggregate(f: &Function, group_rows: &[&Row]) -> Value {
-    let name = f
-        .name
-        .0
-        .last()
-        .map(ident_value)
-        .unwrap_or("")
-        .to_lowercase();
-    let arg = AggArg::new(f, group_rows.first());
-    let agg_arg = |_: &Function, r: &Row| arg.eval(r);
-    match name.as_str() {
-        "count" if is_distinct(f) => {
-            let mut seen: Vec<Value> = Vec::new();
-            for r in group_rows {
-                let v = agg_arg(f, r);
+fn empty_f64_sum() -> f64 {
+    std::iter::empty::<f64>().sum()
+}
+
+fn cmp_or_equal(a: &Value, b: &Value) -> std::cmp::Ordering {
+    a.cmp_val(b).unwrap_or(std::cmp::Ordering::Equal)
+}
+
+#[derive(Clone)]
+enum Acc {
+    Count(i64),
+    CountDistinct(Vec<Value>),
+    Concat(String, String, bool),
+    Sum(f64),
+    Min(Option<Value>),
+    Max(Option<Value>),
+    Avg(f64, usize),
+    Null,
+}
+
+impl Acc {
+    fn new(f: &Function) -> Self {
+        match func_name(f).as_str() {
+            "count" if is_distinct(f) => Acc::CountDistinct(Vec::new()),
+            "count" => Acc::Count(0),
+            "group_concat" | "string_agg" => Acc::Concat(String::new(), agg_separator(f), false),
+            "sum" => Acc::Sum(empty_f64_sum()),
+            "min" => Acc::Min(None),
+            "max" => Acc::Max(None),
+            "avg" => Acc::Avg(empty_f64_sum(), 0),
+            _ => Acc::Null,
+        }
+    }
+
+    fn needs_arg(&self) -> bool {
+        !matches!(self, Acc::Count(_) | Acc::Null)
+    }
+
+    fn push(&mut self, v: Value) {
+        match self {
+            Acc::Count(n) => *n += 1,
+            Acc::CountDistinct(seen) => {
                 if !matches!(v, Value::Null) && !seen.contains(&v) {
                     seen.push(v);
                 }
             }
-            Value::Int(seen.len() as i64)
-        }
-        "count" => Value::Int(group_rows.len() as i64),
-        "group_concat" | "string_agg" => {
-            let sep = agg_separator(f);
-            Value::str(
-                group_rows
-                    .iter()
-                    .map(|r| agg_arg(f, r))
-                    .filter(|v| !matches!(v, Value::Null))
-                    .map(|v| v.display())
-                    .collect::<Vec<_>>()
-                    .join(&sep),
-            )
-        }
-        "sum" => Value::Float(
-            group_rows
-                .iter()
-                .filter_map(|r| agg_arg(f, r).as_f64())
-                .sum(),
-        ),
-        "min" => group_rows
-            .iter()
-            .map(|r| agg_arg(f, r))
-            .min_by(|a, b| a.cmp_val(b).unwrap_or(std::cmp::Ordering::Equal))
-            .unwrap_or(Value::Null),
-        "max" => group_rows
-            .iter()
-            .map(|r| agg_arg(f, r))
-            .max_by(|a, b| a.cmp_val(b).unwrap_or(std::cmp::Ordering::Equal))
-            .unwrap_or(Value::Null),
-        "avg" => {
-            let vals: Vec<f64> = group_rows
-                .iter()
-                .filter_map(|r| agg_arg(f, r).as_f64())
-                .collect();
-            if vals.is_empty() {
-                Value::Null
-            } else {
-                Value::Float(vals.iter().sum::<f64>() / vals.len() as f64)
+            Acc::Concat(out, sep, any) => {
+                if !matches!(v, Value::Null) {
+                    if *any {
+                        out.push_str(sep);
+                    }
+                    out.push_str(&v.display());
+                    *any = true;
+                }
             }
+            Acc::Sum(sum) => {
+                if let Some(x) = v.as_f64() {
+                    *sum += x;
+                }
+            }
+            Acc::Min(cur) => {
+                let keep = cur.as_ref().is_some_and(|c| cmp_or_equal(c, &v).is_le());
+                if !keep {
+                    *cur = Some(v);
+                }
+            }
+            Acc::Max(cur) => {
+                let keep = cur.as_ref().is_some_and(|c| cmp_or_equal(c, &v).is_gt());
+                if !keep {
+                    *cur = Some(v);
+                }
+            }
+            Acc::Avg(sum, n) => {
+                if let Some(x) = v.as_f64() {
+                    *sum += x;
+                    *n += 1;
+                }
+            }
+            Acc::Null => {}
         }
-        _ => Value::Null,
+    }
+
+    fn value(&self) -> Value {
+        match self {
+            Acc::Count(n) => Value::Int(*n),
+            Acc::CountDistinct(seen) => Value::Int(seen.len() as i64),
+            Acc::Concat(out, _, _) => Value::str(out.as_str()),
+            Acc::Sum(sum) => Value::Float(*sum),
+            Acc::Min(v) | Acc::Max(v) => v.clone().unwrap_or(Value::Null),
+            Acc::Avg(_, 0) => Value::Null,
+            Acc::Avg(sum, n) => Value::Float(*sum / *n as f64),
+            Acc::Null => Value::Null,
+        }
     }
 }
 
@@ -299,41 +337,27 @@ fn substitute_having_expr(
     expr: &Expr,
     group_by_exprs: &[Expr],
     key_vals: &[Value],
-    group_rows: &[&Row],
+    agg_value: &dyn Fn(&Function) -> Value,
 ) -> Expr {
-    match expr {
-        Expr::Function(f) if is_aggregate_name(&func_name(f)) => {
-            value_to_expr(&eval_aggregate(f, group_rows))
-        }
-        Expr::BinaryOp { left, op, right } => Expr::BinaryOp {
-            left: Box::new(substitute_having_expr(
-                left,
-                group_by_exprs,
-                key_vals,
-                group_rows,
-            )),
-            op: op.clone(),
-            right: Box::new(substitute_having_expr(
-                right,
-                group_by_exprs,
-                key_vals,
-                group_rows,
-            )),
-        },
-        Expr::Nested(inner) => Expr::Nested(Box::new(substitute_having_expr(
-            inner,
+    let sub = |e: &Expr| {
+        Box::new(substitute_having_expr(
+            e,
             group_by_exprs,
             key_vals,
-            group_rows,
-        ))),
+            agg_value,
+        ))
+    };
+    match expr {
+        Expr::Function(f) if is_aggregate_name(&func_name(f)) => value_to_expr(&agg_value(f)),
+        Expr::BinaryOp { left, op, right } => Expr::BinaryOp {
+            left: sub(left),
+            op: op.clone(),
+            right: sub(right),
+        },
+        Expr::Nested(inner) => Expr::Nested(sub(inner)),
         Expr::UnaryOp { op, expr: inner } => Expr::UnaryOp {
             op: *op,
-            expr: Box::new(substitute_having_expr(
-                inner,
-                group_by_exprs,
-                key_vals,
-                group_rows,
-            )),
+            expr: sub(inner),
         },
         other => {
             if let Some(ki) = group_by_exprs
@@ -348,32 +372,263 @@ fn substitute_having_expr(
     }
 }
 
-fn eval_having(
-    having: &Expr,
-    _projection: &[SelectItem],
-    group_by_exprs: &[Expr],
-    key_vals: &[Value],
-    group_rows: &[&Row],
-) -> bool {
-    eval_agg_expr_value(having, group_by_exprs, key_vals, group_rows).is_truthy()
+fn collect_having_aggregates(expr: &Expr, out: &mut Vec<Function>) {
+    match expr {
+        Expr::Function(f) if is_aggregate_name(&func_name(f)) => {
+            if !out.contains(f) {
+                out.push(f.clone());
+            }
+        }
+        Expr::BinaryOp { left, right, .. } => {
+            collect_having_aggregates(left, out);
+            collect_having_aggregates(right, out);
+        }
+        Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } => {
+            collect_having_aggregates(inner, out);
+        }
+        _ => {}
+    }
 }
 
-/// Evaluates an arbitrary expression (an `ORDER BY` key, in practice) in the
-/// same per-group substitution context as `HAVING`: aggregate calls resolve
-/// against `group_rows`, and any sub-expression structurally equal to one of
-/// `group_by_exprs` resolves to its key value.
 fn eval_agg_expr_value(
     expr: &Expr,
     group_by_exprs: &[Expr],
     key_vals: &[Value],
-    group_rows: &[&Row],
+    agg_value: &dyn Fn(&Function) -> Value,
 ) -> Value {
-    let substituted = substitute_having_expr(expr, group_by_exprs, key_vals, group_rows);
+    let substituted = substitute_having_expr(expr, group_by_exprs, key_vals, agg_value);
     let dummy = Row {
         columns: vec![].into(),
         values: vec![],
     };
     eval_expr(&substituted, &dummy)
+}
+
+/// What a `GROUP BY` / aggregate query computes, resolved once before any row is read.
+pub(super) struct AggPlan<'q> {
+    select: &'q Select,
+    group_by: &'q [Expr],
+    order_by: Vec<(Expr, bool)>,
+    specs: Vec<Function>,
+}
+
+impl<'q> AggPlan<'q> {
+    pub(super) fn new(
+        select: &'q Select,
+        group_by: &'q [Expr],
+        order_by: &Option<sqlparser::ast::OrderBy>,
+    ) -> Result<Self, MqdbError> {
+        validate_agg_projection(&select.projection, group_by)?;
+        let order_by: Vec<(Expr, bool)> = match order_by.as_ref().map(|ob| &ob.kind) {
+            Some(OrderByKind::Expressions(exprs)) => exprs
+                .iter()
+                .map(|oe| {
+                    (
+                        resolve_order_expr_alias(&oe.expr, &select.projection),
+                        oe.options.sort == Some(OrderBySort::Desc),
+                    )
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let mut specs: Vec<Function> = Vec::new();
+        for item in &select.projection {
+            if let SelectItem::UnnamedExpr(Expr::Function(f))
+            | SelectItem::ExprWithAlias {
+                expr: Expr::Function(f),
+                ..
+            } = item
+                && !specs.contains(f)
+            {
+                specs.push(f.clone());
+            }
+        }
+        if let Some(h) = &select.having {
+            collect_having_aggregates(h, &mut specs);
+        }
+        for (e, _) in &order_by {
+            collect_having_aggregates(e, &mut specs);
+        }
+        Ok(Self {
+            select,
+            group_by,
+            order_by,
+            specs,
+        })
+    }
+
+    pub(super) fn aggregator(&self) -> Aggregator<'_> {
+        let mut agg = Aggregator {
+            plan: self,
+            compiled: None,
+            groups: Vec::new(),
+            single: FxHashMap::default(),
+            multi: FxHashMap::default(),
+        };
+        if self.group_by.is_empty() {
+            agg.groups.push(agg.new_group(Vec::new()));
+        }
+        agg
+    }
+}
+
+struct Group {
+    key: Vec<Value>,
+    first: Option<Row>,
+    accs: Vec<Acc>,
+}
+
+struct Compiled<'p> {
+    keys: Vec<CompiledExpr<'p>>,
+    args: Vec<AggArg<'p>>,
+}
+
+/// Folds rows into per-group accumulators without keeping the rows.
+pub(super) struct Aggregator<'p> {
+    plan: &'p AggPlan<'p>,
+    compiled: Option<Compiled<'p>>,
+    groups: Vec<Group>,
+    single: FxHashMap<String, usize>,
+    multi: FxHashMap<Vec<String>, usize>,
+}
+
+impl<'p> Aggregator<'p> {
+    fn new_group(&self, key: Vec<Value>) -> Group {
+        Group {
+            key,
+            first: None,
+            accs: self.plan.specs.iter().map(Acc::new).collect(),
+        }
+    }
+
+    pub(super) fn push(&mut self, row: &Row) {
+        let plan = self.plan;
+        let compiled = self.compiled.get_or_insert_with(|| Compiled {
+            keys: plan
+                .group_by
+                .iter()
+                .map(|e| CompiledExpr::new(e, &row.columns))
+                .collect(),
+            args: plan
+                .specs
+                .iter()
+                .map(|f| AggArg::new(f, &row.columns))
+                .collect(),
+        });
+        let idx = if plan.group_by.is_empty() {
+            0
+        } else {
+            let key: Vec<Value> = compiled.keys.iter().map(|e| e.eval(row)).collect();
+            let found = if let [k] = key.as_slice() {
+                match k {
+                    Value::Str(s) => self.single.get(&**s).copied(),
+                    other => self.single.get(&other.display()).copied(),
+                }
+            } else {
+                let strs: Vec<String> = key.iter().map(Value::display).collect();
+                self.multi.get(&strs).copied()
+            };
+            match found {
+                Some(i) => i,
+                None => {
+                    if let [k] = key.as_slice() {
+                        self.single.insert(k.display(), self.groups.len());
+                    } else {
+                        let strs: Vec<String> = key.iter().map(Value::display).collect();
+                        self.multi.insert(strs, self.groups.len());
+                    }
+                    let g = self.new_group(key);
+                    self.groups.push(g);
+                    self.groups.len() - 1
+                }
+            }
+        };
+        let compiled = self.compiled.as_ref().expect("compiled above");
+        let group = &mut self.groups[idx];
+        if group.first.is_none() {
+            group.first = Some(row.clone());
+        }
+        for (acc, arg) in group.accs.iter_mut().zip(&compiled.args) {
+            let v = if acc.needs_arg() {
+                arg.eval(row)
+            } else {
+                Value::Null
+            };
+            acc.push(v);
+        }
+    }
+
+    pub(super) fn finish(
+        self,
+        limit: Option<&Expr>,
+        offset: Option<&Expr>,
+    ) -> Result<QueryOutput, MqdbError> {
+        let plan = self.plan;
+        let select = plan.select;
+        let group_by = plan.group_by;
+        let columns: Vec<String> = select
+            .projection
+            .iter()
+            .enumerate()
+            .map(|(i, item)| projection_col_name(item, i))
+            .collect();
+        let agg_value = |g: &Group, f: &Function| {
+            plan.specs
+                .iter()
+                .position(|s| s == f)
+                .map_or(Value::Null, |i| g.accs[i].value())
+        };
+        let mut kept: Vec<&Group> = self
+            .groups
+            .iter()
+            .filter(|g| {
+                select.having.as_ref().is_none_or(|h| {
+                    eval_agg_expr_value(h, group_by, &g.key, &|f| agg_value(g, f)).is_truthy()
+                })
+            })
+            .collect();
+        if !plan.order_by.is_empty() {
+            let keys: Vec<Vec<Value>> = kept
+                .iter()
+                .map(|g| {
+                    plan.order_by
+                        .iter()
+                        .map(|(e, _)| {
+                            eval_agg_expr_value(e, group_by, &g.key, &|f| agg_value(g, f))
+                        })
+                        .collect()
+                })
+                .collect();
+            let mut order: Vec<usize> = (0..kept.len()).collect();
+            order.sort_by(|&a, &b| {
+                for (i, (_, desc)) in plan.order_by.iter().enumerate() {
+                    let ord = keys[a][i].sort_cmp(&keys[b][i]);
+                    let ord = if *desc { ord.reverse() } else { ord };
+                    if ord.is_ne() {
+                        return ord;
+                    }
+                }
+                std::cmp::Ordering::Equal
+            });
+            kept = order.into_iter().map(|i| kept[i]).collect();
+        }
+        let out_rows: Vec<Vec<String>> = kept
+            .iter()
+            .map(|g| {
+                eval_agg_row(
+                    &select.projection,
+                    group_by,
+                    &g.key,
+                    g.first.as_ref(),
+                    &|f| agg_value(g, f),
+                )
+            })
+            .collect();
+        Ok(QueryOutput {
+            columns,
+            rows: apply_limit_offset(out_rows, limit, offset),
+        })
+    }
 }
 
 /// An `ORDER BY <name>` after `GROUP BY` may refer to a `SELECT ... AS
@@ -431,10 +686,7 @@ impl<'a> SqlEngine<'a> {
         offset: Option<&Expr>,
         known_columns: &[String],
     ) -> Result<QueryOutput, MqdbError> {
-        let group_by_exprs: Vec<Expr> = match &select.group_by {
-            GroupByExpr::Expressions(exprs, _) => exprs.clone(),
-            _ => vec![],
-        };
+        let group_by_exprs = group_by_of(select);
         let is_agg = has_aggregate(&select.projection);
 
         if is_agg || !group_by_exprs.is_empty() {
@@ -506,109 +758,11 @@ impl<'a> SqlEngine<'a> {
         offset: Option<&Expr>,
         group_by_exprs: &[Expr],
     ) -> Result<QueryOutput, MqdbError> {
-        validate_agg_projection(&select.projection, group_by_exprs)?;
-
-        let columns: Vec<String> = select
-            .projection
-            .iter()
-            .enumerate()
-            .map(|(i, item)| projection_col_name(item, i))
-            .collect();
-
-        // Group
-        let mut groups: Vec<(Vec<Value>, Vec<&Row>)> = Vec::new();
-        let mut key_index: FxHashMap<Vec<String>, usize> = FxHashMap::default();
-
-        // We need owned rows to reference; collect first
-        let owned: Vec<Row> = rows;
-
-        if group_by_exprs.is_empty() {
-            // Single group
-            let all: Vec<&Row> = owned.iter().collect();
-            let out_row = eval_agg_row(&select.projection, group_by_exprs, &[], &all);
-            let out_rows = if select
-                .having
-                .as_ref()
-                .is_some_and(|h| !eval_having(h, &select.projection, group_by_exprs, &[], &all))
-            {
-                vec![]
-            } else {
-                vec![out_row]
-            };
-            return Ok(QueryOutput {
-                columns,
-                rows: apply_limit_offset(out_rows, limit, offset),
-            });
+        let plan = AggPlan::new(select, group_by_exprs, order_by)?;
+        let mut agg = plan.aggregator();
+        for row in &rows {
+            agg.push(row);
         }
-
-        let key_exprs: Vec<CompiledExpr> = match owned.first() {
-            Some(first) => group_by_exprs
-                .iter()
-                .map(|e| CompiledExpr::new(e, &first.columns))
-                .collect(),
-            None => Vec::new(),
-        };
-        for row in &owned {
-            let key: Vec<Value> = key_exprs.iter().map(|e| e.eval(row)).collect();
-            let key_str: Vec<String> = key.iter().map(Value::display).collect();
-            let idx = match key_index.get(&key_str) {
-                Some(&idx) => idx,
-                None => {
-                    groups.push((key, Vec::new()));
-                    key_index.insert(key_str, groups.len() - 1);
-                    groups.len() - 1
-                }
-            };
-            groups[idx].1.push(row);
-        }
-
-        let mut filtered: Vec<&(Vec<Value>, Vec<&Row>)> = groups
-            .iter()
-            .filter(|(key_vals, group_rows)| {
-                select.having.as_ref().is_none_or(|h| {
-                    eval_having(h, &select.projection, group_by_exprs, key_vals, group_rows)
-                })
-            })
-            .collect();
-
-        if let Some(ob) = order_by
-            && let OrderByKind::Expressions(exprs) = &ob.kind
-        {
-            let sort_keys: Vec<(Expr, bool)> = exprs
-                .iter()
-                .map(|oe| {
-                    (
-                        resolve_order_expr_alias(&oe.expr, &select.projection),
-                        oe.options.sort == Some(OrderBySort::Desc),
-                    )
-                })
-                .collect();
-            filtered.sort_by(|a, b| {
-                for (expr, desc) in &sort_keys {
-                    let va = eval_agg_expr_value(expr, group_by_exprs, &a.0, &a.1);
-                    let vb = eval_agg_expr_value(expr, group_by_exprs, &b.0, &b.1);
-                    let mut ord = va.sort_cmp(&vb);
-                    if *desc {
-                        ord = ord.reverse();
-                    }
-                    if ord != std::cmp::Ordering::Equal {
-                        return ord;
-                    }
-                }
-                std::cmp::Ordering::Equal
-            });
-        }
-
-        let out_rows: Vec<Vec<String>> = filtered
-            .iter()
-            .map(|(key_vals, group_rows)| {
-                eval_agg_row(&select.projection, group_by_exprs, key_vals, group_rows)
-            })
-            .collect();
-
-        Ok(QueryOutput {
-            columns,
-            rows: apply_limit_offset(out_rows, limit, offset),
-        })
+        agg.finish(limit, offset)
     }
 }

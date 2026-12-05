@@ -190,9 +190,9 @@ pub(super) struct BlockRowBuilder {
 }
 
 impl BlockRowBuilder {
-    pub(super) fn new(prefix: &str) -> Self {
+    pub(super) fn new(columns: Arc<[String]>) -> Self {
         Self {
-            columns: qualified_block_columns(prefix),
+            columns,
             needs: QUERY_NEEDS.with(std::cell::Cell::get),
             interned: FxHashMap::default(),
             last_lang: Arc::from(""),
@@ -203,7 +203,23 @@ impl BlockRowBuilder {
         self.needs.anchor
     }
 
-    pub(super) fn row(&mut self, doc_id: u32, block: &Block, block_idx: u32, anchor: &str) -> Row {
+    /// An empty row with this scan's columns, for [`fill`](Self::fill) to reuse.
+    pub(super) fn scratch(&self) -> Row {
+        Row {
+            columns: Arc::clone(&self.columns),
+            values: Vec::with_capacity(BLOCK_COLUMNS.len()),
+        }
+    }
+
+    /// Overwrites `row`'s values with `block`'s, keeping its allocation.
+    pub(super) fn fill(
+        &mut self,
+        row: &mut Row,
+        doc_id: u32,
+        block: &Block,
+        block_idx: u32,
+        anchor: &str,
+    ) {
         let needs = self.needs;
         let ty = block.block_type.as_str();
         let block_type = self
@@ -218,26 +234,25 @@ impl BlockRowBuilder {
         let opt = |need: bool, f: &dyn Fn() -> String| {
             if need { Value::str(f()) } else { Value::Null }
         };
-        Row {
-            columns: Arc::clone(&self.columns),
-            values: vec![
-                Value::Int(block_idx as i64),
-                Value::Int(doc_id as i64),
-                Value::Str(block_type),
-                if needs.content {
-                    Value::str(block.content.as_str())
-                } else {
-                    Value::Null
-                },
-                Value::Int(block.pre as i64),
-                Value::Int(block.post as i64),
-                Value::Int(block.heading_depth().unwrap_or(0) as i64),
-                Value::Str(self.last_lang.clone()),
-                opt(needs.properties, &|| properties_to_json(&block.properties)),
-                opt(needs.content_hash, &|| content_hash(block)),
-                opt(needs.anchor, &|| anchor.to_string()),
-            ],
-        }
+        let values = &mut row.values;
+        values.clear();
+        values.extend([
+            Value::Int(block_idx as i64),
+            Value::Int(doc_id as i64),
+            Value::Str(block_type),
+            if needs.content {
+                Value::str(block.content.as_str())
+            } else {
+                Value::Null
+            },
+            Value::Int(block.pre as i64),
+            Value::Int(block.post as i64),
+            Value::Int(block.heading_depth().unwrap_or(0) as i64),
+            Value::Str(self.last_lang.clone()),
+            opt(needs.properties, &|| properties_to_json(&block.properties)),
+            opt(needs.content_hash, &|| content_hash(block)),
+            opt(needs.anchor, &|| anchor.to_string()),
+        ]);
     }
 }
 
