@@ -1,5 +1,6 @@
 //! `ORDER BY`, `LIMIT`/`OFFSET` and set operations on result rows.
 
+use super::compiled::CompiledExpr;
 use super::expr::eval_expr;
 use super::output::QueryOutput;
 use super::value::{Row, Value};
@@ -8,52 +9,57 @@ use rustc_hash::FxHashMap;
 use sqlparser::ast::{
     Expr, LimitClause, OrderByExpr, OrderBySort, Query, SetOperator, SetQuantifier,
 };
+use std::sync::Arc;
 
 pub(super) fn expr_structurally_eq(a: &Expr, b: &Expr) -> bool {
     a == b
 }
 
-/// Sorts `rows` by `exprs`, evaluating each sort expression once per row
-/// rather than once per comparison (it can be expensive, e.g. a vector
-/// similarity).
-pub(super) fn apply_order_by_exprs(rows: &mut [(Row, Vec<String>)], exprs: &[OrderByExpr]) {
-    let keys: Vec<Vec<Value>> = rows
+/// Sorts `rows` by `exprs` (stable), keeping only the first `keep` rows when given.
+pub(super) fn apply_order_by_exprs(
+    rows: &mut Vec<Row>,
+    exprs: &[OrderByExpr],
+    keep: Option<usize>,
+) {
+    let Some(first) = rows.first() else {
+        return;
+    };
+    let columns = Arc::clone(&first.columns);
+    let compiled: Vec<CompiledExpr> = exprs
         .iter()
-        .map(|(row, _)| exprs.iter().map(|ob| eval_expr(&ob.expr, row)).collect())
+        .map(|ob| CompiledExpr::new(&ob.expr, &columns))
         .collect();
-    let mut order: Vec<usize> = (0..rows.len()).collect();
-    order.sort_by(|&a, &b| {
-        for (i, ob) in exprs.iter().enumerate() {
-            let ord = keys[a][i].sort_cmp(&keys[b][i]);
-            // sort=None or Asc → ascending; Desc → descending
-            let ord = if ob.options.sort == Some(OrderBySort::Desc) {
-                ord.reverse()
-            } else {
-                ord
-            };
-            if ord != std::cmp::Ordering::Equal {
+    let desc: Vec<bool> = exprs
+        .iter()
+        .map(|ob| ob.options.sort == Some(OrderBySort::Desc))
+        .collect();
+    let n = exprs.len();
+    let keys: Vec<Value> = rows
+        .iter()
+        .flat_map(|row| compiled.iter().map(|c| c.eval(row)))
+        .collect();
+    let cmp = |&a: &usize, &b: &usize| {
+        for (i, &d) in desc.iter().enumerate() {
+            let ord = keys[a * n + i].sort_cmp(&keys[b * n + i]);
+            let ord = if d { ord.reverse() } else { ord };
+            if ord.is_ne() {
                 return ord;
             }
         }
-        std::cmp::Ordering::Equal
-    });
-    apply_permutation(rows, order);
-}
-
-/// Reorders `items` so that position `i` holds the old item at `order[i]`.
-fn apply_permutation<T>(items: &mut [T], order: Vec<usize>) {
-    // Invert into "old position -> new position", then follow cycles.
-    let mut dest = vec![0; order.len()];
-    for (new, &old) in order.iter().enumerate() {
-        dest[old] = new;
-    }
-    for i in 0..dest.len() {
-        while dest[i] != i {
-            let j = dest[i];
-            items.swap(i, j);
-            dest.swap(i, j);
+        a.cmp(&b)
+    };
+    let mut order: Vec<usize> = (0..rows.len()).collect();
+    match keep {
+        Some(0) => order.clear(),
+        Some(k) if k < order.len() => {
+            order.select_nth_unstable_by(k - 1, cmp);
+            order.truncate(k);
+            order.sort_unstable_by(cmp);
         }
+        _ => order.sort_unstable_by(cmp),
     }
+    let mut taken: Vec<Option<Row>> = std::mem::take(rows).into_iter().map(Some).collect();
+    *rows = order.into_iter().filter_map(|i| taken[i].take()).collect();
 }
 
 fn multiset_counts(rows: &[Vec<String>]) -> FxHashMap<Vec<String>, usize> {
@@ -150,26 +156,33 @@ pub(super) fn combine_set_operation(
     Ok(QueryOutput { columns, rows })
 }
 
-pub(super) fn apply_limit_offset(
-    mut rows: Vec<Vec<String>>,
+pub(super) fn apply_limit_offset<T>(
+    mut rows: Vec<T>,
     limit: Option<&Expr>,
     offset: Option<&Expr>,
-) -> Vec<Vec<String>> {
+) -> Vec<T> {
+    let (skip, take) = limit_offset_counts(limit, offset);
+    rows.drain(..skip.min(rows.len()));
+    if let Some(take) = take {
+        rows.truncate(take);
+    }
+    rows
+}
+
+/// The `(offset, limit)` row counts of literal `OFFSET`/`LIMIT` expressions.
+pub(super) fn limit_offset_counts(
+    limit: Option<&Expr>,
+    offset: Option<&Expr>,
+) -> (usize, Option<usize>) {
     let dummy = Row {
         columns: vec![].into(),
         values: vec![],
     };
-    if let Some(off) = offset
-        && let Value::Int(n) = eval_expr(off, &dummy)
-    {
-        rows.drain(..(n as usize).min(rows.len()));
-    }
-    if let Some(lim) = limit
-        && let Value::Int(n) = eval_expr(lim, &dummy)
-    {
-        rows.truncate(n as usize);
-    }
-    rows
+    let count = |e: &Expr| match eval_expr(e, &dummy) {
+        Value::Int(n) => Some(n as usize),
+        _ => None,
+    };
+    (offset.and_then(count).unwrap_or(0), limit.and_then(count))
 }
 
 /// Strips redundant `(...)` wrappers so callers can pattern-match the inner
@@ -193,16 +206,4 @@ pub(super) fn offset_expr_of(query: &Query) -> Option<Expr> {
         LimitClause::LimitOffset { offset, .. } => offset.as_ref().map(|o| o.value.clone()),
         LimitClause::OffsetCommaLimit { offset, .. } => Some(offset.clone()),
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::apply_permutation;
-
-    #[test]
-    fn permutation_gathers_old_positions() {
-        let mut items = vec!['a', 'b', 'c', 'd', 'e'];
-        apply_permutation(&mut items, vec![3, 0, 4, 1, 2]);
-        assert_eq!(items, vec!['d', 'a', 'e', 'b', 'c']);
-    }
 }

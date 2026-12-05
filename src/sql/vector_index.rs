@@ -276,7 +276,7 @@ impl SqlEngine<'_> {
             .map(|(row, score)| {
                 let mut values: Vec<Value> = state.rows[row]
                     .iter()
-                    .map(|c| Value::Str(c.clone()))
+                    .map(|c| Value::str(c.clone()))
                     .collect();
                 values.push(Value::Float(f64::from(score)));
                 qualify_row(

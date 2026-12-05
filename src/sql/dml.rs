@@ -43,7 +43,7 @@ fn row_of(columns: &[String], cells: &[String], prefix: &str) -> Row {
     qualify_row(
         Row {
             columns: columns.to_vec().into(),
-            values: cells.iter().map(|c| Value::Str(c.clone())).collect(),
+            values: cells.iter().map(|c| Value::str(c.clone())).collect(),
         },
         prefix,
     )

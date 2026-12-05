@@ -1,14 +1,16 @@
 //! Table and view row materialisation with index hints.
 
+use super::compiled::CompiledExpr;
 use super::engine::SqlEngine;
-use super::expr::eval_expr;
 use super::external::resolve_table_function;
-use super::join::{combine_rows, cross_join, hash_equi_join, null_extend_row, output_to_rows};
+use super::join::{
+    combine_rows, combined_columns, cross_join, hash_equi_join, null_extend_row, output_to_rows,
+};
 use super::output::QueryOutput;
 use super::plan::{find_equi_join_exprs, zone_map_skip};
 use super::rewrite::fold_constants;
 use super::rows::{
-    ColumnNeeds, QUERY_NEEDS, block_anchors, block_to_row, doc_to_row, ident_value, link_rows,
+    BlockRowBuilder, ColumnNeeds, QUERY_NEEDS, block_anchors, doc_to_row, ident_value, link_rows,
     qualified_block_columns, qualify_row,
 };
 use super::value::{Row, Value};
@@ -17,6 +19,8 @@ use crate::indexes::IndexHint;
 use sqlparser::ast::{Expr, JoinConstraint, JoinOperator, Statement, TableFactor};
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
+use std::ops::ControlFlow;
+use std::sync::Arc;
 
 impl<'a> SqlEngine<'a> {
     pub(super) fn materialise_from_with_hint(
@@ -59,11 +63,15 @@ impl<'a> SqlEngine<'a> {
                         ),
                         None => {
                             let mut combined = Vec::new();
+                            let predicate = CompiledExpr::new(
+                                &resolved,
+                                &combined_columns(&left_cols, &right_cols),
+                            );
                             for l in &rows {
                                 let mut matched = false;
                                 for r in &right {
                                     let row = combine_rows(l, r);
-                                    if eval_expr(&resolved, &row).is_truthy() {
+                                    if predicate.is_truthy(&row) {
                                         matched = true;
                                         combined.push(row);
                                     }
@@ -151,6 +159,56 @@ impl<'a> SqlEngine<'a> {
         self.table_rows_unqualified(&table_name, alias.as_deref(), hint, zone_filter)
     }
 
+    /// Streams the `blocks` rows of a scan through `sink` one at a time, in
+    /// one reused row; `sink` breaking stops the scan.
+    pub(super) fn scan_blocks(
+        &self,
+        columns: &Arc<[String]>,
+        hint: &IndexHint,
+        zone_filter: Option<&Expr>,
+        sink: &mut dyn FnMut(&Row) -> ControlFlow<()>,
+    ) {
+        let mut builder = BlockRowBuilder::new(Arc::clone(columns));
+        let mut row = builder.scratch();
+        let mut global_idx: u32 = 0;
+        for (doc, doc_idx) in self.documents_with_indexes() {
+            let doc_len = doc.blocks.len() as u32;
+            if let Some(we) = zone_filter
+                && zone_map_skip(&doc.zone_maps, we)
+            {
+                global_idx += doc_len;
+                continue;
+            }
+            let anchors = if builder.needs_anchor() {
+                block_anchors(doc)
+            } else {
+                Vec::new()
+            };
+            let anchor_at = |i: usize| anchors.get(i).map_or("", String::as_str);
+            let mut emit = |local_i: u32| {
+                let Some(block) = doc.blocks.get(local_i as usize) else {
+                    return ControlFlow::Continue(());
+                };
+                builder.fill(
+                    &mut row,
+                    doc.id,
+                    block,
+                    global_idx + local_i,
+                    anchor_at(local_i as usize),
+                );
+                sink(&row)
+            };
+            let flow = match hint.resolve(doc_idx) {
+                Some(local_indices) => local_indices.into_iter().try_for_each(&mut emit),
+                None => (0..doc_len).try_for_each(&mut emit),
+            };
+            if flow.is_break() {
+                return;
+            }
+            global_idx += doc_len;
+        }
+    }
+
     /// Resolves `blocks`/`documents`/a view/a custom table by name, with no
     /// schema qualifier or CTE shadowing, shared by local and
     /// `<alias>.<table>` (attached-store) resolution.
@@ -163,55 +221,12 @@ impl<'a> SqlEngine<'a> {
     ) -> Result<Vec<Row>, MqdbError> {
         match table_name {
             "blocks" => {
-                let prefix = alias.unwrap_or("blocks");
-                let columns = qualified_block_columns(prefix);
                 let mut rows = Vec::new();
-                let mut global_idx: u32 = 0;
-
-                for (doc, doc_idx) in self.documents_with_indexes() {
-                    // Zone-map document skip: prove no block in this document
-                    // can match before reading any of them.
-                    if let Some(we) = zone_filter
-                        && zone_map_skip(&doc.zone_maps, we)
-                    {
-                        global_idx += doc.blocks.len() as u32;
-                        continue;
-                    }
-                    let anchors = if QUERY_NEEDS.with(std::cell::Cell::get).anchor {
-                        block_anchors(doc)
-                    } else {
-                        Vec::new()
-                    };
-                    let anchor_at = |i: usize| anchors.get(i).map_or("", String::as_str);
-                    // Try index-based access first
-                    if let Some(local_indices) = hint.resolve(doc_idx) {
-                        // Only materialise the pre-filtered blocks
-                        for local_i in local_indices {
-                            if let Some(block) = doc.blocks.get(local_i as usize) {
-                                let block_global_idx = global_idx + local_i;
-                                rows.push(block_to_row(
-                                    &columns,
-                                    doc.id,
-                                    block,
-                                    block_global_idx,
-                                    anchor_at(local_i as usize),
-                                ));
-                            }
-                        }
-                    } else {
-                        // FullScan
-                        for (i, block) in doc.blocks.iter().enumerate() {
-                            rows.push(block_to_row(
-                                &columns,
-                                doc.id,
-                                block,
-                                global_idx + i as u32,
-                                anchor_at(i),
-                            ));
-                        }
-                    }
-                    global_idx += doc.blocks.len() as u32;
-                }
+                let columns = qualified_block_columns(alias.unwrap_or("blocks"));
+                self.scan_blocks(&columns, hint, zone_filter, &mut |row| {
+                    rows.push(row.clone());
+                    ControlFlow::Continue(())
+                });
                 Ok(rows)
             }
             "links" => {
@@ -254,7 +269,7 @@ impl<'a> SqlEngine<'a> {
                                     columns: state.columns.clone().into(),
                                     values: row_vals
                                         .iter()
-                                        .map(|v| Value::Str(v.clone()))
+                                        .map(|v| Value::str(v.clone()))
                                         .collect(),
                                 },
                                 prefix,

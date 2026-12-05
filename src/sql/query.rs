@@ -1,8 +1,10 @@
 //! `SELECT` execution: CTEs, set expressions and subqueries.
 
+use super::aggregate::{AggPlan, group_by_of, has_aggregate};
 use super::analysis::{
     collect_subqueries, expr_has_subquery, validate_expr_columns, validate_projection_columns,
 };
+use super::compiled::CompiledExpr;
 use super::engine::SqlEngine;
 use super::expr::{eval_expr, retain_matching};
 use super::external::table_factor_ident;
@@ -13,17 +15,21 @@ use super::join::parse_display_value;
 use super::output::QueryOutput;
 use super::plan::{candidate_hints_for_where, from_names_unshadowed_blocks};
 use super::result_ops::{
-    apply_limit_offset, combine_set_operation, limit_expr_of, offset_expr_of, unwrap_nested,
+    apply_limit_offset, combine_set_operation, limit_expr_of, limit_offset_counts, offset_expr_of,
+    unwrap_nested,
 };
 use super::rewrite::{fold_constants, substitute_outer_refs_query};
-use super::value::Row;
+use super::rows::qualified_block_columns;
+use super::value::{Row, Value};
 use crate::MqdbError;
 use crate::indexes::IndexHint;
 use rustc_hash::FxHashMap;
 use sqlparser::ast::{
     Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, InTarget, Query, Select,
-    SetExpr, SetOperator, SetQuantifier, Value as SqlValue, Values,
+    SetExpr, SetOperator, SetQuantifier, TableFactor, Value as SqlValue, Values,
 };
+use std::ops::ControlFlow;
+use std::sync::Arc;
 
 const MAX_RECURSIVE_CTE_ITERATIONS: usize = 10_000;
 
@@ -299,6 +305,19 @@ impl<'a> SqlEngine<'a> {
         // Unlike `hint`, a skip has no later row-by-row recheck, so only
         // allow it for a single un-joined FROM table (no alias ambiguity).
         let zone_filter = where_expr.filter(|_| single_unjoined_from);
+        if let Some(prefix) = self.streamable_blocks_prefix(select)
+            && let Some(out) = self.select_blocks_streaming(
+                select,
+                &prefix,
+                &hint,
+                zone_filter,
+                order_by,
+                limit,
+                offset,
+            )?
+        {
+            return Ok(out);
+        }
         let mut rows = self.materialise_from_with_hint(&select.from, &hint, zone_filter)?;
 
         // Best-effort "does this column exist" check, against the schema of
@@ -358,6 +377,117 @@ impl<'a> SqlEngine<'a> {
 
         // 3. PROJECT / GROUP / ORDER / LIMIT
         self.project_and_aggregate(select, rows, order_by, limit, offset, &known_columns)
+    }
+
+    fn streamable_blocks_prefix(&self, select: &Select) -> Option<String> {
+        let [twj] = select.from.as_slice() else {
+            return None;
+        };
+        let TableFactor::Table {
+            name, alias, args, ..
+        } = &twj.relation
+        else {
+            return None;
+        };
+        let streamable = twj.joins.is_empty()
+            && args.is_none()
+            && name.0.len() == 1
+            && from_names_unshadowed_blocks(twj, &self.cte_scopes.borrow());
+        streamable.then(|| {
+            alias
+                .as_ref()
+                .map_or_else(|| "blocks".to_string(), |a| a.name.value.clone())
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn select_blocks_streaming(
+        &self,
+        select: &Select,
+        prefix: &str,
+        hint: &IndexHint,
+        zone_filter: Option<&Expr>,
+        order_by: &Option<sqlparser::ast::OrderBy>,
+        limit: Option<&Expr>,
+        offset: Option<&Expr>,
+    ) -> Result<Option<QueryOutput>, MqdbError> {
+        let columns = qualified_block_columns(prefix);
+        let mut nonempty = false;
+        self.scan_blocks(&columns, hint, zone_filter, &mut |_| {
+            nonempty = true;
+            ControlFlow::Break(())
+        });
+        let where_expr = select.selection.as_ref();
+        if nonempty
+            && let Some(we) = where_expr
+            && expr_has_subquery(we)
+        {
+            let sample = Row {
+                columns: Arc::clone(&columns),
+                values: vec![Value::Null; columns.len()],
+            };
+            if self.where_is_correlated(we, Some(&sample)) {
+                return Ok(None);
+            }
+        }
+
+        let known_columns: Vec<String> = if nonempty {
+            columns.to_vec()
+        } else {
+            Vec::new()
+        };
+        if !known_columns.is_empty() {
+            if let Some(we) = where_expr {
+                validate_expr_columns(we, &known_columns)?;
+            }
+            validate_projection_columns(&select.projection, &known_columns)?;
+        }
+
+        let where_fully_indexed = matches!(hint, IndexHint::TermMatch(_))
+            && matches!(where_expr.map(unwrap_nested), Some(Expr::Function(_)));
+        let resolved = match where_expr {
+            Some(we) if !where_fully_indexed => {
+                Some(fold_constants(&self.resolve_subqueries(we, None)?))
+            }
+            _ => None,
+        };
+        let filter = resolved.as_ref().map(|e| CompiledExpr::new(e, &columns));
+        let passes = |row: &Row| filter.as_ref().is_none_or(|f| f.is_truthy(row));
+
+        let group_by_exprs = group_by_of(select);
+        if has_aggregate(&select.projection) || !group_by_exprs.is_empty() {
+            if !known_columns.is_empty() {
+                for e in &group_by_exprs {
+                    validate_expr_columns(e, &known_columns)?;
+                }
+            }
+            let plan = AggPlan::new(select, &group_by_exprs, order_by)?;
+            let mut agg = plan.aggregator();
+            self.scan_blocks(&columns, hint, zone_filter, &mut |row| {
+                if passes(row) {
+                    agg.push(row);
+                }
+                ControlFlow::Continue(())
+            });
+            return agg.finish(limit, offset).map(Some);
+        }
+
+        let (skip, take) = limit_offset_counts(limit, offset);
+        let stop_at = take
+            .filter(|_| order_by.is_none() && select.distinct.is_none())
+            .map(|t| t.saturating_add(skip));
+        let mut rows = Vec::new();
+        self.scan_blocks(&columns, hint, zone_filter, &mut |row| {
+            if stop_at.is_some_and(|n| rows.len() >= n) {
+                return ControlFlow::Break(());
+            }
+            if passes(row) {
+                rows.push(row.clone());
+            }
+            ControlFlow::Continue(())
+        });
+        self.project_and_aggregate(select, rows, order_by, limit, offset, &known_columns)
+            .map(Some)
     }
 
     /// Whether `expr` must be resolved per row: some subquery references the

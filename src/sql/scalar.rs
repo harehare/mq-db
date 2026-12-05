@@ -163,7 +163,7 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
                 s.trim_end_matches(|c| chars.contains(&c)).to_string()
             })
         }
-        "concat" => Value::Str(
+        "concat" => Value::str(
             args.iter()
                 .map(|v| v.display())
                 .collect::<Vec<_>>()
@@ -174,7 +174,7 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
                 Some(s) => s,
                 None => return Value::Null,
             };
-            Value::Str(
+            Value::str(
                 args[1..]
                     .iter()
                     .filter(|v| !matches!(v, Value::Null))
@@ -188,7 +188,7 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
                 return Value::Null;
             }
             match (args[0].as_str(), args[1].as_str(), args[2].as_str()) {
-                (Some(s), Some(from), Some(to)) => Value::Str(s.replace(from, to)),
+                (Some(s), Some(from), Some(to)) => Value::str(s.replace(from, to)),
                 _ => Value::Null,
             }
         }
@@ -209,7 +209,7 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
             }
             match (args[0].as_str(), args[1].as_str(), args[2].as_str()) {
                 (Some(s), Some(pat), Some(rep)) => compile_regex(pat)
-                    .map(|re| Value::Str(re.replace_all(s, rep).into_owned()))
+                    .map(|re| Value::str(re.replace_all(s, rep).into_owned()))
                     .unwrap_or(Value::Null),
                 _ => Value::Null,
             }
@@ -225,7 +225,7 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
             compile_regex(pat)
                 .and_then(|re| re.captures(s))
                 .and_then(|caps| caps.get(group))
-                .map(|m| Value::Str(m.as_str().to_string()))
+                .map(|m| Value::str(m.as_str().to_string()))
                 .unwrap_or(Value::Null)
         }
         "left" => str_int_fn(args, |chars, n| {
@@ -245,7 +245,7 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
                 return Value::Null;
             }
             match (args[0].as_str(), args[1].as_i64()) {
-                (Some(s), Some(n)) => Value::Str(s.repeat(n.max(0) as usize)),
+                (Some(s), Some(n)) => Value::str(s.repeat(n.max(0) as usize)),
                 _ => Value::Null,
             }
         }
@@ -274,7 +274,7 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
             .and_then(|v| v.as_i64())
             .and_then(|n| u32::try_from(n).ok())
             .and_then(char::from_u32)
-            .map(|c| Value::Str(c.to_string()))
+            .map(|c| Value::str(c.to_string()))
             .unwrap_or(Value::Null),
         "instr" => {
             if args.len() < 2 {
@@ -305,7 +305,7 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
                 (Some(s), Some(delim), Some(n)) if n > 0 => s
                     .split(delim)
                     .nth((n - 1) as usize)
-                    .map(|p| Value::Str(p.to_string()))
+                    .map(|p| Value::str(p.to_string()))
                     .unwrap_or(Value::Null),
                 _ => Value::Null,
             }
@@ -417,7 +417,7 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
             }
         }
 
-        "typeof" => Value::Str(
+        "typeof" => Value::str(
             match args.first() {
                 Some(Value::Str(_)) => "text",
                 Some(Value::Int(_)) => "integer",
@@ -427,9 +427,9 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
             }
             .to_string(),
         ),
-        "now" | "current_timestamp" => Value::Str(current_datetime_utc(true, true)),
-        "current_date" => Value::Str(current_datetime_utc(true, false)),
-        "current_time" => Value::Str(current_datetime_utc(false, true)),
+        "now" | "current_timestamp" => Value::str(current_datetime_utc(true, true)),
+        "current_date" => Value::str(current_datetime_utc(true, false)),
+        "current_time" => Value::str(current_datetime_utc(false, true)),
         "date_trunc" => match (
             args.first().and_then(Value::as_str),
             args.get(1).and_then(Value::as_str),
@@ -479,7 +479,7 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
 fn str_fn(args: &[Value], f: impl Fn(&str) -> String) -> Value {
     args.first()
         .and_then(|v| v.as_str())
-        .map(|s| Value::Str(f(s)))
+        .map(|s| Value::str(f(s)))
         .unwrap_or(Value::Null)
 }
 
@@ -490,7 +490,7 @@ fn str_int_fn(args: &[Value], f: impl Fn(&[char], i64) -> String) -> Value {
     match (args[0].as_str(), args[1].as_i64()) {
         (Some(s), Some(n)) => {
             let chars: Vec<char> = s.chars().collect();
-            Value::Str(f(&chars, n))
+            Value::str(f(&chars, n))
         }
         _ => Value::Null,
     }
@@ -539,19 +539,19 @@ fn pad_fn(args: &[Value], left: bool) -> Value {
     let mut chars: Vec<char> = s.chars().collect();
     if chars.len() >= target_len {
         chars.truncate(target_len);
-        return Value::Str(chars.into_iter().collect());
+        return Value::str(chars.into_iter().collect::<String>());
     }
     if pad_str.is_empty() {
-        return Value::Str(s.to_string());
+        return Value::str(s.to_string());
     }
     let pad_chars: Vec<char> = pad_str.chars().collect();
     let needed = target_len - chars.len();
     let padding: Vec<char> = pad_chars.iter().cycle().take(needed).copied().collect();
     if left {
-        Value::Str(padding.into_iter().chain(chars).collect())
+        Value::str(padding.into_iter().chain(chars).collect::<String>())
     } else {
         chars.extend(padding);
-        Value::Str(chars.into_iter().collect())
+        Value::str(chars.into_iter().collect::<String>())
     }
 }
 
@@ -572,7 +572,7 @@ fn eval_mq_scalar(program: &str, content: &str) -> Value {
             if parts.is_empty() {
                 Value::Null
             } else {
-                Value::Str(parts.join("\n"))
+                Value::str(parts.join("\n"))
             }
         }
         Err(_) => Value::Null,
@@ -660,8 +660,8 @@ fn json_to_value(v: serde_json::Value) -> Value {
             Some(i) => Value::Int(i),
             None => n.as_f64().map_or(Value::Null, Value::Float),
         },
-        serde_json::Value::String(s) => Value::Str(s),
-        other => Value::Str(other.to_string()),
+        serde_json::Value::String(s) => Value::str(s),
+        other => Value::str(other.to_string()),
     }
 }
 
@@ -675,13 +675,13 @@ pub(super) fn json_arrow(json: &Value, key: &Value, as_text: bool) -> Value {
         return Value::Null;
     };
     let found = match key {
-        Value::Str(k) => parsed.get(k.as_str()),
+        Value::Str(k) => parsed.get(&**k),
         Value::Int(i) => usize::try_from(*i).ok().and_then(|i| parsed.get(i)),
         _ => None,
     };
     match found {
         None => Value::Null,
         Some(v) if as_text => json_to_value(v.clone()),
-        Some(v) => Value::Str(v.to_string()),
+        Some(v) => Value::str(v.to_string()),
     }
 }

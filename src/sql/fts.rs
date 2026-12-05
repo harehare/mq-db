@@ -140,7 +140,10 @@ pub(super) struct Bm25Corpus {
 }
 
 impl Bm25Corpus {
-    pub(super) fn build(indexes: &[DocumentIndex], tokenizer: TokenizerKind) -> Self {
+    pub(super) fn build<'i>(
+        indexes: impl IntoIterator<Item = &'i DocumentIndex>,
+        tokenizer: TokenizerKind,
+    ) -> Self {
         let mut n: u64 = 0;
         let mut total_tokens: u64 = 0;
         let mut df: FxHashMap<String, u32> = FxHashMap::default();
@@ -300,14 +303,20 @@ impl<'a> SqlEngine<'a> {
             return Ok(cached);
         }
         let corpus = match schema {
-            None => std::rc::Rc::new(Bm25Corpus::build(&self.indexes, self.store.tokenizer())),
+            None => std::rc::Rc::new(Bm25Corpus::build(
+                self.indexes.iter().map(|i| &**i),
+                self.store.tokenizer(),
+            )),
             Some(schema) => {
                 let guard = self.store.attached.read().unwrap();
                 let other = guard
                     .get(schema)
                     .ok_or_else(|| MqdbError::SqlExec(format!("unknown database '{schema}'")))?;
                 let engine = SqlEngine::new(other)?;
-                std::rc::Rc::new(Bm25Corpus::build(&engine.indexes, other.tokenizer()))
+                std::rc::Rc::new(Bm25Corpus::build(
+                    engine.indexes.iter().map(|i| &**i),
+                    other.tokenizer(),
+                ))
             }
         };
         BM25_CACHE.with(|c| c.borrow_mut().insert(key, corpus.clone()));

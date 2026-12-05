@@ -2,6 +2,7 @@
 
 use super::aggregate::is_aggregate_name;
 use super::analysis::collect_column_names;
+use super::compiled::CompiledExpr;
 use super::datetime::eval_extract;
 use super::fts::{Bm25CorpusScope, QUERY_TABLE_BM25, QUERY_TABLE_TOKENIZERS, TokenizerScope};
 use super::pattern::{compile_regex, like_match_str};
@@ -12,58 +13,15 @@ use sqlparser::ast::{
     BinaryOperator, CaseWhen, CeilFloorKind, DataType, DateTimeField, Expr, Function, FunctionArg,
     FunctionArgExpr, FunctionArguments, InTarget, TrimWhereField, UnaryOperator, Value as SqlValue,
 };
+use std::sync::Arc;
 
-/// Hashable form of a [`Value`] under `==`; `None` for `NaN`, which never equals itself.
-fn set_key(v: &Value) -> Option<(u8, String)> {
-    Some(match v {
-        Value::Str(s) => (0, s.clone()),
-        Value::Int(i) => (1, i.to_string()),
-        Value::Float(f) if f.is_nan() => return None,
-        Value::Float(f) => (2, f.to_bits().to_string()),
-        Value::Bool(b) => (3, b.to_string()),
-        Value::Null => (4, String::new()),
-    })
-}
-
-/// Keeps the rows where `pred` is truthy. A large `x IN (literals)` (what an
-/// uncorrelated `IN (SELECT ...)` expands to) is checked against a hash set
-/// instead of scanning the whole list for every row.
+/// Keeps the rows where `pred` is truthy.
 pub(super) fn retain_matching(rows: &mut Vec<Row>, pred: &Expr) {
-    const MIN_SET_SIZE: usize = 32;
-    match pred {
-        Expr::Nested(inner) => return retain_matching(rows, inner),
-        Expr::BinaryOp {
-            left,
-            op: BinaryOperator::And,
-            right,
-        } => {
-            retain_matching(rows, left);
-            return retain_matching(rows, right);
-        }
-        Expr::In {
-            expr,
-            target: InTarget::List(list),
-            negated,
-            ..
-        } if list.len() >= MIN_SET_SIZE => {
-            let keys: Option<std::collections::HashSet<_>> = list
-                .iter()
-                .map(|e| match e {
-                    Expr::Value(v) => set_key(&eval_sql_value(&v.value)),
-                    _ => None,
-                })
-                .collect();
-            if let Some(keys) = keys {
-                rows.retain(|row| {
-                    let found = set_key(&eval_expr(expr, row)).is_some_and(|k| keys.contains(&k));
-                    found != *negated
-                });
-                return;
-            }
-        }
-        _ => {}
-    }
-    rows.retain(|row| eval_expr(pred, row).is_truthy());
+    let Some(first) = rows.first() else {
+        return;
+    };
+    let pred = CompiledExpr::new(pred, &Arc::clone(&first.columns));
+    rows.retain(|row| pred.is_truthy(row));
 }
 
 pub(super) fn eval_expr(expr: &Expr, row: &Row) -> Value {
@@ -110,44 +68,24 @@ pub(super) fn eval_expr(expr: &Expr, row: &Row) -> Value {
             negated,
             low,
             high,
-        } => {
-            let val = eval_expr(expr, row);
-            let lo = eval_expr(low, row);
-            let hi = eval_expr(high, row);
-            let in_range = lo.cmp_val(&val).map(|o| o.is_le()).unwrap_or(false)
-                && val.cmp_val(&hi).map(|o| o.is_le()).unwrap_or(false);
-            Value::Bool(if *negated { !in_range } else { in_range })
-        }
+        } => between_values(
+            &eval_expr(expr, row),
+            &eval_expr(low, row),
+            &eval_expr(high, row),
+            *negated,
+        ),
         Expr::Like {
             expr,
             negated,
             pattern,
             ..
-        } => {
-            let val = eval_expr(expr, row);
-            let pat = eval_expr(pattern, row);
-            if let (Value::Str(s), Value::Str(p)) = (val, pat) {
-                let matched = like_match_str(&s, &p);
-                Value::Bool(if *negated { !matched } else { matched })
-            } else {
-                Value::Bool(false)
-            }
-        }
+        } => like_values(&eval_expr(expr, row), &eval_expr(pattern, row), *negated),
         Expr::RLike {
             expr,
             negated,
             pattern,
             ..
-        } => {
-            let val = eval_expr(expr, row);
-            let pat = eval_expr(pattern, row);
-            if let (Value::Str(s), Value::Str(p)) = (val, pat) {
-                let matched = compile_regex(&p).is_some_and(|re| re.is_match(&s));
-                Value::Bool(if *negated { !matched } else { matched })
-            } else {
-                Value::Bool(false)
-            }
-        }
+        } => rlike_values(&eval_expr(expr, row), &eval_expr(pattern, row), *negated),
         Expr::Function(f) => eval_function_call(f, row),
         Expr::Nested(inner) => eval_expr(inner, row),
         Expr::Cast {
@@ -178,6 +116,29 @@ pub(super) fn eval_expr(expr: &Expr, row: &Row) -> Value {
         // Subqueries are pre-resolved by resolve_subqueries before eval
         _ => Value::Null,
     }
+}
+
+pub(super) fn like_values(val: &Value, pat: &Value, negated: bool) -> Value {
+    match (val, pat) {
+        (Value::Str(s), Value::Str(p)) => Value::Bool(like_match_str(s, p) != negated),
+        _ => Value::Bool(false),
+    }
+}
+
+pub(super) fn rlike_values(val: &Value, pat: &Value, negated: bool) -> Value {
+    match (val, pat) {
+        (Value::Str(s), Value::Str(p)) => {
+            Value::Bool(compile_regex(p).is_some_and(|re| re.is_match(s)) != negated)
+        }
+        _ => Value::Bool(false),
+    }
+}
+
+/// `lo <= val <= hi` under [`Value::cmp_val`], negated if asked.
+pub(super) fn between_values(val: &Value, lo: &Value, hi: &Value, negated: bool) -> Value {
+    let in_range =
+        lo.cmp_val(val).is_some_and(|o| o.is_le()) && val.cmp_val(hi).is_some_and(|o| o.is_le());
+    Value::Bool(in_range != negated)
 }
 
 fn eval_case(
@@ -232,7 +193,7 @@ fn eval_trim(
         Some(TrimWhereField::Trailing) => s.trim_end_matches(is_trim_char).to_string(),
         _ => s.trim_matches(is_trim_char).to_string(),
     };
-    Value::Str(trimmed)
+    Value::str(trimmed)
 }
 
 fn eval_substring(
@@ -265,9 +226,9 @@ fn eval_substring(
         None => len as usize,
     };
     if start_0based >= chars.len() || end_0based <= start_0based {
-        return Value::Str(String::new());
+        return Value::str(String::new());
     }
-    Value::Str(chars[start_0based..end_0based].iter().collect())
+    Value::str(chars[start_0based..end_0based].iter().collect::<String>())
 }
 
 fn eval_position(expr: &Expr, r#in: &Expr, row: &Row) -> Value {
@@ -334,20 +295,25 @@ fn eval_binary(left: &Expr, op: &BinaryOperator, right: &Expr, row: &Row) -> Val
             }
             Value::Bool(eval_expr(right, row).is_truthy())
         }
-        BinaryOperator::Eq => Value::Bool(eval_expr(left, row).sql_eq(&eval_expr(right, row))),
-        BinaryOperator::NotEq => Value::Bool(!eval_expr(left, row).sql_eq(&eval_expr(right, row))),
-        BinaryOperator::Lt => cmp_op(left, right, row, |o| o.is_lt()),
-        BinaryOperator::LtEq => cmp_op(left, right, row, |o| o.is_le()),
-        BinaryOperator::Gt => cmp_op(left, right, row, |o| o.is_gt()),
-        BinaryOperator::GtEq => cmp_op(left, right, row, |o| o.is_ge()),
-        BinaryOperator::Plus => arith_op(left, right, row, |a, b| a + b, |a, b| a + b),
-        BinaryOperator::Minus => arith_op(left, right, row, |a, b| a - b, |a, b| a - b),
-        BinaryOperator::Multiply => arith_op(left, right, row, |a, b| a * b, |a, b| a * b),
+        _ => binary_values(op, eval_expr(left, row), eval_expr(right, row)),
+    }
+}
+
+/// A non-short-circuiting binary operator applied to evaluated operands.
+pub(super) fn binary_values(op: &BinaryOperator, l: Value, r: Value) -> Value {
+    let cmp = |f: fn(std::cmp::Ordering) -> bool| Value::Bool(l.cmp_val(&r).is_some_and(f));
+    match op {
+        BinaryOperator::Eq => Value::Bool(l.sql_eq(&r)),
+        BinaryOperator::NotEq => Value::Bool(!l.sql_eq(&r)),
+        BinaryOperator::Lt => cmp(std::cmp::Ordering::is_lt),
+        BinaryOperator::LtEq => cmp(std::cmp::Ordering::is_le),
+        BinaryOperator::Gt => cmp(std::cmp::Ordering::is_gt),
+        BinaryOperator::GtEq => cmp(std::cmp::Ordering::is_ge),
+        BinaryOperator::Plus => arith_op(l, r, |a, b| a + b, |a, b| a + b),
+        BinaryOperator::Minus => arith_op(l, r, |a, b| a - b, |a, b| a - b),
+        BinaryOperator::Multiply => arith_op(l, r, |a, b| a * b, |a, b| a * b),
         BinaryOperator::Divide => {
-            let (l, r) = (
-                numeric(eval_expr(left, row)),
-                numeric(eval_expr(right, row)),
-            );
+            let (l, r) = (numeric(l), numeric(r));
             match (&l, &r) {
                 (Value::Int(a), Value::Int(b)) if *b != 0 => Value::Int(a / b),
                 _ => match (l.as_f64(), r.as_f64()) {
@@ -356,31 +322,16 @@ fn eval_binary(left: &Expr, op: &BinaryOperator, right: &Expr, row: &Row) -> Val
                 },
             }
         }
-        BinaryOperator::Arrow | BinaryOperator::LongArrow => json_arrow(
-            &eval_expr(left, row),
-            &eval_expr(right, row),
-            matches!(op, BinaryOperator::LongArrow),
-        ),
-        BinaryOperator::StringConcat => {
-            let l = eval_expr(left, row);
-            let r = eval_expr(right, row);
-            Value::Str(format!("{}{}", l.display(), r.display()))
+        BinaryOperator::Arrow | BinaryOperator::LongArrow => {
+            json_arrow(&l, &r, matches!(op, BinaryOperator::LongArrow))
         }
+        BinaryOperator::StringConcat => Value::str(format!("{}{}", l.display(), r.display())),
         _ => Value::Null,
     }
 }
 
-fn cmp_op(l: &Expr, r: &Expr, row: &Row, f: impl Fn(std::cmp::Ordering) -> bool) -> Value {
-    Value::Bool(
-        eval_expr(l, row)
-            .cmp_val(&eval_expr(r, row))
-            .map(f)
-            .unwrap_or(false),
-    )
-}
-
 /// `CAST(v AS ty)`; `NULL` when the value cannot convert. Other types pass through.
-fn eval_cast(v: Value, ty: &DataType) -> Value {
+pub(super) fn eval_cast(v: Value, ty: &DataType) -> Value {
     if matches!(v, Value::Null) {
         return v;
     }
@@ -409,7 +360,7 @@ fn eval_cast(v: Value, ty: &DataType) -> Value {
         | DataType::String(_)
         | DataType::Varchar(_)
         | DataType::Char(_)
-        | DataType::CharVarying(_) => Value::Str(v.display()),
+        | DataType::CharVarying(_) => Value::str(v.display()),
         DataType::Boolean | DataType::Bool => match &v {
             Value::Bool(_) => v,
             Value::Int(i) => Value::Bool(*i != 0),
@@ -465,13 +416,12 @@ fn is_integer_text(s: &str) -> bool {
 }
 
 fn arith_op(
-    l: &Expr,
-    r: &Expr,
-    row: &Row,
+    lv: Value,
+    rv: Value,
     int_f: impl Fn(i64, i64) -> i64,
     flt_f: impl Fn(f64, f64) -> f64,
 ) -> Value {
-    let (lv, rv) = (numeric(eval_expr(l, row)), numeric(eval_expr(r, row)));
+    let (lv, rv) = (numeric(lv), numeric(rv));
     match (&lv, &rv) {
         (Value::Int(a), Value::Int(b)) => Value::Int(int_f(*a, *b)),
         _ => match (lv.as_f64(), rv.as_f64()) {
@@ -484,7 +434,7 @@ fn arith_op(
 /// The alias/table qualifier of a function's first argument, e.g. `o` for
 /// `match(o.content, …)` or `match(lower(o.content), …)`; `None` if
 /// unqualified or if columns from more than one alias are mixed in.
-fn first_arg_alias(f: &Function) -> Option<String> {
+pub(super) fn first_arg_alias(f: &Function) -> Option<String> {
     let FunctionArguments::List(al) = &f.args else {
         return None;
     };
@@ -504,36 +454,55 @@ fn first_arg_alias(f: &Function) -> Option<String> {
 }
 
 fn eval_function_call(f: &Function, row: &Row) -> Value {
-    let name = f.name.0.last().map(ident_value).unwrap_or("");
-    let name_lower = name.to_lowercase();
-    // Aggregates return placeholder; resolved later
-    if is_aggregate_name(&name_lower) {
+    if is_aggregate_name(&function_name(f).to_lowercase()) {
         return Value::Int(1);
     }
-    let args: Vec<Value> = match &f.args {
-        FunctionArguments::List(al) => al
-            .args
-            .iter()
-            .filter_map(|a| match a {
-                FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(eval_expr(e, row)),
-                _ => None,
-            })
-            .collect(),
-        _ => vec![],
+    let args: Vec<Value> = function_arg_exprs(f).map(|e| eval_expr(e, row)).collect();
+    call_function(f, &args)
+}
+
+pub(super) fn function_name(f: &Function) -> &str {
+    f.name.0.last().map(ident_value).unwrap_or("")
+}
+
+/// The positional expression arguments of `f`; other argument kinds are skipped.
+pub(super) fn function_arg_exprs(f: &Function) -> impl Iterator<Item = &Expr> {
+    let args = match &f.args {
+        FunctionArguments::List(al) => al.args.as_slice(),
+        _ => &[],
     };
-    match name_lower.as_str() {
-        "match" | "score" => {
-            let _scope = first_arg_alias(f)
-                .and_then(|alias| QUERY_TABLE_TOKENIZERS.with(|m| m.borrow().get(&alias).copied()))
-                .map(TokenizerScope::set);
-            eval_scalar_function(name, &args)
-        }
-        "bm25" => {
-            let _scope = first_arg_alias(f)
-                .and_then(|alias| QUERY_TABLE_BM25.with(|m| m.borrow().get(&alias).cloned()))
-                .map(|corpus| Bm25CorpusScope::set(Some(corpus)));
-            eval_scalar_function(name, &args)
-        }
-        _ => eval_scalar_function(name, &args),
+    args.iter().filter_map(|a| match a {
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e),
+        _ => None,
+    })
+}
+
+/// Applies the non-aggregate function `f` to already-evaluated arguments.
+pub(super) fn call_function(f: &Function, args: &[Value]) -> Value {
+    let name = function_name(f);
+    let alias = ["match", "score", "bm25"]
+        .iter()
+        .any(|n| name.eq_ignore_ascii_case(n))
+        .then(|| first_arg_alias(f))
+        .flatten();
+    call_function_aliased(f, alias.as_deref(), args)
+}
+
+/// [`call_function`] with `first_arg_alias(f)` already computed (it is only
+/// read for `match`, `score` and `bm25`).
+pub(super) fn call_function_aliased(f: &Function, alias: Option<&str>, args: &[Value]) -> Value {
+    let name = function_name(f);
+    if name.eq_ignore_ascii_case("match") || name.eq_ignore_ascii_case("score") {
+        let _scope = alias
+            .and_then(|alias| QUERY_TABLE_TOKENIZERS.with(|m| m.borrow().get(alias).copied()))
+            .map(TokenizerScope::set);
+        eval_scalar_function(name, args)
+    } else if name.eq_ignore_ascii_case("bm25") {
+        let _scope = alias
+            .and_then(|alias| QUERY_TABLE_BM25.with(|m| m.borrow().get(alias).cloned()))
+            .map(|corpus| Bm25CorpusScope::set(Some(corpus)));
+        eval_scalar_function(name, args)
+    } else {
+        eval_scalar_function(name, args)
     }
 }

@@ -57,6 +57,7 @@
 
 mod aggregate;
 mod analysis;
+mod compiled;
 mod datetime;
 mod ddl;
 mod dml;

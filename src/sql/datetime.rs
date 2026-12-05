@@ -163,11 +163,11 @@ pub(super) fn eval_date_trunc(unit: &str, date: &str) -> Value {
     };
     let (y, m, _) = civil_from_days(days);
     match unit.to_lowercase().as_str() {
-        "year" => Value::Str(format_date(days_from_civil(y, 1, 1))),
-        "month" => Value::Str(format_date(days_from_civil(y, m, 1))),
-        "day" => Value::Str(format_date(days)),
-        "hour" => Value::Str(format_datetime(days, (secs / 3600) * 3600)),
-        "minute" => Value::Str(format_datetime(days, (secs / 60) * 60)),
+        "year" => Value::str(format_date(days_from_civil(y, 1, 1))),
+        "month" => Value::str(format_date(days_from_civil(y, m, 1))),
+        "day" => Value::str(format_date(days)),
+        "hour" => Value::str(format_datetime(days, (secs / 3600) * 3600)),
+        "minute" => Value::str(format_datetime(days, (secs / 60) * 60)),
         _ => Value::Null,
     }
 }
@@ -208,12 +208,12 @@ pub(super) fn eval_date_add(date: &str, n: i64, unit: &str) -> Value {
         }
     };
     match unit.to_lowercase().as_str() {
-        "day" => Value::Str(render(days + n, secs)),
-        "month" => Value::Str(render(add_months(days, n), secs)),
-        "year" => Value::Str(render(add_months(days, n * 12), secs)),
-        "hour" => Value::Str(render(days, secs + n * 3600)),
-        "minute" => Value::Str(render(days, secs + n * 60)),
-        "second" => Value::Str(render(days, secs + n)),
+        "day" => Value::str(render(days + n, secs)),
+        "month" => Value::str(render(add_months(days, n), secs)),
+        "year" => Value::str(render(add_months(days, n * 12), secs)),
+        "hour" => Value::str(render(days, secs + n * 3600)),
+        "minute" => Value::str(render(days, secs + n * 60)),
+        "second" => Value::str(render(days, secs + n)),
         _ => Value::Null,
     }
 }
@@ -252,5 +252,5 @@ pub(super) fn eval_strftime(format: &str, date: &str) -> Value {
             None => out.push('%'),
         }
     }
-    Value::Str(out)
+    Value::str(out)
 }

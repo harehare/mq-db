@@ -122,8 +122,8 @@ fn json_to_value(v: &serde_json::Value) -> Value {
                 Value::Null
             }
         }
-        serde_json::Value::String(s) => Value::Str(s.clone()),
-        other => Value::Str(other.to_string()),
+        serde_json::Value::String(s) => Value::str(s.clone()),
+        other => Value::str(other.to_string()),
     }
 }
 

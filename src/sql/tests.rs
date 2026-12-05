@@ -5029,3 +5029,28 @@ fn write_back_transaction_without_commit_leaves_store_file_unchanged() {
             .any(|b| b.content == "Old Title")
     );
 }
+
+#[rstest]
+#[case(
+    "SELECT blocks.block_type, count(*), min(blocks.pre), max(blocks.post), sum(blocks.depth), \
+     avg(blocks.pre), group_concat(blocks.lang), count(DISTINCT blocks.lang) \
+     FROM blocks{join} WHERE blocks.pre > 0 GROUP BY blocks.block_type \
+     HAVING count(*) > 0 ORDER BY count(*) DESC, blocks.block_type"
+)]
+#[case(
+    "SELECT blocks.content FROM blocks{join} WHERE blocks.block_type <> 'code' LIMIT 2 OFFSET 1"
+)]
+#[case(
+    "SELECT count(*), max(blocks.content), sum(blocks.pre) FROM blocks{join} WHERE blocks.pre < 0"
+)]
+#[case("SELECT DISTINCT blocks.block_type FROM blocks{join} ORDER BY blocks.block_type LIMIT 2")]
+fn streaming_blocks_scan_matches_materialised_join(#[case] template: &str) {
+    let store = make_multi_doc_store();
+    let engine = SqlEngine::new(&store).unwrap();
+    let streamed = engine.execute(&template.replace("{join}", "")).unwrap();
+    let joined = engine
+        .execute(&template.replace("{join}", " JOIN documents d ON d.id = blocks.document_id"))
+        .unwrap();
+    assert_eq!(streamed.rows, joined.rows);
+    assert!(!streamed.rows.is_empty());
+}

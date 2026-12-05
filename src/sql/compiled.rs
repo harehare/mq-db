@@ -1,0 +1,240 @@
+//! Expressions compiled against a row schema, so column names are resolved
+//! to indexes once instead of being looked up by name for every row.
+
+use super::aggregate::is_aggregate_name;
+use super::expr::{
+    between_values, binary_values, call_function_aliased, eval_cast, eval_expr, first_arg_alias,
+    function_arg_exprs, function_name, like_values, rlike_values,
+};
+use super::rows::eval_sql_value;
+use super::value::{Row, Value, resolve_column};
+use rustc_hash::FxHashSet;
+use sqlparser::ast::{BinaryOperator, DataType, Expr, Function, InTarget, UnaryOperator};
+use std::sync::Arc;
+
+/// An [`Expr`] bound to one schema. Rows with a different schema fall back
+/// to [`eval_expr`], so the result always matches it.
+pub(super) struct CompiledExpr<'e> {
+    columns: Arc<[String]>,
+    root: Node<'e>,
+    ast: &'e Expr,
+}
+
+impl<'e> CompiledExpr<'e> {
+    pub(super) fn new(ast: &'e Expr, columns: &Arc<[String]>) -> Self {
+        Self {
+            columns: Arc::clone(columns),
+            root: compile(ast, columns),
+            ast,
+        }
+    }
+
+    pub(super) fn eval(&self, row: &Row) -> Value {
+        if Arc::ptr_eq(&row.columns, &self.columns) || *row.columns == *self.columns {
+            self.root.eval(row)
+        } else {
+            eval_expr(self.ast, row)
+        }
+    }
+
+    pub(super) fn is_truthy(&self, row: &Row) -> bool {
+        self.eval(row).is_truthy()
+    }
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum SetKey {
+    Str(Arc<str>),
+    Int(i64),
+    Float(u64),
+    Bool(bool),
+    Null,
+}
+
+fn set_key(v: &Value) -> Option<SetKey> {
+    Some(match v {
+        Value::Str(s) => SetKey::Str(Arc::clone(s)),
+        Value::Int(i) => SetKey::Int(*i),
+        Value::Float(f) if f.is_nan() => return None,
+        Value::Float(f) => SetKey::Float(if *f == 0.0 { 0 } else { f.to_bits() }),
+        Value::Bool(b) => SetKey::Bool(*b),
+        Value::Null => SetKey::Null,
+    })
+}
+
+enum Node<'e> {
+    Col(usize),
+    Lit(Value),
+    Not(Box<Node<'e>>),
+    Neg(Box<Node<'e>>),
+    And(Box<Node<'e>>, Box<Node<'e>>),
+    Or(Box<Node<'e>>, Box<Node<'e>>),
+    Binary(&'e BinaryOperator, Box<Node<'e>>, Box<Node<'e>>),
+    IsNull(Box<Node<'e>>, bool),
+    InList(Box<Node<'e>>, Vec<Node<'e>>, bool),
+    InSet(Box<Node<'e>>, FxHashSet<SetKey>, bool),
+    Between(Box<Node<'e>>, Box<Node<'e>>, Box<Node<'e>>, bool),
+    Like(Box<Node<'e>>, Box<Node<'e>>, bool),
+    RLike(Box<Node<'e>>, Box<Node<'e>>, bool),
+    Func(&'e Function, Option<String>, Vec<Node<'e>>),
+    Cast(Box<Node<'e>>, &'e DataType),
+    Case(
+        Option<Box<Node<'e>>>,
+        Vec<(Node<'e>, Node<'e>)>,
+        Option<Box<Node<'e>>>,
+    ),
+    Ast(&'e Expr),
+}
+
+const MIN_SET_SIZE: usize = 32;
+
+fn compile<'e>(expr: &'e Expr, columns: &[String]) -> Node<'e> {
+    let sub = |e: &'e Expr| Box::new(compile(e, columns));
+    let col = |found: Option<usize>| found.map_or(Node::Lit(Value::Null), Node::Col);
+    match expr {
+        Expr::Value(v) => Node::Lit(eval_sql_value(&v.value)),
+        Expr::Identifier(i) => col(resolve_column(columns, &i.value)),
+        Expr::CompoundIdentifier(parts) => {
+            let full = parts
+                .iter()
+                .map(|i| i.value.as_str())
+                .collect::<Vec<_>>()
+                .join(".");
+            let short = parts.last().map(|i| i.value.as_str()).unwrap_or("");
+            col(resolve_column(columns, &full).or_else(|| resolve_column(columns, short)))
+        }
+        Expr::Nested(inner) => compile(inner, columns),
+        Expr::BinaryOp { left, op, right } => match op {
+            BinaryOperator::And => Node::And(sub(left), sub(right)),
+            BinaryOperator::Or => Node::Or(sub(left), sub(right)),
+            _ => Node::Binary(op, sub(left), sub(right)),
+        },
+        Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            expr,
+        } => Node::Not(sub(expr)),
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => Node::Neg(sub(expr)),
+        Expr::IsNull(inner) => Node::IsNull(sub(inner), false),
+        Expr::IsNotNull(inner) => Node::IsNull(sub(inner), true),
+        Expr::In {
+            expr,
+            target: InTarget::List(list),
+            negated,
+            ..
+        } => {
+            if list.len() >= MIN_SET_SIZE
+                && let Some(set) = list
+                    .iter()
+                    .map(|e| match e {
+                        Expr::Value(v) => set_key(&eval_sql_value(&v.value)),
+                        _ => None,
+                    })
+                    .collect::<Option<FxHashSet<_>>>()
+            {
+                return Node::InSet(sub(expr), set, *negated);
+            }
+            let list = list.iter().map(|e| compile(e, columns)).collect();
+            Node::InList(sub(expr), list, *negated)
+        }
+        Expr::Between {
+            expr,
+            negated,
+            low,
+            high,
+        } => Node::Between(sub(expr), sub(low), sub(high), *negated),
+        Expr::Like {
+            expr,
+            negated,
+            pattern,
+            ..
+        } => Node::Like(sub(expr), sub(pattern), *negated),
+        Expr::RLike {
+            expr,
+            negated,
+            pattern,
+            ..
+        } => Node::RLike(sub(expr), sub(pattern), *negated),
+        Expr::Function(f) => {
+            let name = function_name(f).to_ascii_lowercase();
+            if is_aggregate_name(&name) {
+                return Node::Lit(Value::Int(1));
+            }
+            let alias = matches!(name.as_str(), "match" | "score" | "bm25")
+                .then(|| first_arg_alias(f))
+                .flatten();
+            let args = function_arg_exprs(f).map(|e| compile(e, columns)).collect();
+            Node::Func(f, alias, args)
+        }
+        Expr::Cast {
+            expr, data_type, ..
+        } => Node::Cast(sub(expr), data_type),
+        Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => Node::Case(
+            operand.as_deref().map(sub),
+            conditions
+                .iter()
+                .map(|w| (compile(&w.condition, columns), compile(&w.result, columns)))
+                .collect(),
+            else_result.as_deref().map(sub),
+        ),
+        _ => Node::Ast(expr),
+    }
+}
+
+impl Node<'_> {
+    fn eval(&self, row: &Row) -> Value {
+        match self {
+            Node::Col(i) => row.values.get(*i).cloned().unwrap_or(Value::Null),
+            Node::Lit(v) => v.clone(),
+            Node::Not(e) => Value::Bool(!e.eval(row).is_truthy()),
+            Node::Neg(e) => match e.eval(row) {
+                Value::Int(n) => Value::Int(-n),
+                Value::Float(f) => Value::Float(-f),
+                _ => Value::Null,
+            },
+            Node::And(l, r) => Value::Bool(l.eval(row).is_truthy() && r.eval(row).is_truthy()),
+            Node::Or(l, r) => Value::Bool(l.eval(row).is_truthy() || r.eval(row).is_truthy()),
+            Node::Binary(op, l, r) => binary_values(op, l.eval(row), r.eval(row)),
+            Node::IsNull(e, negated) => Value::Bool(matches!(e.eval(row), Value::Null) != *negated),
+            Node::InList(e, list, negated) => {
+                let val = e.eval(row);
+                Value::Bool(list.iter().any(|item| item.eval(row) == val) != *negated)
+            }
+            Node::InSet(e, set, negated) => {
+                let found = set_key(&e.eval(row)).is_some_and(|k| set.contains(&k));
+                Value::Bool(found != *negated)
+            }
+            Node::Between(e, lo, hi, negated) => {
+                between_values(&e.eval(row), &lo.eval(row), &hi.eval(row), *negated)
+            }
+            Node::Like(e, p, negated) => like_values(&e.eval(row), &p.eval(row), *negated),
+            Node::RLike(e, p, negated) => rlike_values(&e.eval(row), &p.eval(row), *negated),
+            Node::Func(f, alias, args) => {
+                let args: Vec<Value> = args.iter().map(|a| a.eval(row)).collect();
+                call_function_aliased(f, alias.as_deref(), &args)
+            }
+            Node::Cast(e, ty) => eval_cast(e.eval(row), ty),
+            Node::Case(operand, whens, else_result) => {
+                let operand = operand.as_ref().map(|o| o.eval(row));
+                for (cond, result) in whens {
+                    let matched = match &operand {
+                        Some(ov) => *ov == cond.eval(row),
+                        None => cond.eval(row).is_truthy(),
+                    };
+                    if matched {
+                        return result.eval(row);
+                    }
+                }
+                else_result.as_ref().map_or(Value::Null, |e| e.eval(row))
+            }
+            Node::Ast(e) => eval_expr(e, row),
+        }
+    }
+}
