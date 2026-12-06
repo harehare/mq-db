@@ -56,14 +56,43 @@ impl MqEngine {
 
     /// Run an mq program against all file-backed documents in a store.
     ///
-    /// Documents that were added via [`DocumentStore::add_str`] (no path)
-    /// are silently skipped.
+    /// The program reads the files at the documents' paths, not the stored
+    /// blocks. Documents without a path (added via
+    /// [`DocumentStore::add_str`]) and documents whose file no longer exists
+    /// (such as ones added over HTTP) are silently skipped.
     pub fn eval_store(code: &str, store: &DocumentStore) -> Result<Vec<String>, MqdbError> {
         let paths: Vec<&Path> = store
             .documents()
             .iter()
             .filter_map(|d| d.path.as_deref())
+            .filter(|p| p.exists())
             .collect();
         Self::eval_files(code, &paths)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eval_store_skips_documents_whose_file_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let there = dir.path().join("there.md");
+        std::fs::write(&there, "# Here\n").unwrap();
+        let mut store = DocumentStore::new();
+        store.add_file(&there).unwrap();
+        store
+            .upsert_document(Path::new("never-on-disk.md"), "# Virtual\n")
+            .unwrap();
+        store.add_str("# No path\n").unwrap();
+        let out = MqEngine::eval_store(".h1", &store).unwrap();
+        assert_eq!(out, vec!["# Here".to_string()]);
+    }
+
+    #[test]
+    fn eval_files_still_reports_a_missing_file() {
+        let err = MqEngine::eval_files(".h1", &[Path::new("/no/such/file.md")]).unwrap_err();
+        assert!(matches!(err, MqdbError::Io(_)));
     }
 }
