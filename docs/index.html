@@ -97,15 +97,6 @@
         background: rgb(var(--c-accent));
         color: #0d1220;
       }
-      /* Faint ruled grid, like a page of a ledger */
-      .grid-bg {
-        background-image:
-          linear-gradient(rgb(var(--c-line) / 0.45) 1px, transparent 1px),
-          linear-gradient(90deg, rgb(var(--c-line) / 0.45) 1px, transparent 1px);
-        background-size: 48px 48px;
-        mask-image: radial-gradient(ellipse 80% 70% at 50% 30%, black 40%, transparent 100%);
-        -webkit-mask-image: radial-gradient(ellipse 80% 70% at 50% 30%, black 40%, transparent 100%);
-      }
       .glow {
         background: radial-gradient(600px 280px at 20% 0%, rgb(var(--c-accent) / 0.16), transparent 70%);
       }
@@ -255,13 +246,9 @@
     <main>
       <!-- Hero -->
       <section class="relative overflow-hidden border-b border-line">
-        <div class="absolute inset-0 grid-bg pointer-events-none"></div>
         <div class="absolute inset-0 glow pointer-events-none"></div>
         <div class="relative max-w-[1200px] mx-auto px-6 pt-20 pb-24 grid lg:grid-cols-[1fr_1.05fr] gap-14 items-center">
           <div>
-            <p class="font-mono text-xs uppercase tracking-[0.2em] text-accent mb-6 fade-up">
-              <span class="inline-block h-2 w-2 bg-accent mr-2 align-middle"></span>embedded&nbsp;·&nbsp;sql&nbsp;·&nbsp;markdown
-            </p>
             <h1 class="text-5xl sm:text-6xl lg:text-7xl font-headline font-bold tracking-tight leading-[1.02] mb-7 fade-up">
               SQL for your<br />
               <span class="text-accent">Markdown.</span>
@@ -341,7 +328,6 @@
       <!-- Schema -->
       <section id="schema" class="scroll-mt-16 py-24 border-b border-line">
         <div class="max-w-[1200px] mx-auto px-6">
-          <p class="font-mono text-xs uppercase tracking-[0.2em] text-accent mb-3">01 / schema</p>
           <h2 class="text-3xl sm:text-4xl font-headline font-bold mb-4 tracking-tight">Every file is a row. Every block is a row.</h2>
           <p class="text-ink-dim max-w-2xl mb-12 leading-relaxed">
             Two virtual tables, joined on <code class="text-accent font-mono">document_id</code>.
@@ -396,7 +382,6 @@
       <!-- Query examples -->
       <section id="query" class="scroll-mt-16 py-24 border-b border-line bg-surface/40">
         <div class="max-w-[1200px] mx-auto px-6">
-          <p class="font-mono text-xs uppercase tracking-[0.2em] text-accent mb-3">02 / query</p>
           <h2 class="text-3xl sm:text-4xl font-headline font-bold mb-4 tracking-tight">Real SQL, not a search box</h2>
           <p class="text-ink-dim max-w-2xl mb-12 leading-relaxed">
             Joins, CTEs, subqueries, window functions, <code class="text-accent font-mono">QUALIFY</code>,
@@ -482,7 +467,6 @@
       <!-- Engine -->
       <section id="engine" class="scroll-mt-16 py-24 border-b border-line">
         <div class="max-w-[1200px] mx-auto px-6">
-          <p class="font-mono text-xs uppercase tracking-[0.2em] text-accent mb-3">03 / engine</p>
           <h2 class="text-3xl sm:text-4xl font-headline font-bold mb-12 tracking-tight">How a query runs</h2>
           <div class="grid md:grid-cols-4 border border-line rounded-lg overflow-hidden">
             <div class="p-6 border-b md:border-b-0 md:border-r border-line bg-surface">
@@ -540,10 +524,8 @@
         <div class="max-w-[1200px] mx-auto px-6">
           <div class="flex items-baseline justify-between mb-10">
             <div>
-              <p class="font-mono text-xs uppercase tracking-[0.2em] text-accent mb-3">04 / features</p>
               <h2 class="text-3xl sm:text-4xl font-headline font-bold tracking-tight">What's in the box</h2>
             </div>
-            <span class="font-mono text-xs text-ink-faint">(9 rows)</span>
           </div>
           <div class="border border-line rounded-lg overflow-hidden grid sm:grid-cols-2 lg:grid-cols-3 bg-line gap-px">
             <div class="bg-base p-6">
@@ -598,7 +580,6 @@
       <!-- Install -->
       <section id="install" class="scroll-mt-16 py-24">
         <div class="max-w-3xl mx-auto px-6">
-          <p class="font-mono text-xs uppercase tracking-[0.2em] text-accent mb-3 text-center">05 / install</p>
           <h2 class="text-3xl sm:text-4xl font-headline font-bold mb-10 tracking-tight text-center">Up in one line</h2>
           <div class="border border-line rounded-lg bg-surface overflow-hidden">
             <div class="flex border-b border-line text-xs font-mono uppercase tracking-wider">
