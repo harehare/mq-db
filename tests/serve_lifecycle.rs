@@ -467,3 +467,113 @@ fn reads_keep_working_while_documents_are_written() {
     eprintln!("slowest read while writing: {worst:?}");
     assert!(worst < Duration::from_secs(2), "{worst:?}");
 }
+
+fn metrics_text(addr: &str, key: Option<&str>) -> (u16, String) {
+    get(addr, "/metrics", key)
+}
+
+fn series(text: &str, name: &str) -> f64 {
+    text.lines()
+        .find_map(|l| l.strip_prefix(name).and_then(|r| r.strip_prefix(' ')))
+        .unwrap_or_else(|| panic!("no series {name}\n{text}"))
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn metrics_count_requests_by_route_and_status_and_need_the_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let srv = start(&db, |c| {
+        c.args(["--port", "0", "--writable"])
+            .env("MQ_DB_API_KEY", "secret");
+    });
+    // Not public: the key is required.
+    assert_eq!(metrics_text(&srv.addr, None).0, 401);
+
+    let sql = |q: &str| {
+        let body = serde_json::json!({ "query": q }).to_string();
+        let mut s = TcpStream::connect(&srv.addr).unwrap();
+        write!(
+            s,
+            "POST /sql HTTP/1.1\r\nHost: x\r\nApi-Key: secret\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out[9..12].parse::<u16>().unwrap()
+    };
+    assert_eq!(sql("SELECT 1 AS n"), 200);
+    assert_eq!(sql("SELECT 1 AS n"), 200);
+    assert_eq!(sql("SELEC nonsense"), 400);
+
+    let (code, text) = metrics_text(&srv.addr, Some("secret"));
+    assert_eq!(code, 200);
+    assert_eq!(
+        series(&text, "mqdb_requests_total{route=\"sql\",status=\"200\"}"),
+        2.0
+    );
+    assert_eq!(
+        series(&text, "mqdb_requests_total{route=\"sql\",status=\"400\"}"),
+        1.0
+    );
+    // The refused scrape above was counted too, under its own route.
+    assert_eq!(
+        series(
+            &text,
+            "mqdb_requests_total{route=\"metrics\",status=\"401\"}"
+        ),
+        1.0
+    );
+    assert_eq!(
+        series(&text, "mqdb_request_duration_seconds_count{route=\"sql\"}"),
+        3.0
+    );
+    assert_eq!(series(&text, "mqdb_documents"), 1.0);
+    assert_eq!(series(&text, "mqdb_writable"), 1.0);
+    assert!(series(&text, "mqdb_store_bytes") > 0.0);
+    // Only this scrape is running.
+    assert_eq!(series(&text, "mqdb_inflight_requests"), 1.0);
+    // No SQL text or client address leaks into labels.
+    assert!(
+        !text.contains("SELECT") && !text.contains("127.0.0.1"),
+        "{text}"
+    );
+}
+
+#[test]
+fn stats_can_print_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let out = Command::new(BIN)
+        .args(["stats", "--format", "json", "--db"])
+        .arg(&db)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["documents"], 1);
+    assert!(v["blocks"].as_u64().unwrap() >= 2);
+    assert!(v["store_bytes"].as_u64().unwrap() > 0);
+    assert!(v["store_format"].as_u64().unwrap() > 0);
+    assert!(
+        v["block_types"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["type"] == "heading" || t["type"].is_string())
+    );
+    assert!(v["code_languages"].as_array().unwrap().is_empty());
+    // The default stays the human table.
+    let t = Command::new(BIN)
+        .args(["stats", "--db"])
+        .arg(&db)
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&t.stdout).contains("Documents"));
+}

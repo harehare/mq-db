@@ -264,6 +264,10 @@ enum Commands {
         /// Path to .mq-db store file
         #[arg(short, long, default_value = "store.mq-db")]
         db: PathBuf,
+
+        /// Output format
+        #[arg(long, value_enum, default_value_t = StatsFormat::Table)]
+        format: StatsFormat,
     },
 
     /// Compact the store file, reclaiming dead space left by write-back
@@ -384,6 +388,14 @@ enum Commands {
         #[arg(long, value_name = "PATH:ALIAS")]
         attach: Vec<String>,
     },
+}
+
+#[derive(Clone, Copy, ValueEnum, Debug)]
+enum StatsFormat {
+    /// Human-readable summary (default)
+    Table,
+    /// One JSON object, for scripts and monitoring
+    Json,
 }
 
 #[derive(Clone, ValueEnum, Debug, Default)]
@@ -1090,9 +1102,32 @@ async fn main() -> anyhow::Result<()> {
         }
 
         // stats
-        Commands::Stats { db } => {
+        Commands::Stats { db, format } => {
             let store = load_store(&db)?;
             let stats = store.stats();
+
+            if matches!(format, StatsFormat::Json) {
+                let counts = |v: Vec<(String, usize)>, key: &str| {
+                    v.into_iter()
+                        .map(|(k, n)| serde_json::json!({ key: k, "count": n }))
+                        .collect::<Vec<_>>()
+                };
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "documents": stats.documents,
+                        "blocks": stats.blocks,
+                        "store_bytes": std::fs::metadata(&db).map(|m| m.len()).unwrap_or(0),
+                        "store_format": mq_db::storage::page::FILE_VERSION,
+                        "block_types": counts(
+                            stats.block_type_counts.iter().map(|(t, n)| (t.as_str().to_string(), *n)).collect(),
+                            "type"
+                        ),
+                        "code_languages": counts(stats.code_lang_counts.clone(), "language"),
+                    })
+                );
+                return Ok(());
+            }
 
             println!("  Documents  {}", stats.documents);
             println!("  Blocks     {}", stats.blocks);
@@ -1326,7 +1361,10 @@ async fn main() -> anyhow::Result<()> {
                 timeout: timeout.map(Duration::from_secs),
             });
 
+            let metrics = Arc::new(mq_db::metrics::Metrics::new());
             let health = HealthState {
+                metrics: metrics.clone(),
+                writable,
                 store: store.clone(),
                 db: db.clone(),
                 draining: Arc::new(AtomicBool::new(false)),
@@ -1346,9 +1384,11 @@ async fn main() -> anyhow::Result<()> {
                         .route("/health/live", get(serve_live))
                         .route("/health/ready", get(serve_ready))
                         .route("/version", get(serve_version))
+                        .route("/metrics", get(serve_metrics))
                         .with_state(health),
                 )
-                .layer(middleware::from_fn_with_state(security, serve_security));
+                .layer(middleware::from_fn_with_state(security, serve_security))
+                .layer(middleware::from_fn_with_state(metrics, serve_metrics_layer));
 
             let grace = Duration::from_secs(shutdown_timeout);
             let tls = tls_cert.is_some();
@@ -1658,6 +1698,8 @@ async fn serve_health(
 
 #[derive(Clone)]
 struct HealthState {
+    metrics: Arc<mq_db::metrics::Metrics>,
+    writable: bool,
     store: SharedStore,
     db: PathBuf,
     draining: Arc<AtomicBool>,
@@ -1682,6 +1724,39 @@ async fn serve_ready(State(h): State<HealthState>) -> (StatusCode, Json<serde_js
             Json(serde_json::json!({ "status": "ready" })),
         )
     }
+}
+
+/// Outermost layer: counts every request, including those refused by auth or
+/// the rate limiter.
+async fn serve_metrics_layer(
+    State(metrics): State<Arc<mq_db::metrics::Metrics>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let route = mq_db::metrics::route_label(request.uri().path());
+    let started = Instant::now();
+    metrics.start();
+    let response = next.run(request).await;
+    metrics.finish(route, response.status().as_u16(), started.elapsed());
+    response
+}
+
+async fn serve_metrics(State(h): State<HealthState>) -> Response {
+    let facts = mq_db::metrics::StoreFacts {
+        version: env!("CARGO_PKG_VERSION"),
+        store_format: mq_db::storage::page::FILE_VERSION,
+        documents: h.store.read().unwrap_or_else(|p| p.into_inner()).len(),
+        store_bytes: std::fs::metadata(&h.db).map(|m| m.len()).unwrap_or(0),
+        writable: h.writable,
+    };
+    (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+        )],
+        h.metrics.render(&facts),
+    )
+        .into_response()
 }
 
 async fn serve_version(State(h): State<HealthState>) -> Json<serde_json::Value> {
