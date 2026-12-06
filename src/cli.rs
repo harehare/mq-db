@@ -402,6 +402,11 @@ pub(crate) struct ServeArgs {
     #[arg(long, env = "MQ_DB_API_KEY")]
     pub(crate) api_key: Option<String>,
 
+    /// A second API key that can only read: it may run SELECT-like queries but not change
+    /// data (SQL writes, PUT/DELETE /documents). Needs --api-key.
+    #[arg(long, env = "MQ_DB_READ_API_KEY", requires = "api_key")]
+    pub(crate) read_api_key: Option<String>,
+
     /// Required Basic auth credentials in user:password format
     #[arg(long, env = "MQ_DB_BASIC_AUTH")]
     pub(crate) basic_auth: Option<String>,

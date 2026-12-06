@@ -749,3 +749,156 @@ fn a_tls_server_that_ran_longer_than_the_grace_period_still_stops_with_zero() {
     };
     assert_eq!(st.code(), Some(0));
 }
+
+fn send_as(
+    addr: &str,
+    key: Option<&str>,
+    method: &str,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> (u16, serde_json::Value) {
+    let body = body.map(|b| b.to_string()).unwrap_or_default();
+    let auth = key
+        .map(|k| format!("Authorization: Bearer {k}\r\n"))
+        .unwrap_or_default();
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(
+        s,
+        "{method} {path} HTTP/1.1\r\nHost: x\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    let code = out[9..12].parse().unwrap();
+    let text = out.split("\r\n\r\n").nth(1).unwrap_or("");
+    (
+        code,
+        serde_json::from_str(text).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+#[test]
+fn a_read_key_can_read_and_never_change_anything() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let srv = start(&db, |c| {
+        c.args([
+            "--port",
+            "0",
+            "--writable",
+            "--api-key",
+            "full-key",
+            "--read-api-key",
+            "read-key",
+        ]);
+    });
+    let a = srv.addr.as_str();
+    let sql = |key: Option<&str>, q: &str| {
+        send_as(
+            a,
+            key,
+            "POST",
+            "/sql",
+            Some(serde_json::json!({ "query": q })),
+        )
+    };
+
+    assert_eq!(
+        sql(Some("full-key"), "CREATE TABLE notes (n INTEGER)").0,
+        200
+    );
+    assert_eq!(sql(Some("full-key"), "INSERT INTO notes VALUES (1)").0, 200);
+    assert_eq!(
+        send_as(
+            a,
+            Some("full-key"),
+            "PUT",
+            "/documents",
+            Some(serde_json::json!({"path":"x.md","content":"# x"}))
+        )
+        .0,
+        200
+    );
+
+    // The read key reads...
+    let (code, rows) = sql(Some("read-key"), "SELECT count(*) AS n FROM notes");
+    assert_eq!((code, rows[0]["n"].as_i64()), (200, Some(1)), "{rows}");
+    assert_eq!(
+        send_as(
+            a,
+            Some("read-key"),
+            "POST",
+            "/mq",
+            Some(serde_json::json!({"code": ".h1"}))
+        )
+        .0,
+        200
+    );
+    assert_eq!(send_as(a, Some("read-key"), "GET", "/version", None).0, 200);
+    assert_eq!(send_as(a, Some("read-key"), "GET", "/metrics", None).0, 200);
+
+    // ...and cannot change anything, in any way the full key can.
+    for q in [
+        "INSERT INTO notes VALUES (2)",
+        "UPDATE notes SET n = 9",
+        "DELETE FROM notes",
+        "CREATE TABLE sneaky (x INTEGER)",
+        "DROP TABLE notes",
+    ] {
+        let (code, body) = sql(Some("read-key"), q);
+        assert_eq!(code, 403, "{q}: {body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("read-only"),
+            "{body}"
+        );
+    }
+    assert_eq!(
+        send_as(
+            a,
+            Some("read-key"),
+            "PUT",
+            "/documents",
+            Some(serde_json::json!({"path":"y.md","content":"# y"}))
+        )
+        .0,
+        403
+    );
+    assert_eq!(
+        send_as(a, Some("read-key"), "DELETE", "/documents?path=x.md", None).0,
+        403
+    );
+
+    // Nothing moved, as the full key sees it.
+    let (_, rows) = sql(Some("full-key"), "SELECT count(*) AS n FROM notes");
+    assert_eq!(rows[0]["n"].as_i64(), Some(1), "{rows}");
+    let (_, rows) = sql(Some("full-key"), "SELECT path FROM documents ORDER BY path");
+    assert_eq!(rows.as_array().unwrap().len(), 2, "{rows}"); // a.md and x.md
+
+    // Other keys, and none, are not let in; the probes still need no key.
+    assert_eq!(sql(Some("wrong"), "SELECT 1").0, 401);
+    assert_eq!(sql(Some("read-ke"), "SELECT 1").0, 401);
+    assert_eq!(sql(None, "SELECT 1").0, 401);
+    assert_eq!(send_as(a, None, "GET", "/health/ready", None).0, 200);
+}
+
+#[test]
+fn a_read_key_must_differ_from_the_api_key_and_needs_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let run = |args: &[&str]| {
+        Command::new(BIN)
+            .args(["serve", "--port", "0", "--db"])
+            .arg(&db)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let same = run(&["--api-key", "k", "--read-api-key", "k"]);
+    assert!(!same.status.success());
+    assert!(String::from_utf8_lossy(&same.stderr).contains("must differ"));
+    let alone = run(&["--read-api-key", "k"]);
+    assert!(!alone.status.success());
+    assert!(String::from_utf8_lossy(&alone.stderr).contains("--api-key"));
+}

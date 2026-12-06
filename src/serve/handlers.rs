@@ -10,6 +10,7 @@ use std::{
 };
 
 use axum::{
+    Extension,
     extract::{Request, State},
     http::{HeaderValue, StatusCode, header},
     middleware::Next,
@@ -17,6 +18,8 @@ use axum::{
 };
 use mq_db::{DocumentStore, MqEngine, SqlEngine, sql::ParsedStatement};
 use serde::Deserialize;
+
+use super::security::Access;
 
 pub(crate) type SharedStore = Arc<std::sync::RwLock<DocumentStore>>;
 
@@ -40,16 +43,14 @@ pub(crate) type ApiResult = Result<Json<serde_json::Value>, (StatusCode, Json<se
 
 pub(crate) async fn serve_sql(
     State(state): State<ServeState>,
+    Extension(access): Extension<Access>,
     Json(req): Json<SqlRequest>,
 ) -> ApiResult {
-    let ServeState { store, writable } = state;
     let parsed = ParsedStatement::parse(&req.query).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
-    if parsed.modifies_data() && !writable {
-        return Err(err(
-            StatusCode::FORBIDDEN,
-            "this server is read-only; start it with --writable to change data",
-        ));
+    if parsed.modifies_data() {
+        require_writable(&state, access)?;
     }
+    let store = state.store;
     if parsed.touches_files() {
         return Err(err(
             StatusCode::FORBIDDEN,
@@ -223,8 +224,14 @@ pub(crate) fn valid_document_path(path: &str) -> Result<PathBuf, String> {
 
 pub(crate) fn require_writable(
     state: &ServeState,
+    access: Access,
 ) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
-    if state.writable {
+    if access == Access::ReadOnly {
+        Err(err(
+            StatusCode::FORBIDDEN,
+            "this key is read-only and cannot change data",
+        ))
+    } else if state.writable {
         Ok(())
     } else {
         Err(err(
@@ -236,9 +243,10 @@ pub(crate) fn require_writable(
 
 pub(crate) async fn serve_put_document(
     State(state): State<ServeState>,
+    Extension(access): Extension<Access>,
     Json(req): Json<PutDocument>,
 ) -> ApiResult {
-    require_writable(&state)?;
+    require_writable(&state, access)?;
     let path = valid_document_path(&req.path).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     let store = state.store;
     let (id, created) = tokio::task::spawn_blocking(move || {
@@ -255,9 +263,10 @@ pub(crate) async fn serve_put_document(
 
 pub(crate) async fn serve_delete_document(
     State(state): State<ServeState>,
+    Extension(access): Extension<Access>,
     axum::extract::Query(q): axum::extract::Query<DocumentPath>,
 ) -> ApiResult {
-    require_writable(&state)?;
+    require_writable(&state, access)?;
     let path = valid_document_path(&q.path).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     let store = state.store;
     let removed = tokio::task::spawn_blocking(move || {

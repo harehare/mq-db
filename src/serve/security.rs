@@ -17,9 +17,18 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 
 pub(crate) struct ServeSecurity {
     pub(crate) api_key: Option<String>,
+    /// A key that authenticates but may not change data.
+    pub(crate) read_api_key: Option<String>,
     pub(crate) basic_auth: Option<String>,
     pub(crate) rate_limiter: Option<RateLimiter>,
     pub(crate) timeout: Option<Duration>,
+}
+
+/// What an authenticated request may do. Handlers that change data check it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Access {
+    Full,
+    ReadOnly,
 }
 
 /// Fixed-window per-IP rate limiter (1-second windows).
@@ -77,12 +86,16 @@ pub(crate) async fn serve_security(
     }
 
     let probe = matches!(request.uri().path(), "/health/live" | "/health/ready");
-    if !probe
-        && (security.api_key.is_some() || security.basic_auth.is_some())
-        && !check_auth(&security, &request)
-    {
-        return auth_error_response(&security);
-    }
+    let access = if probe {
+        Access::Full // answers nothing but liveness
+    } else {
+        match authenticate(&security, &request) {
+            Some(access) => access,
+            None => return auth_error_response(&security),
+        }
+    };
+    let mut request = request;
+    request.extensions_mut().insert(access);
 
     match security.timeout {
         Some(d) => match tokio::time::timeout(d, next.run(request)).await {
@@ -93,28 +106,36 @@ pub(crate) async fn serve_security(
     }
 }
 
-pub(crate) fn check_auth(security: &ServeSecurity, request: &Request) -> bool {
-    if let Some(expected) = &security.api_key {
-        if request
-            .headers()
-            .get("api-key")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|k| k == expected)
-        {
-            return true;
-        }
+/// Compares secrets without stopping at the first difference.
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+            == 0
+}
 
-        if bearer_token(request)
-            .as_deref()
-            .is_some_and(|k| k == expected)
-        {
-            return true;
+/// What the request is allowed to do, or `None` if it is not authenticated.
+pub(crate) fn authenticate(security: &ServeSecurity, request: &Request) -> Option<Access> {
+    if let Some(expected) = &security.api_key {
+        let provided = [
+            request
+                .headers()
+                .get("api-key")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned),
+            bearer_token(request),
+        ];
+        let is = |key: &str| provided.iter().flatten().any(|p| same(p, key));
+        if is(expected) {
+            return Some(Access::Full);
+        }
+        if security.read_api_key.as_deref().is_some_and(is) {
+            return Some(Access::ReadOnly);
         }
 
         // API key configured but not matched; only continue to basic-auth if it is also set.
-        if security.basic_auth.is_none() {
-            return false;
-        }
+        security.basic_auth.as_ref()?;
     }
 
     if let Some(expected) = &security.basic_auth {
@@ -126,10 +147,13 @@ pub(crate) fn check_auth(security: &ServeSecurity, request: &Request) -> bool {
             .and_then(|encoded| STANDARD.decode(encoded).ok())
             .and_then(|bytes| String::from_utf8(bytes).ok());
 
-        return provided.as_deref() == Some(expected.as_str());
+        return provided
+            .as_deref()
+            .is_some_and(|p| same(p, expected))
+            .then_some(Access::Full);
     }
 
-    true
+    Some(Access::Full)
 }
 
 pub(crate) fn bearer_token(request: &Request) -> Option<String> {
@@ -167,10 +191,15 @@ mod serve_security_tests {
     fn security(api_key: Option<&str>, basic_auth: Option<&str>) -> ServeSecurity {
         ServeSecurity {
             api_key: api_key.map(str::to_owned),
+            read_api_key: None,
             basic_auth: basic_auth.map(str::to_owned),
             rate_limiter: None,
             timeout: None,
         }
+    }
+
+    fn check_auth(security: &ServeSecurity, request: &Request) -> bool {
+        authenticate(security, request).is_some()
     }
 
     fn basic_header(user: &str, pass: &str) -> String {
@@ -296,5 +325,50 @@ mod serve_security_tests {
             }
         }
         assert!(limiter.allow("127.0.0.1"));
+    }
+
+    #[test]
+    fn a_read_key_authenticates_but_only_to_read() {
+        let mut sec = security(Some("full"), None);
+        sec.read_api_key = Some("look".into());
+        let with = |header: &str, value: &str| {
+            HttpRequest::builder()
+                .header(header, value)
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert_eq!(
+            authenticate(&sec, &with("api-key", "full")),
+            Some(Access::Full)
+        );
+        assert_eq!(
+            authenticate(&sec, &with("authorization", "Bearer full")),
+            Some(Access::Full)
+        );
+        assert_eq!(
+            authenticate(&sec, &with("api-key", "look")),
+            Some(Access::ReadOnly)
+        );
+        assert_eq!(
+            authenticate(&sec, &with("authorization", "Bearer look")),
+            Some(Access::ReadOnly)
+        );
+        assert_eq!(authenticate(&sec, &with("api-key", "other")), None);
+        assert_eq!(authenticate(&sec, &with("api-key", "loo")), None);
+        assert_eq!(authenticate(&sec, &with("api-key", "")), None);
+        let none = HttpRequest::builder().body(Body::empty()).unwrap();
+        assert_eq!(authenticate(&sec, &none), None);
+        // Without a read key configured, nothing is read-only.
+        let sec = security(Some("full"), None);
+        assert_eq!(authenticate(&sec, &with("api-key", "look")), None);
+    }
+
+    #[test]
+    fn secrets_are_compared_whole() {
+        assert!(same("abc", "abc"));
+        assert!(!same("abc", "abd"));
+        assert!(!same("abc", "ab"));
+        assert!(!same("", "a"));
+        assert!(same("", ""));
     }
 }

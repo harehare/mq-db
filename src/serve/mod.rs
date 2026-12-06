@@ -65,6 +65,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         log_format,
         slow_query_ms,
         api_key,
+        read_api_key,
         basic_auth,
         tls_cert,
         tls_key,
@@ -87,8 +88,12 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         .parse()
         .map_err(|e| anyhow::anyhow!("Invalid address {}:{}: {}", host, port, e))?;
 
+    if read_api_key.is_some() && read_api_key == api_key {
+        anyhow::bail!("--read-api-key must differ from --api-key, or it would not be read-only");
+    }
     let security = Arc::new(ServeSecurity {
         api_key,
+        read_api_key,
         basic_auth,
         rate_limiter: rate_limit.map(RateLimiter::new),
         timeout: timeout.map(Duration::from_secs),
