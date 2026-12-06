@@ -264,11 +264,16 @@ pub(super) fn collect_subqueries<'e>(expr: &'e Expr, out: &mut Vec<&'e Query>) {
 /// treated as a reference to an enclosing (correlated) query.
 pub(super) fn select_own_aliases(select: &Select) -> Vec<String> {
     fn factor_alias(factor: &TableFactor, out: &mut Vec<String>) {
-        if let TableFactor::Table { name, alias, .. } = factor {
-            out.push(match alias {
+        match factor {
+            TableFactor::Table { name, alias, .. } => out.push(match alias {
                 Some(a) => a.name.value.to_lowercase(),
                 None => name.0.last().map(ident_value).unwrap_or("").to_lowercase(),
-            });
+            }),
+            TableFactor::Derived { alias: Some(a), .. }
+            | TableFactor::UNNEST { alias: Some(a), .. } => {
+                out.push(a.name.value.to_lowercase());
+            }
+            _ => {}
         }
     }
     let mut names = Vec::new();

@@ -5529,3 +5529,56 @@ fn summarize_reports_per_column_statistics() {
     assert_eq!((x[7].clone(), x[8].clone()), (Value::Int(7), Value::Int(1)));
     assert_eq!(x[5], Value::Float(20.0 / 6.0));
 }
+
+#[test]
+fn unnest_of_an_outer_column_inside_a_subquery_is_correlated() {
+    let mut store = DocumentStore::new();
+    store
+        .add_str_with_path("---\ntags: [rust, db]\n---\n# One\n", Some("one.md".into()))
+        .unwrap();
+    store
+        .add_str_with_path("---\ntags: [web]\n---\n# Two\n", Some("two.md".into()))
+        .unwrap();
+    let engine = SqlEngine::new(&store).unwrap();
+
+    let out = engine
+        .execute(
+            "SELECT path FROM documents d WHERE EXISTS \
+             (SELECT 1 FROM UNNEST(d.tags) AS t(tag) WHERE t.tag = 'db')",
+        )
+        .unwrap();
+    assert_eq!(out.text_rows(), vec![vec!["one.md"]]);
+
+    let out = engine
+        .execute(
+            "SELECT path FROM documents d WHERE NOT EXISTS \
+             (SELECT 1 FROM UNNEST(d.tags) AS t(tag) WHERE t.tag = 'db')",
+        )
+        .unwrap();
+    assert_eq!(out.text_rows(), vec![vec!["two.md"]]);
+}
+
+#[rstest]
+#[case(
+    "SELECT upper(lang) AS l, count(*) FROM blocks WHERE block_type = 'code' GROUP BY 1 ORDER BY 1"
+)]
+#[case(
+    "SELECT upper(lang) AS l, count(*) FROM blocks WHERE block_type = 'code' GROUP BY upper(lang) ORDER BY 1"
+)]
+#[case(
+    "SELECT upper(lang) AS l, count(*) FROM blocks WHERE block_type = 'code' GROUP BY ALL ORDER BY 1"
+)]
+#[case(
+    "SELECT upper(b.lang) AS l, count(*) FROM blocks b JOIN documents d ON d.id = b.document_id WHERE b.block_type = 'code' GROUP BY 1 ORDER BY 1"
+)]
+fn group_by_a_scalar_function_projects_its_value(#[case] sql: &str) {
+    let mut store = DocumentStore::new();
+    store
+        .add_str("```rust\na\n```\n\n```rust\nb\n```\n\n```bash\nc\n```\n")
+        .unwrap();
+    let engine = SqlEngine::new(&store).unwrap();
+    assert_eq!(
+        engine.execute(sql).unwrap().text_rows(),
+        vec![vec!["BASH", "1"], vec!["RUST", "2"]]
+    );
+}

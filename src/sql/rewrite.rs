@@ -5,7 +5,7 @@ use super::expr::eval_expr;
 use super::value::Row;
 use sqlparser::ast::{
     CaseWhen, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, InTarget, Query,
-    SelectItem, SetExpr,
+    SelectItem, SetExpr, TableFactor,
 };
 
 /// Replaces any `<alias>.<column>` reference in `expr` with its literal
@@ -204,9 +204,24 @@ pub(super) fn substitute_outer_refs_query(query: &Query, outer_row: &Row) -> Que
             other => other.clone(),
         })
         .collect();
+    // A lateral `UNNEST(outer.col)` in FROM is correlated too.
+    for twj in &mut new_select.from {
+        substitute_in_unnest(&mut twj.relation, outer_row, &own_aliases);
+        for join in &mut twj.joins {
+            substitute_in_unnest(&mut join.relation, outer_row, &own_aliases);
+        }
+    }
     let mut new_query = query.clone();
     new_query.body = Box::new(SetExpr::Select(new_select));
     new_query
+}
+
+fn substitute_in_unnest(factor: &mut TableFactor, outer_row: &Row, own_aliases: &[String]) {
+    if let TableFactor::UNNEST { array_exprs, .. } = factor {
+        for e in array_exprs.iter_mut() {
+            *e = substitute_outer_refs(e, outer_row, own_aliases);
+        }
+    }
 }
 
 fn is_constant_expr(expr: &Expr) -> bool {

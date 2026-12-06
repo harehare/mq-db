@@ -233,7 +233,7 @@ fn eval_agg_row(
                 _ => return Value::Null,
             };
             match expr {
-                Expr::Function(f) => agg_value(f),
+                Expr::Function(f) if is_agg_expr(expr) => agg_value(f),
                 other => {
                     if let Some(ki) = group_by_exprs
                         .iter()
