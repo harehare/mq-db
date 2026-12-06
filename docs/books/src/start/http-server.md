@@ -27,7 +27,20 @@ mq-db serve --db store.mq-db --host 0.0.0.0 \
 | `--api-key <KEY>` | Require `Api-Key: <KEY>` or `Authorization: Bearer <KEY>` (env `MQ_DB_API_KEY`) |
 | `--basic-auth <USER:PASS>` | Require HTTP Basic auth (env `MQ_DB_BASIC_AUTH`) |
 | `--tls-cert` / `--tls-key` | PEM certificate/key pair to serve over HTTPS instead of plain HTTP |
-| `--attach <PATH:ALIAS>` | Mount another `.mq-db` store as `alias.<table>` at startup (repeatable) |
+| `--attach <PATH:ALIAS>` | Mount another `.mq-db` store as `alias.<table>` at startup (repeatable; env `MQ_DB_ATTACH`, comma-separated) |
+| `--shutdown-timeout <SECS>` | On `SIGTERM`/`SIGINT`, stop accepting connections and wait this long (default 30) for running requests; exit `1` if they do not finish |
+
+Every option can also be set with an environment variable: `MQ_DB_DB`, `MQ_DB_HOST`, `MQ_DB_PORT`, `MQ_DB_TIMEOUT`, `MQ_DB_RATE_LIMIT`, `MQ_DB_SHUTDOWN_TIMEOUT`, `MQ_DB_TLS_CERT`, `MQ_DB_TLS_KEY`, `MQ_DB_API_KEY`, `MQ_DB_BASIC_AUTH`.
+
+## Running under a supervisor
+
+With `--port 0` the OS picks a free port. The first line on stdout is then a JSON object with the address actually bound (human-readable messages go to stderr):
+
+```json
+{"event":"listening","addr":"127.0.0.1:41233","tls":false}
+```
+
+`SIGTERM` stops the server cleanly: it stops accepting connections, lets running requests finish, releases the store and exits `0`.
 
 If both `--api-key` and `--basic-auth` are set, either credential grants access. `--tls-cert` and `--tls-key` must be provided together.
 
@@ -36,6 +49,9 @@ If both `--api-key` and `--basic-auth` are set, either credential grants access.
 | Method | Path | Body | Description |
 | --- | --- | --- | --- |
 | `GET` | `/health` | (none) | `{"status":"ok","documents":<n>}` |
+| `GET` | `/health/live` | (none) | `{"status":"live"}` while the process answers. No authentication |
+| `GET` | `/health/ready` | (none) | `200 {"status":"ready"}`, or `503 {"status":"draining"}` once shutdown has begun. No authentication |
+| `GET` | `/version` | (none) | `{"version","store_format","store_bytes","documents"}` |
 | `POST` | `/sql` | `{"query":"SELECT …"}` | Execute a SQL query, returns JSON rows |
 | `POST` | `/mq` | `{"code":".h1"}` | Evaluate an mq expression, returns `{"results":[…]}` |
 
