@@ -17,16 +17,16 @@
 <style>
   :root {
     /* dark palette — matches docs/index.html @media (prefers-color-scheme: dark) */
-    --c-paper: #1b1714;
-    --c-paper-alt: #231e1a;
-    --c-paper-deep: #383028;
-    --c-line: #2c2620;
-    --c-term: #131010;
-    --c-ink: #ece4d8;
-    --c-ink-dim: #a89c8c;
-    --c-ink-faint: #6b6156;
-    --c-accent: #d9714f;
-    --c-mark: #d6a84c;
+    --c-paper: #0a0a0b;
+    --c-paper-alt: #121214;
+    --c-paper-deep: #2a2a2e;
+    --c-line: #1f1f23;
+    --c-term: #0e0e10;
+    --c-ink: #f4f4f5;
+    --c-ink-dim: #a1a1aa;
+    --c-ink-faint: #71717a;
+    --c-accent: #ef3b2d;
+    --c-mark: #f5b86b;
   }
   * { box-sizing: border-box; }
   html, body {
@@ -117,14 +117,13 @@
 </head>
 <body>
   <svg class="abs logo" viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg">
-    <ellipse cx="50" cy="78" rx="32" ry="12" fill="#B3402C"/>
-    <rect x="18" y="28" width="64" height="50" fill="#B3402C"/>
-    <ellipse cx="50" cy="28" rx="32" ry="12" fill="#B3402C"/>
-    <path d="M30 66 L30 46 L40 58 L50 46 L60 58 L70 46 L70 66" fill="none" stroke="#FAF6EF" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M14 24 V76 A36 12 0 0 0 86 76 V24 Z" fill="#E5261A"/>
+    <ellipse cx="50" cy="24" rx="36" ry="12" fill="#FF4D3D"/>
+    <path d="M30 72 V46 L40 59 L50 46 L60 59 L70 46 V72" fill="none" stroke="#FFFFFF" stroke-width="8" stroke-linecap="square" stroke-linejoin="miter"/>
   </svg>
   <div class="abs brand">mq-db</div>
 
-  <div class="abs tagline">Your Markdown is<br />already <em>a database.</em></div>
+  <div class="abs tagline">SQL for your<br /><em>Markdown.</em></div>
 
   <div class="abs desc">
     Interval-indexed block storage for Markdown.<br />

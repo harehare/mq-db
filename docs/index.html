@@ -4,35 +4,31 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <link rel="icon" type="image/svg+xml" href="./assets/logo.svg" />
-    <title>mq-db – a Markdown-specialized embedded database in Rust</title>
+    <title>mq-db – SQL for your Markdown, an embedded database in Rust</title>
     <meta
       name="description"
-      content="mq-db treats Markdown documents as structured, hierarchical databases. An interval index (Nested Set / Pre-Post Order) gives O(1) section hierarchy queries, queryable with SQL or mq and persisted to a compact custom page-file format."
+      content="mq-db is an embedded database for Markdown. Query a folder of .md files with SQL: joins, window functions, full-text search and O(1) section hierarchy via an interval index. Persist to a single page file, or query files directly with read_markdown()."
     />
     <link rel="canonical" href="https://harehare.github.io/mq-db/" />
     <meta property="og:type" content="website" />
     <meta property="og:url" content="https://harehare.github.io/mq-db/" />
     <meta property="og:site_name" content="mq-db" />
-    <meta
-      property="og:title"
-      content="mq-db – a Markdown-specialized embedded database in Rust"
-    />
+    <meta property="og:title" content="mq-db – SQL for your Markdown" />
     <meta
       property="og:description"
-      content="Interval-indexed block storage for Markdown, queryable with SQL or mq. O(1) hierarchy queries, zone-map pruning, a compact custom page format."
+      content="An embedded database for Markdown. SQL with joins, window functions and full-text search, O(1) hierarchy queries, and a single-file page format."
     />
     <meta property="og:image" content="https://harehare.github.io/mq-db/assets/ogp.png" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="mq-db – a Markdown-specialized embedded database in Rust" />
+    <meta name="twitter:title" content="mq-db – SQL for your Markdown" />
     <meta
       name="twitter:description"
-      content="Interval-indexed block storage for Markdown, queryable with SQL or mq. O(1) hierarchy queries, zone-map pruning, a compact custom page format."
+      content="An embedded database for Markdown. SQL with joins, window functions and full-text search, O(1) hierarchy queries, and a single-file page format."
     />
     <meta name="twitter:image" content="https://harehare.github.io/mq-db/assets/ogp.png" />
-    <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
-    <meta name="theme-color" content="#1b1714" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#0a0a0b" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link rel="preconnect" href="https://cdn.tailwindcss.com" />
@@ -52,15 +48,17 @@
         theme: {
           extend: {
             colors: {
-              paper: withOpacity("--c-paper"),
-              "paper-alt": withOpacity("--c-paper-alt"),
-              "paper-deep": withOpacity("--c-paper-deep"),
+              base: withOpacity("--c-base"),
+              surface: withOpacity("--c-surface"),
+              raised: withOpacity("--c-raised"),
+              line: withOpacity("--c-line"),
               ink: withOpacity("--c-ink"),
               "ink-dim": withOpacity("--c-ink-dim"),
+              "ink-faint": withOpacity("--c-ink-faint"),
               accent: withOpacity("--c-accent"),
               "accent-hover": withOpacity("--c-accent-hover"),
-              "accent-dim": withOpacity("--c-accent-dim"),
-              mark: withOpacity("--c-mark"),
+              str: withOpacity("--c-str"),
+              num: withOpacity("--c-num"),
             },
             fontFamily: {
               headline: ["Space Grotesk", "sans-serif"],
@@ -68,9 +66,9 @@
               mono: ["JetBrains Mono", "monospace"],
             },
             borderRadius: {
-              DEFAULT: "0.75rem",
-              lg: "1rem",
-              xl: "1.25rem",
+              DEFAULT: "2px",
+              lg: "4px",
+              xl: "6px",
             },
           },
         },
@@ -78,35 +76,37 @@
     </script>
     <style>
       :root {
-        --c-paper: 255 255 255;
-        --c-paper-alt: 246 245 242;
-        --c-paper-deep: 235 233 227;
-        --c-ink: 26 26 26;
-        --c-ink-dim: 107 102 94;
-        --c-accent: 179 64 44;
-        --c-accent-hover: 156 54 37;
-        --c-accent-dim: 227 195 183;
-        --c-mark: 156 111 24;
-      }
-      @media (prefers-color-scheme: dark) {
-        :root {
-          --c-paper: 27 23 20;
-          --c-paper-alt: 35 30 26;
-          --c-paper-deep: 51 44 37;
-          --c-ink: 236 228 216;
-          --c-ink-dim: 168 156 140;
-          --c-accent: 217 113 79;
-          --c-accent-hover: 230 140 108;
-          --c-accent-dim: 74 46 36;
-          --c-mark: 214 168 76;
-        }
+        --c-base: 10 10 11;
+        --c-surface: 18 18 20;
+        --c-raised: 26 26 29;
+        --c-line: 42 42 46;
+        --c-ink: 244 244 245;
+        --c-ink-dim: 161 161 170;
+        --c-ink-faint: 113 113 122;
+        --c-accent: 239 59 45;
+        --c-accent-hover: 255 90 74;
+        --c-str: 245 184 107;
+        --c-num: 125 211 252;
+        color-scheme: dark;
       }
       html {
         scroll-behavior: smooth;
       }
       ::selection {
         background: rgb(var(--c-accent));
-        color: rgb(var(--c-paper));
+        color: #fff;
+      }
+      /* Faint ruled grid, like a page of a ledger */
+      .grid-bg {
+        background-image:
+          linear-gradient(rgb(var(--c-line) / 0.45) 1px, transparent 1px),
+          linear-gradient(90deg, rgb(var(--c-line) / 0.45) 1px, transparent 1px);
+        background-size: 48px 48px;
+        mask-image: radial-gradient(ellipse 80% 70% at 50% 30%, black 40%, transparent 100%);
+        -webkit-mask-image: radial-gradient(ellipse 80% 70% at 50% 30%, black 40%, transparent 100%);
+      }
+      .glow {
+        background: radial-gradient(600px 280px at 20% 0%, rgb(var(--c-accent) / 0.16), transparent 70%);
       }
       @keyframes fadeUp {
         from {
@@ -120,6 +120,49 @@
       }
       .fade-up {
         animation: fadeUp 0.6s ease-out both;
+      }
+      @keyframes blink {
+        50% {
+          opacity: 0;
+        }
+      }
+      .cursor {
+        animation: blink 1.1s steps(1) infinite;
+      }
+      /* Result grids rendered like a terminal client */
+      .result {
+        font-family: "JetBrains Mono", monospace;
+        border-collapse: collapse;
+        width: 100%;
+      }
+      .result th,
+      .result td {
+        border: 1px solid rgb(var(--c-line));
+        padding: 6px 12px;
+        text-align: left;
+        white-space: nowrap;
+      }
+      .result th {
+        color: rgb(var(--c-ink-dim));
+        font-weight: 500;
+        background: rgb(var(--c-raised));
+      }
+      .result td.n {
+        text-align: right;
+        color: rgb(var(--c-num));
+      }
+      .kw {
+        color: rgb(var(--c-accent));
+      }
+      .s {
+        color: rgb(var(--c-str));
+      }
+      .c {
+        color: rgb(var(--c-ink-faint));
+        font-style: italic;
+      }
+      .fn {
+        color: rgb(var(--c-num));
       }
       pre.overflow-x-auto {
         -webkit-mask-image: none;
@@ -143,7 +186,7 @@
         "@context": "https://schema.org",
         "@type": "SoftwareApplication",
         "name": "mq-db",
-        "description": "A Markdown-specialized embedded database with interval-indexed block storage, queryable with SQL or the mq query language, written in Rust.",
+        "description": "An embedded database for Markdown with interval-indexed block storage, queryable with SQL or the mq query language, written in Rust.",
         "applicationCategory": "DeveloperApplication",
         "operatingSystem": "Linux, macOS, Windows",
         "codeRepository": "https://github.com/harehare/mq-db",
@@ -152,33 +195,30 @@
       }
     </script>
   </head>
-  <body class="bg-paper text-ink font-body selection:bg-accent selection:text-paper">
+  <body class="bg-base text-ink font-body antialiased">
     <!-- Navigation -->
-    <nav class="top-0 sticky z-50 border-b border-paper-deep bg-paper/90 backdrop-blur-md">
+    <nav class="top-0 sticky z-50 border-b border-line bg-base/85 backdrop-blur-md">
       <div class="flex justify-between items-center w-full px-6 h-14 max-w-[1200px] mx-auto">
         <a href="#" class="flex items-center gap-2.5">
-          <img src="./assets/logo.svg" alt="mq-db logo" class="h-6 w-6 block" />
-          <span class="text-lg font-semibold tracking-tight text-ink font-headline">mq-db</span>
+          <img src="./assets/logo.svg" alt="mq-db logo" class="h-7 w-7 block" />
+          <span class="text-lg font-bold tracking-tight text-ink font-headline">mq-db</span>
         </a>
-        <div class="hidden md:flex items-center gap-7 text-xs font-body uppercase tracking-widest">
-          <a class="text-ink-dim hover:text-accent transition-colors" href="#anatomy">Anatomy</a>
-          <a class="text-ink-dim hover:text-accent transition-colors" href="#why-mqdb">Why mq-db</a>
-          <a class="text-ink-dim hover:text-accent transition-colors" href="#query">Query</a>
-          <a class="text-ink-dim hover:text-accent transition-colors" href="#features">Index</a>
-          <a class="text-ink-dim hover:text-accent transition-colors" href="#install">Install</a>
-          <a class="text-ink-dim hover:text-accent transition-colors" href="./book/">Docs</a>
+        <div class="hidden md:flex items-center gap-7 text-xs font-mono uppercase tracking-wider">
+          <a class="text-ink-dim hover:text-ink transition-colors" href="#schema">Schema</a>
+          <a class="text-ink-dim hover:text-ink transition-colors" href="#query">Query</a>
+          <a class="text-ink-dim hover:text-ink transition-colors" href="#engine">Engine</a>
+          <a class="text-ink-dim hover:text-ink transition-colors" href="#features">Features</a>
+          <a class="text-ink-dim hover:text-ink transition-colors" href="#install">Install</a>
+          <a class="text-ink-dim hover:text-ink transition-colors" href="./book/">Docs</a>
         </div>
-        <div class="flex items-center gap-4 text-xs font-body uppercase tracking-widest">
-          <a href="https://crates.io/crates/mq-db" target="_blank" class="text-ink-dim hover:text-accent transition-colors hidden sm:inline"
-            >crates.io</a
-          >
+        <div class="flex items-center gap-4 text-xs font-mono uppercase tracking-wider">
+          <a href="https://crates.io/crates/mq-db" target="_blank" class="text-ink-dim hover:text-ink transition-colors hidden sm:inline">crates.io</a>
           <a
             href="https://github.com/harehare/mq-db"
             target="_blank"
-            class="flex items-center gap-1.5 px-3 py-1.5 border border-ink/20 hover:border-accent hover:text-accent transition-colors rounded-lg"
+            class="flex items-center gap-1.5 px-3 py-1.5 border border-line hover:border-accent hover:text-accent transition-colors rounded"
+            >GitHub</a
           >
-            GitHub
-          </a>
           <button
             id="mobile-menu-button"
             type="button"
@@ -199,335 +239,407 @@
           </button>
         </div>
       </div>
-      <div id="mobile-menu" class="hidden md:hidden border-t border-paper-deep bg-paper">
-        <div class="flex flex-col px-6 py-3 text-xs font-body uppercase tracking-widest">
-          <a class="mobile-nav-link py-2.5 text-ink-dim hover:text-accent transition-colors" href="#anatomy">Anatomy</a>
-          <a class="mobile-nav-link py-2.5 text-ink-dim hover:text-accent transition-colors" href="#why-mqdb">Why mq-db</a>
-          <a class="mobile-nav-link py-2.5 text-ink-dim hover:text-accent transition-colors" href="#query">Query</a>
-          <a class="mobile-nav-link py-2.5 text-ink-dim hover:text-accent transition-colors" href="#features">Index</a>
-          <a class="mobile-nav-link py-2.5 text-ink-dim hover:text-accent transition-colors" href="#install">Install</a>
-          <a class="mobile-nav-link py-2.5 text-ink-dim hover:text-accent transition-colors" href="./book/">Docs</a>
+      <div id="mobile-menu" class="hidden md:hidden border-t border-line bg-base">
+        <div class="flex flex-col px-6 py-3 text-xs font-mono uppercase tracking-wider">
+          <a class="mobile-nav-link py-2.5 text-ink-dim hover:text-ink" href="#schema">Schema</a>
+          <a class="mobile-nav-link py-2.5 text-ink-dim hover:text-ink" href="#query">Query</a>
+          <a class="mobile-nav-link py-2.5 text-ink-dim hover:text-ink" href="#engine">Engine</a>
+          <a class="mobile-nav-link py-2.5 text-ink-dim hover:text-ink" href="#features">Features</a>
+          <a class="mobile-nav-link py-2.5 text-ink-dim hover:text-ink" href="#install">Install</a>
+          <a class="mobile-nav-link py-2.5 text-ink-dim hover:text-ink" href="./book/">Docs</a>
         </div>
       </div>
     </nav>
 
     <main>
       <!-- Hero -->
-      <section class="relative pt-20 pb-24">
-        <div class="relative max-w-[1200px] mx-auto px-6">
-          <h1 class="text-4xl sm:text-5xl lg:text-6xl font-headline font-semibold tracking-tight leading-[1.08] mb-6 max-w-3xl fade-up">
-            Your Markdown<br />
-            is already <em class="not-italic text-accent">a database.</em>
-          </h1>
-          <p class="text-lg text-ink-dim max-w-2xl mb-10 leading-relaxed fade-up">
-            mq-db parses Markdown into a flat block list with an interval
-            index (Nested Set / Pre-Post Order), turning heading hierarchy
-            into O(1) integer comparisons. Query it with
-            <span class="text-ink font-medium">SQL</span> or
-            <a href="https://github.com/harehare/mq" target="_blank" class="text-accent hover:underline">mq</a>,
-            persist it to a compact custom page-file format, no SQLite
-            dependency.
-          </p>
-          <div class="flex flex-wrap gap-3 mb-16 fade-up">
-            <a
-              href="#install"
-              class="px-6 py-3 bg-accent text-paper font-semibold rounded-lg font-body text-sm hover:bg-accent-hover transition-colors"
-              >install mq-db &rarr;</a
-            >
-            <a
-              href="https://github.com/harehare/mq-db"
-              target="_blank"
-              class="px-6 py-3 border border-ink/20 text-ink font-body text-sm rounded-lg hover:border-accent hover:text-accent transition-colors"
-              >view source</a
-            >
-          </div>
-
-          <!-- Live code demo -->
-          <div id="anatomy" class="scroll-mt-24 fade-up">
-            <div class="border border-paper-deep rounded-xl bg-paper-alt overflow-hidden shadow-[0_1px_2px_rgba(0,0,0,0.04)]">
-              <div class="flex items-center justify-between px-5 py-3 border-b border-paper-deep text-xs font-body text-ink-dim">
-                <div class="flex items-center gap-1.5">
-                  <span class="h-2.5 w-2.5 rounded-full bg-ink-dim/30"></span>
-                  <span class="h-2.5 w-2.5 rounded-full bg-ink-dim/30"></span>
-                  <span class="h-2.5 w-2.5 rounded-full bg-ink-dim/30"></span>
-                </div>
-                <span class="hidden sm:inline">sql&gt; every block nested under a heading, in one comparison</span>
-                <span class="text-mark font-mono">under()</span>
-              </div>
-              <pre class="p-5 text-xs md:text-sm font-mono leading-relaxed overflow-x-auto"><span class="text-ink-dim italic">-- all text/code nested under the "Architecture" heading</span>
-<span class="text-accent">SELECT</span> b.block_type, b.content
-<span class="text-accent">FROM</span> blocks b
-<span class="text-accent">WHERE</span> under(b.pre, b.post,
-  (<span class="text-accent">SELECT</span> pre  <span class="text-accent">FROM</span> blocks <span class="text-accent">WHERE</span> block_type = <span class="text-mark">'heading'</span> <span class="text-accent">AND</span> content = <span class="text-mark">'Architecture'</span>),
-  (<span class="text-accent">SELECT</span> post <span class="text-accent">FROM</span> blocks <span class="text-accent">WHERE</span> block_type = <span class="text-mark">'heading'</span> <span class="text-accent">AND</span> content = <span class="text-mark">'Architecture'</span>))
-  <span class="text-accent">AND</span> b.block_type <span class="text-accent">IN</span> (<span class="text-mark">'paragraph'</span>, <span class="text-mark">'code'</span>)
-<span class="text-accent">ORDER BY</span> b.pre;</pre>
-            </div>
-            <p class="text-xs text-ink-dim mt-3">
-              Every block gets a <span class="text-ink font-medium">pre</span>/<span class="text-ink font-medium">post</span> pair at index time: "is X inside Y?" becomes one integer range comparison, not a tree walk.
+      <section class="relative overflow-hidden border-b border-line">
+        <div class="absolute inset-0 grid-bg pointer-events-none"></div>
+        <div class="absolute inset-0 glow pointer-events-none"></div>
+        <div class="relative max-w-[1200px] mx-auto px-6 pt-20 pb-24 grid lg:grid-cols-[1fr_1.05fr] gap-14 items-center">
+          <div>
+            <p class="font-mono text-xs uppercase tracking-[0.2em] text-accent mb-6 fade-up">
+              <span class="inline-block h-2 w-2 bg-accent mr-2 align-middle"></span>embedded&nbsp;·&nbsp;sql&nbsp;·&nbsp;markdown
             </p>
+            <h1 class="text-5xl sm:text-6xl lg:text-7xl font-headline font-bold tracking-tight leading-[1.02] mb-7 fade-up">
+              SQL for your<br />
+              <span class="text-accent">Markdown.</span>
+            </h1>
+            <p class="text-lg text-ink-dim max-w-xl mb-10 leading-relaxed fade-up">
+              mq-db turns a folder of <span class="text-ink">.md</span> files into tables of
+              documents and blocks. Join them, rank them with window functions, search them with
+              BM25, and ask "is this inside that section?" in one integer comparison.
+              Embedded, single file, no server.
+            </p>
+            <div class="flex flex-wrap gap-3 fade-up">
+              <a href="#install" class="px-6 py-3 bg-accent text-white font-semibold rounded font-mono text-sm hover:bg-accent-hover transition-colors">
+                install mq-db &rarr;
+              </a>
+              <a href="./book/" class="px-6 py-3 border border-line text-ink font-mono text-sm rounded hover:border-ink transition-colors">
+                read the docs
+              </a>
+            </div>
           </div>
-        </div>
-      </section>
 
-      <!-- Why mq-db: feature callouts -->
-      <section id="why-mqdb" class="scroll-mt-24 py-20 border-t border-paper-deep">
-        <div class="max-w-[1200px] mx-auto px-6">
-          <h2 class="text-3xl font-headline font-semibold mb-14 tracking-tight text-ink">Why mq-db</h2>
-          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-x-8 gap-y-12">
-            <div>
-              <h3 class="font-headline font-semibold text-lg text-ink mb-2">No tree walk</h3>
-              <p class="text-sm text-ink-dim leading-relaxed">
-                Nested Set (pre/post) encoding assigned at index time turns
-                "is X inside Y?" into a single interval comparison:
-                <code class="text-accent">under(pre, post, anc_pre, anc_post)</code>.
-              </p>
-            </div>
-            <div>
-              <h3 class="font-headline font-semibold text-lg text-ink mb-2">Three index layers</h3>
-              <p class="text-sm text-ink-dim leading-relaxed">
-                A <code class="text-accent">BitmapIndex</code> on block type,
-                a <code class="text-accent">BTreeIndex</code> on pre/post, and
-                a <code class="text-accent">HashIndex</code> on content/lang/depth
-                push SQL predicates down before a block is materialized.
-              </p>
-            </div>
-            <div>
-              <h3 class="font-headline font-semibold text-lg text-ink mb-2">Two query engines</h3>
-              <p class="text-sm text-ink-dim leading-relaxed">
-                A custom sqlparser-based SQL evaluator, and mq via mq-lang;
-                run either against the same block storage. No SQLite
-                dependency.
-              </p>
-            </div>
-            <div>
-              <h3 class="font-headline font-semibold text-lg text-ink mb-2">Zone-map pruning</h3>
-              <p class="text-sm text-ink-dim leading-relaxed">
-                Per-document statistics skip irrelevant files before a
-                single block is scanned, ahead of the index layers.
-              </p>
+          <!-- Terminal -->
+          <div class="fade-up">
+            <div class="border border-line rounded-lg bg-surface overflow-hidden shadow-[0_24px_80px_-20px_rgba(239,59,45,0.25)]">
+              <div class="flex items-center justify-between px-4 py-2.5 border-b border-line text-xs font-mono text-ink-faint">
+                <div class="flex items-center gap-1.5">
+                  <span class="h-2.5 w-2.5 rounded-full bg-accent"></span>
+                  <span class="h-2.5 w-2.5 rounded-full bg-line"></span>
+                  <span class="h-2.5 w-2.5 rounded-full bg-line"></span>
+                </div>
+                <span>no index needed</span>
+              </div>
+              <pre class="px-5 pt-5 pb-3 text-xs md:text-sm font-mono leading-relaxed overflow-x-auto"><span class="text-accent">$</span> mq-db sql <span class="s">"
+  SELECT path, count(*) AS code_blocks
+  FROM read_markdown('**/*.md')
+  WHERE block_type = 'code'
+  GROUP BY ALL ORDER BY 2 DESC LIMIT 3"</span></pre>
+              <div class="px-5 pb-5 overflow-x-auto">
+                <table class="result text-xs md:text-sm">
+                  <thead>
+                    <tr><th>path</th><th>code_blocks</th></tr>
+                  </thead>
+                  <tbody>
+                    <tr><td>./start/cli.md</td><td class="n">18</td></tr>
+                    <tr><td>./reference/vector-search.md</td><td class="n">7</td></tr>
+                    <tr><td>./reference/storage-format.md</td><td class="n">5</td></tr>
+                  </tbody>
+                </table>
+                <p class="font-mono text-xs text-ink-faint mt-3">(3 rows)<span class="text-accent ml-2 cursor">▌</span></p>
+              </div>
             </div>
           </div>
         </div>
       </section>
 
       <!-- Stats -->
-      <section class="py-16 border-t border-paper-deep bg-paper-alt/60">
+      <section class="border-b border-line">
+        <div class="max-w-[1200px] mx-auto grid grid-cols-2 lg:grid-cols-4">
+          <div class="px-6 py-10 border-r border-line">
+            <p class="text-4xl sm:text-5xl font-headline font-bold text-ink tracking-tight">O(1)</p>
+            <p class="text-xs font-mono text-ink-dim uppercase tracking-wider mt-3">ancestor / descendant check</p>
+          </div>
+          <div class="px-6 py-10 lg:border-r border-line">
+            <p class="text-4xl sm:text-5xl font-headline font-bold text-ink tracking-tight">4</p>
+            <p class="text-xs font-mono text-ink-dim uppercase tracking-wider mt-3">indexes · bitmap · btree · hash · term</p>
+          </div>
+          <div class="px-6 py-10 border-r border-t lg:border-t-0 border-line">
+            <p class="text-4xl sm:text-5xl font-headline font-bold text-ink tracking-tight">8<span class="text-accent">KB</span></p>
+            <p class="text-xs font-mono text-ink-dim uppercase tracking-wider mt-3">checksummed pages, one file</p>
+          </div>
+          <div class="px-6 py-10 border-t lg:border-t-0 border-line">
+            <p class="text-4xl sm:text-5xl font-headline font-bold text-ink tracking-tight">0</p>
+            <p class="text-xs font-mono text-ink-dim uppercase tracking-wider mt-3">external database dependencies</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- Schema -->
+      <section id="schema" class="scroll-mt-16 py-24 border-b border-line">
         <div class="max-w-[1200px] mx-auto px-6">
-          <div class="grid grid-cols-2 lg:grid-cols-4 gap-8">
-            <div>
-              <p class="text-4xl sm:text-5xl font-headline font-semibold text-ink tracking-tight">O(1)</p>
-              <p class="text-xs text-ink-dim uppercase tracking-widest mt-2">ancestor / descendant checks</p>
+          <p class="font-mono text-xs uppercase tracking-[0.2em] text-accent mb-3">01 / schema</p>
+          <h2 class="text-3xl sm:text-4xl font-headline font-bold mb-4 tracking-tight">Every file is a row. Every block is a row.</h2>
+          <p class="text-ink-dim max-w-2xl mb-12 leading-relaxed">
+            Two virtual tables, joined on <code class="text-accent font-mono">document_id</code>.
+            Headings, paragraphs, code fences, list items and table cells all land in
+            <code class="text-accent font-mono">blocks</code>, ordered by a pre/post interval that
+            encodes the section tree.
+          </p>
+          <div class="grid md:grid-cols-2 gap-6">
+            <div class="border border-line rounded-lg bg-surface overflow-hidden">
+              <div class="flex items-center justify-between px-4 py-3 border-b border-line bg-raised">
+                <span class="font-mono text-sm font-bold">documents</span>
+                <span class="font-mono text-xs text-ink-faint">1 row per file</span>
+              </div>
+              <table class="w-full font-mono text-sm">
+                <tbody class="divide-y divide-line">
+                  <tr><td class="px-4 py-2"><span class="text-accent mr-2">◆</span>id</td><td class="px-4 py-2 text-ink-faint text-right">integer</td></tr>
+                  <tr><td class="px-4 py-2 pl-10">path</td><td class="px-4 py-2 text-ink-faint text-right">text</td></tr>
+                  <tr><td class="px-4 py-2 pl-10">title</td><td class="px-4 py-2 text-ink-faint text-right">text</td></tr>
+                  <tr><td class="px-4 py-2 pl-10">tags</td><td class="px-4 py-2 text-ink-faint text-right">json array</td></tr>
+                  <tr><td class="px-4 py-2 pl-10">block_count</td><td class="px-4 py-2 text-ink-faint text-right">integer</td></tr>
+                  <tr><td class="px-4 py-2 pl-10">max_heading_depth</td><td class="px-4 py-2 text-ink-faint text-right">integer</td></tr>
+                  <tr><td class="px-4 py-2 pl-10">code_languages</td><td class="px-4 py-2 text-ink-faint text-right">json array</td></tr>
+                  <tr><td class="px-4 py-2 pl-10">frontmatter_keys</td><td class="px-4 py-2 text-ink-faint text-right">json array</td></tr>
+                  <tr><td class="px-4 py-2 pl-10">properties</td><td class="px-4 py-2 text-ink-faint text-right">json</td></tr>
+                </tbody>
+              </table>
             </div>
-            <div>
-              <p class="text-4xl sm:text-5xl font-headline font-semibold text-ink tracking-tight">3</p>
-              <p class="text-xs text-ink-dim uppercase tracking-widest mt-2">index layers &mdash; bitmap &middot; btree &middot; hash</p>
-            </div>
-            <div>
-              <p class="text-4xl sm:text-5xl font-headline font-semibold text-ink tracking-tight">8&nbsp;KB</p>
-              <p class="text-xs text-ink-dim uppercase tracking-widest mt-2">fixed pages, checksummed</p>
-            </div>
-            <div>
-              <p class="text-4xl sm:text-5xl font-headline font-semibold text-ink tracking-tight">0</p>
-              <p class="text-xs text-ink-dim uppercase tracking-widest mt-2">external db dependencies</p>
+            <div class="border border-line rounded-lg bg-surface overflow-hidden">
+              <div class="flex items-center justify-between px-4 py-3 border-b border-line bg-raised">
+                <span class="font-mono text-sm font-bold">blocks</span>
+                <span class="font-mono text-xs text-ink-faint">1 row per element</span>
+              </div>
+              <table class="w-full font-mono text-sm">
+                <tbody class="divide-y divide-line">
+                  <tr><td class="px-4 py-2"><span class="text-accent mr-2">◆</span>id</td><td class="px-4 py-2 text-ink-faint text-right">integer</td></tr>
+                  <tr><td class="px-4 py-2"><span class="text-ink-faint mr-2">→</span>document_id</td><td class="px-4 py-2 text-ink-faint text-right">integer</td></tr>
+                  <tr><td class="px-4 py-2 pl-10">block_type</td><td class="px-4 py-2 text-ink-faint text-right">heading | paragraph | code | …</td></tr>
+                  <tr><td class="px-4 py-2 pl-10">content</td><td class="px-4 py-2 text-ink-faint text-right">text</td></tr>
+                  <tr><td class="px-4 py-2 pl-10"><span class="text-accent">pre</span> / <span class="text-accent">post</span></td><td class="px-4 py-2 text-ink-faint text-right">integer interval</td></tr>
+                  <tr><td class="px-4 py-2 pl-10">depth</td><td class="px-4 py-2 text-ink-faint text-right">integer</td></tr>
+                  <tr><td class="px-4 py-2 pl-10">lang</td><td class="px-4 py-2 text-ink-faint text-right">text</td></tr>
+                  <tr><td class="px-4 py-2 pl-10">anchor</td><td class="px-4 py-2 text-ink-faint text-right">text</td></tr>
+                  <tr><td class="px-4 py-2 pl-10">properties</td><td class="px-4 py-2 text-ink-faint text-right">json</td></tr>
+                </tbody>
+              </table>
             </div>
           </div>
+          <p class="font-mono text-xs text-ink-faint mt-4">◆ primary key &nbsp; → foreign key &nbsp; · also: <span class="text-ink-dim">links</span>, your own tables, views and HNSW vector indexes</p>
         </div>
       </section>
 
       <!-- Query examples -->
-      <section id="query" class="scroll-mt-24 py-24 border-t border-paper-deep">
+      <section id="query" class="scroll-mt-16 py-24 border-b border-line bg-surface/40">
         <div class="max-w-[1200px] mx-auto px-6">
-          <h2 class="text-3xl font-headline font-semibold mb-4 tracking-tight text-ink">SQL, joins included</h2>
-          <p class="text-ink-dim max-w-2xl mb-14 leading-relaxed">
-            <code class="text-accent">documents</code> and <code class="text-accent">blocks</code> are
-            plain virtual tables: join them like any relational schema, plus
-            self-joins over the interval index for structural checks.
+          <p class="font-mono text-xs uppercase tracking-[0.2em] text-accent mb-3">02 / query</p>
+          <h2 class="text-3xl sm:text-4xl font-headline font-bold mb-4 tracking-tight">Real SQL, not a search box</h2>
+          <p class="text-ink-dim max-w-2xl mb-12 leading-relaxed">
+            Joins, CTEs, subqueries, window functions, <code class="text-accent font-mono">QUALIFY</code>,
+            <code class="text-accent font-mono">UNNEST</code>, full-text <code class="text-accent font-mono">match()</code>
+            and <code class="text-accent font-mono">bm25()</code>, and <code class="text-accent font-mono">COPY ... TO</code>
+            for CSV, JSON, Markdown or HTML.
           </p>
-          <div class="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-10">
-            <div>
-              <div class="border border-paper-deep rounded-xl bg-paper-alt overflow-hidden">
-                <div class="flex items-center justify-between px-4 py-2.5 border-b border-paper-deep text-xs font-body text-ink-dim">
-                  <span>documents &#8904; blocks</span>
-                  <span class="text-mark font-mono">JOIN</span>
-                </div>
-                <pre class="p-5 text-xs md:text-sm font-mono leading-relaxed overflow-x-auto"><span class="text-ink-dim italic">-- documents that contain Python code</span>
-<span class="text-accent">SELECT DISTINCT</span> d.path
-<span class="text-accent">FROM</span> documents d
-<span class="text-accent">JOIN</span> blocks b <span class="text-accent">ON</span> b.document_id = d.id
-<span class="text-accent">WHERE</span> b.block_type = <span class="text-mark">'code'</span> <span class="text-accent">AND</span> b.lang = <span class="text-mark">'python'</span>;</pre>
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+            <div class="border border-line rounded-lg bg-base overflow-hidden">
+              <div class="flex items-center justify-between px-4 py-2.5 border-b border-line text-xs font-mono">
+                <span class="text-ink-dim">first H2 of every file</span>
+                <span class="text-accent">QUALIFY</span>
               </div>
-              <p class="text-xs italic text-ink-dim mt-3">fig. 1: a plain relational join across documents and blocks.</p>
+              <pre class="p-5 text-xs md:text-sm font-mono leading-relaxed overflow-x-auto"><span class="kw">SELECT</span> d.path, b.content <span class="kw">AS</span> first_h2
+<span class="kw">FROM</span> blocks b
+<span class="kw">JOIN</span> documents d <span class="kw">ON</span> d.id = b.document_id
+<span class="kw">WHERE</span> b.block_type = <span class="s">'heading'</span> <span class="kw">AND</span> b.depth = <span class="fn">2</span>
+<span class="kw">QUALIFY</span> <span class="fn">row_number</span>() <span class="kw">OVER</span> (
+  <span class="kw">PARTITION BY</span> b.document_id <span class="kw">ORDER BY</span> b.pre) = <span class="fn">1</span>;</pre>
             </div>
-            <div>
-              <div class="border border-paper-deep rounded-xl bg-paper-alt overflow-hidden">
-                <div class="flex items-center justify-between px-4 py-2.5 border-b border-paper-deep text-xs font-body text-ink-dim">
-                  <span>self-join over pre/post</span>
-                  <span class="text-mark font-mono">JOIN &times;2</span>
-                </div>
-                <pre class="p-5 text-xs md:text-sm font-mono leading-relaxed overflow-x-auto"><span class="text-ink-dim italic">-- H2 headings immediately followed by a list</span>
-<span class="text-accent">SELECT</span> d.path, h.content <span class="text-accent">AS</span> heading
-<span class="text-accent">FROM</span> blocks h
-<span class="text-accent">JOIN</span> blocks nxt <span class="text-accent">ON</span> nxt.document_id = h.document_id
-                 <span class="text-accent">AND</span> nxt.pre = h.pre + 1
-<span class="text-accent">JOIN</span> documents d <span class="text-accent">ON</span> d.id = h.document_id
-<span class="text-accent">WHERE</span> h.block_type = <span class="text-mark">'heading'</span> <span class="text-accent">AND</span> h.depth = 2
-  <span class="text-accent">AND</span> nxt.block_type = <span class="text-mark">'list'</span>;</pre>
+            <div class="border border-line rounded-lg bg-base overflow-hidden">
+              <div class="flex items-center justify-between px-4 py-2.5 border-b border-line text-xs font-mono">
+                <span class="text-ink-dim">everything under a heading</span>
+                <span class="text-accent">under()</span>
               </div>
-              <p class="text-xs italic text-ink-dim mt-3">fig. 2: a structural self-join, one row apart in pre-order.</p>
+              <pre class="p-5 text-xs md:text-sm font-mono leading-relaxed overflow-x-auto"><span class="kw">WITH</span> s <span class="kw">AS</span> (
+  <span class="kw">SELECT</span> pre, post <span class="kw">FROM</span> blocks
+  <span class="kw">WHERE</span> block_type = <span class="s">'heading'</span> <span class="kw">AND</span> content = <span class="s">'Architecture'</span>)
+<span class="kw">SELECT</span> b.block_type, b.content
+<span class="kw">FROM</span> blocks b, s
+<span class="kw">WHERE</span> <span class="fn">under</span>(b.pre, b.post, s.pre, s.post)
+<span class="kw">ORDER BY</span> b.pre;</pre>
             </div>
-            <div>
-              <div class="border border-paper-deep rounded-xl bg-paper-alt overflow-hidden">
-                <div class="flex items-center justify-between px-4 py-2.5 border-b border-paper-deep text-xs font-body text-ink-dim">
-                  <span>mq() scalar function</span>
-                  <span class="text-mark font-mono">inline mq</span>
-                </div>
-                <pre class="p-5 text-xs md:text-sm font-mono leading-relaxed overflow-x-auto"><span class="text-ink-dim italic">-- run an mq program against Markdown content, in SQL</span>
-<span class="text-accent">SELECT</span> mq(<span class="text-mark">'.h1 | to_text'</span>, content) <span class="text-accent">AS</span> title
-<span class="text-accent">FROM</span> blocks
-<span class="text-accent">WHERE</span> block_type = <span class="text-mark">'code'</span> <span class="text-accent">AND</span> lang = <span class="text-mark">'markdown'</span>;</pre>
+            <div class="border border-line rounded-lg bg-base overflow-hidden">
+              <div class="flex items-center justify-between px-4 py-2.5 border-b border-line text-xs font-mono">
+                <span class="text-ink-dim">tag counts from front matter</span>
+                <span class="text-accent">UNNEST</span>
               </div>
-              <p class="text-xs italic text-ink-dim mt-3">fig. 3: mq embedded as a scalar function inside a SQL projection.</p>
+              <pre class="p-5 text-xs md:text-sm font-mono leading-relaxed overflow-x-auto"><span class="kw">SELECT</span> t.tag, <span class="fn">count</span>(*) <span class="kw">AS</span> n
+<span class="kw">FROM</span> documents d, <span class="kw">UNNEST</span>(d.tags) <span class="kw">AS</span> t(tag)
+<span class="kw">GROUP BY</span> t.tag
+<span class="kw">ORDER BY</span> n <span class="kw">DESC</span>;</pre>
             </div>
-            <div>
-              <div class="border border-paper-deep rounded-xl bg-paper-alt overflow-hidden">
-                <div class="flex items-center justify-between px-4 py-2.5 border-b border-paper-deep text-xs font-body text-ink-dim">
-                  <span>CASE + aggregates</span>
-                  <span class="text-mark font-mono">GROUP BY</span>
-                </div>
-                <pre class="p-5 text-xs md:text-sm font-mono leading-relaxed overflow-x-auto"><span class="text-ink-dim italic">-- bucket headings by depth, summarize per bucket</span>
-<span class="text-accent">SELECT</span>
-  <span class="text-accent">CASE WHEN</span> depth &lt;= 1 <span class="text-accent">THEN</span> <span class="text-mark">'top-level'</span> <span class="text-accent">ELSE</span> <span class="text-mark">'nested'</span> <span class="text-accent">END AS</span> bucket,
-  count(*),
-  group_concat(initcap(trim(content)), <span class="text-mark">', '</span>) <span class="text-accent">AS</span> headings
-<span class="text-accent">FROM</span> blocks
-<span class="text-accent">WHERE</span> block_type = <span class="text-mark">'heading'</span>
-<span class="text-accent">GROUP BY</span> <span class="text-accent">CASE WHEN</span> depth &lt;= 1 <span class="text-accent">THEN</span> <span class="text-mark">'top-level'</span> <span class="text-accent">ELSE</span> <span class="text-mark">'nested'</span> <span class="text-accent">END</span>;</pre>
+            <div class="border border-line rounded-lg bg-base overflow-hidden">
+              <div class="flex items-center justify-between px-4 py-2.5 border-b border-line text-xs font-mono">
+                <span class="text-ink-dim">ranked full-text search, exported</span>
+                <span class="text-accent">bm25 · COPY</span>
               </div>
-              <p class="text-xs italic text-ink-dim mt-3">fig. 4: CASE expressions and aggregates over heading depth.</p>
+              <pre class="p-5 text-xs md:text-sm font-mono leading-relaxed overflow-x-auto"><span class="kw">COPY</span> (
+  <span class="kw">SELECT</span> content, <span class="fn">bm25</span>(content, <span class="s">'index page'</span>) <span class="kw">AS</span> score
+  <span class="kw">FROM</span> blocks
+  <span class="kw">WHERE</span> <span class="fn">match</span>(content, <span class="s">'index page'</span>)
+  <span class="kw">ORDER BY</span> score <span class="kw">DESC LIMIT</span> <span class="fn">20</span>
+) <span class="kw">TO</span> <span class="s">'hits.ndjson'</span>;</pre>
+            </div>
+            <div class="border border-line rounded-lg bg-base overflow-hidden">
+              <div class="flex items-center justify-between px-4 py-2.5 border-b border-line text-xs font-mono">
+                <span class="text-ink-dim">skipped heading levels</span>
+                <span class="text-accent">lag()</span>
+              </div>
+              <pre class="p-5 text-xs md:text-sm font-mono leading-relaxed overflow-x-auto"><span class="kw">SELECT</span> content,
+  depth - <span class="fn">lag</span>(depth) <span class="kw">OVER</span> (
+    <span class="kw">PARTITION BY</span> document_id <span class="kw">ORDER BY</span> pre) <span class="kw">AS</span> jump
+<span class="kw">FROM</span> blocks
+<span class="kw">WHERE</span> block_type = <span class="s">'heading'</span>
+<span class="kw">QUALIFY</span> jump > <span class="fn">1</span>;</pre>
+            </div>
+            <div class="border border-line rounded-lg bg-base overflow-hidden">
+              <div class="flex items-center justify-between px-4 py-2.5 border-b border-line text-xs font-mono">
+                <span class="text-ink-dim">edit the source files</span>
+                <span class="text-accent">--write-back</span>
+              </div>
+              <pre class="p-5 text-xs md:text-sm font-mono leading-relaxed overflow-x-auto"><span class="c">-- rewrites the .md files in place, atomically</span>
+<span class="kw">UPDATE</span> blocks
+<span class="kw">SET</span> content = <span class="fn">replace</span>(content, <span class="s">'mq-db'</span>, <span class="s">'**mq-db**'</span>)
+<span class="kw">WHERE</span> block_type = <span class="s">'paragraph'</span>
+  <span class="kw">AND</span> content <span class="kw">LIKE</span> <span class="s">'%mq-db%'</span>;</pre>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- Features / Index -->
-      <section id="features" class="scroll-mt-24 py-24 border-t border-paper-deep bg-paper-alt/60">
+      <!-- Engine -->
+      <section id="engine" class="scroll-mt-16 py-24 border-b border-line">
+        <div class="max-w-[1200px] mx-auto px-6">
+          <p class="font-mono text-xs uppercase tracking-[0.2em] text-accent mb-3">03 / engine</p>
+          <h2 class="text-3xl sm:text-4xl font-headline font-bold mb-12 tracking-tight">How a query runs</h2>
+          <div class="grid md:grid-cols-4 border border-line rounded-lg overflow-hidden">
+            <div class="p-6 border-b md:border-b-0 md:border-r border-line bg-surface">
+              <p class="font-mono text-accent text-sm mb-4">01 · parse</p>
+              <h3 class="font-headline font-semibold text-lg mb-2">Parsed once</h3>
+              <p class="text-sm text-ink-dim leading-relaxed">sqlparser AST, analysed for the columns, files and indexes the statement touches.</p>
+            </div>
+            <div class="p-6 border-b md:border-b-0 md:border-r border-line bg-surface">
+              <p class="font-mono text-accent text-sm mb-4">02 · prune</p>
+              <h3 class="font-headline font-semibold text-lg mb-2">Zone maps</h3>
+              <p class="text-sm text-ink-dim leading-relaxed">Per-document stats (languages, heading depth, front-matter keys) skip whole files before a block is read.</p>
+            </div>
+            <div class="p-6 border-b md:border-b-0 md:border-r border-line bg-surface">
+              <p class="font-mono text-accent text-sm mb-4">03 · probe</p>
+              <h3 class="font-headline font-semibold text-lg mb-2">Index hints</h3>
+              <p class="text-sm text-ink-dim leading-relaxed">Bitmap on block type, B-tree on pre/post, hash on content/lang/depth, an inverted index for <code class="font-mono text-accent">match()</code>.</p>
+            </div>
+            <div class="p-6 bg-surface">
+              <p class="font-mono text-accent text-sm mb-4">04 · stream</p>
+              <h3 class="font-headline font-semibold text-lg mb-2">Compiled filters</h3>
+              <p class="text-sm text-ink-dim leading-relaxed">Single-table scans stream into compiled predicates and aggregates without materialising rows.</p>
+            </div>
+          </div>
+
+          <div class="mt-14 grid lg:grid-cols-[1fr_1fr] gap-10 items-center">
+            <div>
+              <h3 class="font-headline font-bold text-2xl mb-4">Hierarchy without a tree walk</h3>
+              <p class="text-ink-dim leading-relaxed mb-4">
+                At index time every block gets a <span class="font-mono text-accent">pre</span>/<span class="font-mono text-accent">post</span>
+                pair from a depth-first walk of the section tree. A block is inside a section exactly when its
+                interval sits inside the section's, so "is X under Y?" is two integer comparisons.
+              </p>
+              <p class="font-mono text-sm text-ink-dim">under(pre, post, anc_pre, anc_post)</p>
+            </div>
+            <div class="border border-line rounded-lg bg-surface overflow-x-auto">
+              <table class="result text-sm">
+                <thead>
+                  <tr><th>block</th><th>pre</th><th>post</th></tr>
+                </thead>
+                <tbody>
+                  <tr><td># Architecture</td><td class="n">1</td><td class="n">8</td></tr>
+                  <tr><td>&nbsp;&nbsp;paragraph</td><td class="n">2</td><td class="n">3</td></tr>
+                  <tr><td>&nbsp;&nbsp;## Storage</td><td class="n">4</td><td class="n">7</td></tr>
+                  <tr><td>&nbsp;&nbsp;&nbsp;&nbsp;code (rust)</td><td class="n">5</td><td class="n">6</td></tr>
+                  <tr><td># Usage</td><td class="n">9</td><td class="n">10</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Features -->
+      <section id="features" class="scroll-mt-16 py-24 border-b border-line bg-surface/40">
         <div class="max-w-[1200px] mx-auto px-6">
           <div class="flex items-baseline justify-between mb-10">
-            <h2 class="text-3xl font-headline font-semibold tracking-tight text-ink">Index</h2>
-            <span class="font-mono text-xs text-ink-dim">9 entries</span>
+            <div>
+              <p class="font-mono text-xs uppercase tracking-[0.2em] text-accent mb-3">04 / features</p>
+              <h2 class="text-3xl sm:text-4xl font-headline font-bold tracking-tight">What's in the box</h2>
+            </div>
+            <span class="font-mono text-xs text-ink-faint">(9 rows)</span>
           </div>
-          <div class="border border-paper-deep rounded-xl bg-paper overflow-hidden divide-y divide-paper-deep">
-            <div class="px-5 py-4">
-              <div class="flex items-baseline gap-3 mb-1.5">
-                <span class="font-mono text-accent text-xs w-5 shrink-0">01</span>
-                <h4 class="font-headline font-semibold text-ink">Flat block storage</h4>
-              </div>
-              <p class="text-xs text-ink-dim leading-relaxed pl-8">Every Markdown element becomes a typed Block with row-polymorphic properties.</p>
+          <div class="border border-line rounded-lg overflow-hidden grid sm:grid-cols-2 lg:grid-cols-3 bg-line gap-px">
+            <div class="bg-base p-6">
+              <p class="font-mono text-accent text-xs mb-3">01</p>
+              <h4 class="font-headline font-semibold mb-1.5">Zero-setup queries</h4>
+              <p class="text-sm text-ink-dim leading-relaxed"><code class="font-mono text-accent">read_markdown('docs/**/*.md')</code> or <code class="font-mono text-accent">--files</code>: query a glob without building an index.</p>
             </div>
-            <div class="px-5 py-4">
-              <div class="flex items-baseline gap-3 mb-1.5">
-                <span class="font-mono text-accent text-xs w-5 shrink-0">02</span>
-                <h4 class="font-headline font-semibold text-ink">O(1) hierarchy queries</h4>
-              </div>
-              <p class="text-xs text-ink-dim leading-relaxed pl-8">Interval index (pre/post) makes ancestor/descendant checks a single comparison.</p>
+            <div class="bg-base p-6">
+              <p class="font-mono text-accent text-xs mb-3">02</p>
+              <h4 class="font-headline font-semibold mb-1.5">Typed results</h4>
+              <p class="text-sm text-ink-dim leading-relaxed">Integers, floats, booleans, text and NULL survive CTEs, joins and JSON output intact.</p>
             </div>
-            <div class="px-5 py-4">
-              <div class="flex items-baseline gap-3 mb-1.5">
-                <span class="font-mono text-accent text-xs w-5 shrink-0">03</span>
-                <h4 class="font-headline font-semibold text-ink">Three-layer indexes</h4>
-              </div>
-              <p class="text-xs text-ink-dim leading-relaxed pl-8">Bitmap, BTree, and Hash indexes for fast SQL predicate pushdown.</p>
+            <div class="bg-base p-6">
+              <p class="font-mono text-accent text-xs mb-3">03</p>
+              <h4 class="font-headline font-semibold mb-1.5">Analytical SQL</h4>
+              <p class="text-sm text-ink-dim leading-relaxed">Window functions, <code class="font-mono text-accent">QUALIFY</code>, recursive CTEs, <code class="font-mono text-accent">GROUP BY ALL</code>, <code class="font-mono text-accent">SUMMARIZE</code>.</p>
             </div>
-            <div class="px-5 py-4">
-              <div class="flex items-baseline gap-3 mb-1.5">
-                <span class="font-mono text-accent text-xs w-5 shrink-0">04</span>
-                <h4 class="font-headline font-semibold text-ink">Zone maps</h4>
-              </div>
-              <p class="text-xs text-ink-dim leading-relaxed pl-8">Per-document statistics skip irrelevant files before scanning any blocks.</p>
+            <div class="bg-base p-6">
+              <p class="font-mono text-accent text-xs mb-3">04</p>
+              <h4 class="font-headline font-semibold mb-1.5">Full-text search</h4>
+              <p class="text-sm text-ink-dim leading-relaxed">Inverted index with word, bigram and trigram tokenizers; BM25 ranking; CJK detected automatically.</p>
             </div>
-            <div class="px-5 py-4">
-              <div class="flex items-baseline gap-3 mb-1.5">
-                <span class="font-mono text-accent text-xs w-5 shrink-0">05</span>
-                <h4 class="font-headline font-semibold text-ink">Dual query engines</h4>
-              </div>
-              <p class="text-xs text-ink-dim leading-relaxed pl-8">SQL via a custom sqlparser-based evaluator, and mq via mq-lang.</p>
+            <div class="bg-base p-6">
+              <p class="font-mono text-accent text-xs mb-3">05</p>
+              <h4 class="font-headline font-semibold mb-1.5">Write-back</h4>
+              <p class="text-sm text-ink-dim leading-relaxed"><code class="font-mono text-accent">UPDATE</code>, <code class="font-mono text-accent">INSERT</code> and <code class="font-mono text-accent">DELETE</code> on blocks edit the source Markdown, refusing stale files.</p>
             </div>
-            <div class="px-5 py-4">
-              <div class="flex items-baseline gap-3 mb-1.5">
-                <span class="font-mono text-accent text-xs w-5 shrink-0">06</span>
-                <h4 class="font-headline font-semibold text-ink">DDL support</h4>
-              </div>
-              <p class="text-xs text-ink-dim leading-relaxed pl-8"><code class="text-accent">CREATE TABLE</code>, <code class="text-accent">INSERT INTO</code>, <code class="text-accent">DROP TABLE</code> for in-memory custom tables.</p>
+            <div class="bg-base p-6">
+              <p class="font-mono text-accent text-xs mb-3">06</p>
+              <h4 class="font-headline font-semibold mb-1.5">Import / export</h4>
+              <p class="text-sm text-ink-dim leading-relaxed"><code class="font-mono text-accent">read_csv</code>, <code class="font-mono text-accent">read_json</code>, <code class="font-mono text-accent">COPY TO</code> csv · tsv · json · ndjson · markdown · html.</p>
             </div>
-            <div class="px-5 py-4">
-              <div class="flex items-baseline gap-3 mb-1.5">
-                <span class="font-mono text-accent text-xs w-5 shrink-0">07</span>
-                <h4 class="font-headline font-semibold text-ink">Function library</h4>
-              </div>
-              <p class="text-xs text-ink-dim leading-relaxed pl-8">String, numeric, null-handling, CASE, and aggregate functions comparable to a general-purpose RDBMS.</p>
+            <div class="bg-base p-6">
+              <p class="font-mono text-accent text-xs mb-3">07</p>
+              <h4 class="font-headline font-semibold mb-1.5">Single-file storage</h4>
+              <p class="text-sm text-ink-dim leading-relaxed">8 KB checksummed pages, atomic saves, incremental reindex by content hash, transactions.</p>
             </div>
-            <div class="px-5 py-4">
-              <div class="flex items-baseline gap-3 mb-1.5">
-                <span class="font-mono text-accent text-xs w-5 shrink-0">08</span>
-                <h4 class="font-headline font-semibold text-ink">Custom page storage</h4>
-              </div>
-              <p class="text-xs text-ink-dim leading-relaxed pl-8">8 KB fixed pages, checksums, atomic writes to a single-file format.</p>
+            <div class="bg-base p-6">
+              <p class="font-mono text-accent text-xs mb-3">08</p>
+              <h4 class="font-headline font-semibold mb-1.5">SQL meets mq</h4>
+              <p class="text-sm text-ink-dim leading-relaxed">Run <a href="https://github.com/harehare/mq" target="_blank" class="text-accent hover:underline">mq</a> programs inline with <code class="font-mono text-accent">mq()</code>, or query the store with mq directly.</p>
             </div>
-            <div class="px-5 py-4">
-              <div class="flex items-baseline gap-3 mb-1.5">
-                <span class="font-mono text-accent text-xs w-5 shrink-0">09</span>
-                <h4 class="font-headline font-semibold text-ink">CLI + REPL + TUI</h4>
-              </div>
-              <p class="text-xs text-ink-dim leading-relaxed pl-8">Full terminal experience, plus an HTTP server for SQL and mq over JSON.</p>
+            <div class="bg-base p-6">
+              <p class="font-mono text-accent text-xs mb-3">09</p>
+              <h4 class="font-headline font-semibold mb-1.5">CLI · REPL · TUI · HTTP</h4>
+              <p class="text-sm text-ink-dim leading-relaxed">Terminal tools for exploring, plus a JSON HTTP API and HNSW vector search for embeddings.</p>
             </div>
           </div>
         </div>
       </section>
 
       <!-- Install -->
-      <section id="install" class="scroll-mt-24 py-24 border-t border-paper-deep">
+      <section id="install" class="scroll-mt-16 py-24">
         <div class="max-w-3xl mx-auto px-6">
-          <h2 class="text-3xl font-headline font-semibold mb-10 tracking-tight text-ink text-center">Install</h2>
-          <div class="border border-paper-deep rounded-xl bg-paper-alt overflow-hidden">
-            <div class="flex border-b border-paper-deep text-xs font-body uppercase tracking-widest">
+          <p class="font-mono text-xs uppercase tracking-[0.2em] text-accent mb-3 text-center">05 / install</p>
+          <h2 class="text-3xl sm:text-4xl font-headline font-bold mb-10 tracking-tight text-center">Up in one line</h2>
+          <div class="border border-line rounded-lg bg-surface overflow-hidden">
+            <div class="flex border-b border-line text-xs font-mono uppercase tracking-wider">
               <button class="tab-button active px-5 py-3 border-b-2 border-accent text-accent" data-tab="script">script</button>
               <button class="tab-button px-5 py-3 border-b-2 border-transparent text-ink-dim" data-tab="cargo">cargo</button>
               <button class="tab-button px-5 py-3 border-b-2 border-transparent text-ink-dim" data-tab="source">source</button>
             </div>
             <div class="relative">
               <div id="script" class="tab-content p-5 font-mono text-sm">
-                <button onclick="copyCode(this)" class="absolute top-4 right-4 text-xs text-ink-dim hover:text-accent transition-colors cursor-pointer font-body">copy</button>
-                <p class="text-ink-dim italic"># downloads, verifies (SHA256), and installs to ~/.local/bin</p>
+                <button onclick="copyCode(this)" class="absolute top-4 right-4 text-xs text-ink-dim hover:text-accent transition-colors cursor-pointer font-mono">copy</button>
+                <p class="text-ink-faint italic"># downloads, verifies (SHA256), and installs to ~/.local/bin</p>
                 <p class="text-ink">curl -fsSL https://raw.githubusercontent.com/harehare/mq-db/main/bin/install.sh | bash</p>
               </div>
               <div id="cargo" class="tab-content hidden p-5 font-mono text-sm">
-                <button onclick="copyCode(this)" class="absolute top-4 right-4 text-xs text-ink-dim hover:text-accent transition-colors cursor-pointer font-body">copy</button>
+                <button onclick="copyCode(this)" class="absolute top-4 right-4 text-xs text-ink-dim hover:text-accent transition-colors cursor-pointer font-mono">copy</button>
                 <p class="text-ink">cargo install mq-db</p>
               </div>
               <div id="source" class="tab-content hidden p-5 font-mono text-sm">
-                <button onclick="copyCode(this)" class="absolute top-4 right-4 text-xs text-ink-dim hover:text-accent transition-colors cursor-pointer font-body">copy</button>
+                <button onclick="copyCode(this)" class="absolute top-4 right-4 text-xs text-ink-dim hover:text-accent transition-colors cursor-pointer font-mono">copy</button>
                 <p class="text-ink">git clone https://github.com/harehare/mq-db.git</p>
                 <p class="text-ink">cd mq-db</p>
                 <p class="text-ink">cargo install --path .</p>
               </div>
             </div>
           </div>
-          <p class="mt-8 text-center text-sm font-mono text-ink-dim">
-            mq-db index docs/ --recursive <span class="text-ink-dim">&&</span>
-            <span class="text-accent">mq-db sql "SELECT block_type, count(*) FROM blocks GROUP BY block_type"</span>
-          </p>
+          <div class="mt-6 border border-line rounded-lg bg-base p-5 font-mono text-sm overflow-x-auto">
+            <p class="text-ink-faint"># query files directly</p>
+            <p class="whitespace-nowrap"><span class="text-accent">$</span> mq-db sql --files <span class="s">'docs/**/*.md'</span> <span class="s">"SELECT block_type, count(*) FROM blocks GROUP BY ALL"</span></p>
+            <p class="text-ink-faint mt-3"># or build a persistent index</p>
+            <p class="whitespace-nowrap"><span class="text-accent">$</span> mq-db index docs/ --recursive</p>
+          </div>
         </div>
       </section>
     </main>
 
-    <!-- Footer / Colophon -->
-    <footer class="border-t border-paper-deep py-10">
-      <div class="max-w-[1200px] mx-auto px-6 text-center">
-        <p class="font-headline text-sm text-ink-dim mb-4">
-          Set in Space Grotesk, Inter &amp; JetBrains Mono &middot; MIT licensed &middot; &copy; 2026 mq-db
-        </p>
-        <div class="flex justify-center gap-8 text-xs font-body uppercase tracking-widest text-ink-dim">
+    <footer class="border-t border-line py-10">
+      <div class="max-w-[1200px] mx-auto px-6 flex flex-col sm:flex-row items-center justify-between gap-4">
+        <div class="flex items-center gap-2.5">
+          <img src="./assets/logo.svg" alt="" class="h-5 w-5" />
+          <span class="font-mono text-xs text-ink-faint">mq-db · MIT licensed · © 2026</span>
+        </div>
+        <div class="flex gap-8 text-xs font-mono uppercase tracking-wider text-ink-dim">
           <a class="hover:text-accent transition-colors" href="./book/">docs</a>
           <a class="hover:text-accent transition-colors" href="https://github.com/harehare/mq-db" target="_blank">github</a>
           <a class="hover:text-accent transition-colors" href="https://crates.io/crates/mq-db" target="_blank">crates.io</a>
@@ -538,7 +650,7 @@
 
     <script>
       function copyCode(button) {
-        const code = button.parentElement.innerText.replace(/^copy\s*/, "").trim();
+        const code = button.parentElement.innerText.replace(/^copy\s*/, "").replace(/^#.*\n/, "").trim();
         navigator.clipboard.writeText(code).then(() => {
           const original = button.textContent;
           button.textContent = "copied";
