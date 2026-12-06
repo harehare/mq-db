@@ -28,7 +28,7 @@
       content="An embedded database for Markdown. SQL with joins, window functions and full-text search, O(1) hierarchy queries, and a single-file page format."
     />
     <meta name="twitter:image" content="https://harehare.github.io/mq-db/assets/ogp.png" />
-    <meta name="theme-color" content="#0a0a0b" />
+    <meta name="theme-color" content="#0d1220" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link rel="preconnect" href="https://cdn.tailwindcss.com" />
@@ -77,16 +77,16 @@
     </script>
     <style>
       :root {
-        --c-base: 10 10 11;
-        --c-surface: 18 18 20;
-        --c-raised: 26 26 29;
-        --c-line: 42 42 46;
+        --c-base: 13 18 32;
+        --c-surface: 20 27 45;
+        --c-raised: 26 35 56;
+        --c-line: 39 49 74;
         --c-ink: 244 244 245;
-        --c-ink-dim: 161 161 170;
-        --c-ink-faint: 113 113 122;
-        --c-accent: 239 59 45;
-        --c-accent-hover: 255 90 74;
-        --c-str: 245 184 107;
+        --c-ink-dim: 165 173 194;
+        --c-ink-faint: 115 124 148;
+        --c-accent: 249 115 22;
+        --c-accent-hover: 251 146 60;
+        --c-str: 134 214 170;
         --c-num: 125 211 252;
         color-scheme: dark;
       }
@@ -95,7 +95,7 @@
       }
       ::selection {
         background: rgb(var(--c-accent));
-        color: #fff;
+        color: #0d1220;
       }
       /* Faint ruled grid, like a page of a ledger */
       .grid-bg {
@@ -273,7 +273,7 @@
               Embedded, single file, no server.
             </p>
             <div class="flex flex-wrap gap-3 fade-up">
-              <a href="#install" class="px-6 py-3 bg-accent text-white font-semibold rounded font-mono text-sm hover:bg-accent-hover transition-colors">
+              <a href="#install" class="px-6 py-3 bg-accent text-[#0d1220] font-semibold rounded font-mono text-sm hover:bg-accent-hover transition-colors">
                 install mq-db &rarr;
               </a>
               <a href="./book/" class="px-6 py-3 border border-line text-ink font-mono text-sm rounded hover:border-ink transition-colors">
@@ -284,7 +284,7 @@
 
           <!-- Terminal -->
           <div class="fade-up">
-            <div class="border border-line rounded-lg bg-surface overflow-hidden shadow-[0_24px_80px_-20px_rgba(239,59,45,0.25)]">
+            <div class="border border-line rounded-lg bg-surface overflow-hidden shadow-[0_24px_80px_-20px_rgba(249,115,22,0.2)]">
               <div class="flex items-center justify-between px-4 py-2.5 border-b border-line text-xs font-mono text-ink-faint">
                 <div class="flex items-center gap-1.5">
                   <span class="h-2.5 w-2.5 rounded-full bg-accent"></span>

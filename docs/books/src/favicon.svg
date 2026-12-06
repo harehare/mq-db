@@ -1,9 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
-  <!-- Database cylinder: red body, lighter top cap -->
-  <path d="M14 24 V76 A36 12 0 0 0 86 76 V24 Z" fill="#E5261A"/>
-  <ellipse cx="50" cy="24" rx="36" ry="12" fill="#FF4D3D"/>
+  <!-- Database cylinder, flat: one fill for the body and the top cap -->
+  <path d="M14 24 V76 A36 12 0 0 0 86 76 V24 Z" fill="#F97316"/>
+  <ellipse cx="50" cy="24" rx="36" ry="12" fill="#F97316"/>
   <!-- M mark (Markdown) -->
   <path d="M30 72 V46 L40 59 L50 46 L60 59 L70 46 V72"
-        fill="none" stroke="#FFFFFF" stroke-width="8"
+        fill="none" stroke="#0D1220" stroke-width="8"
         stroke-linecap="square" stroke-linejoin="miter"/>
 </svg>

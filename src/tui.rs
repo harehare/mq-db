@@ -18,19 +18,19 @@ use ratatui::{
 
 use crate::{DocumentStore, MqEngine, MqdbError, SqlEngine, block::BlockType};
 
-// Theme: mirrors the warm paper/ink/accent palette of docs/index.html
+// Theme: mirrors the navy and orange palette of docs/index.html
 
 mod theme {
     use ratatui::style::Color;
 
-    pub const PAPER: Color = Color::Rgb(27, 23, 20);
-    pub const PAPER_ALT: Color = Color::Rgb(35, 30, 26);
-    pub const PAPER_DEEP: Color = Color::Rgb(56, 48, 40);
-    pub const INK: Color = Color::Rgb(236, 228, 216);
-    pub const INK_DIM: Color = Color::Rgb(168, 156, 140);
-    pub const ACCENT: Color = Color::Rgb(217, 113, 79);
-    pub const ACCENT_DIM: Color = Color::Rgb(74, 46, 36);
-    pub const MARK: Color = Color::Rgb(214, 168, 76);
+    pub const PAPER: Color = Color::Rgb(13, 18, 32);
+    pub const PAPER_ALT: Color = Color::Rgb(20, 27, 45);
+    pub const PAPER_DEEP: Color = Color::Rgb(39, 49, 74);
+    pub const INK: Color = Color::Rgb(244, 244, 245);
+    pub const INK_DIM: Color = Color::Rgb(165, 173, 194);
+    pub const ACCENT: Color = Color::Rgb(249, 115, 22);
+    pub const ACCENT_DIM: Color = Color::Rgb(58, 32, 14);
+    pub const MARK: Color = Color::Rgb(134, 214, 170);
     pub const ERROR: Color = Color::Rgb(224, 90, 90);
     pub const SAGE: Color = Color::Rgb(150, 168, 111);
     pub const LAVENDER: Color = Color::Rgb(163, 140, 173);

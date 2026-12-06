@@ -1,4 +1,4 @@
-/* mq-db theme, matching docs/index.html (black / white with a single red accent) */
+/* mq-db theme, matching docs/index.html (black / white with a single orange accent) */
 
 :root {
     /* mq-db brand colors: light */
@@ -7,10 +7,10 @@
     --mqdb-paper-deep: #e4e4e7;
     --mqdb-ink: #0a0a0b;
     --mqdb-ink-dim: #52525b;
-    --mqdb-accent: #d7261e;
-    --mqdb-accent-hover: #b91c1c;
-    --mqdb-accent-dim: #fde2df;
-    --mqdb-mark: #b45309;
+    --mqdb-accent: #c2410c;
+    --mqdb-accent-hover: #9a3412;
+    --mqdb-accent-dim: #ffedd5;
+    --mqdb-mark: #0f766e;
     --mqdb-code-bg: #f6f6f7;
     --mqdb-code-bg-inline: #f1f1f3;
 
@@ -49,17 +49,17 @@
 
 .coal {
     /* mq-db brand colors: dark */
-    --mqdb-paper: #0a0a0b;
-    --mqdb-paper-alt: #121214;
-    --mqdb-paper-deep: #2a2a2e;
+    --mqdb-paper: #0d1220;
+    --mqdb-paper-alt: #141b2d;
+    --mqdb-paper-deep: #27314a;
     --mqdb-ink: #f4f4f5;
-    --mqdb-ink-dim: #a1a1aa;
-    --mqdb-accent: #ef3b2d;
-    --mqdb-accent-hover: #ff5a4a;
-    --mqdb-accent-dim: #3a1512;
-    --mqdb-mark: #f5b86b;
-    --mqdb-code-bg: #121214;
-    --mqdb-code-bg-inline: #1f1f23;
+    --mqdb-ink-dim: #a5adc2;
+    --mqdb-accent: #f97316;
+    --mqdb-accent-hover: #fb923c;
+    --mqdb-accent-dim: #3a1d08;
+    --mqdb-mark: #86d6aa;
+    --mqdb-code-bg: #141b2d;
+    --mqdb-code-bg-inline: #1f2740;
 
     --bg: var(--mqdb-paper);
     --fg: var(--mqdb-ink);
@@ -108,7 +108,7 @@ body {
 }
 
 .coal #menu-bar {
-    background-color: rgba(10, 10, 11, 0.9);
+    background-color: rgba(13, 18, 32, 0.9);
     border-bottom: 1px solid rgba(42, 42, 46, 0.8);
 }
 
@@ -159,7 +159,7 @@ body {
 }
 
 .chapter-item > a:hover {
-    background-color: rgba(239, 59, 45, 0.08);
+    background-color: rgba(249, 115, 22, 0.08);
     border-radius: 0;
 }
 
@@ -319,18 +319,18 @@ table tbody tr:hover {
 
 #searchbar:focus {
     border-color: var(--mqdb-accent);
-    box-shadow: 0 0 0 2px rgba(239, 59, 45, 0.2);
+    box-shadow: 0 0 0 2px rgba(249, 115, 22, 0.2);
     outline: none;
 }
 
 /* Navigation arrows */
 .nav-chapters a {
     color: var(--mqdb-accent);
-    background-color: rgba(239, 59, 45, 0.06);
+    background-color: rgba(249, 115, 22, 0.06);
     border-radius: 0;
     padding: 10px 14px;
     transition: all 0.2s;
-    border: 1px solid rgba(239, 59, 45, 0.15);
+    border: 1px solid rgba(249, 115, 22, 0.15);
 }
 
 .nav-chapters a:hover {
