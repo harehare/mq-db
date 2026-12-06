@@ -16,7 +16,11 @@ use ratatui::{
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
 };
 
-use crate::{DocumentStore, MqEngine, MqdbError, SqlEngine, block::BlockType};
+use crate::{
+    DocumentStore, MqEngine, MqdbError, SqlEngine,
+    block::{Block as DocBlock, BlockType},
+    document::Document,
+};
 
 // Theme: mirrors the navy and orange palette of docs/index.html
 
@@ -127,8 +131,14 @@ struct App {
     cursor_pos: usize,
     result_lines: Vec<ResultLine>,
     doc_list_state: ListState,
+    // (file name, meta line) per document, built once: the store is fixed while the TUI runs.
+    doc_labels: Vec<(String, String)>,
+    doc_offset: usize,
+    // The document shown in the right pane instead of `result_lines`. Its rows are
+    // built per frame for the visible window only, so size does not slow navigation.
+    detail_doc: Option<usize>,
     input_focused: bool,
-    result_scroll: u16,
+    result_scroll: usize,
     status_msg: Option<String>,
 }
 
@@ -138,8 +148,34 @@ impl App {
         if !store.documents().is_empty() {
             doc_list_state.select(Some(0));
         }
+        let doc_labels = store
+            .documents()
+            .iter()
+            .map(|doc| {
+                let filename = doc
+                    .path
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| format!("doc {}", doc.id));
+                let title = doc.zone_maps.title.as_deref().unwrap_or("");
+                let meta = if title.is_empty() {
+                    format!("  {} blocks", doc.blocks.len())
+                } else {
+                    format!(
+                        "  {} blocks  {}",
+                        doc.blocks.len(),
+                        title.chars().take(18).collect::<String>()
+                    )
+                };
+                (filename, meta)
+            })
+            .collect();
         Self {
             store,
+            doc_labels,
+            doc_offset: 0,
+            detail_doc: None,
             mode: QueryMode::Sql,
             input: String::new(),
             cursor_pos: 0,
@@ -158,6 +194,7 @@ impl App {
         }
         self.result_scroll = 0;
         self.status_msg = None;
+        self.detail_doc = None;
 
         match self.mode {
             QueryMode::Sql => match SqlEngine::new(&self.store) {
@@ -265,82 +302,41 @@ impl App {
         let Some(idx) = self.doc_list_state.selected() else {
             return;
         };
-        let Some(doc) = self.store.documents().get(idx) else {
+        if idx >= self.store.documents().len() {
             return;
-        };
-
-        let mut lines: Vec<ResultLine> = Vec::new();
-
-        let path = doc
-            .path
-            .as_ref()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|| format!("<inline doc {}>", doc.id));
-
-        lines.push(ResultLine::styled(
-            path,
-            Style::default()
-                .fg(theme::ACCENT)
-                .add_modifier(Modifier::BOLD),
-        ));
-        if let Some(title) = &doc.zone_maps.title {
-            lines.push(ResultLine::styled(
-                format!("  title   {}", title),
-                Style::default().fg(theme::INK),
-            ));
         }
-        lines.push(ResultLine::styled(
-            format!("  blocks  {}", doc.blocks.len()),
-            Style::default().fg(theme::INK_DIM),
-        ));
-        if !doc.zone_maps.tags.is_empty() {
-            lines.push(ResultLine::styled(
-                format!("  tags    {}", doc.zone_maps.tags.join(", ")),
-                Style::default().fg(theme::MARK),
-            ));
-        }
-        lines.push(ResultLine::plain(String::new()));
-
-        // Header
-        lines.push(ResultLine::styled(
-            format!("  {:<4}  {:<4}  {:<14}  content", "pre", "post", "type"),
-            Style::default().fg(theme::INK_DIM),
-        ));
-        lines.push(ResultLine::styled(
-            format!(
-                "  {}  {}  {}  {}",
-                "────",
-                "────",
-                "──────────────",
-                "─".repeat(40)
-            ),
-            Style::default().fg(theme::PAPER_DEEP),
-        ));
-
-        for block in &doc.blocks {
-            let (icon, type_label, color) = block_display(&block.block_type, block.heading_depth());
-            let depth = block.heading_depth().unwrap_or(0) as usize;
-            let indent = "  ".repeat(depth.saturating_sub(1));
-            let preview: String = block.content.chars().take(48).collect();
-            let preview = if block.content.chars().count() > 48 {
-                format!("{}…", preview)
-            } else {
-                preview
-            };
-            let preview = preview.replace('\n', " ");
-
-            lines.push(ResultLine::styled(
-                format!(
-                    "  {:>4}  {:>4}  {:<2} {:<12}  {}{}",
-                    block.pre, block.post, icon, type_label, indent, preview,
-                ),
-                Style::default().fg(color),
-            ));
-        }
-
-        self.result_lines = lines;
+        self.detail_doc = Some(idx);
         self.result_scroll = 0;
         self.status_msg = None;
+    }
+
+    fn result_len(&self) -> usize {
+        match self.detail_doc.and_then(|i| self.store.documents().get(i)) {
+            Some(doc) => detail_header(doc).len() + doc.blocks.len(),
+            None => self.result_lines.len(),
+        }
+    }
+
+    // The `take` lines starting at the current scroll position.
+    fn result_window(&self, take: usize) -> Vec<ResultLine> {
+        let skip = self.result_scroll;
+        let Some(doc) = self.detail_doc.and_then(|i| self.store.documents().get(i)) else {
+            return self
+                .result_lines
+                .iter()
+                .skip(skip)
+                .take(take)
+                .cloned()
+                .collect();
+        };
+        let mut lines = detail_header(doc);
+        let header = lines.len();
+        lines.drain(..skip.min(header));
+        lines.truncate(take);
+        let from = skip.saturating_sub(header);
+        let room = take - lines.len();
+        lines.extend(doc.blocks.iter().skip(from).take(room).map(detail_row));
+        lines
     }
 
     fn doc_count(&self) -> usize {
@@ -408,6 +404,70 @@ impl App {
     }
 }
 
+fn detail_header(doc: &Document) -> Vec<ResultLine> {
+    let path = doc
+        .path
+        .as_ref()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| format!("<inline doc {}>", doc.id));
+    let mut lines = vec![ResultLine::styled(
+        path,
+        Style::default()
+            .fg(theme::ACCENT)
+            .add_modifier(Modifier::BOLD),
+    )];
+    if let Some(title) = &doc.zone_maps.title {
+        lines.push(ResultLine::styled(
+            format!("  title   {}", title),
+            Style::default().fg(theme::INK),
+        ));
+    }
+    lines.push(ResultLine::styled(
+        format!("  blocks  {}", doc.blocks.len()),
+        Style::default().fg(theme::INK_DIM),
+    ));
+    if !doc.zone_maps.tags.is_empty() {
+        lines.push(ResultLine::styled(
+            format!("  tags    {}", doc.zone_maps.tags.join(", ")),
+            Style::default().fg(theme::MARK),
+        ));
+    }
+    lines.push(ResultLine::plain(String::new()));
+    lines.push(ResultLine::styled(
+        format!("  {:<4}  {:<4}  {:<14}  content", "pre", "post", "type"),
+        Style::default().fg(theme::INK_DIM),
+    ));
+    lines.push(ResultLine::styled(
+        format!(
+            "  {}  {}  {}  {}",
+            "────",
+            "────",
+            "──────────────",
+            "─".repeat(40)
+        ),
+        Style::default().fg(theme::PAPER_DEEP),
+    ));
+    lines
+}
+
+fn detail_row(block: &DocBlock) -> ResultLine {
+    let (icon, type_label, color) = block_display(&block.block_type, block.heading_depth());
+    let depth = block.heading_depth().unwrap_or(0) as usize;
+    let indent = "  ".repeat(depth.saturating_sub(1));
+    let mut preview: String = block.content.chars().take(48).collect();
+    if block.content.chars().nth(48).is_some() {
+        preview.push('…');
+    }
+    let preview = preview.replace('\n', " ");
+    ResultLine::styled(
+        format!(
+            "  {:>4}  {:>4}  {:<2} {:<12}  {}{}",
+            block.pre, block.post, icon, type_label, indent, preview,
+        ),
+        Style::default().fg(color),
+    )
+}
+
 fn block_display(bt: &BlockType, depth: Option<u8>) -> (&'static str, String, Color) {
     match bt {
         BlockType::Heading => {
@@ -464,15 +524,32 @@ pub fn run(store: DocumentStore) -> Result<(), MqdbError> {
     let mut app = App::new(store);
     app.show_selected_document();
 
-    loop {
-        terminal.draw(|f| ui(f, &mut app))?;
+    let mut dirty = true;
+    'main: loop {
+        if dirty {
+            terminal.draw(|f| ui(f, &mut app))?;
+            dirty = false;
+        }
 
-        if event::poll(std::time::Duration::from_millis(50))?
-            && let Event::Key(key) = event::read()?
-            && is_key_press(&key)
-            && handle_key(&mut app, key)
-        {
-            break;
+        if !event::poll(std::time::Duration::from_millis(500))? {
+            continue;
+        }
+        // Handle everything already queued before the next draw, so key repeat
+        // cannot build a backlog of frames.
+        loop {
+            match event::read()? {
+                Event::Key(key) if is_key_press(&key) => {
+                    if handle_key(&mut app, key) {
+                        break 'main;
+                    }
+                    dirty = true;
+                }
+                Event::Resize(..) => dirty = true,
+                _ => {}
+            }
+            if !event::poll(std::time::Duration::ZERO)? {
+                break;
+            }
         }
     }
 
@@ -516,10 +593,11 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
                 app.result_scroll = 0;
             }
             KeyCode::Char('G') => {
-                app.result_scroll = app.result_lines.len().saturating_sub(1) as u16;
+                app.result_scroll = app.result_len().saturating_sub(1);
             }
             KeyCode::PageDown | KeyCode::Char('d') => {
-                app.result_scroll = app.result_scroll.saturating_add(10);
+                app.result_scroll =
+                    (app.result_scroll + 10).min(app.result_len().saturating_sub(1));
             }
             KeyCode::PageUp | KeyCode::Char('u') => {
                 app.result_scroll = app.result_scroll.saturating_sub(10);
@@ -627,40 +705,32 @@ fn render_status_bar(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_doc_list(f: &mut Frame, app: &mut App, area: Rect) {
-    let items: Vec<ListItem> = app
-        .store
-        .documents()
+    // Each entry is two lines tall inside a one-cell border.
+    let visible = (area.height.saturating_sub(2) / 2).max(1) as usize;
+    let selected = app.doc_list_state.selected().unwrap_or(0);
+    if selected < app.doc_offset {
+        app.doc_offset = selected;
+    } else if selected >= app.doc_offset + visible {
+        app.doc_offset = selected + 1 - visible;
+    }
+    let end = (app.doc_offset + visible).min(app.doc_labels.len());
+    let items: Vec<ListItem> = app.doc_labels[app.doc_offset..end]
         .iter()
-        .map(|doc| {
-            let filename = doc
-                .path
-                .as_ref()
-                .and_then(|p| p.file_name())
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| format!("doc {}", doc.id));
-            let title = doc.zone_maps.title.as_deref().unwrap_or("");
-            let count = doc.blocks.len();
-
-            let name_line = Line::from(vec![Span::styled(
-                filename,
-                Style::default().fg(theme::INK).add_modifier(Modifier::BOLD),
-            )]);
-            let meta_line = Line::from(vec![Span::styled(
-                format!(
-                    "  {} blocks{}",
-                    count,
-                    if title.is_empty() {
-                        String::new()
-                    } else {
-                        format!("  {}", title.chars().take(18).collect::<String>())
-                    }
-                ),
-                Style::default().fg(theme::INK_DIM),
-            )]);
-
-            ListItem::new(vec![name_line, meta_line])
+        .map(|(filename, meta)| {
+            ListItem::new(vec![
+                Line::from(Span::styled(
+                    filename.clone(),
+                    Style::default().fg(theme::INK).add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    meta.clone(),
+                    Style::default().fg(theme::INK_DIM),
+                )),
+            ])
         })
         .collect();
+    let mut window_state = ListState::default();
+    window_state.select(app.doc_list_state.selected().map(|i| i - app.doc_offset));
 
     let list = List::new(items)
         .block(
@@ -682,7 +752,7 @@ fn render_doc_list(f: &mut Frame, app: &mut App, area: Rect) {
         )
         .highlight_symbol("▶ ");
 
-    f.render_stateful_widget(list, area, &mut app.doc_list_state);
+    f.render_stateful_widget(list, area, &mut window_state);
 }
 
 fn render_input(f: &mut Frame, app: &App, area: Rect) {
@@ -740,8 +810,10 @@ fn render_input(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_results(f: &mut Frame, app: &App, area: Rect) {
+    // Scrolling counts result lines, so only the lines that can be on screen
+    // are built and wrapped, however long the result is.
     let lines: Vec<Line> = app
-        .result_lines
+        .result_window(area.height as usize)
         .iter()
         .map(|rl| {
             Line::from(
@@ -765,8 +837,7 @@ fn render_results(f: &mut Frame, app: &App, area: Rect) {
                         .add_modifier(Modifier::BOLD),
                 )),
         )
-        .wrap(Wrap { trim: false })
-        .scroll((app.result_scroll, 0));
+        .wrap(Wrap { trim: false });
     f.render_widget(widget, area);
 }
 
@@ -850,5 +921,110 @@ mod tests {
             highlighted,
             "expected a highlighted 'error' span in results"
         );
+    }
+
+    fn store_with_docs(n: usize, sections: usize) -> DocumentStore {
+        let mut store = DocumentStore::default();
+        for d in 0..n {
+            let mut md = format!("# Doc {d}\n\n");
+            for j in 0..sections {
+                md.push_str(&format!("## Section {j}\n\nParagraph {j} of doc {d}.\n\n"));
+            }
+            store.add_str(&md).unwrap();
+        }
+        store
+    }
+
+    fn text(lines: &[ResultLine]) -> Vec<String> {
+        lines
+            .iter()
+            .map(|l| l.spans.iter().map(|(t, _)| t.as_str()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn detail_window_matches_the_full_listing_at_any_scroll() {
+        let mut app = App::new(store_with_docs(1, 6));
+        app.show_selected_document();
+        let doc = &app.store.documents()[0];
+        let mut full = detail_header(doc);
+        full.extend(doc.blocks.iter().map(detail_row));
+        let full = text(&full);
+        assert_eq!(app.result_len(), full.len());
+
+        for scroll in 0..full.len() + 2 {
+            for take in [1, 5, 12, 100] {
+                app.result_scroll = scroll;
+                let expected: Vec<String> = full.iter().skip(scroll).take(take).cloned().collect();
+                assert_eq!(
+                    text(&app.result_window(take)),
+                    expected,
+                    "scroll {scroll}, take {take}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn selecting_another_document_shows_it_and_resets_the_scroll() {
+        let mut app = App::new(store_with_docs(3, 4));
+        app.show_selected_document();
+        app.result_scroll = 5;
+        app.select_next();
+        assert_eq!(app.detail_doc, Some(1));
+        assert_eq!(app.result_scroll, 0);
+        app.select_prev();
+        app.select_prev();
+        assert_eq!(
+            app.detail_doc,
+            Some(0),
+            "selection stops at the first document"
+        );
+    }
+
+    #[test]
+    fn running_a_query_replaces_the_detail_view() {
+        let mut app = App::new(store_with_docs(2, 2));
+        app.show_selected_document();
+        app.input = "SELECT count(*) AS n FROM documents".to_string();
+        app.run_query();
+        assert_eq!(app.detail_doc, None);
+        assert!(text(&app.result_window(10)).iter().any(|l| l.contains('n')));
+    }
+
+    #[test]
+    fn scroll_keys_stay_inside_the_result() {
+        let mut app = App::new(store_with_docs(1, 3));
+        app.show_selected_document();
+        let last = app.result_len() - 1;
+        handle_key(&mut app, press(KeyCode::Char('G')));
+        assert_eq!(app.result_scroll, last);
+        handle_key(&mut app, press(KeyCode::PageDown));
+        assert_eq!(app.result_scroll, last, "page down must not pass the end");
+        handle_key(&mut app, press(KeyCode::Char('g')));
+        handle_key(&mut app, press(KeyCode::PageUp));
+        assert_eq!(app.result_scroll, 0);
+    }
+
+    #[test]
+    fn document_list_scrolls_to_keep_the_selection_visible() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new(store_with_docs(30, 1));
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        terminal.draw(|f| ui(f, &mut app)).unwrap();
+        assert_eq!(app.doc_offset, 0);
+
+        for _ in 0..10 {
+            app.select_next();
+        }
+        terminal.draw(|f| ui(f, &mut app)).unwrap();
+        let selected = app.doc_list_state.selected().unwrap();
+        assert!(app.doc_offset <= selected && selected < app.doc_offset + 4);
+
+        for _ in 0..10 {
+            app.select_prev();
+        }
+        terminal.draw(|f| ui(f, &mut app)).unwrap();
+        assert_eq!(app.doc_offset, 0);
     }
 }
