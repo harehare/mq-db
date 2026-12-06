@@ -43,9 +43,21 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
     version
 )]
 struct Cli {
+    /// Never offer to migrate a store written in an older file format
+    #[arg(long, global = true, conflicts_with = "yes")]
+    no_migrate: bool,
+
+    /// Migrate a store written in an older file format without asking (the
+    /// original is kept as <db>.v<N>.bak)
+    #[arg(long, global = true)]
+    yes: bool,
+
     #[command(subcommand)]
     command: Commands,
 }
+
+/// What `maybe_migrate` does: 0 asks on a terminal, 1 never migrates, 2 always does.
+static MIGRATE_POLICY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// CLI-facing mirror of [`TokenizerKind`] (`clap::ValueEnum` needs a local type).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -270,6 +282,66 @@ enum Commands {
         format: StatsFormat,
     },
 
+    /// Verify a store file (format, newest commit, every reachable page, log)
+    /// without modifying it; exits with status 1 if anything is wrong
+    Check {
+        /// Path to .mq-db store file
+        #[arg(short, long, default_value = "store.mq-db")]
+        db: PathBuf,
+
+        /// Output format
+        #[arg(long, value_enum, default_value_t = StatsFormat::Table)]
+        format: StatsFormat,
+    },
+
+    /// Copy the store to a backup directory as one consistent base backup
+    /// (safe while a server has it open) and archive its write-ahead log;
+    /// prints the result as JSON
+    Backup {
+        /// Path to .mq-db store file
+        #[arg(short, long, default_value = "store.mq-db")]
+        db: PathBuf,
+
+        /// Backup directory (created if missing)
+        #[arg(long)]
+        to: PathBuf,
+    },
+
+    /// List the base backups and archived logs in a backup directory (JSON)
+    Backups {
+        /// Backup directory
+        #[arg(long)]
+        from: PathBuf,
+    },
+
+    /// Rebuild a store from a backup directory into a new file, as of the
+    /// latest archived commit or an earlier point; never touches the backups
+    Restore {
+        /// Backup directory
+        #[arg(long)]
+        from: PathBuf,
+
+        /// New store file to create (must not exist)
+        #[arg(short, long)]
+        output: PathBuf,
+
+        /// Restore to the last commit at or before this time (RFC 3339,
+        /// e.g. 2026-12-06T09:05:03Z)
+        #[arg(long, conflicts_with = "to_generation")]
+        to_time: Option<String>,
+
+        /// Restore to this commit generation (generations restart after a
+        /// vacuum; prefer --to-time when the directory holds several logs)
+        #[arg(long)]
+        to_generation: Option<u64>,
+    },
+
+    /// Manage the write-ahead log (<db>.wal)
+    Wal {
+        #[command(subcommand)]
+        command: WalCommands,
+    },
+
     /// Compact the store file, reclaiming dead space left by write-back
     /// edits, DROP TABLE/VIEW, and re-indexing changed files
     Vacuum {
@@ -400,6 +472,29 @@ enum Commands {
     },
 }
 
+#[derive(Subcommand)]
+enum WalCommands {
+    /// Start logging every commit to <db>.wal (allows crash redo and
+    /// point-in-time restore). Take a base backup afterwards.
+    Enable {
+        #[arg(short, long, default_value = "store.mq-db")]
+        db: PathBuf,
+    },
+    /// Show the log's timeline and whether it matches the store (JSON)
+    Status {
+        #[arg(short, long, default_value = "store.mq-db")]
+        db: PathBuf,
+    },
+    /// Copy the log's new commits into a backup directory (JSON)
+    Archive {
+        #[arg(short, long, default_value = "store.mq-db")]
+        db: PathBuf,
+        /// Backup directory
+        #[arg(long)]
+        to: PathBuf,
+    },
+}
+
 #[derive(Clone, Copy, ValueEnum, Debug)]
 enum LogFormat {
     /// No per-request log (default)
@@ -463,22 +558,28 @@ fn maybe_migrate(db: &Path) -> anyhow::Result<()> {
         Ok(v) => v,
         Err(_) => return Ok(()), // let the real loader below surface the error
     };
-    if version == mq_db::storage::page::FILE_VERSION || !std::io::stdin().is_terminal() {
+    let policy = MIGRATE_POLICY.load(std::sync::atomic::Ordering::SeqCst);
+    if version == mq_db::storage::page::FILE_VERSION
+        || policy == 1
+        || (policy == 0 && !std::io::stdin().is_terminal())
+    {
         return Ok(());
     }
 
-    eprint!(
-        "'{}' uses mq-db file format v{version}; the current format is v{}.\n\
-         Migrate it now? Secondary indexes will be rebuilt and the original \
-         file backed up. [y/N] ",
-        db.display(),
-        mq_db::storage::page::FILE_VERSION
-    );
-    std::io::stderr().flush().ok();
-    let mut answer = String::new();
-    std::io::stdin().lock().read_line(&mut answer)?;
-    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-        return Ok(());
+    if policy == 0 {
+        eprint!(
+            "'{}' uses mq-db file format v{version}; the current format is v{}.\n\
+             Migrate it now? Secondary indexes will be rebuilt and the original \
+             file backed up. [y/N] ",
+            db.display(),
+            mq_db::storage::page::FILE_VERSION
+        );
+        std::io::stderr().flush().ok();
+        let mut answer = String::new();
+        std::io::stdin().lock().read_line(&mut answer)?;
+        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            return Ok(());
+        }
     }
 
     let backup = PathBuf::from(format!("{}.v{version}.bak", db.display()));
@@ -701,6 +802,16 @@ fn block_type_icon(bt: &BlockType) -> &'static str {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    MIGRATE_POLICY.store(
+        if cli.yes {
+            2
+        } else if cli.no_migrate {
+            1
+        } else {
+            0
+        },
+        std::sync::atomic::Ordering::SeqCst,
+    );
 
     match cli.command {
         // index
@@ -1185,6 +1296,136 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         }
+
+        // check
+        Commands::Check { db, format } => {
+            let report = mq_db::backup::check(&db);
+            match format {
+                StatsFormat::Json => println!("{}", serde_json::to_string(&report)?),
+                StatsFormat::Table => {
+                    println!("  Store         {}", report.path);
+                    let show = |v: Option<String>| v.unwrap_or_else(|| "-".into());
+                    println!(
+                        "  Format        {}",
+                        show(report.store_format.map(|v| format!("v{v}")))
+                    );
+                    println!(
+                        "  Generation    {}",
+                        show(report.generation.map(|v| v.to_string()))
+                    );
+                    println!(
+                        "  Documents     {}",
+                        show(report.documents.map(|v| v.to_string()))
+                    );
+                    println!(
+                        "  Blocks        {}",
+                        show(report.blocks.map(|v| v.to_string()))
+                    );
+                    println!(
+                        "  Pages         {} committed, {} in file",
+                        show(report.committed_pages.map(|v| v.to_string())),
+                        show(report.physical_pages.map(|v| v.to_string()))
+                    );
+                    if let Some(w) = &report.wal {
+                        println!("  Log           timeline {} ({})", w.timeline, w.state);
+                    }
+                    if report.ok {
+                        println!("\n  OK");
+                    } else {
+                        println!();
+                        for p in &report.problems {
+                            println!("  PROBLEM  {p}");
+                        }
+                    }
+                }
+            }
+            if !report.ok {
+                std::process::exit(1);
+            }
+        }
+
+        // backup
+        Commands::Backup { db, to } => {
+            if !db.exists() {
+                anyhow::bail!("Store file not found: {}", db.display());
+            }
+            maybe_migrate(&db)?;
+            let info = mq_db::backup::take_backup(&db, &to)?;
+            let logs = if mq_db::wal::path_for(&db).exists() {
+                mq_db::backup::archive_wal(&db, &to)?
+            } else {
+                Vec::new()
+            };
+            println!(
+                "{}",
+                serde_json::json!({ "backup": info, "archived_logs": logs })
+            );
+        }
+
+        // backups
+        Commands::Backups { from } => {
+            println!(
+                "{}",
+                serde_json::to_string(&mq_db::backup::list_backups(&from)?)?
+            );
+        }
+
+        // restore
+        Commands::Restore {
+            from,
+            output,
+            to_time,
+            to_generation,
+        } => {
+            use mq_db::backup::Target;
+            let target = match (to_time, to_generation) {
+                (Some(t), _) => {
+                    Target::Time(mq_db::backup::parse_timestamp(&t).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Cannot read time {t:?}; use RFC 3339, e.g. 2026-12-06T09:05:03Z"
+                        )
+                    })?)
+                }
+                (None, Some(g)) => Target::Generation(g),
+                (None, None) => Target::Latest,
+            };
+            let report = mq_db::backup::restore(&from, target, &output)?;
+            println!("{}", serde_json::to_string(&report)?);
+        }
+
+        // wal
+        Commands::Wal { command } => match command {
+            WalCommands::Enable { db } => {
+                let store = open_store(&db, false)?;
+                let h = store.enable_wal()?;
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "timeline": format!("{:016x}", h.timeline),
+                        "base_generation": h.base_generation,
+                        "log": mq_db::wal::path_for(&db),
+                        "next": "take a base backup with `mq-db backup` so the log has something to continue",
+                    })
+                );
+            }
+            WalCommands::Status { db } => {
+                let report = mq_db::backup::check(&db);
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "enabled": report.wal.is_some(),
+                        "generation": report.generation,
+                        "wal": report.wal,
+                    })
+                );
+            }
+            WalCommands::Archive { db, to } => {
+                println!(
+                    "{}",
+                    serde_json::to_string(&mq_db::backup::archive_wal(&db, &to)?)?
+                );
+            }
+        },
 
         // vacuum
         Commands::Vacuum { db } => {

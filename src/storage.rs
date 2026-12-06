@@ -237,13 +237,185 @@ fn invalid_data(message: impl Into<String>) -> MqdbError {
     MqdbError::Storage(message.into())
 }
 
+/// The newest valid superblock: `(generation, slot, page image)`.
+fn newest_superblock(
+    page_file: &mut PageFile,
+) -> Option<(u64, u32, Box<[u8; crate::storage::page::PAGE_SIZE]>)> {
+    let mut best = None;
+    for slot in [SUPERBLOCK_A, SUPERBLOCK_B] {
+        if let Ok(page) = page_file.read_page(slot)
+            && let Some((generation, _)) = decode_superblock(slot, &page, page_file.num_pages)
+            && best.as_ref().is_none_or(|(g, _, _)| generation > *g)
+        {
+            best = Some((generation, slot, Box::new(page)));
+        }
+    }
+    best
+}
+
+/// Brings the store file and its redo log (`<db>.wal`) into agreement and
+/// returns a writer for the log; `None` if the store has no log.
+///
+/// - the log ends at the file's generation: nothing to do;
+/// - the log is exactly one commit ahead (a crash between the log sync and
+///   the superblock write): that commit is redone in the file;
+/// - anything else means the file is not the one the log was written for
+///   (replaced by `save`/`vacuum`, restored, written by an older build): the
+///   old log is set aside as `<db>.wal.<timeline>.old` and a new timeline
+///   starts at the file's generation.
+fn recover_wal(
+    path: &Path,
+    page_file: &mut PageFile,
+) -> Result<Option<crate::wal::Writer>, MqdbError> {
+    use crate::wal;
+    let wal_path = wal::path_for(path);
+    if !wal_path.exists() {
+        return Ok(None);
+    }
+    let header = wal::read_header(&wal_path)?;
+    let last = wal::repair(&wal_path)?;
+    let db = newest_superblock(page_file);
+    let db_generation = db.as_ref().map_or(0, |(g, _, _)| *g);
+
+    let in_step = match (&last, &db) {
+        (None, _) => header.base_generation == db_generation,
+        (Some(c), Some((g, slot, image))) if c.generation == *g => {
+            // The superblock alone repeats across files of the same shape, so
+            // the catalog root's content has to agree as well.
+            let root = u32::from_le_bytes(
+                image[PAGE_HEADER_SIZE + 12..PAGE_HEADER_SIZE + 16]
+                    .try_into()
+                    .expect("4 bytes"),
+            );
+            c.slot == *slot
+                && c.superblock[..] == image[..]
+                && page_file
+                    .read_page(root)
+                    .is_ok_and(|p| crate::wal::digest(&p) == c.root_digest)
+        }
+        _ => false,
+    };
+    if in_step {
+        return Ok(Some(wal::Writer::open(&wal_path)?));
+    }
+
+    if let Some(c) = &last
+        && c.generation == db_generation + 1
+        && db_generation > 0
+    {
+        let mut groups = wal::Groups::open(&wal_path)?;
+        let mut redo = None;
+        while let Some(g) = groups.next_group() {
+            redo = Some(g);
+        }
+        if let Some(g) = redo {
+            for (id, image) in &g.pages {
+                page_file.redo_page(*id, image)?;
+            }
+            page_file.redo_page(g.commit.slot, &g.commit.superblock)?;
+            page_file.sync_all()?;
+            return Ok(Some(wal::Writer::open(&wal_path)?));
+        }
+    }
+
+    let mut old = wal_path.clone().into_os_string();
+    old.push(format!(".{:016x}.old", header.timeline));
+    std::fs::rename(&wal_path, &old)?;
+    wal::create(
+        &wal_path,
+        wal::Header {
+            timeline: wal::new_timeline_id(),
+            base_generation: db_generation,
+        },
+    )?;
+    Ok(Some(wal::Writer::open(&wal_path)?))
+}
+
+/// The committed state a store file is in right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommitState {
+    pub generation: u64,
+    pub committed_pages: u32,
+    pub catalog_root: u32,
+    /// Pages physically in the file (committed ones plus any unreachable tail).
+    pub physical_pages: u32,
+    pub file_version: u32,
+}
+
 impl Storage {
+    /// Reads which commit a store file is at without taking the write lock,
+    /// so it can be used on a file another process is writing.
+    pub fn peek_commit(path: &Path) -> Result<CommitState, MqdbError> {
+        let mut page_file = PageFile::open(path)?;
+        let physical_pages = page_file.num_pages;
+        let mut best: Option<CommitState> = None;
+        for slot in [SUPERBLOCK_A, SUPERBLOCK_B] {
+            if let Ok(page) = page_file.read_page(slot)
+                && let Some((generation, catalog_root)) =
+                    decode_superblock(slot, &page, physical_pages)
+                && best.is_none_or(|b| generation > b.generation)
+            {
+                let committed_pages = u32::from_le_bytes(
+                    page[PAGE_HEADER_SIZE + 16..PAGE_HEADER_SIZE + 20]
+                        .try_into()
+                        .expect("4 bytes"),
+                );
+                best = Some(CommitState {
+                    generation,
+                    committed_pages,
+                    catalog_root,
+                    physical_pages,
+                    file_version: page_file.version,
+                });
+            }
+        }
+        best.ok_or_else(|| invalid_data("no valid v8 superblock found"))
+    }
+}
+
+impl Storage {
+    /// Starts logging every commit to `<db>.wal` from the current generation
+    /// on. Fails if a log already exists.
+    pub fn enable_wal(&mut self) -> Result<crate::wal::Header, MqdbError> {
+        if self._lock.is_none() {
+            return Err(invalid_data("the write-ahead log needs a writable store"));
+        }
+        if self.generation == 0 || self.page_file.version != FILE_VERSION {
+            return Err(invalid_data(
+                "the write-ahead log needs the current file format; run any command on it with `--yes` to migrate it first",
+            ));
+        }
+        let wal_path = crate::wal::path_for(&self.path);
+        let header = crate::wal::Header {
+            timeline: crate::wal::new_timeline_id(),
+            base_generation: self.generation,
+        };
+        crate::wal::create(&wal_path, header)?;
+        self.page_file
+            .attach_wal(crate::wal::Writer::open(&wal_path)?);
+        Ok(header)
+    }
+
+    pub fn wal_header(&self) -> Option<crate::wal::Header> {
+        self.page_file.wal_header()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
     pub(crate) fn acquire_write_lock(path: &Path) -> Result<DatabaseLock, MqdbError> {
         DatabaseLock::acquire(path)
     }
 
     fn open_with_lock(path: &Path, lock: Option<DatabaseLock>) -> Result<Self, MqdbError> {
         let mut page_file = PageFile::open(path)?;
+        if lock.is_some()
+            && page_file.version == FILE_VERSION
+            && let Some(w) = recover_wal(path, &mut page_file)?
+        {
+            page_file.attach_wal(w);
+        }
         let (catalog_root, generation) = {
             let mut candidates = Vec::new();
             for page_id in [SUPERBLOCK_A, SUPERBLOCK_B] {
@@ -350,10 +522,25 @@ impl Storage {
         previous: Self,
         replacement: Self,
     ) -> Result<Self, MqdbError> {
+        // The replacement has a different page layout, so the old log cannot
+        // be continued whatever the superblocks look like: set it aside now
+        // and start a new timeline once the file is open again.
+        let had_wal = previous.page_file.wal_header().is_some();
+        let old_header = previous.page_file.wal_header();
         let mut lock = previous.into_lock();
         let mut replacement_lock = replacement.into_lock();
         lock.adopt_inode_lock(replacement_lock.take_inode_lock());
-        Self::open_with_lock(path, Some(lock))
+        if had_wal && let Some(h) = old_header {
+            let wal_path = crate::wal::path_for(path);
+            let mut old = wal_path.clone().into_os_string();
+            old.push(format!(".{:016x}.old", h.timeline));
+            std::fs::rename(&wal_path, &old)?;
+        }
+        let mut reopened = Self::open_with_lock(path, Some(lock))?;
+        if had_wal {
+            reopened.enable_wal()?;
+        }
+        Ok(reopened)
     }
 
     /// Write one document's blocks to the page file. Returns the first_block_page.
@@ -494,7 +681,10 @@ impl Storage {
             SUPERBLOCK_A
         };
         let commit = superblock_page(slot, generation, catalog_root, self.page_file.num_pages);
-        self.page_file.write_page(slot, &commit)?;
+        // Write-ahead: the log has the commit durably before the store file does.
+        self.page_file
+            .wal_commit(generation, catalog_root, slot, &commit)?;
+        self.page_file.write_page_unlogged(slot, &commit)?;
         self.page_file.sync_all()?;
         self.catalog_root = catalog_root;
         self.generation = generation;

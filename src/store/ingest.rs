@@ -567,3 +567,39 @@ mod durability_tests {
         assert!(text(&db).is_empty());
     }
 }
+
+#[cfg(test)]
+mod vacuum_then_write_tests {
+    use crate::DocumentStore;
+    use std::path::Path;
+
+    #[test]
+    fn writing_after_a_vacuum_in_the_same_process_keeps_the_store_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("s.mq-db");
+        let mut seed = DocumentStore::new();
+        seed.upsert_document(Path::new("a.md"), "# A\n").unwrap();
+        seed.save(&db).unwrap();
+
+        let mut store = DocumentStore::open(&db).unwrap();
+        store.upsert_document(Path::new("b.md"), "# B\n").unwrap();
+        store.upsert_document(Path::new("c.md"), "# C\n").unwrap();
+        store.remove_document(Path::new("b.md")).unwrap();
+        store.vacuum(&db).unwrap();
+        store.upsert_document(Path::new("d.md"), "# D\n").unwrap();
+        store
+            .upsert_document(Path::new("a.md"), "# A edited\n")
+            .unwrap();
+        drop(store);
+
+        DocumentStore::verify(&db).unwrap();
+        let again = DocumentStore::load(&db).unwrap();
+        let mut paths: Vec<_> = again
+            .documents()
+            .iter()
+            .map(|d| d.path.clone().unwrap().display().to_string())
+            .collect();
+        paths.sort();
+        assert_eq!(paths, ["a.md", "c.md", "d.md"]);
+    }
+}
