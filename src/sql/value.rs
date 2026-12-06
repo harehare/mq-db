@@ -1,5 +1,7 @@
 //! Scalar values and result rows.
 
+/// A SQL value. Query results keep these types end to end; text is produced
+/// only when rendering (see [`Value::display`]).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     /// Shared so cloning a cell (column reads, joins, sort keys) never copies text.
@@ -11,24 +13,24 @@ pub enum Value {
 }
 
 impl Value {
-    pub(super) fn str(s: impl Into<std::sync::Arc<str>>) -> Value {
+    pub fn str(s: impl Into<std::sync::Arc<str>>) -> Value {
         Value::Str(s.into())
     }
-    pub(super) fn as_str(&self) -> Option<&str> {
+    pub fn as_str(&self) -> Option<&str> {
         if let Value::Str(s) = self {
             Some(s)
         } else {
             None
         }
     }
-    pub(super) fn as_i64(&self) -> Option<i64> {
+    pub fn as_i64(&self) -> Option<i64> {
         match self {
             Value::Int(n) => Some(*n),
             Value::Float(f) => Some(*f as i64),
             _ => None,
         }
     }
-    pub(super) fn as_f64(&self) -> Option<f64> {
+    pub fn as_f64(&self) -> Option<f64> {
         match self {
             Value::Float(f) => Some(*f),
             Value::Int(n) => Some(*n as f64),
@@ -44,7 +46,11 @@ impl Value {
             Value::Null => false,
         }
     }
-    pub(super) fn display(&self) -> String {
+    pub fn is_null(&self) -> bool {
+        matches!(self, Value::Null)
+    }
+    /// Text form used by the table/CSV renderers; `NULL` for a null.
+    pub fn display(&self) -> String {
         match self {
             Value::Str(s) => s.to_string(),
             Value::Int(n) => n.to_string(),
@@ -103,6 +109,40 @@ impl Value {
     }
 }
 
+impl std::fmt::Display for Value {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Value::Str(s) => f.write_str(s),
+            other => f.write_str(&other.display()),
+        }
+    }
+}
+
+/// Hashable identity of a value for `DISTINCT`, set operations and recursive
+/// CTE dedup: same type and same value (floats by bits, `-0.0` as `0.0`).
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) enum ValueKey {
+    Str(std::sync::Arc<str>),
+    Int(i64),
+    Float(u64),
+    Bool(bool),
+    Null,
+}
+
+pub(super) fn value_key(v: &Value) -> ValueKey {
+    match v {
+        Value::Str(s) => ValueKey::Str(std::sync::Arc::clone(s)),
+        Value::Int(i) => ValueKey::Int(*i),
+        Value::Float(f) => ValueKey::Float(if *f == 0.0 { 0 } else { f.to_bits() }),
+        Value::Bool(b) => ValueKey::Bool(*b),
+        Value::Null => ValueKey::Null,
+    }
+}
+
+pub(super) fn row_key(row: &[Value]) -> Vec<ValueKey> {
+    row.iter().map(value_key).collect()
+}
+
 /// A numeric `ORDER BY` key.
 #[derive(Clone, Copy)]
 enum SortNum {
@@ -152,7 +192,7 @@ fn cmp_i64_f64(i: i64, f: f64) -> std::cmp::Ordering {
 }
 
 /// The integer `s` spells in canonical form (no sign prefix, padding or spaces).
-fn canonical_int(s: &str) -> Option<i64> {
+pub(super) fn canonical_int(s: &str) -> Option<i64> {
     s.parse::<i64>().ok().filter(|n| n.to_string() == s)
 }
 

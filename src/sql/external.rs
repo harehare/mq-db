@@ -1,10 +1,13 @@
-//! `read_csv()` / `read_json()` table functions.
+//! `read_csv()` / `read_json()` / `read_markdown()` table functions.
 
+use super::engine::SqlEngine;
+use super::join::output_to_rows;
 use super::join::parse_display_value;
 use super::plan::expr_str_val;
+use super::rows::BLOCK_COLUMNS;
 use super::rows::{ident_value, qualify_row};
 use super::value::{Row, Value};
-use crate::MqdbError;
+use crate::{DocumentStore, MqdbError};
 use sqlparser::ast::{FunctionArg, FunctionArgExpr, TableFactor, TableFunctionArgs};
 
 pub(super) fn table_factor_ident(factor: &TableFactor) -> Option<String> {
@@ -25,10 +28,37 @@ pub(super) fn resolve_table_function(
     match name {
         "read_csv" => read_csv_rows(&path, prefix),
         "read_json" => read_json_rows(&path, prefix),
+        "read_markdown" => read_markdown_rows(&path, prefix),
         _ => Err(MqdbError::SqlExec(format!(
             "unknown table function: {name}"
         ))),
     }
+}
+
+/// Parses the files `pattern` names into a scratch store and returns its
+/// `blocks` rows, each with the source file's `path`.
+fn read_markdown_rows(pattern: &str, prefix: &str) -> Result<Vec<Row>, MqdbError> {
+    let files = crate::discover::expand_markdown_glob(pattern)?;
+    let mut store = DocumentStore::new();
+    store.set_tokenizer(crate::indexes::detect_tokenizer(&files))?;
+    let report = store.reindex_paths(&files, false)?;
+    if let Some((path, err)) = report.failed.first() {
+        return Err(MqdbError::SqlExec(format!(
+            "read_markdown('{pattern}'): {}: {err}",
+            path.display()
+        )));
+    }
+    let columns: Vec<String> = BLOCK_COLUMNS
+        .iter()
+        .map(|c| format!("b.{c} AS {c}"))
+        .collect();
+    let sql = format!(
+        "SELECT d.path AS path, {} FROM blocks b JOIN documents d ON d.id = b.document_id \
+         ORDER BY b.document_id, b.pre",
+        columns.join(", ")
+    );
+    let out = SqlEngine::new(&store)?.execute(&sql)?;
+    Ok(output_to_rows(&out, prefix))
 }
 
 fn table_function_path_arg(name: &str, args: &TableFunctionArgs) -> Result<String, MqdbError> {

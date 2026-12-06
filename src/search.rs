@@ -31,7 +31,7 @@ pub fn find_hits(
     );
     let out = SqlEngine::new(store)?.execute(&sql)?;
     Ok(out
-        .rows
+        .text_rows()
         .into_iter()
         .filter_map(|row| {
             let [path, block_type, content, score] = <[String; 4]>::try_from(row).ok()?;

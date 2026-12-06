@@ -3,6 +3,7 @@
 use super::aggregate::{AggPlan, group_by_of, has_aggregate};
 use super::analysis::{
     collect_subqueries, expr_has_subquery, validate_expr_columns, validate_projection_columns,
+    value_to_expr,
 };
 use super::compiled::CompiledExpr;
 use super::engine::SqlEngine;
@@ -11,7 +12,6 @@ use super::external::table_factor_ident;
 use super::fts::{
     Bm25CorpusScope, QUERY_HAS_BM25, TableBm25Scope, TableTokenizersScope, TokenizerScope,
 };
-use super::join::parse_display_value;
 use super::output::QueryOutput;
 use super::plan::{candidate_hints_for_where, from_names_unshadowed_blocks};
 use super::result_ops::{
@@ -20,13 +20,15 @@ use super::result_ops::{
 };
 use super::rewrite::{fold_constants, substitute_outer_refs_query};
 use super::rows::qualified_block_columns;
-use super::value::{Row, Value};
+use super::value::{Row, Value, ValueKey, row_key};
+use super::window;
 use crate::MqdbError;
 use crate::indexes::IndexHint;
 use rustc_hash::FxHashMap;
 use sqlparser::ast::{
-    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, InTarget, Query, Select,
-    SetExpr, SetOperator, SetQuantifier, TableFactor, Value as SqlValue, Values,
+    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, InTarget, Query,
+    Select, SelectItem, SetExpr, SetOperator, SetQuantifier, TableFactor, Value as SqlValue,
+    Values,
 };
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -152,10 +154,10 @@ impl<'a> SqlEngine<'a> {
         let columns = anchor_out.columns.clone();
         let mut result_rows = anchor_out.rows.clone();
         let mut working = anchor_out.rows;
-        let mut seen: std::collections::HashSet<Vec<String>> = if all {
-            std::collections::HashSet::new()
+        let mut seen: rustc_hash::FxHashSet<Vec<ValueKey>> = if all {
+            Default::default()
         } else {
-            result_rows.iter().cloned().collect()
+            result_rows.iter().map(|r| row_key(r)).collect()
         };
 
         let mut iterations = 0usize;
@@ -193,7 +195,7 @@ impl<'a> SqlEngine<'a> {
             working = step_out
                 .rows
                 .into_iter()
-                .filter(|row| all || seen.insert(row.clone()))
+                .filter(|row| all || seen.insert(row_key(row)))
                 .collect();
             result_rows.extend(working.iter().cloned());
         }
@@ -232,12 +234,13 @@ impl<'a> SqlEngine<'a> {
                     columns: vec![].into(),
                     values: vec![],
                 };
-                let out: Vec<Vec<String>> = rows
+                let out: Vec<Vec<Value>> = rows
                     .iter()
-                    .map(|row| row.iter().map(|e| eval_expr(e, &empty).display()).collect())
+                    .map(|row| row.iter().map(|e| eval_expr(e, &empty)).collect())
                     .collect();
+                let width = out.first().map_or(0, Vec::len);
                 Ok(QueryOutput {
-                    columns: vec![],
+                    columns: (1..=width).map(|i| format!("column{i}")).collect(),
                     rows: out,
                 })
             }
@@ -263,6 +266,9 @@ impl<'a> SqlEngine<'a> {
         limit: Option<&Expr>,
         offset: Option<&Expr>,
     ) -> Result<QueryOutput, MqdbError> {
+        if let Some(resolved) = self.resolve_projection_subqueries(select)? {
+            return self.exec_select(&resolved, order_by, limit, offset);
+        }
         // Match FROM's own tokenizer, not necessarily this engine's; the
         // default for an unqualified column, overridden per-alias below for
         // `match`/`score`/`bm25` calls against a non-driving joined table.
@@ -305,7 +311,9 @@ impl<'a> SqlEngine<'a> {
         // Unlike `hint`, a skip has no later row-by-row recheck, so only
         // allow it for a single un-joined FROM table (no alias ambiguity).
         let zone_filter = where_expr.filter(|_| single_unjoined_from);
-        if let Some(prefix) = self.streamable_blocks_prefix(select)
+        let windowed = window::has_window_or_qualify(select, order_by);
+        if !windowed
+            && let Some(prefix) = self.streamable_blocks_prefix(select)
             && let Some(out) = self.select_blocks_streaming(
                 select,
                 &prefix,
@@ -375,8 +383,59 @@ impl<'a> SqlEngine<'a> {
             }
         }
 
-        // 3. PROJECT / GROUP / ORDER / LIMIT
+        // 3. WINDOW / QUALIFY, then PROJECT / GROUP / ORDER / LIMIT
+        if windowed {
+            if has_aggregate(&select.projection) || !group_by_of(select).is_empty() {
+                return Err(MqdbError::SqlExec(
+                    "window functions cannot be combined with GROUP BY or aggregates in one SELECT; \
+                     aggregate in a subquery or CTE first"
+                        .into(),
+                ));
+            }
+            let (select, order_by, rows) = window::apply(select, order_by, rows)?;
+            let known_columns = rows.first().map_or(known_columns, |r| r.columns.to_vec());
+            return self.project_and_aggregate(
+                &select,
+                rows,
+                &order_by,
+                limit,
+                offset,
+                &known_columns,
+            );
+        }
         self.project_and_aggregate(select, rows, order_by, limit, offset, &known_columns)
+    }
+
+    /// `select` with each uncorrelated subquery in its SELECT list replaced by
+    /// its value, or `None` when the list has none.
+    fn resolve_projection_subqueries(&self, select: &Select) -> Result<Option<Select>, MqdbError> {
+        let has_subquery = select.projection.iter().any(|item| match item {
+            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                expr_has_subquery(e)
+            }
+            _ => false,
+        });
+        if !has_subquery {
+            return Ok(None);
+        }
+        let mut resolved = select.clone();
+        for item in &mut resolved.projection {
+            match item {
+                SelectItem::UnnamedExpr(e) if expr_has_subquery(e) => {
+                    // Keep the subquery text as the column name, as before resolving.
+                    let alias = Ident::new(e.to_string());
+                    *item = SelectItem::ExprWithAlias {
+                        expr: self.resolve_subqueries(e, None)?,
+                        alias,
+                    };
+                }
+                SelectItem::ExprWithAlias { expr, .. } if expr_has_subquery(expr) => {
+                    *expr = self.resolve_subqueries(expr, None)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(Some(resolved))
     }
 
     fn streamable_blocks_prefix(&self, select: &Select) -> Option<String> {
@@ -564,14 +623,7 @@ impl<'a> SqlEngine<'a> {
                     .rows
                     .first()
                     .and_then(|r| r.first())
-                    .map(|s| {
-                        if let Ok(n) = s.parse::<i64>() {
-                            Expr::Value(SqlValue::Number(n.to_string(), false).with_empty_span())
-                        } else {
-                            Expr::Value(SqlValue::SingleQuotedString(s.clone()).with_empty_span())
-                        }
-                    })
-                    .unwrap_or(Expr::Value(SqlValue::Null.with_empty_span()));
+                    .map_or(Expr::Value(SqlValue::Null.with_empty_span()), value_to_expr);
                 Ok(val)
             }
             Expr::In {
@@ -587,19 +639,12 @@ impl<'a> SqlEngine<'a> {
                     // No row to evaluate the left-hand side against yet (the
                     // subquery is uncorrelated and resolved once), so expand
                     // into a literal list evaluated per row later.
-                    // Cells are rendered text, so offer each numeric-looking
-                    // one as both a string and a number rather than guess.
-                    let mut list = Vec::new();
-                    for s in out.rows.iter().filter_map(|r| r.first()) {
-                        list.push(Expr::Value(
-                            SqlValue::SingleQuotedString(s.clone()).with_empty_span(),
-                        ));
-                        if s.parse::<i64>().is_ok() || s.parse::<f64>().is_ok() {
-                            list.push(Expr::Value(
-                                SqlValue::Number(s.clone(), false).with_empty_span(),
-                            ));
-                        }
-                    }
+                    let list = out
+                        .rows
+                        .iter()
+                        .filter_map(|r| r.first())
+                        .map(value_to_expr)
+                        .collect();
                     return Ok(Expr::In {
                         expr: Box::new(needle_expr),
                         target: InTarget::List(list),
@@ -608,13 +653,11 @@ impl<'a> SqlEngine<'a> {
                     });
                 };
                 let needle_val = eval_expr(&needle_expr, row);
-                let found = out.rows.iter().any(|r| {
-                    r.first().is_some_and(|s| {
-                        !matches!(needle_val, super::value::Value::Null)
-                            && (needle_val.as_str() == Some(s.as_str())
-                                || parse_display_value(s) == needle_val)
-                    })
-                });
+                let found = !needle_val.is_null()
+                    && out
+                        .rows
+                        .iter()
+                        .any(|r| r.first().is_some_and(|v| v.sql_eq(&needle_val)));
                 let result = if *negated { !found } else { found };
                 Ok(Expr::Value(SqlValue::Boolean(result).with_empty_span()))
             }

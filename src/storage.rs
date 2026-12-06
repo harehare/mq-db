@@ -998,7 +998,7 @@ pub(crate) mod tests {
         // SqlEngine should use cached indexes (no rebuild cost)
         let engine = SqlEngine::new(&opened).unwrap();
         let out = engine.execute("SELECT count(*) FROM blocks").unwrap();
-        assert!(!out.rows.is_empty());
+        assert!(!out.text_rows().is_empty());
 
         cleanup(&path);
     }
@@ -1024,7 +1024,7 @@ pub(crate) mod tests {
         let out = engine
             .execute("SELECT content FROM blocks WHERE match(content, 'fox dog')")
             .unwrap();
-        assert_eq!(out.rows.len(), 1);
+        assert_eq!(out.text_rows().len(), 1);
 
         cleanup(&path);
     }
@@ -1110,7 +1110,7 @@ pub(crate) mod tests {
         let out = engine
             .execute("SELECT content FROM blocks WHERE match(content, 'fox dog')")
             .unwrap();
-        assert_eq!(out.rows.len(), 1);
+        assert_eq!(out.text_rows().len(), 1);
 
         cleanup(&path);
     }
@@ -1139,7 +1139,7 @@ pub(crate) mod tests {
             )
             .unwrap();
         assert_eq!(
-            out.rows[0][0],
+            out.text_rows()[0][0],
             "The quick brown fox jumps over the lazy dog"
         );
 
@@ -1558,10 +1558,10 @@ pub(crate) mod tests {
         let out = engine2
             .execute("SELECT body FROM notes WHERE id = '1'")
             .unwrap();
-        assert_eq!(out.rows.len(), 1);
-        assert_eq!(out.rows[0][0], "hello");
+        assert_eq!(out.text_rows().len(), 1);
+        assert_eq!(out.text_rows()[0][0], "hello");
         let all = engine2.execute("SELECT * FROM notes").unwrap();
-        assert_eq!(all.rows.len(), 2);
+        assert_eq!(all.text_rows().len(), 2);
 
         cleanup(&path);
     }

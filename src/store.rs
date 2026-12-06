@@ -904,9 +904,9 @@ mod vacuum_tests {
         opened.vacuum(&db_path).unwrap();
 
         let out = opened.execute_sql_mut("SELECT content FROM v").unwrap();
-        assert_eq!(out.rows, vec![vec!["A".to_string()]]);
+        assert_eq!(out.text_rows(), vec![vec!["A".to_string()]]);
         let out = opened.execute_sql_mut("SELECT x FROM t").unwrap();
-        assert_eq!(out.rows, vec![vec!["hello".to_string()]]);
+        assert_eq!(out.text_rows(), vec![vec!["hello".to_string()]]);
 
         // Also confirm a *fresh* open of the vacuumed file (not just the
         // live handle vacuum() reopened) sees the same state.
@@ -1082,7 +1082,7 @@ mod vacuum_then_write_tests {
             .unwrap()
             .execute("SELECT count(*) FROM t")
             .unwrap()
-            .rows[0][0]
+            .text_rows()[0][0]
             .clone()
     }
 

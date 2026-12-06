@@ -26,7 +26,7 @@ pub(super) fn output_to_rows(out: &QueryOutput, prefix: &str) -> Vec<Row> {
             qualify_row(
                 Row {
                     columns: out.columns.clone().into(),
-                    values: r.iter().map(|v| parse_display_value(v)).collect(),
+                    values: r.clone(),
                 },
                 prefix,
             )

@@ -1,8 +1,9 @@
 //! DDL, custom-table `INSERT` and metadata statements.
 
 use super::engine::SqlEngine;
-use super::output::QueryOutput;
+use super::output::{QueryOutput, text_cells};
 use super::rows::{ident_value, ok_result, require_unqualified};
+use super::value::Value;
 use crate::MqdbError;
 use crate::store::CustomTableState;
 use sqlparser::ast::{
@@ -136,7 +137,7 @@ impl<'a> SqlEngine<'a> {
                 columns: vec!["column".to_string(), "type".to_string()],
                 rows: rows
                     .iter()
-                    .map(|(c, t)| vec![c.to_string(), t.to_string()])
+                    .map(|(c, t)| vec![Value::str(*c), Value::str(*t)])
                     .collect(),
             });
         }
@@ -145,7 +146,7 @@ impl<'a> SqlEngine<'a> {
             let rows = state
                 .columns
                 .iter()
-                .map(|c| vec![c.clone(), "text".to_string()])
+                .map(|c| vec![Value::str(c.as_str()), Value::str("text")])
                 .collect();
             return Ok(QueryOutput {
                 columns: vec!["column".to_string(), "type".to_string()],
@@ -158,7 +159,7 @@ impl<'a> SqlEngine<'a> {
             let rows = out
                 .columns
                 .iter()
-                .map(|c| vec![c.clone(), "text".to_string()])
+                .map(|c| vec![Value::str(c.as_str()), Value::str("text")])
                 .collect();
             return Ok(QueryOutput {
                 columns: vec!["column".to_string(), "type".to_string()],
@@ -188,7 +189,7 @@ impl<'a> SqlEngine<'a> {
 
         Ok(QueryOutput {
             columns: vec!["table".to_string(), "kind".to_string()],
-            rows,
+            rows: text_cells(rows),
         })
     }
 
@@ -219,7 +220,7 @@ impl<'a> SqlEngine<'a> {
                 if ct.if_not_exists {
                     return Ok(QueryOutput {
                         columns: vec!["result".to_string()],
-                        rows: vec![vec!["already exists".to_string()]],
+                        rows: vec![vec![Value::str("already exists".to_string())]],
                     });
                 }
                 return Err(MqdbError::SqlExec(format!(
@@ -232,8 +233,8 @@ impl<'a> SqlEngine<'a> {
             let previous = self.store.custom_tables.write().unwrap().insert(
                 table_name.clone(),
                 CustomTableState {
+                    rows: result.text_rows(),
                     columns: result.columns,
-                    rows: result.rows,
                     first_row_page: 0,
                     last_row_page: 0,
                     not_null: vec![],
@@ -255,7 +256,7 @@ impl<'a> SqlEngine<'a> {
             self.store.note_catalog_mutation(self.session_id);
             return Ok(QueryOutput {
                 columns: vec!["rows".to_string()],
-                rows: vec![vec![n.to_string()]],
+                rows: vec![vec![Value::Int(n as i64)]],
             });
         }
 
@@ -276,7 +277,7 @@ impl<'a> SqlEngine<'a> {
             if ct.if_not_exists {
                 return Ok(QueryOutput {
                     columns: vec!["result".to_string()],
-                    rows: vec![vec!["already exists".to_string()]],
+                    rows: vec![vec![Value::str("already exists".to_string())]],
                 });
             }
             return Err(MqdbError::SqlExec(format!(
@@ -306,7 +307,7 @@ impl<'a> SqlEngine<'a> {
         self.store.note_catalog_mutation(self.session_id);
         Ok(QueryOutput {
             columns: vec!["result".to_string()],
-            rows: vec![vec!["ok".to_string()]],
+            rows: vec![vec![Value::str("ok".to_string())]],
         })
     }
 
@@ -336,7 +337,7 @@ impl<'a> SqlEngine<'a> {
             if cv.if_not_exists {
                 return Ok(QueryOutput {
                     columns: vec!["result".to_string()],
-                    rows: vec![vec!["already exists".to_string()]],
+                    rows: vec![vec![Value::str("already exists".to_string())]],
                 });
             }
             return Err(MqdbError::SqlExec(format!(
@@ -396,7 +397,7 @@ impl<'a> SqlEngine<'a> {
         self.store.note_catalog_mutation(self.session_id);
         Ok(QueryOutput {
             columns: vec!["result".to_string()],
-            rows: vec![vec!["ok".to_string()]],
+            rows: vec![vec![Value::str("ok".to_string())]],
         })
     }
 
@@ -454,7 +455,7 @@ impl<'a> SqlEngine<'a> {
         }
         Ok(QueryOutput {
             columns: vec!["result".to_string()],
-            rows: vec![vec![format!("{dropped} view(s) dropped")]],
+            rows: vec![vec![Value::str(format!("{dropped} view(s) dropped"))]],
         })
     }
 
@@ -515,12 +516,12 @@ impl<'a> SqlEngine<'a> {
                                 src_row.len()
                             )));
                         }
-                        row = src_row.clone();
+                        row = src_row.iter().map(Value::display).collect();
                     }
                     Some(idx_map) => {
                         for (dst_idx, &src_idx) in idx_map.iter().enumerate() {
                             if let Some(v) = src_row.get(dst_idx) {
-                                row[src_idx] = v.clone();
+                                row[src_idx] = v.display();
                             }
                         }
                     }
@@ -585,7 +586,7 @@ impl<'a> SqlEngine<'a> {
         }
         Ok(QueryOutput {
             columns: vec!["rows_affected".to_string()],
-            rows: vec![vec![inserted.to_string()]],
+            rows: vec![vec![Value::Int(inserted as i64)]],
         })
     }
 
@@ -646,7 +647,7 @@ impl<'a> SqlEngine<'a> {
         }
         Ok(QueryOutput {
             columns: vec!["result".to_string()],
-            rows: vec![vec![format!("{dropped} table(s) dropped")]],
+            rows: vec![vec![Value::str(format!("{dropped} table(s) dropped"))]],
         })
     }
 }

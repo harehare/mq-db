@@ -1,6 +1,7 @@
 use super::engine::SqlEngine;
 use super::output::QueryOutput;
 use super::plan::candidate_hints_for_where;
+use super::value::Value;
 use crate::DocumentStore;
 use crate::block::BlockType;
 use crate::indexes::{IndexHint, TokenizerKind};
@@ -39,7 +40,7 @@ fn test_sql_documents_zone_map_columns() {
         )
         .unwrap();
     assert_eq!(
-        out.rows,
+        out.text_rows(),
         vec![vec![
             "6".to_string(),
             "2".to_string(),
@@ -61,7 +62,7 @@ fn test_sql_documents_properties_column() {
         .execute("SELECT properties FROM documents ORDER BY id")
         .unwrap();
     assert_eq!(
-        out.rows,
+        out.text_rows(),
         vec![
             vec![
                 "{\"owner\":\"alice\",\"rank\":3,\"tags\":[\"a\",\"b\"],\"title\":\"T\"}"
@@ -73,7 +74,7 @@ fn test_sql_documents_properties_column() {
     let out = engine
         .execute("SELECT title FROM documents WHERE json_extract(properties, 'owner') = 'alice'")
         .unwrap();
-    assert_eq!(out.rows, vec![vec!["T".to_string()]]);
+    assert_eq!(out.text_rows(), vec![vec!["T".to_string()]]);
 }
 
 #[test]
@@ -93,7 +94,7 @@ fn test_sql_links_table() {
         vec![k.to_string(), u.to_string(), t.to_string(), ti.to_string()]
     };
     assert_eq!(
-        out.rows,
+        out.text_rows(),
         vec![
             row("link", "https://a.com/x", "docs", "tt"),
             row("image", "p.png", "img", ""),
@@ -116,7 +117,7 @@ fn test_sql_links_join_blocks() {
              ON b.document_id = l.document_id AND b.id = l.block_id",
         )
         .unwrap();
-    assert_eq!(out.rows.len(), 1);
+    assert_eq!(out.text_rows().len(), 1);
 }
 
 #[test]
@@ -126,7 +127,7 @@ fn test_sql_select_all_blocks() {
     let out = engine
         .execute("SELECT block_type, content FROM blocks ORDER BY pre")
         .unwrap();
-    assert!(!out.rows.is_empty());
+    assert!(!out.text_rows().is_empty());
 }
 
 #[test]
@@ -136,7 +137,7 @@ fn test_sql_heading_filter() {
     let out = engine
         .execute("SELECT content FROM blocks WHERE block_type = 'heading' ORDER BY pre")
         .unwrap();
-    assert_eq!(out.rows.len(), 3);
+    assert_eq!(out.text_rows().len(), 3);
 }
 
 #[test]
@@ -152,7 +153,7 @@ fn test_sql_under_function() {
          )",
         )
         .unwrap();
-    assert_eq!(out.rows.len(), 2);
+    assert_eq!(out.text_rows().len(), 2);
 }
 
 #[test]
@@ -160,8 +161,8 @@ fn test_query_output_table() {
     let out = QueryOutput {
         columns: vec!["id".to_string(), "type".to_string()],
         rows: vec![
-            vec!["1".to_string(), "heading".to_string()],
-            vec!["2".to_string(), "paragraph".to_string()],
+            vec![Value::Int(1), Value::str("heading")],
+            vec![Value::Int(2), Value::str("paragraph")],
         ],
     };
     let table = out.to_table();
@@ -177,8 +178,8 @@ fn test_sql_count_aggregate() {
     let out = engine
         .execute("SELECT count(*) FROM blocks WHERE block_type = 'heading'")
         .unwrap();
-    assert_eq!(out.rows.len(), 1);
-    assert_eq!(out.rows[0][0], "3");
+    assert_eq!(out.text_rows().len(), 1);
+    assert_eq!(out.text_rows()[0][0], "3");
 }
 
 #[test]
@@ -188,7 +189,7 @@ fn test_sql_count_with_grouped_column() {
     let out = engine
         .execute("SELECT block_type, count(*) FROM blocks GROUP BY block_type")
         .unwrap();
-    assert!(!out.rows.is_empty());
+    assert!(!out.text_rows().is_empty());
 }
 
 #[test]
@@ -208,7 +209,7 @@ fn test_sql_limit() {
     let out = engine
         .execute("SELECT content FROM blocks LIMIT 2")
         .unwrap();
-    assert_eq!(out.rows.len(), 2);
+    assert_eq!(out.text_rows().len(), 2);
 }
 
 #[test]
@@ -221,7 +222,7 @@ fn test_sql_offset() {
     let offset = engine
         .execute("SELECT content FROM blocks ORDER BY pre LIMIT 100 OFFSET 2")
         .unwrap();
-    assert_eq!(offset.rows, all.rows[2..]);
+    assert_eq!(offset.text_rows(), all.text_rows()[2..]);
 }
 
 #[test]
@@ -231,7 +232,7 @@ fn test_sql_offset_past_end_returns_empty() {
     let out = engine
         .execute("SELECT content FROM blocks LIMIT 100 OFFSET 1000")
         .unwrap();
-    assert!(out.rows.is_empty());
+    assert!(out.text_rows().is_empty());
 }
 
 #[test]
@@ -245,7 +246,7 @@ fn test_sql_having() {
         )
         .unwrap();
     assert_eq!(
-        out.rows,
+        out.text_rows(),
         vec![
             vec!["heading".to_string(), "3".to_string()],
             vec!["paragraph".to_string(), "2".to_string()],
@@ -263,7 +264,7 @@ fn test_sql_union() {
              UNION SELECT content FROM blocks WHERE block_type = 'heading'",
         )
         .unwrap();
-    assert_eq!(out.rows.len(), 3);
+    assert_eq!(out.text_rows().len(), 3);
 
     let out_all = engine
         .execute(
@@ -271,7 +272,7 @@ fn test_sql_union() {
              UNION ALL SELECT content FROM blocks WHERE block_type = 'heading'",
         )
         .unwrap();
-    assert_eq!(out_all.rows.len(), 6);
+    assert_eq!(out_all.text_rows().len(), 6);
 }
 
 #[test]
@@ -284,7 +285,10 @@ fn test_sql_intersect_and_except() {
              INTERSECT SELECT content FROM blocks WHERE content = 'Architecture'",
         )
         .unwrap();
-    assert_eq!(intersect.rows, vec![vec!["Architecture".to_string()]]);
+    assert_eq!(
+        intersect.text_rows(),
+        vec![vec!["Architecture".to_string()]]
+    );
 
     let except = engine
         .execute(
@@ -292,8 +296,8 @@ fn test_sql_intersect_and_except() {
              EXCEPT SELECT content FROM blocks WHERE content = 'Architecture'",
         )
         .unwrap();
-    assert_eq!(except.rows.len(), 2);
-    assert!(!except.rows.iter().any(|r| r[0] == "Architecture"));
+    assert_eq!(except.text_rows().len(), 2);
+    assert!(!except.text_rows().iter().any(|r| r[0] == "Architecture"));
 }
 
 #[test]
@@ -316,7 +320,11 @@ fn test_sql_group_by_order_by_is_applied() {
              GROUP BY document_id ORDER BY document_id DESC",
         )
         .unwrap();
-    let ids: Vec<i64> = out.rows.iter().map(|r| r[0].parse().unwrap()).collect();
+    let ids: Vec<i64> = out
+        .text_rows()
+        .iter()
+        .map(|r| r[0].parse().unwrap())
+        .collect();
     assert_eq!(ids, vec![2, 1, 0]);
 }
 
@@ -332,7 +340,11 @@ fn test_sql_group_by_order_by_select_alias() {
              GROUP BY document_id ORDER BY n DESC, document_id",
         )
         .unwrap();
-    let ns: Vec<i64> = out.rows.iter().map(|r| r[1].parse().unwrap()).collect();
+    let ns: Vec<i64> = out
+        .text_rows()
+        .iter()
+        .map(|r| r[1].parse().unwrap())
+        .collect();
     let mut sorted = ns.clone();
     sorted.sort_by(|a, b| b.cmp(a));
     assert_eq!(ns, sorted);
@@ -350,7 +362,10 @@ fn test_sql_in_subquery() {
         )
         .unwrap();
     // Docs A (0) and C (2) have a rust block; B (1) doesn't.
-    assert_eq!(out.rows, vec![vec!["0".to_string()], vec!["2".to_string()]]);
+    assert_eq!(
+        out.text_rows(),
+        vec![vec!["0".to_string()], vec!["2".to_string()]]
+    );
 
     let out_not = engine
         .execute(
@@ -359,7 +374,7 @@ fn test_sql_in_subquery() {
              ORDER BY id",
         )
         .unwrap();
-    assert_eq!(out_not.rows, vec![vec!["1".to_string()]]);
+    assert_eq!(out_not.text_rows(), vec![vec!["1".to_string()]]);
 }
 
 #[test]
@@ -373,7 +388,10 @@ fn test_sql_correlated_exists_and_not_exists() {
              ORDER BY d.id",
         )
         .unwrap();
-    assert_eq!(out.rows, vec![vec!["0".to_string()], vec!["2".to_string()]]);
+    assert_eq!(
+        out.text_rows(),
+        vec![vec!["0".to_string()], vec!["2".to_string()]]
+    );
 
     let out_not = engine
         .execute(
@@ -382,7 +400,7 @@ fn test_sql_correlated_exists_and_not_exists() {
              ORDER BY d.id",
         )
         .unwrap();
-    assert_eq!(out_not.rows, vec![vec!["1".to_string()]]);
+    assert_eq!(out_not.text_rows(), vec![vec!["1".to_string()]]);
 }
 
 #[test]
@@ -397,7 +415,7 @@ fn test_sql_left_join_null_extends_unmatched_rows() {
         )
         .unwrap();
     assert_eq!(
-        out.rows,
+        out.text_rows(),
         vec![
             vec!["0".to_string(), "rust".to_string()],
             vec!["1".to_string(), "NULL".to_string()],
@@ -413,7 +431,7 @@ fn test_sql_left_join_null_extends_unmatched_rows() {
              WHERE r.id IS NULL",
         )
         .unwrap();
-    assert_eq!(anti.rows, vec![vec!["1".to_string()]]);
+    assert_eq!(anti.text_rows(), vec![vec!["1".to_string()]]);
 }
 
 #[test]
@@ -460,7 +478,7 @@ fn test_sql_date_functions() {
         )
         .unwrap();
     assert_eq!(
-        out.rows,
+        out.text_rows(),
         vec![vec![
             "2024-03-01".to_string(),
             "74".to_string(),
@@ -479,7 +497,10 @@ fn test_sql_extract() {
     let out = engine
         .execute("SELECT EXTRACT(YEAR FROM '2024-03-15T10:30:00'), EXTRACT(HOUR FROM '2024-03-15T10:30:00')")
         .unwrap();
-    assert_eq!(out.rows, vec![vec!["2024".to_string(), "10".to_string()]]);
+    assert_eq!(
+        out.text_rows(),
+        vec![vec!["2024".to_string(), "10".to_string()]]
+    );
 }
 
 #[test]
@@ -489,12 +510,12 @@ fn test_sql_regexp_operator() {
     let out = engine
         .execute("SELECT content FROM blocks WHERE content REGEXP '^Arch.*ure$'")
         .unwrap();
-    assert_eq!(out.rows, vec![vec!["Architecture".to_string()]]);
+    assert_eq!(out.text_rows(), vec![vec!["Architecture".to_string()]]);
 
     let negated = engine
         .execute("SELECT content FROM blocks WHERE content NOT REGEXP '^Arch'")
         .unwrap();
-    assert!(!negated.rows.iter().any(|r| r[0] == "Architecture"));
+    assert!(!negated.text_rows().iter().any(|r| r[0] == "Architecture"));
 }
 
 #[test]
@@ -509,7 +530,7 @@ fn test_sql_regexp_functions() {
         )
         .unwrap();
     assert_eq!(
-        out.rows,
+        out.text_rows(),
         vec![vec![
             "true".to_string(),
             "hell0 w0rld".to_string(),
@@ -525,7 +546,7 @@ fn test_sql_like() {
     let out = engine
         .execute("SELECT content FROM blocks WHERE content LIKE '%chitect%'")
         .unwrap();
-    assert!(!out.rows.is_empty());
+    assert!(!out.text_rows().is_empty());
 }
 
 #[test]
@@ -535,7 +556,7 @@ fn test_sql_order_by_desc() {
     let out = engine
         .execute("SELECT content FROM blocks ORDER BY pre DESC LIMIT 1")
         .unwrap();
-    assert_eq!(out.rows.len(), 1);
+    assert_eq!(out.text_rows().len(), 1);
 }
 
 #[test]
@@ -571,7 +592,7 @@ fn test_sql_engine_zero_copy() {
 fn test_sql_where_block_type_param(#[case] sql: &str, #[case] expected: usize) {
     let store = make_store();
     let engine = SqlEngine::new(&store).unwrap();
-    assert_eq!(engine.execute(sql).unwrap().rows.len(), expected);
+    assert_eq!(engine.execute(sql).unwrap().text_rows().len(), expected);
 }
 
 #[rstest]
@@ -583,7 +604,7 @@ fn test_sql_where_block_type_param(#[case] sql: &str, #[case] expected: usize) {
 fn test_sql_like_pattern_param(#[case] sql: &str, #[case] expected: usize) {
     let store = make_store();
     let engine = SqlEngine::new(&store).unwrap();
-    assert_eq!(engine.execute(sql).unwrap().rows.len(), expected);
+    assert_eq!(engine.execute(sql).unwrap().text_rows().len(), expected);
 }
 
 #[rstest]
@@ -594,7 +615,7 @@ fn test_sql_like_pattern_param(#[case] sql: &str, #[case] expected: usize) {
 fn test_sql_limit_row_count_param(#[case] sql: &str, #[case] expected: usize) {
     let store = make_store();
     let engine = SqlEngine::new(&store).unwrap();
-    assert_eq!(engine.execute(sql).unwrap().rows.len(), expected);
+    assert_eq!(engine.execute(sql).unwrap().text_rows().len(), expected);
 }
 
 #[rstest]
@@ -605,8 +626,8 @@ fn test_sql_count_aggregate_param(#[case] sql: &str, #[case] expected: &str) {
     let store = make_store();
     let engine = SqlEngine::new(&store).unwrap();
     let out = engine.execute(sql).unwrap();
-    assert_eq!(out.rows.len(), 1);
-    assert_eq!(out.rows[0][0], expected);
+    assert_eq!(out.text_rows().len(), 1);
+    assert_eq!(out.text_rows()[0][0], expected);
 }
 
 // depth = 0 should return all non-heading blocks (paragraphs + code), not 0 rows
@@ -618,7 +639,11 @@ fn test_sql_depth_zero_returns_non_headings() {
         .execute("SELECT content FROM blocks WHERE depth = 0")
         .unwrap();
     // make_store has 2 paragraphs + 1 code block = 3 non-heading blocks
-    assert_eq!(out.rows.len(), 3, "depth=0 must return non-heading blocks");
+    assert_eq!(
+        out.text_rows().len(),
+        3,
+        "depth=0 must return non-heading blocks"
+    );
 }
 
 // lang = '' should return non-code blocks (paragraph, heading blocks have empty lang)
@@ -630,7 +655,11 @@ fn test_sql_empty_lang_returns_non_code_blocks() {
         .execute("SELECT block_type FROM blocks WHERE lang = ''")
         .unwrap();
     // make_store: 3 headings + 2 paragraphs = 5 blocks with no lang
-    assert_eq!(out.rows.len(), 5, "lang='' must return non-code blocks");
+    assert_eq!(
+        out.text_rows().len(),
+        5,
+        "lang='' must return non-code blocks"
+    );
 }
 
 // to_table() must not let newlines inside cells break the table row structure
@@ -639,8 +668,8 @@ fn test_to_table_newline_in_cell() {
     let out = QueryOutput {
         columns: vec!["content".to_string()],
         rows: vec![
-            vec!["line one\nline two".to_string()],
-            vec!["plain".to_string()],
+            vec![Value::str("line one\nline two")],
+            vec![Value::str("plain")],
         ],
     };
     let table = out.to_table();
@@ -671,8 +700,8 @@ fn test_custom_table_query() {
     let out = engine
         .execute("SELECT key, value FROM kv WHERE key = 'hello'")
         .unwrap();
-    assert_eq!(out.rows.len(), 1);
-    assert_eq!(out.rows[0][1], "world");
+    assert_eq!(out.text_rows().len(), 1);
+    assert_eq!(out.text_rows()[0][1], "world");
 }
 
 // CREATE TABLE (empty) then INSERT then SELECT
@@ -696,11 +725,11 @@ fn test_ddl_create_insert_select() {
     let out = engine
         .execute("SELECT body FROM notes WHERE id = '1'")
         .unwrap();
-    assert_eq!(out.rows.len(), 1);
-    assert_eq!(out.rows[0][0], "hello");
+    assert_eq!(out.text_rows().len(), 1);
+    assert_eq!(out.text_rows()[0][0], "hello");
     // total rows
     let all = engine.execute("SELECT * FROM notes").unwrap();
-    assert_eq!(all.rows.len(), 2);
+    assert_eq!(all.text_rows().len(), 2);
 }
 
 #[test]
@@ -726,7 +755,7 @@ fn test_ddl_primary_key_rejects_null_and_duplicate() {
 
     // Rejected batch must not leave partial rows committed.
     let all = engine.execute("SELECT * FROM notes").unwrap();
-    assert_eq!(all.rows.len(), 1);
+    assert_eq!(all.text_rows().len(), 1);
 }
 
 #[test]
@@ -765,7 +794,7 @@ fn test_ddl_create_as_select() {
         )
         .unwrap();
     let out = engine.execute("SELECT content FROM headings").unwrap();
-    assert_eq!(out.rows.len(), 2);
+    assert_eq!(out.text_rows().len(), 2);
 }
 
 #[test]
@@ -779,7 +808,7 @@ fn test_ddl_create_as_select_rejects_existing_table() {
     assert!(err.to_string().contains("already exists"));
     // The original table must survive the rejected statement.
     let out = engine.execute("SELECT x FROM t").unwrap();
-    assert_eq!(out.rows, vec![vec!["1".to_string()]]);
+    assert_eq!(out.text_rows(), vec![vec!["1".to_string()]]);
 }
 
 #[test]
@@ -790,9 +819,9 @@ fn test_ddl_create_as_select_if_not_exists_keeps_existing() {
     let out = engine
         .execute("CREATE TABLE IF NOT EXISTS t AS SELECT 2 AS x")
         .unwrap();
-    assert_eq!(out.rows[0][0], "already exists");
+    assert_eq!(out.text_rows()[0][0], "already exists");
     let sel = engine.execute("SELECT x FROM t").unwrap();
-    assert_eq!(sel.rows, vec![vec!["1".to_string()]]);
+    assert_eq!(sel.text_rows(), vec![vec!["1".to_string()]]);
 }
 
 #[test]
@@ -804,7 +833,7 @@ fn test_ddl_create_as_select_or_replace_overwrites() {
         .execute("CREATE OR REPLACE TABLE t AS SELECT 2 AS x")
         .unwrap();
     let out = engine.execute("SELECT x FROM t").unwrap();
-    assert_eq!(out.rows, vec![vec!["2".to_string()]]);
+    assert_eq!(out.text_rows(), vec![vec!["2".to_string()]]);
 }
 
 // DROP TABLE
@@ -876,7 +905,7 @@ fn concurrent_create_table_statements_all_survive_a_reopen() {
     let out = engine.execute("SHOW TABLES").unwrap();
     for i in 0..N {
         assert!(
-            out.rows.iter().any(|r| r[0] == format!("t{i}")),
+            out.text_rows().iter().any(|r| r[0] == format!("t{i}")),
             "table t{i} missing after reopen — a concurrent flush lost it"
         );
     }
@@ -910,7 +939,7 @@ fn concurrent_create_table_and_view_with_same_name_do_not_both_win() {
     let engine = SqlEngine::new(&store).unwrap();
     let out = engine.execute("SHOW TABLES").unwrap();
     assert_eq!(
-        out.rows.iter().filter(|r| r[0] == "dup").count(),
+        out.text_rows().iter().filter(|r| r[0] == "dup").count(),
         1,
         "the catalog must contain exactly one 'dup' entry"
     );
@@ -923,8 +952,8 @@ fn test_desc_builtin() {
     let engine = SqlEngine::new(&store).unwrap();
     let out = engine.execute("DESC blocks").unwrap();
     assert_eq!(out.columns, vec!["column", "type"]);
-    assert!(out.rows.iter().any(|r| r[0] == "block_type"));
-    assert!(out.rows.iter().any(|r| r[0] == "content"));
+    assert!(out.text_rows().iter().any(|r| r[0] == "block_type"));
+    assert!(out.text_rows().iter().any(|r| r[0] == "content"));
 }
 
 // DESC custom table
@@ -936,9 +965,9 @@ fn test_desc_custom() {
         .execute("CREATE TABLE meta (k TEXT, v TEXT)")
         .unwrap();
     let out = engine.execute("DESC meta").unwrap();
-    assert_eq!(out.rows.len(), 2);
-    assert_eq!(out.rows[0][0], "k");
-    assert_eq!(out.rows[1][0], "v");
+    assert_eq!(out.text_rows().len(), 2);
+    assert_eq!(out.text_rows()[0][0], "k");
+    assert_eq!(out.text_rows()[1][0], "v");
 }
 
 // SHOW TABLES
@@ -948,7 +977,8 @@ fn test_show_tables() {
     let engine = SqlEngine::new(&store).unwrap();
     engine.execute("CREATE TABLE extra (a TEXT)").unwrap();
     let out = engine.execute("SHOW TABLES").unwrap();
-    let names: Vec<&str> = out.rows.iter().map(|r| r[0].as_str()).collect();
+    let out_text = out.text_rows();
+    let names: Vec<&str> = out_text.iter().map(|r| r[0].as_str()).collect();
     assert!(names.contains(&"blocks"));
     assert!(names.contains(&"documents"));
     assert!(names.contains(&"extra"));
@@ -962,8 +992,8 @@ fn test_mq_scalar_function() {
     let out = engine
         .execute("SELECT mq('.h1 | to_text', '# Hello\n\nWorld\n') AS title FROM blocks LIMIT 1")
         .unwrap();
-    assert_eq!(out.rows.len(), 1);
-    assert_eq!(out.rows[0][0], "Hello");
+    assert_eq!(out.text_rows().len(), 1);
+    assert_eq!(out.text_rows()[0][0], "Hello");
 }
 
 // mq() returns NULL when program produces no output
@@ -974,8 +1004,8 @@ fn test_mq_scalar_null_on_no_match() {
     let out = engine
         .execute("SELECT mq('.h1', '## No h1 here\n') FROM blocks LIMIT 1")
         .unwrap();
-    assert_eq!(out.rows.len(), 1);
-    assert_eq!(out.rows[0][0], "NULL");
+    assert_eq!(out.text_rows().len(), 1);
+    assert_eq!(out.text_rows()[0][0], "NULL");
 }
 
 #[test]
@@ -985,7 +1015,7 @@ fn match_function_true_for_all_terms_present() {
     let out = engine
         .execute("SELECT match('The quick brown fox', 'quick fox')")
         .unwrap();
-    assert_eq!(out.rows[0][0], "true");
+    assert_eq!(out.text_rows()[0][0], "true");
 }
 
 #[test]
@@ -995,7 +1025,7 @@ fn match_function_false_if_any_term_missing() {
     let out = engine
         .execute("SELECT match('The quick brown fox', 'quick zebra')")
         .unwrap();
-    assert_eq!(out.rows[0][0], "false");
+    assert_eq!(out.text_rows()[0][0], "false");
 }
 
 #[test]
@@ -1005,7 +1035,7 @@ fn match_function_case_insensitive() {
     let out = engine
         .execute("SELECT match('Rust Programming', 'rust')")
         .unwrap();
-    assert_eq!(out.rows[0][0], "true");
+    assert_eq!(out.text_rows()[0][0], "true");
 }
 
 #[test]
@@ -1021,7 +1051,7 @@ fn score_function_ranks_denser_matches_higher() {
              ORDER BY score(content, 'rust') DESC",
         )
         .unwrap();
-    assert_eq!(out.rows[0][0], "rust rust rust other words here");
+    assert_eq!(out.text_rows()[0][0], "rust rust rust other words here");
 }
 
 #[test]
@@ -1037,7 +1067,7 @@ fn bm25_ranks_rarer_term_higher_than_common_term() {
              ORDER BY bm25(content, 'widget common') DESC LIMIT 1",
         )
         .unwrap();
-    assert_eq!(out.rows[0][0], "widget");
+    assert_eq!(out.text_rows()[0][0], "widget");
 }
 
 #[test]
@@ -1048,7 +1078,7 @@ fn bm25_without_bm25_in_sql_text_is_unaffected() {
     let out = engine
         .execute("SELECT content FROM blocks WHERE block_type = 'paragraph'")
         .unwrap();
-    assert_eq!(out.rows[0][0], "foo bar");
+    assert_eq!(out.text_rows()[0][0], "foo bar");
 }
 
 #[test]
@@ -1084,7 +1114,7 @@ fn where_match_and_block_type_combines_hints() {
              WHERE match(content, 'architecture') AND block_type = 'heading'",
         )
         .unwrap();
-    assert_eq!(out.rows, vec![vec!["Architecture".to_string()]]);
+    assert_eq!(out.text_rows(), vec![vec!["Architecture".to_string()]]);
 }
 
 #[test]
@@ -1097,7 +1127,7 @@ fn where_bare_match_skips_recheck_but_result_is_still_correct() {
     let out = engine
         .execute("SELECT content FROM blocks WHERE match(content, 'architecture')")
         .unwrap();
-    assert_eq!(out.rows, vec![vec!["Architecture".to_string()]]);
+    assert_eq!(out.text_rows(), vec![vec!["Architecture".to_string()]]);
 }
 
 #[test]
@@ -1112,7 +1142,10 @@ fn trigram_store_matches_and_scores_japanese_content() {
     let out = engine
         .execute("SELECT content FROM blocks WHERE match(content, '良い天気')")
         .unwrap();
-    assert_eq!(out.rows, vec![vec!["今日は良い天気です".to_string()]]);
+    assert_eq!(
+        out.text_rows(),
+        vec![vec!["今日は良い天気です".to_string()]]
+    );
 
     let out = engine
         .execute(
@@ -1121,7 +1154,7 @@ fn trigram_store_matches_and_scores_japanese_content() {
              ORDER BY bm25(content, '良い天気') DESC LIMIT 1",
         )
         .unwrap();
-    assert_eq!(out.rows[0][0], "今日は良い天気です");
+    assert_eq!(out.text_rows()[0][0], "今日は良い天気です");
 }
 
 #[test]
@@ -1138,7 +1171,7 @@ fn where_bare_match_still_rechecked_when_blocks_shadowed_by_cte() {
              SELECT content FROM blocks WHERE match(content, 'architecture')",
         )
         .unwrap();
-    assert!(out.rows.is_empty());
+    assert!(out.text_rows().is_empty());
 }
 
 #[test]
@@ -1217,7 +1250,7 @@ fn where_match_full_scan_fallback_when_query_not_literal() {
 fn eval_one(sql: &str) -> String {
     let store = DocumentStore::new();
     let engine = SqlEngine::new(&store).unwrap();
-    engine.execute(sql).unwrap().rows[0][0].clone()
+    engine.execute(sql).unwrap().text_rows()[0][0].clone()
 }
 
 #[rstest]
@@ -1289,7 +1322,7 @@ fn test_sql_group_concat() {
     let out = engine
         .execute("SELECT group_concat(content) FROM blocks WHERE block_type = 'heading'")
         .unwrap();
-    assert_eq!(out.rows[0][0], "Doc,Architecture,Other");
+    assert_eq!(out.text_rows()[0][0], "Doc,Architecture,Other");
 }
 
 #[test]
@@ -1299,7 +1332,7 @@ fn test_sql_string_agg_custom_separator() {
     let out = engine
         .execute("SELECT string_agg(content, ' | ') FROM blocks WHERE block_type = 'heading'")
         .unwrap();
-    assert_eq!(out.rows[0][0], "Doc | Architecture | Other");
+    assert_eq!(out.text_rows()[0][0], "Doc | Architecture | Other");
 }
 
 #[test]
@@ -1309,7 +1342,7 @@ fn test_sql_count_distinct() {
     let out = engine
         .execute("SELECT count(DISTINCT block_type) FROM blocks")
         .unwrap();
-    assert_eq!(out.rows[0][0], "3");
+    assert_eq!(out.text_rows()[0][0], "3");
 }
 
 // doc B has no code at all; A and C's rust blocks must still come through.
@@ -1320,7 +1353,8 @@ fn test_sql_zone_map_skip_by_lang() {
     let out = engine
         .execute("SELECT content FROM blocks WHERE lang = 'rust' ORDER BY content")
         .unwrap();
-    let contents: Vec<&str> = out.rows.iter().map(|r| r[0].as_str()).collect();
+    let out_text = out.text_rows();
+    let contents: Vec<&str> = out_text.iter().map(|r| r[0].as_str()).collect();
     assert_eq!(contents, vec!["fn a(){}", "fn c(){}"]);
 }
 
@@ -1332,8 +1366,8 @@ fn test_sql_zone_map_skip_by_depth() {
     let out = engine
         .execute("SELECT content FROM blocks WHERE depth = 3")
         .unwrap();
-    assert_eq!(out.rows.len(), 1);
-    assert_eq!(out.rows[0][0], "C3");
+    assert_eq!(out.text_rows().len(), 1);
+    assert_eq!(out.text_rows()[0][0], "C3");
 }
 
 // Only doc B has a heading named "B"; requires block_type='heading' too.
@@ -1344,8 +1378,8 @@ fn test_sql_zone_map_skip_by_heading_content() {
     let out = engine
         .execute("SELECT content FROM blocks WHERE block_type = 'heading' AND content = 'B'")
         .unwrap();
-    assert_eq!(out.rows.len(), 1);
-    assert_eq!(out.rows[0][0], "B");
+    assert_eq!(out.text_rows().len(), 1);
+    assert_eq!(out.text_rows()[0][0], "B");
 }
 
 // `lang = ''` means "no lang"; must never trigger a code-language skip.
@@ -1356,7 +1390,8 @@ fn test_sql_zone_map_no_skip_on_empty_lang() {
     let out = engine
         .execute("SELECT content FROM blocks WHERE lang = ''")
         .unwrap();
-    let contents: Vec<&str> = out.rows.iter().map(|r| r[0].as_str()).collect();
+    let out_text = out.text_rows();
+    let contents: Vec<&str> = out_text.iter().map(|r| r[0].as_str()).collect();
     assert!(contents.contains(&"B"), "doc B must not be skipped");
     assert!(contents.contains(&"Paragraph"));
 }
@@ -1370,9 +1405,13 @@ fn test_sql_zone_map_skip_preserves_block_ids() {
     let filtered = engine
         .execute("SELECT id, content FROM blocks WHERE lang = 'rust'")
         .unwrap();
-    assert_eq!(filtered.rows.len(), 2);
-    for row in &filtered.rows {
-        let same_id = full.rows.iter().find(|r| r[0] == row[0]).unwrap();
+    assert_eq!(filtered.text_rows().len(), 2);
+    for row in &filtered.text_rows() {
+        let same_id = full
+            .text_rows()
+            .into_iter()
+            .find(|r| r[0] == row[0])
+            .unwrap();
         assert_eq!(
             same_id[1], row[1],
             "id {} must reference the same block content in both queries",
@@ -1394,7 +1433,8 @@ fn test_sql_zone_map_skip_disabled_for_joins() {
              WHERE h.block_type = 'heading'",
         )
         .unwrap();
-    let headings: Vec<&str> = out.rows.iter().map(|r| r[0].as_str()).collect();
+    let out_text = out.text_rows();
+    let headings: Vec<&str> = out_text.iter().map(|r| r[0].as_str()).collect();
     assert_eq!(headings, vec!["A", "C", "C2", "C3"]);
 }
 
@@ -1408,7 +1448,8 @@ fn cte_basic_select_from_named_cte() {
              SELECT content FROM headings ORDER BY content",
         )
         .unwrap();
-    let contents: Vec<&str> = out.rows.iter().map(|r| r[0].as_str()).collect();
+    let out_text = out.text_rows();
+    let contents: Vec<&str> = out_text.iter().map(|r| r[0].as_str()).collect();
     assert_eq!(contents, vec!["Architecture", "Doc", "Other"]);
 }
 
@@ -1423,7 +1464,8 @@ fn cte_later_cte_references_earlier_cte_in_same_with() {
              SELECT content FROM h2 ORDER BY content",
         )
         .unwrap();
-    let contents: Vec<&str> = out.rows.iter().map(|r| r[0].as_str()).collect();
+    let out_text = out.text_rows();
+    let contents: Vec<&str> = out_text.iter().map(|r| r[0].as_str()).collect();
     assert_eq!(contents, vec!["Architecture", "Other"]);
 }
 
@@ -1452,7 +1494,10 @@ fn cte_used_in_join_both_sides() {
                ON a.document_id = b.document_id AND a.content = 'Doc' AND b.content = 'Other'",
         )
         .unwrap();
-    assert_eq!(out.rows, vec![vec!["Doc".to_string(), "Other".to_string()]]);
+    assert_eq!(
+        out.text_rows(),
+        vec![vec!["Doc".to_string(), "Other".to_string()]]
+    );
 }
 
 #[test]
@@ -1466,7 +1511,7 @@ fn cte_visible_inside_subquery_in_where_clause() {
              WHERE content = (SELECT content FROM h WHERE content = 'Doc')",
         )
         .unwrap();
-    assert_eq!(out.rows, vec![vec!["Doc".to_string()]]);
+    assert_eq!(out.text_rows(), vec![vec!["Doc".to_string()]]);
 }
 
 #[test]
@@ -1484,7 +1529,7 @@ fn with_recursive_generates_number_sequence() {
         )
         .unwrap();
     assert_eq!(
-        out.rows,
+        out.text_rows(),
         vec![
             vec!["1".to_string()],
             vec!["2".to_string()],
@@ -1511,7 +1556,10 @@ fn with_recursive_union_dedupes_across_iterations() {
              SELECT n FROM cyc ORDER BY n",
         )
         .unwrap();
-    assert_eq!(out.rows, vec![vec!["1".to_string()], vec!["2".to_string()]]);
+    assert_eq!(
+        out.text_rows(),
+        vec![vec!["1".to_string()], vec!["2".to_string()]]
+    );
 }
 
 #[test]
@@ -1533,7 +1581,8 @@ fn with_recursive_walks_heading_ancestors_via_interval_containment() {
              SELECT content FROM ancestors ORDER BY pre",
         )
         .unwrap();
-    let contents: Vec<&str> = out.rows.iter().map(|r| r[0].as_str()).collect();
+    let out_text = out.text_rows();
+    let contents: Vec<&str> = out_text.iter().map(|r| r[0].as_str()).collect();
     assert_eq!(contents, vec!["A", "B", "C"]);
 }
 
@@ -1595,7 +1644,7 @@ fn with_recursive_non_self_referencing_cte_still_works() {
     let out = engine
         .execute("WITH RECURSIVE r AS (SELECT content FROM blocks) SELECT content FROM r")
         .unwrap();
-    assert!(!out.rows.is_empty());
+    assert!(!out.text_rows().is_empty());
 }
 
 #[test]
@@ -1605,7 +1654,7 @@ fn cte_name_shadows_blocks_table() {
     let out = engine
         .execute("WITH blocks AS (SELECT 'shadowed' AS content) SELECT content FROM blocks")
         .unwrap();
-    assert_eq!(out.rows, vec![vec!["shadowed".to_string()]]);
+    assert_eq!(out.text_rows(), vec![vec!["shadowed".to_string()]]);
 }
 
 #[test]
@@ -1622,7 +1671,7 @@ fn cte_name_collision_with_custom_table_prefers_cte() {
     let out = engine
         .execute("WITH notes AS (SELECT 'cte' AS name) SELECT name FROM notes")
         .unwrap();
-    assert_eq!(out.rows, vec![vec!["cte".to_string()]]);
+    assert_eq!(out.text_rows(), vec![vec!["cte".to_string()]]);
 }
 
 #[test]
@@ -1639,7 +1688,8 @@ fn cte_shadowing_across_nested_subquery_with_same_name() {
              ORDER BY content",
         )
         .unwrap();
-    let contents: Vec<&str> = out.rows.iter().map(|r| r[0].as_str()).collect();
+    let out_text = out.text_rows();
+    let contents: Vec<&str> = out_text.iter().map(|r| r[0].as_str()).collect();
     assert_eq!(contents, vec!["Doc", "Other"]);
 }
 
@@ -1685,7 +1735,7 @@ fn rollback_does_not_delete_a_table_committed_by_another_session_mid_transaction
     let engine = SqlEngine::new(&store).unwrap();
     let out = engine.execute("SHOW TABLES").unwrap();
     assert!(
-        out.rows.iter().any(|r| r[0] == "audit"),
+        out.text_rows().iter().any(|r| r[0] == "audit"),
         "table 'audit' was deleted by an unrelated transaction's rollback"
     );
 }
@@ -1710,7 +1760,11 @@ fn rollback_ignores_noop_ddl_from_another_session() {
     engine_a.execute("ROLLBACK").unwrap();
 
     assert_eq!(
-        engine_a.execute("SELECT * FROM notes").unwrap().rows.len(),
+        engine_a
+            .execute("SELECT * FROM notes")
+            .unwrap()
+            .text_rows()
+            .len(),
         0
     );
 }
@@ -1730,7 +1784,7 @@ fn rollback_does_not_delete_a_commit_from_another_engine_on_the_same_thread() {
     );
 
     let out = engine_a.execute("SHOW TABLES").unwrap();
-    assert!(out.rows.iter().any(|r| r[0] == "audit"));
+    assert!(out.text_rows().iter().any(|r| r[0] == "audit"));
 }
 
 #[test]
@@ -1745,7 +1799,7 @@ fn rollback_works_across_execute_sql_mut_calls() {
         .execute("SHOW TABLES")
         .unwrap();
     assert!(
-        out.rows.iter().all(|r| r[0] != "t"),
+        out.text_rows().iter().all(|r| r[0] != "t"),
         "table 't' survived rollback"
     );
 }
@@ -1768,7 +1822,7 @@ fn rollback_works_across_engines_sharing_a_session() {
         .execute("SHOW TABLES")
         .unwrap();
     assert!(
-        out.rows.iter().all(|r| r[0] != "t"),
+        out.text_rows().iter().all(|r| r[0] != "t"),
         "table 't' survived rollback"
     );
 }
@@ -1780,9 +1834,23 @@ fn test_transaction_rolls_back_custom_table() {
     engine.execute("CREATE TABLE notes (id TEXT)").unwrap();
     engine.execute("BEGIN").unwrap();
     engine.execute("INSERT INTO notes VALUES ('1')").unwrap();
-    assert_eq!(engine.execute("SELECT * FROM notes").unwrap().rows.len(), 1);
+    assert_eq!(
+        engine
+            .execute("SELECT * FROM notes")
+            .unwrap()
+            .text_rows()
+            .len(),
+        1
+    );
     engine.execute("ROLLBACK").unwrap();
-    assert_eq!(engine.execute("SELECT * FROM notes").unwrap().rows.len(), 0);
+    assert_eq!(
+        engine
+            .execute("SELECT * FROM notes")
+            .unwrap()
+            .text_rows()
+            .len(),
+        0
+    );
 }
 
 #[test]
@@ -1793,7 +1861,14 @@ fn test_transaction_commit_keeps_changes() {
     engine.execute("BEGIN").unwrap();
     engine.execute("INSERT INTO notes VALUES ('1')").unwrap();
     engine.execute("COMMIT").unwrap();
-    assert_eq!(engine.execute("SELECT * FROM notes").unwrap().rows.len(), 1);
+    assert_eq!(
+        engine
+            .execute("SELECT * FROM notes")
+            .unwrap()
+            .text_rows()
+            .len(),
+        1
+    );
     let err = engine.execute("COMMIT").unwrap_err();
     assert!(err.to_string().contains("no transaction"));
 }
@@ -1836,7 +1911,7 @@ fn write_back_transaction_rollback_reverts_in_memory_blocks_but_flags_file() {
     );
 
     let out = store.execute_sql_mut("ROLLBACK").unwrap();
-    assert!(out.rows[0][0].contains("cannot be reverted"));
+    assert!(out.text_rows()[0][0].contains("cannot be reverted"));
 
     assert!(
         store.documents()[0]
@@ -1859,7 +1934,7 @@ fn write_back_update_rewrites_heading_and_keeps_rest_of_file() {
     let out = store
         .execute_sql_mut("UPDATE blocks SET content = 'New Title' WHERE block_type = 'heading'")
         .unwrap();
-    assert_eq!(out.rows[0][0], "1");
+    assert_eq!(out.text_rows()[0][0], "1");
 
     let on_disk = std::fs::read_to_string(&path).unwrap();
     assert_eq!(on_disk, "# New Title\n\nBody text\n");
@@ -1900,7 +1975,7 @@ fn write_back_delete_removes_matched_block_and_blank_line() {
     let out = store
         .execute_sql_mut("DELETE FROM blocks WHERE content = 'Remove me'")
         .unwrap();
-    assert_eq!(out.rows[0][0], "1");
+    assert_eq!(out.text_rows()[0][0], "1");
 
     let on_disk = std::fs::read_to_string(&path).unwrap();
     assert_eq!(on_disk, "# Title\n\nKeep me\n");
@@ -1964,7 +2039,7 @@ fn write_back_read_only_statements_still_work_via_execute_sql_mut() {
     let out = store
         .execute_sql_mut("SELECT content FROM blocks WHERE block_type = 'heading'")
         .unwrap();
-    assert_eq!(out.rows, vec![vec!["Title".to_string()]]);
+    assert_eq!(out.text_rows(), vec![vec!["Title".to_string()]]);
 }
 
 fn title_pre(store: &DocumentStore) -> String {
@@ -1972,7 +2047,7 @@ fn title_pre(store: &DocumentStore) -> String {
         .unwrap()
         .execute("SELECT pre FROM blocks WHERE content = 'Title'")
         .unwrap()
-        .rows[0][0]
+        .text_rows()[0][0]
         .clone()
 }
 
@@ -1990,7 +2065,7 @@ fn write_back_insert_heading_after_pre_anchor() {
             "INSERT INTO blocks (document_id, block_type, content, depth, after_pre) VALUES (0, 'heading', 'Subsection', 2, {pre})"
         ))
         .unwrap();
-    assert_eq!(out.rows[0][0], "1");
+    assert_eq!(out.text_rows()[0][0], "1");
 
     let on_disk = std::fs::read_to_string(&path).unwrap();
     assert_eq!(on_disk, "# Title\n\n## Subsection\n\nBody\n");
@@ -2015,7 +2090,7 @@ fn write_back_insert_paragraph_append_at_end_no_after_pre() {
             "INSERT INTO blocks (document_id, block_type, content) VALUES (0, 'paragraph', 'Appended')",
         )
         .unwrap();
-    assert_eq!(out.rows[0][0], "1");
+    assert_eq!(out.text_rows()[0][0], "1");
 
     let on_disk = std::fs::read_to_string(&path).unwrap();
     assert_eq!(on_disk, "# Title\n\nBody\n\nAppended\n");
@@ -2096,7 +2171,7 @@ fn write_back_insert_multi_row_different_documents() {
              (0, 'paragraph', 'ExtraA'), (1, 'paragraph', 'ExtraB')",
         )
         .unwrap();
-    assert_eq!(out.rows[0][0], "2");
+    assert_eq!(out.text_rows()[0][0], "2");
 
     assert_eq!(
         std::fs::read_to_string(&path_a).unwrap(),
@@ -2238,17 +2313,17 @@ fn write_back_insert_into_custom_table_still_works_via_execute_sql_mut() {
     let out = store
         .execute_sql_mut("INSERT INTO notes (name) VALUES ('hello')")
         .unwrap();
-    assert_eq!(out.rows[0][0], "1");
+    assert_eq!(out.text_rows()[0][0], "1");
 }
 
 // EXPLAIN / EXPLAIN ANALYZE
 
-fn explain_detail<'a>(out: &'a QueryOutput, step: &str) -> &'a str {
-    out.rows
-        .iter()
+fn explain_detail(out: &QueryOutput, step: &str) -> String {
+    out.text_rows()
+        .into_iter()
         .find(|r| r[0] == step)
-        .unwrap_or_else(|| panic!("no EXPLAIN row for step '{step}' in {:?}", out.rows))[1]
-        .as_str()
+        .unwrap_or_else(|| panic!("no EXPLAIN row for step '{step}' in {:?}", out.text_rows()))[1]
+        .clone()
 }
 
 #[test]
@@ -2374,7 +2449,7 @@ fn explain_analyze_runs_query_and_reports_row_count() {
     assert_eq!(explain_detail(&out, "actual:rows"), "3 row(s) returned");
     assert!(explain_detail(&out, "actual:elapsed").contains("ms"));
     assert!(
-        out.rows
+        out.text_rows()
             .iter()
             .any(|r| r[1].contains("document(s) skipped by zone map"))
     );
@@ -2391,7 +2466,7 @@ fn explain_analyze_skips_doc_stats_for_joins() {
         )
         .unwrap();
     assert!(
-        !out.rows
+        !out.text_rows()
             .iter()
             .any(|r| r[1].contains("document(s) skipped by zone map"))
     );
@@ -2440,7 +2515,7 @@ fn create_view_then_select_reflects_current_data() {
         .unwrap()
         .execute("SELECT content FROM paras")
         .unwrap();
-    assert_eq!(out.rows, vec![vec!["Old Content".to_string()]]);
+    assert_eq!(out.text_rows(), vec![vec!["Old Content".to_string()]]);
 
     store
         .execute_sql_mut("UPDATE blocks SET content = 'New Content' WHERE content = 'Old Content'")
@@ -2450,7 +2525,7 @@ fn create_view_then_select_reflects_current_data() {
         .unwrap()
         .execute("SELECT content FROM paras")
         .unwrap();
-    assert_eq!(out.rows, vec![vec!["New Content".to_string()]]);
+    assert_eq!(out.text_rows(), vec![vec!["New Content".to_string()]]);
 }
 
 #[test]
@@ -2480,10 +2555,10 @@ fn create_view_if_not_exists_is_a_noop() {
     let out = engine
         .execute("CREATE VIEW IF NOT EXISTS v AS SELECT 2")
         .unwrap();
-    assert_eq!(out.rows[0][0], "already exists");
+    assert_eq!(out.text_rows()[0][0], "already exists");
 
     let sel = engine.execute("SELECT * FROM v").unwrap();
-    assert_eq!(sel.rows, vec![vec!["1".to_string()]]);
+    assert_eq!(sel.text_rows(), vec![vec!["1".to_string()]]);
 }
 
 #[test]
@@ -2495,7 +2570,7 @@ fn create_view_or_replace_overwrites() {
         .execute("CREATE OR REPLACE VIEW v AS SELECT 2")
         .unwrap();
     let out = engine.execute("SELECT * FROM v").unwrap();
-    assert_eq!(out.rows, vec![vec!["2".to_string()]]);
+    assert_eq!(out.text_rows(), vec![vec!["2".to_string()]]);
 }
 
 #[test]
@@ -2547,7 +2622,7 @@ fn drop_view_if_exists_on_missing_is_noop() {
     let store = make_store();
     let engine = SqlEngine::new(&store).unwrap();
     let out = engine.execute("DROP VIEW IF EXISTS missing").unwrap();
-    assert!(out.rows[0][0].contains("0 view"));
+    assert!(out.text_rows()[0][0].contains("0 view"));
 }
 
 #[test]
@@ -2556,7 +2631,11 @@ fn show_tables_lists_views() {
     let engine = SqlEngine::new(&store).unwrap();
     engine.execute("CREATE VIEW v AS SELECT 1").unwrap();
     let out = engine.execute("SHOW TABLES").unwrap();
-    assert!(out.rows.iter().any(|r| r[0] == "v" && r[1] == "view"));
+    assert!(
+        out.text_rows()
+            .iter()
+            .any(|r| r[0] == "v" && r[1] == "view")
+    );
 }
 
 #[test]
@@ -2567,7 +2646,8 @@ fn desc_view_reports_query_columns() {
         .execute("CREATE VIEW headings AS SELECT content, depth FROM blocks WHERE block_type = 'heading'")
         .unwrap();
     let out = engine.execute("DESC headings").unwrap();
-    let cols: Vec<&str> = out.rows.iter().map(|r| r[0].as_str()).collect();
+    let out_text = out.text_rows();
+    let cols: Vec<&str> = out_text.iter().map(|r| r[0].as_str()).collect();
     assert_eq!(cols, vec!["content", "depth"]);
 }
 
@@ -2589,7 +2669,7 @@ fn view_persists_across_save_and_load() {
     let reloaded = DocumentStore::load(&path).unwrap();
     let engine = SqlEngine::new(&reloaded).unwrap();
     let out = engine.execute("SELECT content FROM paras").unwrap();
-    assert_eq!(out.rows, vec![vec!["Hello".to_string()]]);
+    assert_eq!(out.text_rows(), vec![vec!["Hello".to_string()]]);
 
     // Still live after reload, not a frozen snapshot.
     let mut reloaded = reloaded;
@@ -2600,7 +2680,7 @@ fn view_persists_across_save_and_load() {
         .unwrap()
         .execute("SELECT content FROM paras")
         .unwrap();
-    assert_eq!(out.rows, vec![vec!["Updated".to_string()]]);
+    assert_eq!(out.text_rows(), vec![vec!["Updated".to_string()]]);
 }
 
 #[test]
@@ -2614,7 +2694,7 @@ fn view_works_through_execute_sql_mut() {
         .execute_sql_mut("CREATE VIEW v AS SELECT content FROM blocks WHERE block_type = 'heading'")
         .unwrap();
     let out = store.execute_sql_mut("SELECT content FROM v").unwrap();
-    assert_eq!(out.rows, vec![vec!["Title".to_string()]]);
+    assert_eq!(out.text_rows(), vec![vec!["Title".to_string()]]);
 }
 
 // read_csv() / read_json() table functions
@@ -2636,7 +2716,7 @@ fn read_csv_selects_rows_with_header_as_columns() {
         ))
         .unwrap();
     assert_eq!(
-        out.rows,
+        out.text_rows(),
         vec![
             vec!["She said \"hi\"".to_string(), "25".to_string()],
             vec!["Ann, B".to_string(), "30".to_string()],
@@ -2656,7 +2736,10 @@ fn read_csv_supports_numeric_where_and_arithmetic() {
             path.display()
         ))
         .unwrap();
-    assert_eq!(out.rows, vec![vec!["Ann".to_string(), "31".to_string()]]);
+    assert_eq!(
+        out.text_rows(),
+        vec![vec!["Ann".to_string(), "31".to_string()]]
+    );
 }
 
 #[test]
@@ -2672,7 +2755,7 @@ fn read_csv_pads_ragged_rows_with_null() {
         ))
         .unwrap();
     assert_eq!(
-        out.rows,
+        out.text_rows(),
         vec![
             vec!["1".to_string(), "2".to_string(), "3".to_string()],
             vec!["4".to_string(), "NULL".to_string(), "NULL".to_string()],
@@ -2707,7 +2790,7 @@ fn read_json_selects_rows_from_jsonl() {
         ))
         .unwrap();
     assert_eq!(
-        out.rows,
+        out.text_rows(),
         vec![vec![
             "Ann".to_string(),
             "30".to_string(),
@@ -2733,7 +2816,7 @@ fn read_json_unions_columns_across_varying_objects() {
         ))
         .unwrap();
     assert_eq!(
-        out.rows,
+        out.text_rows(),
         vec![
             vec!["Ann".to_string(), "30".to_string(), "NULL".to_string()],
             vec!["Carl".to_string(), "NULL".to_string(), "NYC".to_string()],
@@ -2766,7 +2849,7 @@ fn read_csv_works_inside_create_table_as_select() {
         ))
         .unwrap();
     let out = engine.execute("SELECT name FROM people").unwrap();
-    assert_eq!(out.rows, vec![vec!["Ann".to_string()]]);
+    assert_eq!(out.text_rows(), vec![vec!["Ann".to_string()]]);
 }
 
 #[test]
@@ -2819,7 +2902,7 @@ fn attach_selects_rows_from_other_store() {
     let out = engine
         .execute("SELECT content FROM other.blocks WHERE block_type = 'heading'")
         .unwrap();
-    assert_eq!(out.rows, vec![vec!["Other Doc".to_string()]]);
+    assert_eq!(out.text_rows(), vec![vec!["Other Doc".to_string()]]);
 }
 
 #[test]
@@ -2842,7 +2925,7 @@ fn attach_join_across_local_and_other_store() {
              ON b.block_type = o.block_type WHERE b.block_type = 'heading'",
         )
         .unwrap();
-    assert!(!out.rows.is_empty());
+    assert!(!out.text_rows().is_empty());
 }
 
 #[test]
@@ -2866,7 +2949,10 @@ fn attach_match_uses_other_stores_tokenizer() {
     let out = engine
         .execute("SELECT content FROM other.blocks WHERE match(content, '良い天気')")
         .unwrap();
-    assert_eq!(out.rows, vec![vec!["今日は良い天気です".to_string()]]);
+    assert_eq!(
+        out.text_rows(),
+        vec![vec!["今日は良い天気です".to_string()]]
+    );
 }
 
 #[test]
@@ -2896,9 +2982,9 @@ fn attach_match_on_non_driving_joined_table_uses_its_own_tokenizer() {
              WHERE match(o.content, '良い天気')",
         )
         .unwrap();
-    assert!(!out.rows.is_empty());
+    assert!(!out.text_rows().is_empty());
     assert!(
-        out.rows
+        out.text_rows()
             .iter()
             .all(|r| r == &vec!["今日は良い天気です".to_string()])
     );
@@ -2932,8 +3018,8 @@ fn attach_bm25_on_non_driving_joined_table_uses_its_own_corpus() {
              WHERE o.block_type = 'paragraph'",
         )
         .unwrap();
-    assert!(!out.rows.is_empty());
-    for row in &out.rows {
+    assert!(!out.text_rows().is_empty());
+    for row in &out.text_rows() {
         let score: f64 = row[0].parse().unwrap();
         assert!(score > 0.0, "expected positive bm25 score, got {score}");
     }
@@ -2967,9 +3053,9 @@ fn attach_match_on_wrapped_joined_column_uses_its_own_tokenizer() {
              WHERE match(lower(o.content), '良い天気')",
         )
         .unwrap();
-    assert!(!out.rows.is_empty());
+    assert!(!out.text_rows().is_empty());
     assert!(
-        out.rows
+        out.text_rows()
             .iter()
             .all(|r| r == &vec!["今日は良い天気です".to_string()])
     );
@@ -3012,8 +3098,8 @@ fn attach_view_bm25_does_not_reuse_local_corpus() {
              WHERE bm25(b.content, 'Details') >= 0 AND r.block_type = 'paragraph'",
         )
         .unwrap();
-    assert!(!out.rows.is_empty());
-    for row in &out.rows {
+    assert!(!out.text_rows().is_empty());
+    for row in &out.text_rows() {
         let score: f64 = row[0].parse().unwrap();
         assert!(score > 0.0, "expected positive bm25 score, got {score}");
     }
@@ -3072,7 +3158,7 @@ fn attach_does_not_block_a_concurrent_writer_on_the_same_file() {
         .unwrap();
 
     let result = engine.execute("SELECT content FROM other.blocks").unwrap();
-    assert!(!result.rows.is_empty());
+    assert!(!result.text_rows().is_empty());
 }
 
 #[test]
@@ -3128,7 +3214,7 @@ fn test_sql_json_extract(#[case] json: &str, #[case] path: &str, #[case] expecte
     let out = engine
         .execute(&format!("SELECT json_extract('{json}', '{path}')"))
         .unwrap();
-    assert_eq!(out.rows[0][0], expected);
+    assert_eq!(out.text_rows()[0][0], expected);
 }
 
 #[rstest::rstest]
@@ -3161,7 +3247,7 @@ fn test_sql_json_arrow_and_cast(#[case] expr: &str, #[case] expected: &str) {
     let store = DocumentStore::new();
     let engine = SqlEngine::new(&store).unwrap();
     let out = engine.execute(&format!("SELECT {expr}")).unwrap();
-    assert_eq!(out.rows[0][0], expected);
+    assert_eq!(out.text_rows()[0][0], expected);
 }
 
 #[test]
@@ -3173,8 +3259,8 @@ fn test_sql_where_constant_float_cast_keeps_fraction() {
         .execute("SELECT id FROM documents WHERE block_count / CAST(2 AS FLOAT) > 1.25")
         .unwrap();
     let all = engine.execute("SELECT block_count FROM documents").unwrap();
-    let n: f64 = all.rows[0][0].parse().unwrap();
-    assert_eq!(out.rows.len(), usize::from(n / 2.0 > 1.25));
+    let n: f64 = all.text_rows()[0][0].parse().unwrap();
+    assert_eq!(out.text_rows().len(), usize::from(n / 2.0 > 1.25));
 }
 
 #[test]
@@ -3190,7 +3276,7 @@ fn test_sql_properties_arrow_filter() {
     let out = engine
         .execute("SELECT properties->>'title' FROM documents WHERE properties->>'rank' > 2")
         .unwrap();
-    assert_eq!(out.rows, vec![vec!["A".to_string()]]);
+    assert_eq!(out.text_rows(), vec![vec!["A".to_string()]]);
 }
 
 #[test]
@@ -3203,7 +3289,7 @@ fn test_sql_properties_json_escapes_control_characters() {
     let out = engine
         .execute("SELECT json_extract(properties, 'title') FROM documents")
         .unwrap();
-    assert_eq!(out.rows[0][0], "a\nb\tc \"q\"");
+    assert_eq!(out.text_rows()[0][0], "a\nb\tc \"q\"");
 }
 
 #[test]
@@ -3237,7 +3323,7 @@ fn test_sql_correlated_subquery_expression_forms(#[case] cond: &str, #[case] exp
              WHERE EXISTS (SELECT 1 FROM links l WHERE l.document_id = d.id AND {cond})"
         ))
         .unwrap();
-    assert_eq!(out.rows.len(), expected, "{cond}");
+    assert_eq!(out.text_rows().len(), expected, "{cond}");
 }
 
 #[rstest::rstest]
@@ -3260,7 +3346,7 @@ fn test_sql_vector_functions(#[case] expr: &str, #[case] expected: &str) {
     let store = DocumentStore::new();
     let engine = SqlEngine::new(&store).unwrap();
     let out = engine.execute(&format!("SELECT {expr}")).unwrap();
-    assert_eq!(out.rows[0][0], expected, "{expr}");
+    assert_eq!(out.text_rows()[0][0], expected, "{expr}");
 }
 
 #[test]
@@ -3280,7 +3366,7 @@ fn test_sql_nearest_by_embedding() {
         )
         .unwrap();
     assert_eq!(
-        out.rows,
+        out.text_rows(),
         vec![vec!["y".to_string()], vec!["xy".to_string()]]
     );
 }
@@ -3298,7 +3384,7 @@ fn test_sql_integer_string_comparison(#[case] expr: &str, #[case] expected: &str
     let store = DocumentStore::new();
     let engine = SqlEngine::new(&store).unwrap();
     let out = engine.execute(&format!("SELECT {expr}")).unwrap();
-    assert_eq!(out.rows[0][0], expected, "{expr}");
+    assert_eq!(out.text_rows()[0][0], expected, "{expr}");
 }
 
 #[test]
@@ -3320,7 +3406,7 @@ fn test_sql_join_custom_table_text_key_to_block_id() {
         )
         .unwrap();
     assert_eq!(
-        out.rows,
+        out.text_rows(),
         vec![vec!["beta".to_string()], vec!["One".to_string()]]
     );
 }
@@ -3336,7 +3422,7 @@ fn test_sql_embeddings_keyed_by_content_hash() {
                 "SELECT content_hash FROM blocks WHERE content = '{content}'"
             ))
             .unwrap()
-            .rows[0][0]
+            .text_rows()[0][0]
             .clone()
     };
     let alpha = hash_of("# One\n\nalpha\n", "alpha");
@@ -3360,7 +3446,7 @@ fn test_sql_embeddings_keyed_by_content_hash() {
              ORDER BY cosine_similarity(e.embedding, '[1,0]') DESC",
         )
         .unwrap();
-    assert_eq!(found.rows, vec![vec!["alpha".to_string()]]);
+    assert_eq!(found.text_rows(), vec![vec!["alpha".to_string()]]);
 
     let missing = engine
         .execute(
@@ -3370,7 +3456,7 @@ fn test_sql_embeddings_keyed_by_content_hash() {
         )
         .unwrap();
     assert_eq!(
-        missing.rows,
+        missing.text_rows(),
         vec![vec!["intro".to_string()], vec!["beta".to_string()]]
     );
 }
@@ -3382,7 +3468,7 @@ fn anchors_of(md: &str) -> Vec<(String, String)> {
     engine
         .execute("SELECT content, anchor FROM blocks ORDER BY pre")
         .unwrap()
-        .rows
+        .text_rows()
         .into_iter()
         .map(|r| (r[0].clone(), r[1].clone()))
         .collect()
@@ -3432,7 +3518,7 @@ fn test_sql_content_hash_depends_on_type_and_content_only() {
             "SELECT content, content_hash FROM blocks WHERE block_type = 'paragraph' ORDER BY pre",
         )
         .unwrap()
-        .rows;
+        .text_rows();
     assert_eq!(rows[0][1], rows[1][1]);
     assert_ne!(rows[0][1], rows[2][1]);
     // SHA-256 of "paragraph\0same"; a change here invalidates stored keys.
@@ -3451,7 +3537,7 @@ fn test_sql_content_hash_depends_on_type_and_content_only() {
 #[case("SELECT * FROM blocks", true)]
 #[case("SELECT b.* FROM blocks b", true)]
 fn test_sql_needs_content_hash(#[case] sql: &str, #[case] expected: bool) {
-    assert_eq!(super::rows::ColumnNeeds::of_sql(sql).content_hash, expected);
+    assert_eq!(super::parsed::column_needs_of(sql).content_hash, expected);
 }
 
 #[rstest]
@@ -3464,7 +3550,7 @@ fn test_sql_needs_properties_and_anchor(
     #[case] properties: bool,
     #[case] anchor: bool,
 ) {
-    let needs = super::rows::ColumnNeeds::of_sql(sql);
+    let needs = super::parsed::column_needs_of(sql);
     assert_eq!((needs.properties, needs.anchor), (properties, anchor));
 }
 
@@ -3475,14 +3561,14 @@ fn unreferenced_expensive_columns_are_null_and_referenced_ones_are_real() {
     let out = engine
         .execute("SELECT properties, anchor FROM blocks WHERE block_type = 'heading' LIMIT 1")
         .unwrap();
-    assert!(out.rows[0][0].starts_with('{'));
-    assert!(!out.rows[0][1].is_empty() && out.rows[0][1] != "NULL");
+    assert!(out.text_rows()[0][0].starts_with('{'));
+    assert!(!out.text_rows()[0][1].is_empty() && out.text_rows()[0][1] != "NULL");
     // A view over blocks must still see the columns its own text references.
     engine
         .execute("CREATE VIEW heads AS SELECT anchor, properties FROM blocks WHERE block_type = 'heading'")
         .unwrap();
     let out = engine.execute("SELECT anchor FROM heads LIMIT 1").unwrap();
-    assert!(!out.rows[0][0].is_empty() && out.rows[0][0] != "NULL");
+    assert!(!out.text_rows()[0][0].is_empty() && out.text_rows()[0][0] != "NULL");
 }
 
 #[test]
@@ -3498,7 +3584,7 @@ fn test_sql_content_hash_through_view_and_wildcard() {
         "SELECT content_hash FROM all_blocks WHERE block_type = 'paragraph'",
         "WITH t AS (SELECT content_hash AS h FROM blocks WHERE block_type = 'paragraph') SELECT h FROM t",
     ] {
-        let rows = engine.execute(sql).unwrap().rows;
+        let rows = engine.execute(sql).unwrap().text_rows();
         assert_eq!(rows[0][0].len(), 64, "{sql}");
     }
     let out = engine
@@ -3509,7 +3595,7 @@ fn test_sql_content_hash_through_view_and_wildcard() {
         .iter()
         .position(|c| c == "content_hash")
         .unwrap();
-    assert_eq!(out.rows[0][i].len(), 64);
+    assert_eq!(out.text_rows()[0][i].len(), 64);
 }
 
 #[test]
@@ -3520,7 +3606,7 @@ fn test_sql_distinct_content_hash() {
     let out = engine
         .execute("SELECT DISTINCT content_hash, content FROM blocks WHERE block_type = 'paragraph'")
         .unwrap();
-    assert_eq!(out.rows.len(), 1);
+    assert_eq!(out.text_rows().len(), 1);
 }
 
 #[test]
@@ -3545,14 +3631,14 @@ fn test_sql_order_by_mixed_null_and_numbers_is_total() {
     let out = engine
         .execute("SELECT name, cosine_similarity(embedding, '[1,0]') AS s FROM v ORDER BY s DESC")
         .unwrap();
-    assert_eq!(out.rows.len(), 200);
-    let nulls = out.rows.iter().filter(|r| r[1] == "NULL").count();
+    assert_eq!(out.text_rows().len(), 200);
+    let nulls = out.text_rows().iter().filter(|r| r[1] == "NULL").count();
     assert_eq!(nulls, 67);
     // Every number must come before every NULL.
-    let first_null = out.rows.iter().position(|r| r[1] == "NULL").unwrap();
-    assert!(out.rows[first_null..].iter().all(|r| r[1] == "NULL"));
+    let first_null = out.text_rows().iter().position(|r| r[1] == "NULL").unwrap();
+    assert!(out.text_rows()[first_null..].iter().all(|r| r[1] == "NULL"));
     // And the numbers must be in descending order.
-    let nums: Vec<f64> = out.rows[..first_null]
+    let nums: Vec<f64> = out.text_rows()[..first_null]
         .iter()
         .map(|r| r[1].parse().unwrap())
         .collect();
@@ -3572,7 +3658,8 @@ fn test_sql_order_by_mixed_integer_and_numeric_string_keys() {
             "SELECT name FROM v ORDER BY CASE WHEN name = 'first' THEN 10 ELSE '2' END ASC, name",
         )
         .unwrap();
-    let names: Vec<&str> = out.rows.iter().map(|r| r[0].as_str()).collect();
+    let out_text = out.text_rows();
+    let names: Vec<&str> = out_text.iter().map(|r| r[0].as_str()).collect();
     assert_eq!(names, vec!["second", "third", "first"]);
 }
 
@@ -3593,7 +3680,7 @@ fn names(store: &DocumentStore) -> Vec<String> {
         .unwrap()
         .execute("SELECT name FROM p ORDER BY id")
         .unwrap()
-        .rows
+        .text_rows()
         .into_iter()
         .map(|r| r[0].clone())
         .collect()
@@ -3606,11 +3693,14 @@ fn test_sql_update_custom_table() {
     let out = engine
         .execute("UPDATE p SET name = 'ANN', age = age + 1 WHERE id = 1")
         .unwrap();
-    assert_eq!(out.rows, vec![vec!["1".to_string()]]);
+    assert_eq!(out.text_rows(), vec![vec!["1".to_string()]]);
     let out = engine
         .execute("SELECT name, age FROM p WHERE id = 1")
         .unwrap();
-    assert_eq!(out.rows, vec![vec!["ANN".to_string(), "31".to_string()]]);
+    assert_eq!(
+        out.text_rows(),
+        vec![vec!["ANN".to_string(), "31".to_string()]]
+    );
     assert_eq!(names(&store), vec!["ANN", "bob", "cy"]);
 }
 
@@ -3622,7 +3712,10 @@ fn test_sql_update_all_rows_and_swap_uses_old_values() {
     engine.execute("INSERT INTO s VALUES ('x', 'y')").unwrap();
     engine.execute("UPDATE s SET a = b, b = a").unwrap();
     let out = engine.execute("SELECT a, b FROM s").unwrap();
-    assert_eq!(out.rows, vec![vec!["y".to_string(), "x".to_string()]]);
+    assert_eq!(
+        out.text_rows(),
+        vec![vec!["y".to_string(), "x".to_string()]]
+    );
 }
 
 #[test]
@@ -3630,10 +3723,10 @@ fn test_sql_delete_custom_table() {
     let store = people_engine_store();
     let engine = SqlEngine::new(&store).unwrap();
     let out = engine.execute("DELETE FROM p WHERE age > 28").unwrap();
-    assert_eq!(out.rows, vec![vec!["2".to_string()]]);
+    assert_eq!(out.text_rows(), vec![vec!["2".to_string()]]);
     assert_eq!(names(&store), vec!["bob"]);
     let out = engine.execute("DELETE FROM p").unwrap();
-    assert_eq!(out.rows, vec![vec!["1".to_string()]]);
+    assert_eq!(out.text_rows(), vec![vec!["1".to_string()]]);
     assert!(names(&store).is_empty());
 }
 
@@ -3647,7 +3740,7 @@ fn test_sql_delete_with_subquery_and_alias() {
             "DELETE FROM p AS q WHERE q.name IN (SELECT content FROM blocks WHERE block_type = 'heading')",
         )
         .unwrap();
-    assert_eq!(out.rows, vec![vec!["1".to_string()]]);
+    assert_eq!(out.text_rows(), vec![vec!["1".to_string()]]);
     assert_eq!(names(&store), vec!["bob", "cy"]);
 }
 
@@ -3728,7 +3821,11 @@ fn test_statement_needs_write_back(#[case] sql: &str, #[case] expected: bool) {
 fn test_sql_arithmetic_on_numeric_text(#[case] sql: &str, #[case] expected: &str) {
     let store = DocumentStore::new();
     let engine = SqlEngine::new(&store).unwrap();
-    assert_eq!(engine.execute(sql).unwrap().rows[0][0], expected, "{sql}");
+    assert_eq!(
+        engine.execute(sql).unwrap().text_rows()[0][0],
+        expected,
+        "{sql}"
+    );
 }
 
 #[test]
@@ -3738,7 +3835,10 @@ fn cte_column_aliases_rename_columns() {
     let out = engine
         .execute("WITH t(a, b) AS (SELECT 1, 2) SELECT b, a FROM t")
         .unwrap();
-    assert_eq!(out.rows, vec![vec!["2".to_string(), "1".to_string()]]);
+    assert_eq!(
+        out.text_rows(),
+        vec![vec!["2".to_string(), "1".to_string()]]
+    );
 }
 
 #[test]
@@ -3765,7 +3865,7 @@ fn recursive_cte_with_column_aliases() {
              SELECT i FROM seq ORDER BY i",
         )
         .unwrap();
-    assert_eq!(out.rows.len(), 3);
+    assert_eq!(out.text_rows().len(), 3);
 }
 
 #[test]
@@ -3776,7 +3876,10 @@ fn create_view_with_column_list() {
         .execute("CREATE VIEW v (x, y) AS SELECT 1, 2")
         .unwrap();
     let out = engine.execute("SELECT y, x FROM v").unwrap();
-    assert_eq!(out.rows, vec![vec!["2".to_string(), "1".to_string()]]);
+    assert_eq!(
+        out.text_rows(),
+        vec![vec!["2".to_string(), "1".to_string()]]
+    );
     let err = engine
         .execute("CREATE VIEW w (x) AS SELECT 1, 2")
         .unwrap_err();
@@ -3884,7 +3987,7 @@ fn uncorrelated_scalar_subquery_in_where_matches_per_row_result() {
         )
         .unwrap();
     assert_eq!(
-        uncorrelated.rows,
+        uncorrelated.text_rows(),
         vec![vec!["1".to_string()], vec!["2".to_string()]]
     );
     // Correlated: still evaluated per row.
@@ -3895,7 +3998,7 @@ fn uncorrelated_scalar_subquery_in_where_matches_per_row_result() {
              ORDER BY d.id",
         )
         .unwrap();
-    assert_eq!(correlated.rows.len(), 3);
+    assert_eq!(correlated.text_rows().len(), 3);
 }
 
 #[test]
@@ -3908,8 +4011,8 @@ fn uncorrelated_exists_in_where_is_resolved_once() {
     let none = engine
         .execute("SELECT count(*) FROM documents WHERE EXISTS (SELECT 1 FROM blocks WHERE 1 = 0)")
         .unwrap();
-    assert_eq!(all.rows[0][0], "3");
-    assert_eq!(none.rows[0][0], "0");
+    assert_eq!(all.text_rows()[0][0], "3");
+    assert_eq!(none.text_rows()[0][0], "0");
 }
 
 #[test]
@@ -3925,7 +4028,7 @@ fn uncorrelated_in_subquery_matches_strings_numbers_and_negation() {
     let direct = engine
         .execute("SELECT count(*) FROM blocks WHERE block_type = 'code'")
         .unwrap();
-    assert_eq!(by_string.rows, direct.rows);
+    assert_eq!(by_string.text_rows(), direct.text_rows());
 
     let negated = engine
         .execute(
@@ -3934,19 +4037,19 @@ fn uncorrelated_in_subquery_matches_strings_numbers_and_negation() {
         )
         .unwrap();
     let total = engine.execute("SELECT count(*) FROM blocks").unwrap();
-    let sum: i64 =
-        direct.rows[0][0].parse::<i64>().unwrap() + negated.rows[0][0].parse::<i64>().unwrap();
-    assert_eq!(sum.to_string(), total.rows[0][0]);
+    let sum: i64 = direct.text_rows()[0][0].parse::<i64>().unwrap()
+        + negated.text_rows()[0][0].parse::<i64>().unwrap();
+    assert_eq!(sum.to_string(), total.text_rows()[0][0]);
 
     // Empty subquery result: IN is never true, NOT IN always is.
     let none_in = engine
         .execute("SELECT count(*) FROM blocks WHERE id IN (SELECT id FROM blocks WHERE 1 = 0)")
         .unwrap();
-    assert_eq!(none_in.rows[0][0], "0");
+    assert_eq!(none_in.text_rows()[0][0], "0");
     let none_not_in = engine
         .execute("SELECT count(*) FROM blocks WHERE id NOT IN (SELECT id FROM blocks WHERE 1 = 0)")
         .unwrap();
-    assert_eq!(none_not_in.rows[0][0], total.rows[0][0]);
+    assert_eq!(none_not_in.text_rows()[0][0], total.text_rows()[0][0]);
 }
 
 #[test]
@@ -3961,7 +4064,7 @@ fn write_back_where_in_subquery_uses_the_row() {
              (SELECT content FROM blocks WHERE content = 'Drop me')",
         )
         .unwrap();
-    assert_eq!(out.rows[0][0], "1");
+    assert_eq!(out.text_rows()[0][0], "1");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "# Title\n\nKeep\n");
 }
 
@@ -3976,8 +4079,8 @@ fn in_subquery_keeps_numeric_looking_text() {
     let out = engine
         .execute("SELECT v FROM t WHERE v IN (SELECT v FROM t) ORDER BY v")
         .unwrap();
-    assert_eq!(out.rows.len(), 3, "{:?}", out.rows);
-    assert_eq!(out.rows[0][0], "01");
+    assert_eq!(out.text_rows().len(), 3, "{:?}", out.text_rows());
+    assert_eq!(out.text_rows()[0][0], "01");
 }
 
 #[test]
@@ -3996,7 +4099,7 @@ fn empty_wildcard_query_keeps_schema_columns_for_aliases() {
             names.join(", ")
         ))
         .unwrap();
-    assert!(out.rows.is_empty());
+    assert!(out.text_rows().is_empty());
     engine
         .execute(&format!(
             "CREATE VIEW v ({}) AS SELECT * FROM blocks WHERE 1 = 0",
@@ -4588,7 +4691,7 @@ fn write_back_over_several_files_is_all_or_nothing() {
     let still = store
         .execute_sql_mut("SELECT count(*) FROM blocks WHERE content = 'shared'")
         .unwrap();
-    assert_eq!(still.rows[0][0], "2");
+    assert_eq!(still.text_rows()[0][0], "2");
 }
 
 #[rstest]
@@ -4644,7 +4747,7 @@ fn write_back_failure_on_second_file_restores_first_file_and_store() {
     let out = store
         .execute_sql_mut("SELECT count(*) FROM blocks WHERE content = 'ExtraA'")
         .unwrap();
-    assert_eq!(out.rows[0][0], "0");
+    assert_eq!(out.text_rows()[0][0], "0");
 }
 
 #[cfg(unix)]
@@ -4716,7 +4819,7 @@ mod write_back_props {
             let (prefix, _) = target.split_at(target.len() - visible.len());
             let sql = format!("UPDATE blocks SET content = 'NEW' WHERE content = '{visible}'");
             let out = store.execute_sql_mut(&sql).unwrap();
-            prop_assert_eq!(&out.rows[0][0], "1");
+            prop_assert_eq!(&out.text_rows()[0][0], "1");
 
             let mut expected = blocks.clone();
             expected[i] = format!("{prefix}NEW");
@@ -4727,7 +4830,7 @@ mod write_back_props {
             let again = store
                 .execute_sql_mut("UPDATE blocks SET content = 'NEWER' WHERE content = 'NEW'")
                 .unwrap();
-            prop_assert_eq!(&again.rows[0][0], "1");
+            prop_assert_eq!(&again.text_rows()[0][0], "1");
         }
 
         /// Several blocks of one document updated in a single statement.
@@ -4761,7 +4864,7 @@ mod write_back_props {
                 visibles.join(", ")
             );
             let out = store.execute_sql_mut(&sql).unwrap();
-            prop_assert_eq!(out.rows[0][0].clone(), chosen.len().to_string());
+            prop_assert_eq!(out.text_rows()[0][0].clone(), chosen.len().to_string());
             prop_assert_eq!(
                 std::fs::read_to_string(&path).unwrap(),
                 expected.join(&sep) + eol
@@ -4862,7 +4965,7 @@ mod write_back_props {
     true
 )]
 #[case("WITH x AS (SELECT * FROM blocks) SELECT * FROM documents", true)]
-#[case("SELECT * FROM documents UNION SELECT * FROM documents", true)]
+#[case("SELECT * FROM documents UNION SELECT * FROM documents", false)]
 #[case("UPDATE blocks SET content = 'x'", true)]
 #[case("SELECT title FROM documents WHERE bm25(title, 'widget') > 0", true)]
 #[case("not sql", true)]
@@ -4881,11 +4984,11 @@ fn test_sql_in_subquery_with_large_list_matches_small_list_semantics() {
     let big = engine
         .execute("SELECT count(*) FROM documents WHERE id IN (SELECT document_id FROM blocks)")
         .unwrap();
-    assert_eq!(big.rows[0][0], "40");
+    assert_eq!(big.text_rows()[0][0], "40");
     let none = engine
         .execute("SELECT count(*) FROM documents WHERE id NOT IN (SELECT document_id FROM blocks)")
         .unwrap();
-    assert_eq!(none.rows[0][0], "0");
+    assert_eq!(none.text_rows()[0][0], "0");
     let and = engine
         .execute(
             "SELECT count(*) FROM documents WHERE id IN (SELECT document_id FROM blocks) AND id > 30",
@@ -4894,7 +4997,7 @@ fn test_sql_in_subquery_with_large_list_matches_small_list_semantics() {
     let expected = engine
         .execute("SELECT count(*) FROM documents WHERE id > 30")
         .unwrap();
-    assert_eq!(and.rows[0][0], expected.rows[0][0]);
+    assert_eq!(and.text_rows()[0][0], expected.text_rows()[0][0]);
 }
 
 fn on_disk_tables(path: &std::path::Path) -> Vec<String> {
@@ -4903,7 +5006,7 @@ fn on_disk_tables(path: &std::path::Path) -> Vec<String> {
     engine
         .execute("SHOW TABLES")
         .unwrap()
-        .rows
+        .text_rows()
         .into_iter()
         .map(|r| r[0].clone())
         .collect()
@@ -4915,7 +5018,7 @@ fn on_disk_count(path: &std::path::Path, table: &str) -> String {
     engine
         .execute(&format!("SELECT count(*) FROM {table}"))
         .unwrap()
-        .rows[0][0]
+        .text_rows()[0][0]
         .clone()
 }
 
@@ -4960,7 +5063,10 @@ fn committed_transaction_is_published_at_commit() {
         .unwrap()
         .execute("SELECT x FROM t ORDER BY x")
         .unwrap();
-    assert_eq!(out.rows, vec![vec!["2".to_string()], vec!["3".to_string()]]);
+    assert_eq!(
+        out.text_rows(),
+        vec![vec!["2".to_string()], vec!["3".to_string()]]
+    );
 }
 
 #[test]
@@ -4986,7 +5092,10 @@ fn rollback_leaves_file_unchanged_and_later_commits_still_land() {
         .unwrap()
         .execute("SELECT x FROM t ORDER BY x")
         .unwrap();
-    assert_eq!(out.rows, vec![vec!["1".to_string()], vec!["5".to_string()]]);
+    assert_eq!(
+        out.text_rows(),
+        vec![vec!["1".to_string()], vec!["5".to_string()]]
+    );
 }
 
 #[test]
@@ -5017,7 +5126,7 @@ fn write_back_transaction_without_commit_leaves_store_file_unchanged() {
     let out = store
         .execute_sql_mut("UPDATE blocks SET content = 'New Title' WHERE block_type = 'heading'")
         .unwrap();
-    assert_eq!(out.rows[0][0], "1");
+    assert_eq!(out.text_rows()[0][0], "1");
     drop(store);
 
     let mut reopened = DocumentStore::load(&path).unwrap();
@@ -5051,6 +5160,372 @@ fn streaming_blocks_scan_matches_materialised_join(#[case] template: &str) {
     let joined = engine
         .execute(&template.replace("{join}", " JOIN documents d ON d.id = blocks.document_id"))
         .unwrap();
-    assert_eq!(streamed.rows, joined.rows);
-    assert!(!streamed.rows.is_empty());
+    assert_eq!(streamed.text_rows(), joined.text_rows());
+    assert!(!streamed.text_rows().is_empty());
+}
+
+#[test]
+fn cte_and_subquery_results_keep_their_types() {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+
+    let out = engine
+        .execute("WITH t AS (SELECT '007' AS code, 1e3 AS n) SELECT code, n FROM t")
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        vec![vec![Value::str("007"), Value::Float(1000.0)]]
+    );
+
+    let out = engine
+        .execute("SELECT (SELECT '007') AS code, (SELECT 2.5) AS half")
+        .unwrap();
+    assert_eq!(out.rows, vec![vec![Value::str("007"), Value::Float(2.5)]]);
+
+    let out = engine
+        .execute("SELECT x FROM (SELECT '1' AS x UNION SELECT 1 AS x) s ORDER BY x")
+        .unwrap();
+    assert_eq!(
+        out.rows.len(),
+        2,
+        "text '1' and integer 1 are distinct rows"
+    );
+}
+
+#[test]
+fn json_output_uses_value_types_not_text_shape() {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    let out = engine
+        .execute("SELECT '007' AS code, 7 AS n, NULL AS z, 'true' AS t")
+        .unwrap();
+    assert_eq!(
+        out.to_json(),
+        "[{\"code\":\"007\",\"n\":7,\"z\":null,\"t\":\"true\"}]\n"
+    );
+    assert_eq!(
+        out.to_json_value(),
+        serde_json::json!([{"code": "007", "n": 7, "z": null, "t": "true"}])
+    );
+}
+
+#[test]
+fn derived_table_in_from_with_column_aliases() {
+    let mut store = DocumentStore::new();
+    store.add_str("# A\n\n## B\n\ntext\n").unwrap();
+    let engine = SqlEngine::new(&store).unwrap();
+    let out = engine
+        .execute(
+            "SELECT h.t, h.d FROM (SELECT content, depth FROM blocks WHERE block_type = 'heading') \
+             AS h(t, d) WHERE h.d = 2",
+        )
+        .unwrap();
+    assert_eq!(out.rows, vec![vec![Value::str("B"), Value::Int(2)]]);
+}
+
+#[test]
+fn ordinals_and_group_by_all() {
+    let mut store = DocumentStore::new();
+    store
+        .add_str("# A\n\none\n\ntwo\n\n## B\n\nthree\n")
+        .unwrap();
+    let engine = SqlEngine::new(&store).unwrap();
+    let expected = vec![
+        vec![Value::str("paragraph"), Value::Int(3)],
+        vec![Value::str("heading"), Value::Int(2)],
+    ];
+    for sql in [
+        "SELECT block_type, count(*) FROM blocks GROUP BY 1 ORDER BY 2 DESC",
+        "SELECT block_type, count(*) FROM blocks GROUP BY ALL ORDER BY 2 DESC",
+    ] {
+        assert_eq!(engine.execute(sql).unwrap().rows, expected, "{sql}");
+    }
+    let out = engine
+        .execute("SELECT content, depth FROM blocks WHERE block_type = 'heading' ORDER BY 2 DESC")
+        .unwrap();
+    assert_eq!(out.rows[0][0], Value::str("B"));
+}
+
+#[test]
+fn read_markdown_queries_files_without_an_index() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+    std::fs::write(dir.path().join("a.md"), "# Alpha\n\nfirst\n").unwrap();
+    std::fs::write(
+        dir.path().join("sub/b.md"),
+        "# Beta\n\n```rust\nfn x() {}\n```\n",
+    )
+    .unwrap();
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    let pattern = format!("{}/**/*.md", dir.path().display());
+
+    let out = engine
+        .execute(&format!(
+            "SELECT m.content, m.depth FROM read_markdown('{pattern}') m \
+             WHERE m.block_type = 'heading' ORDER BY m.content"
+        ))
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        vec![
+            vec![Value::str("Alpha"), Value::Int(1)],
+            vec![Value::str("Beta"), Value::Int(1)]
+        ]
+    );
+
+    let out = engine
+        .execute(&format!(
+            "SELECT path FROM read_markdown('{pattern}') WHERE lang = 'rust'"
+        ))
+        .unwrap();
+    assert!(out.text_rows()[0][0].ends_with("b.md"), "{:?}", out.rows);
+}
+
+/// Runs `sql` on mq-db and on SQLite and compares the rows, numbers by value.
+fn assert_same_as_sqlite(sql: &str) {
+    let store = DocumentStore::new();
+    let ours = SqlEngine::new(&store)
+        .unwrap()
+        .execute(sql)
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    let mut stmt = conn.prepare(sql).unwrap();
+    let ncols = stmt.column_count();
+    let theirs: Vec<Vec<Value>> = stmt
+        .query_map([], |row| {
+            Ok((0..ncols)
+                .map(|i| match row.get_ref(i).unwrap() {
+                    rusqlite::types::ValueRef::Null => Value::Null,
+                    rusqlite::types::ValueRef::Integer(n) => Value::Int(n),
+                    rusqlite::types::ValueRef::Real(f) => Value::Float(f),
+                    rusqlite::types::ValueRef::Text(t) => {
+                        Value::str(std::str::from_utf8(t).unwrap())
+                    }
+                    rusqlite::types::ValueRef::Blob(_) => unreachable!(),
+                })
+                .collect())
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let same = |a: &Value, b: &Value| match (a.as_f64(), b.as_f64()) {
+        (Some(x), Some(y)) => (x - y).abs() < 1e-9,
+        _ => a == b,
+    };
+    assert!(
+        ours.rows.len() == theirs.len()
+            && ours
+                .rows
+                .iter()
+                .zip(&theirs)
+                .all(|(a, b)| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same(x, y))),
+        "{sql}\nmq-db:  {:?}\nsqlite: {:?}",
+        ours.rows,
+        theirs
+    );
+}
+
+const WINDOW_DATA: &str = "WITH t(g, x, k) AS (VALUES ('a', 1, 1), ('a', 2, 2), ('a', 2, 3), \
+     ('b', 5, 4), ('b', NULL, 5), ('b', 7, 6), ('c', 3, 7))";
+
+#[rstest]
+#[case("row_number() OVER (PARTITION BY g ORDER BY k)")]
+#[case("row_number() OVER (ORDER BY k DESC)")]
+#[case("rank() OVER (PARTITION BY g ORDER BY x)")]
+#[case("dense_rank() OVER (ORDER BY x)")]
+#[case("percent_rank() OVER (PARTITION BY g ORDER BY x)")]
+#[case("cume_dist() OVER (ORDER BY x)")]
+#[case("ntile(3) OVER (ORDER BY k)")]
+#[case("lag(x) OVER (PARTITION BY g ORDER BY k)")]
+#[case("lead(x, 2, -1) OVER (ORDER BY k)")]
+#[case("first_value(x) OVER (PARTITION BY g ORDER BY k DESC)")]
+#[case("last_value(x) OVER (PARTITION BY g ORDER BY k)")]
+#[case("nth_value(x, 2) OVER (PARTITION BY g ORDER BY k)")]
+#[case("sum(x) OVER (PARTITION BY g)")]
+#[case("sum(x) OVER (PARTITION BY g ORDER BY x)")]
+#[case("count(*) OVER ()")]
+#[case("count(x) OVER (ORDER BY k)")]
+#[case("avg(x) OVER (ORDER BY k ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING)")]
+#[case("min(x) OVER (ORDER BY k ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)")]
+#[case("max(x) OVER (PARTITION BY g ORDER BY k ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)")]
+#[case("sum(k) OVER (ORDER BY k ROWS BETWEEN 3 PRECEDING AND 2 PRECEDING)")]
+fn window_functions_match_sqlite(#[case] call: &str) {
+    assert_same_as_sqlite(&format!(
+        "{WINDOW_DATA} SELECT g, x, k, {call} AS w FROM t ORDER BY k"
+    ));
+}
+
+#[test]
+fn qualify_named_windows_and_window_order_by() {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    let out = engine
+        .execute(&format!(
+            "{WINDOW_DATA} SELECT g, k, row_number() OVER w AS rn FROM t \
+             WINDOW w AS (PARTITION BY g ORDER BY k DESC) QUALIFY rn = 1 ORDER BY g"
+        ))
+        .unwrap();
+    assert_eq!(
+        out.text_rows(),
+        vec![
+            vec!["a", "3", "1"],
+            vec!["b", "6", "1"],
+            vec!["c", "7", "1"]
+        ]
+    );
+
+    let out = engine
+        .execute(&format!(
+            "{WINDOW_DATA} SELECT * FROM t QUALIFY row_number() OVER (PARTITION BY g ORDER BY k) = 2"
+        ))
+        .unwrap();
+    assert_eq!(
+        out.columns,
+        vec!["g", "x", "k"],
+        "hidden window columns stay hidden"
+    );
+    assert_eq!(out.rows.len(), 2);
+
+    let out = engine
+        .execute(&format!(
+            "{WINDOW_DATA} SELECT k FROM t ORDER BY lag(k) OVER (ORDER BY k) DESC NULLS LAST LIMIT 1"
+        ))
+        .unwrap();
+    assert_eq!(out.text_rows(), vec![vec!["7"]]);
+
+    let err = engine
+        .execute(&format!(
+            "{WINDOW_DATA} SELECT g, count(*), rank() OVER () FROM t GROUP BY g"
+        ))
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("window functions cannot be combined")
+    );
+}
+
+#[test]
+fn window_over_blocks_numbers_sections_per_document() {
+    let mut store = DocumentStore::new();
+    store.add_str("# A\n\n## A1\n\n## A2\n").unwrap();
+    store.add_str("# B\n\n## B1\n").unwrap();
+    let engine = SqlEngine::new(&store).unwrap();
+    let out = engine
+        .execute(
+            "SELECT content, row_number() OVER (PARTITION BY document_id ORDER BY pre) AS n \
+             FROM blocks WHERE block_type = 'heading' AND depth = 2 ORDER BY content",
+        )
+        .unwrap();
+    assert_eq!(
+        out.text_rows(),
+        vec![vec!["A1", "1"], vec!["A2", "2"], vec!["B1", "1"]]
+    );
+}
+
+#[test]
+fn unnest_expands_json_arrays_laterally() {
+    let mut store = DocumentStore::new();
+    store
+        .add_str_with_path("---\ntags: [rust, db]\n---\n# One\n", Some("one.md".into()))
+        .unwrap();
+    store
+        .add_str_with_path("---\ntags: [db]\n---\n# Two\n", Some("two.md".into()))
+        .unwrap();
+    store
+        .add_str_with_path("# Three\n", Some("three.md".into()))
+        .unwrap();
+    let engine = SqlEngine::new(&store).unwrap();
+
+    let out = engine
+        .execute(
+            "SELECT t.tag, count(*) AS n FROM documents d, UNNEST(d.tags) AS t(tag) \
+             GROUP BY t.tag ORDER BY n DESC, t.tag",
+        )
+        .unwrap();
+    assert_eq!(out.text_rows(), vec![vec!["db", "2"], vec!["rust", "1"]]);
+
+    let out = engine
+        .execute(
+            "SELECT d.path, t.tag FROM documents d LEFT JOIN UNNEST(d.tags) AS t(tag) ON true \
+             WHERE t.tag IS NULL",
+        )
+        .unwrap();
+    assert_eq!(out.text_rows(), vec![vec!["three.md", "NULL"]]);
+
+    let out = engine
+        .execute("SELECT u.v, u.n FROM UNNEST('[10, \"x\", null]') WITH ORDINALITY AS u(v, n)")
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        vec![
+            vec![Value::Int(10), Value::Int(1)],
+            vec![Value::str("x"), Value::Int(2)],
+            vec![Value::Null, Value::Int(3)],
+        ]
+    );
+    assert!(engine.execute("SELECT * FROM UNNEST('nope')").is_err());
+}
+
+#[test]
+fn copy_to_writes_files_in_the_requested_format() {
+    let mut store = DocumentStore::new();
+    store.add_str("# Title\n\nbody, with comma\n").unwrap();
+    let engine = SqlEngine::new(&store).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let csv = dir.path().join("out.csv");
+    let out = engine
+        .execute(&format!(
+            "COPY (SELECT block_type, content FROM blocks ORDER BY pre) TO '{}'",
+            csv.display()
+        ))
+        .unwrap();
+    assert_eq!(out.rows, vec![vec![Value::Int(2)]]);
+    assert_eq!(
+        std::fs::read_to_string(&csv).unwrap(),
+        "block_type,content\nheading,Title\nparagraph,\"body, with comma\"\n"
+    );
+
+    let json = dir.path().join("out.data");
+    engine
+        .execute(&format!(
+            "COPY (SELECT depth FROM blocks WHERE block_type = 'heading') TO '{}' (FORMAT ndjson)",
+            json.display()
+        ))
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&json).unwrap(), "{\"depth\":1}\n");
+
+    assert!(
+        crate::sql::ParsedStatement::parse(&format!("COPY blocks TO '{}'", csv.display()))
+            .unwrap()
+            .touches_files()
+    );
+    assert!(engine.execute("COPY blocks FROM 'x.csv'").is_err());
+}
+
+#[test]
+fn summarize_reports_per_column_statistics() {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    let out = engine
+        .execute(&format!("SUMMARIZE {WINDOW_DATA} SELECT g, x FROM t"))
+        .unwrap();
+    assert_eq!(out.columns[0], "column_name");
+    let g = &out.rows[0];
+    assert_eq!(
+        &g[..5],
+        &[
+            Value::str("g"),
+            Value::str("text"),
+            Value::str("a"),
+            Value::str("c"),
+            Value::Int(3),
+        ]
+    );
+    assert_eq!(g[6], Value::str("a"), "top value");
+    let x = &out.rows[1];
+    assert_eq!(x[1], Value::str("integer"));
+    assert_eq!((x[2].clone(), x[3].clone()), (Value::Int(1), Value::Int(7)));
+    assert_eq!((x[7].clone(), x[8].clone()), (Value::Int(7), Value::Int(1)));
+    assert_eq!(x[5], Value::Float(20.0 / 6.0));
 }

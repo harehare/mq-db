@@ -20,8 +20,10 @@ use axum::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use clap::{Parser, Subcommand, ValueEnum};
 use mq_db::{
-    DatabaseAlias, DocumentStore, MqEngine, QueryOutput, SqlEngine, block::BlockType,
-    indexes::TokenizerKind, sql::html_escape,
+    DatabaseAlias, DocumentStore, MqEngine, QueryOutput, SqlEngine,
+    block::BlockType,
+    indexes::TokenizerKind,
+    sql::{ParsedStatement, Value, html_escape},
 };
 use serde::Deserialize;
 
@@ -196,9 +198,16 @@ enum Commands {
         /// SQL query string
         query: Option<String>,
 
-        /// Path to .mq-db store file
-        #[arg(short, long, default_value = "store.mq-db")]
-        db: PathBuf,
+        /// Path to .mq-db store file. Defaults to ./store.mq-db when it
+        /// exists; otherwise the query runs on an empty in-memory store,
+        /// which can still read files with read_markdown()/read_csv().
+        #[arg(short, long)]
+        db: Option<PathBuf>,
+
+        /// Query these Markdown files directly instead of a store: a file,
+        /// a directory or a glob such as 'docs/**/*.md'. Repeatable.
+        #[arg(long, value_name = "PATH|GLOB", conflicts_with = "db")]
+        files: Vec<String>,
 
         /// Read SQL from a file
         #[arg(short, long)]
@@ -457,6 +466,37 @@ fn load_store(db: &Path) -> anyhow::Result<DocumentStore> {
     }
     maybe_migrate(db)?;
     DocumentStore::load(db).map_err(|e| anyhow::anyhow!("Failed to load store: {}", e))
+}
+
+const DEFAULT_DB: &str = "store.mq-db";
+
+fn store_from_files(patterns: &[String]) -> anyhow::Result<DocumentStore> {
+    let mut files = Vec::new();
+    for pattern in patterns {
+        files.extend(mq_db::discover::expand_markdown_glob(pattern)?);
+    }
+    files.sort();
+    files.dedup();
+    if files.is_empty() {
+        anyhow::bail!("--files matched no Markdown files");
+    }
+    let mut store = DocumentStore::new();
+    store.set_tokenizer(mq_db::indexes::detect_tokenizer(&files))?;
+    let report = store.reindex_paths(&files, false)?;
+    for (path, err) in &report.failed {
+        eprintln!("Warning: {}: {}", path.display(), err);
+    }
+    store.load_all_indexes()?;
+    Ok(store)
+}
+
+// Long-lived stores would otherwise rebuild every index in each `SqlEngine::new`.
+fn load_store_for_queries(db: &Path) -> anyhow::Result<DocumentStore> {
+    let mut store = load_store(db)?;
+    store
+        .load_all_indexes()
+        .map_err(|e| anyhow::anyhow!("Failed to build indexes: {}", e))?;
+    Ok(store)
 }
 
 /// Open the store in lazy mode and load blocks + indexes ready for SQL execution.
@@ -881,10 +921,10 @@ async fn main() -> anyhow::Result<()> {
                             .iter()
                             .map(|h| {
                                 vec![
-                                    h.path.clone(),
-                                    h.block_type.clone(),
-                                    h.content.clone(),
-                                    h.score.to_string(),
+                                    Value::str(h.path.as_str()),
+                                    Value::str(h.block_type.as_str()),
+                                    Value::str(h.content.as_str()),
+                                    Value::Float(h.score),
                                 ]
                             })
                             .collect(),
@@ -963,6 +1003,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::Sql {
             query,
             db,
+            files,
             file,
             format,
             write_back,
@@ -977,20 +1018,30 @@ async fn main() -> anyhow::Result<()> {
                 anyhow::bail!("Provide a query argument or --file <path>");
             };
 
-            if !write_back && is_write_statement(&sql) {
+            let parsed = ParsedStatement::parse(&sql).map_err(|e| anyhow::anyhow!("{}", e))?;
+            if !write_back && parsed.needs_write_back() {
                 anyhow::bail!(
                     "UPDATE/DELETE would write back to the source Markdown file; pass --write-back to allow this."
                 );
             }
 
-            let needs_blocks =
-                write_back || !attach.is_empty() || mq_db::sql::statement_needs_blocks(&sql);
-            let mut store = open_store(&db, needs_blocks)?;
+            let needs_blocks = write_back || !attach.is_empty() || parsed.needs_blocks();
+            let mut store = if !files.is_empty() {
+                store_from_files(&files)?
+            } else {
+                match db {
+                    Some(db) => open_store(&db, needs_blocks)?,
+                    None if Path::new(DEFAULT_DB).exists() => {
+                        open_store(Path::new(DEFAULT_DB), needs_blocks)?
+                    }
+                    None => DocumentStore::new(),
+                }
+            };
             attach_all(&store, &attach)?;
             let out = if write_back {
-                store.execute_sql_mut(&sql)
+                store.execute_parsed_mut(&parsed)
             } else {
-                SqlEngine::new(&store).and_then(|e| e.execute(&sql))
+                SqlEngine::new(&store).and_then(|e| e.execute_parsed(&parsed))
             }
             .map_err(|e| anyhow::anyhow!("{}", e))?;
             match format {
@@ -1202,8 +1253,7 @@ async fn main() -> anyhow::Result<()> {
         // tui
         Commands::Tui { db } => {
             let store = if db.exists() {
-                maybe_migrate(&db)?;
-                DocumentStore::load(&db).map_err(|e| anyhow::anyhow!("{}", e))?
+                load_store_for_queries(&db)?
             } else {
                 eprintln!(
                     "No store found at {}. Starting with empty store.",
@@ -1227,7 +1277,7 @@ async fn main() -> anyhow::Result<()> {
             tls_key,
             attach,
         } => {
-            let store = load_store(&db)?;
+            let store = load_store_for_queries(&db)?;
             attach_all(&store, &attach)?;
             let store = Arc::new(store);
             let addr: SocketAddr = format!("{}:{}", host, port)
@@ -1434,13 +1484,20 @@ struct MqRequest {
 type ApiResult = Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)>;
 
 async fn serve_sql(State(store): State<SharedStore>, Json(req): Json<SqlRequest>) -> ApiResult {
-    let engine = SqlEngine::new(&store).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let out = engine
-        .execute(&req.query)
-        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
-    let v: serde_json::Value =
-        serde_json::from_str(&out.to_json()).unwrap_or(serde_json::json!([]));
-    Ok(Json(v))
+    let parsed = ParsedStatement::parse(&req.query).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    if parsed.touches_files() {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "reading or writing files (read_csv/read_json/read_markdown/COPY) is disabled over HTTP",
+        ));
+    }
+    let out = tokio::task::spawn_blocking(move || {
+        SqlEngine::new(&store).and_then(|engine| engine.execute_parsed(&parsed))
+    })
+    .await
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?
+    .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(out.to_json_value()))
 }
 
 async fn serve_mq(State(store): State<SharedStore>, Json(req): Json<MqRequest>) -> ApiResult {

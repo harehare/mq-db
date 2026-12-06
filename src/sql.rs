@@ -58,6 +58,7 @@
 mod aggregate;
 mod analysis;
 mod compiled;
+mod copy;
 mod datetime;
 mod ddl;
 mod dml;
@@ -68,6 +69,7 @@ mod external;
 mod fts;
 mod join;
 mod output;
+mod parsed;
 mod pattern;
 mod plan;
 mod query;
@@ -77,15 +79,18 @@ mod rows;
 mod scalar;
 mod scan;
 mod source_file;
+mod summarize;
 #[cfg(test)]
 mod tests;
 mod text_edit;
 mod value;
 mod vector_index;
+mod window;
 mod write_back;
 
 pub use analysis::statement_needs_blocks;
 pub use engine::SqlEngine;
 pub use output::{QueryOutput, html_escape};
+pub use parsed::ParsedStatement;
 pub use value::Value;
 pub use write_back::statement_needs_write_back;

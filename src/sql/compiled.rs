@@ -7,7 +7,7 @@ use super::expr::{
     function_arg_exprs, function_name, like_values, rlike_values,
 };
 use super::rows::eval_sql_value;
-use super::value::{Row, Value, resolve_column};
+use super::value::{Row, Value, canonical_int, resolve_column};
 use rustc_hash::FxHashSet;
 use sqlparser::ast::{BinaryOperator, DataType, Expr, Function, InTarget, UnaryOperator};
 use std::sync::Arc;
@@ -53,7 +53,10 @@ enum SetKey {
 
 fn set_key(v: &Value) -> Option<SetKey> {
     Some(match v {
-        Value::Str(s) => SetKey::Str(Arc::clone(s)),
+        Value::Str(s) => match canonical_int(s) {
+            Some(i) => SetKey::Int(i),
+            None => SetKey::Str(Arc::clone(s)),
+        },
         Value::Int(i) => SetKey::Int(*i),
         Value::Float(f) if f.is_nan() => return None,
         Value::Float(f) => SetKey::Float(if *f == 0.0 { 0 } else { f.to_bits() }),
@@ -205,7 +208,7 @@ impl Node<'_> {
             Node::IsNull(e, negated) => Value::Bool(matches!(e.eval(row), Value::Null) != *negated),
             Node::InList(e, list, negated) => {
                 let val = e.eval(row);
-                Value::Bool(list.iter().any(|item| item.eval(row) == val) != *negated)
+                Value::Bool(list.iter().any(|item| item.eval(row).sql_eq(&val)) != *negated)
             }
             Node::InSet(e, set, negated) => {
                 let found = set_key(&e.eval(row)).is_some_and(|k| set.contains(&k));
