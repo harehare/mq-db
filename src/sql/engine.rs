@@ -2,16 +2,15 @@
 
 use super::fts::{BM25_CACHE, QUERY_HAS_BM25, QUERY_TOKENIZER};
 use super::output::QueryOutput;
+use super::parsed::{Kind, ParsedStatement};
 use super::plan::expr_str_val;
 use super::rows::{ColumnNeeds, QUERY_NEEDS, ok_result};
 use crate::document::Document;
-use crate::indexes::DocumentIndex;
+use crate::indexes::{DocumentIndex, TokenizerKind};
 use crate::store::DatabaseAlias;
 use crate::{DocumentStore, MqdbError};
 use rustc_hash::FxHashMap;
 use sqlparser::ast::{ObjectType, Statement};
-use sqlparser::dialect::GenericDialect;
-use sqlparser::parser::Parser;
 
 /// Custom SQL execution engine backed by a [`DocumentStore`] reference.
 ///
@@ -31,6 +30,7 @@ pub struct SqlEngine<'a> {
     /// Identifies this engine as a transaction owner; `ThreadId` can't, since
     /// engines may share a thread or a session may move between threads.
     pub(super) session_id: u64,
+    deny_files: bool,
 }
 
 impl<'a> SqlEngine<'a> {
@@ -63,7 +63,28 @@ impl<'a> SqlEngine<'a> {
             cte_scopes: std::cell::RefCell::new(Vec::new()),
             view_stack: std::cell::RefCell::new(Vec::new()),
             session_id,
+            deny_files: false,
         })
+    }
+
+    /// Refuse every operation that reads or writes files named in SQL
+    /// (`read_csv`/`read_json`/`read_markdown`, `COPY ... TO 'file'`,
+    /// `ATTACH DATABASE`), however execution reaches it: nested queries,
+    /// `SUMMARIZE` and saved views included. For servers running SQL from
+    /// remote clients.
+    #[must_use]
+    pub fn deny_files(mut self) -> Self {
+        self.deny_files = true;
+        self
+    }
+
+    pub(super) fn check_files_allowed(&self, what: &str) -> Result<(), MqdbError> {
+        if self.deny_files {
+            return Err(MqdbError::SqlExec(format!(
+                "{what}: file access is disabled for this connection"
+            )));
+        }
+        Ok(())
     }
 
     pub(super) fn documents_with_indexes(
@@ -76,52 +97,37 @@ impl<'a> SqlEngine<'a> {
     }
 
     /// Execute a SQL statement against the store.
-    ///
-    /// Supports `SELECT`, `CREATE TABLE`, `INSERT INTO`, `DROP TABLE`,
-    /// `DESC`/`DESCRIBE`, and `SHOW TABLES`.
     pub fn execute(&self, sql: &str) -> Result<QueryOutput, MqdbError> {
+        self.execute_parsed(&ParsedStatement::parse(sql)?)
+    }
+
+    /// [`execute`](Self::execute) for an already parsed statement.
+    pub fn execute_parsed(&self, parsed: &ParsedStatement) -> Result<QueryOutput, MqdbError> {
+        // A nested engine (e.g. `read_markdown()`'s scratch store) must not
+        // leave its tokenizer behind for the rest of the outer query.
+        struct TokenizerRestore(TokenizerKind);
+        impl Drop for TokenizerRestore {
+            fn drop(&mut self) {
+                QUERY_TOKENIZER.with(|c| c.set(self.0));
+            }
+        }
+        let _tokenizer_guard = TokenizerRestore(QUERY_TOKENIZER.with(std::cell::Cell::get));
         QUERY_TOKENIZER.with(|c| c.set(self.store.tokenizer()));
+        let (stmt, facts) = match &parsed.kind {
+            Kind::Meta(text) => return self.exec_meta(text),
+            Kind::Sql(stmt, facts) => (stmt.as_ref(), facts),
+        };
 
-        // Pre-process non-standard commands (DESC / SHOW TABLES).
-        let trimmed = sql.trim().trim_end_matches(';');
-        let upper = trimmed.to_ascii_uppercase();
-        if upper.starts_with("DESC ") || upper.starts_with("DESCRIBE ") {
-            let name = trimmed
-                .split_whitespace()
-                .nth(1)
-                .unwrap_or("")
-                .to_lowercase();
-            return self.exec_desc(&name);
-        }
-        if upper == "SHOW TABLES" {
-            return self.exec_show_tables();
-        }
-        if upper == "SHOW INDEXES" || upper == "SHOW INDEX" {
-            return self.exec_show_indexes();
-        }
-        if upper.starts_with("DETACH") {
-            return self.exec_detach(trimmed);
-        }
-
-        let stmts = Parser::parse_sql(&GenericDialect {}, sql)
-            .map_err(|e| MqdbError::SqlParse(e.to_string()))?;
-        let stmt = stmts
-            .into_iter()
-            .next()
-            .ok_or_else(|| MqdbError::SqlParse("empty query".into()))?;
-
-        // Cheap text scan gating whether `exec_select` bothers resolving any
-        // `Bm25Corpus` at all; the corpora themselves are built lazily,
-        // per referenced store, in `exec_select` (see `BM25_CACHE`).
         struct Bm25QueryScope(bool);
         impl Drop for Bm25QueryScope {
             fn drop(&mut self) {
                 QUERY_HAS_BM25.with(|c| c.set(self.0));
                 BM25_CACHE.with(|c| c.borrow_mut().clear());
+                super::external::clear_markdown_stores();
             }
         }
         let prev_has_bm25 = QUERY_HAS_BM25.with(std::cell::Cell::get);
-        QUERY_HAS_BM25.with(|c| c.set(super::analysis::sql_uses_bm25(trimmed)));
+        QUERY_HAS_BM25.with(|c| c.set(facts.uses_bm25));
         let _bm25_guard = Bm25QueryScope(prev_has_bm25);
 
         struct ColumnNeedsScope(ColumnNeeds);
@@ -131,38 +137,45 @@ impl<'a> SqlEngine<'a> {
             }
         }
         let prev_needs = QUERY_NEEDS.with(std::cell::Cell::get);
-        QUERY_NEEDS.with(|c| c.set(ColumnNeeds::of_sql(trimmed)));
+        QUERY_NEEDS.with(|c| c.set(facts.needs));
         let _needs_guard = ColumnNeedsScope(prev_needs);
 
         match stmt {
-            Statement::Query(q) => self.exec_query(&q),
-            Statement::CreateTable(ct) => self.exec_create_table(&ct),
-            Statement::Insert(ins) => self.exec_insert(&ins),
-            Statement::Update(update) => self.exec_update(&update),
-            Statement::Delete(delete) => self.exec_delete(&delete),
+            Statement::Query(q) => self.exec_query(q),
+            Statement::CreateTable(ct) => self.exec_create_table(ct),
+            Statement::Insert(ins) => self.exec_insert(ins),
+            Statement::Update(update) => self.exec_update(update),
+            Statement::Delete(delete) => self.exec_delete(delete),
             Statement::Drop {
                 object_type: ObjectType::Table,
                 names,
                 if_exists,
                 ..
-            } => self.exec_drop_tables(&names, if_exists),
+            } => self.exec_drop_tables(names, *if_exists),
             Statement::Drop {
                 object_type: ObjectType::View,
                 names,
                 if_exists,
                 ..
-            } => self.exec_drop_views(&names, if_exists),
+            } => self.exec_drop_views(names, *if_exists),
             Statement::Drop {
                 object_type: ObjectType::Index,
                 names,
                 if_exists,
                 ..
-            } => self.exec_drop_indexes(&names, if_exists),
-            Statement::CreateIndex(ci) => self.exec_create_index(&ci),
-            Statement::CreateView(cv) => self.exec_create_view(&cv),
+            } => self.exec_drop_indexes(names, *if_exists),
+            Statement::CreateIndex(ci) => self.exec_create_index(ci),
+            Statement::CreateView(cv) => self.exec_create_view(cv),
             Statement::Explain {
                 analyze, statement, ..
-            } => self.exec_explain(analyze, &statement),
+            } => self.exec_explain(*analyze, statement),
+            Statement::Copy {
+                source,
+                to,
+                target,
+                options,
+                ..
+            } => self.exec_copy(source, *to, target, options),
             Statement::Vacuum(_) => Err(MqdbError::SqlExec(
                 "VACUUM is a CLI command, not a SQL statement here — run `mq-db vacuum --db <path>`".into(),
             )),
@@ -183,7 +196,8 @@ impl<'a> SqlEngine<'a> {
                 database_file_name,
                 ..
             } => {
-                let path = expr_str_val(&database_file_name).ok_or_else(|| {
+                self.check_files_allowed("ATTACH DATABASE")?;
+                let path = expr_str_val(database_file_name).ok_or_else(|| {
                     MqdbError::SqlExec(
                         "ATTACH DATABASE: file path must be a string literal".into(),
                     )
@@ -193,8 +207,30 @@ impl<'a> SqlEngine<'a> {
                 Ok(ok_result())
             }
             _ => Err(MqdbError::SqlExec(
-                "unsupported statement; supported: SELECT, CREATE TABLE, INSERT INTO, UPDATE, DELETE, DROP TABLE, CREATE VIEW, DROP VIEW, CREATE INDEX ... USING hnsw, DROP INDEX, ATTACH DATABASE, DETACH, DESC, SHOW TABLES, SHOW INDEXES, EXPLAIN, BEGIN, COMMIT, ROLLBACK".into(),
+                "unsupported statement; supported: SELECT, COPY ... TO, CREATE TABLE, INSERT INTO, UPDATE, DELETE, DROP TABLE, CREATE VIEW, DROP VIEW, CREATE INDEX ... USING hnsw, DROP INDEX, ATTACH DATABASE, DETACH, DESC, SHOW TABLES, SHOW INDEXES, EXPLAIN, BEGIN, COMMIT, ROLLBACK".into(),
             )),
         }
+    }
+
+    fn exec_meta(&self, trimmed: &str) -> Result<QueryOutput, MqdbError> {
+        let upper = trimmed.to_ascii_uppercase();
+        if upper.starts_with("DESC ") || upper.starts_with("DESCRIBE ") {
+            let name = trimmed
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("")
+                .to_lowercase();
+            return self.exec_desc(&name);
+        }
+        if let Some(target) = upper.strip_prefix("SUMMARIZE ").map(|_| &trimmed[10..]) {
+            return self.exec_summarize(target);
+        }
+        if upper == "SHOW TABLES" {
+            return self.exec_show_tables();
+        }
+        if upper == "SHOW INDEXES" || upper == "SHOW INDEX" {
+            return self.exec_show_indexes();
+        }
+        self.exec_detach(trimmed)
     }
 }

@@ -49,31 +49,18 @@ pub(super) struct ColumnNeeds {
 }
 
 impl ColumnNeeds {
+    pub(super) const NONE: ColumnNeeds = ColumnNeeds {
+        content: false,
+        content_hash: false,
+        properties: false,
+        anchor: false,
+    };
     pub(super) const ALL: ColumnNeeds = ColumnNeeds {
         content: true,
         content_hash: true,
         properties: true,
         anchor: true,
     };
-
-    /// Cheap text scan, conservative: any `*` other than in `count(*)` may
-    /// expand to every column, and a column name anywhere in the text counts.
-    pub(super) fn of_sql(sql: &str) -> ColumnNeeds {
-        let sql: String = sql
-            .to_ascii_lowercase()
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        if sql.replace("count(*)", "").contains('*') {
-            return ColumnNeeds::ALL;
-        }
-        ColumnNeeds {
-            content: sql.contains("content"),
-            content_hash: sql.contains("content_hash"),
-            properties: sql.contains("properties"),
-            anchor: sql.contains("anchor"),
-        }
-    }
 
     pub(super) fn merge(self, other: ColumnNeeds) -> ColumnNeeds {
         ColumnNeeds {
@@ -157,7 +144,7 @@ pub(super) fn block_anchors(doc: &Document) -> Vec<String> {
     anchors
 }
 
-const BLOCK_COLUMNS: [&str; 11] = [
+pub(super) const BLOCK_COLUMNS: [&str; 11] = [
     "id",
     "document_id",
     "block_type",
@@ -418,6 +405,6 @@ pub(super) fn require_unqualified(name: &ObjectName) -> Result<String, MqdbError
 pub(super) fn ok_result() -> QueryOutput {
     QueryOutput {
         columns: vec!["result".to_string()],
-        rows: vec![vec!["ok".to_string()]],
+        rows: vec![vec![Value::str("ok".to_string())]],
     }
 }

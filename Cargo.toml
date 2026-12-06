@@ -13,7 +13,7 @@ license = "MIT"
 mq-markdown = "0.11.1"
 mq-lang = "0.11.1"
 thiserror = "2.0"
-sqlparser = "0.64"
+sqlparser = { version = "0.64", features = ["visitor"] }
 clap = { version = "4", features = ["derive", "env"] }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }

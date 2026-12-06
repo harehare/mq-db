@@ -3,6 +3,7 @@
 use super::aggregate::{AggPlan, group_by_of, has_aggregate};
 use super::analysis::{
     collect_subqueries, expr_has_subquery, validate_expr_columns, validate_projection_columns,
+    value_to_expr,
 };
 use super::compiled::CompiledExpr;
 use super::engine::SqlEngine;
@@ -11,7 +12,6 @@ use super::external::table_factor_ident;
 use super::fts::{
     Bm25CorpusScope, QUERY_HAS_BM25, TableBm25Scope, TableTokenizersScope, TokenizerScope,
 };
-use super::join::parse_display_value;
 use super::output::QueryOutput;
 use super::plan::{candidate_hints_for_where, from_names_unshadowed_blocks};
 use super::result_ops::{
@@ -19,14 +19,16 @@ use super::result_ops::{
     unwrap_nested,
 };
 use super::rewrite::{fold_constants, substitute_outer_refs_query};
-use super::rows::qualified_block_columns;
-use super::value::{Row, Value};
+use super::rows::{ident_value, qualified_block_columns};
+use super::value::{Row, Value, ValueKey, row_key};
+use super::window;
 use crate::MqdbError;
 use crate::indexes::IndexHint;
 use rustc_hash::FxHashMap;
 use sqlparser::ast::{
-    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, InTarget, Query, Select,
-    SetExpr, SetOperator, SetQuantifier, TableFactor, Value as SqlValue, Values,
+    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, InTarget, Query,
+    Select, SelectItem, SetExpr, SetOperator, SetQuantifier, TableFactor, TableWithJoins,
+    Value as SqlValue, Values,
 };
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -152,10 +154,10 @@ impl<'a> SqlEngine<'a> {
         let columns = anchor_out.columns.clone();
         let mut result_rows = anchor_out.rows.clone();
         let mut working = anchor_out.rows;
-        let mut seen: std::collections::HashSet<Vec<String>> = if all {
-            std::collections::HashSet::new()
+        let mut seen: rustc_hash::FxHashSet<Vec<ValueKey>> = if all {
+            Default::default()
         } else {
-            result_rows.iter().cloned().collect()
+            result_rows.iter().map(|r| row_key(r)).collect()
         };
 
         let mut iterations = 0usize;
@@ -193,7 +195,7 @@ impl<'a> SqlEngine<'a> {
             working = step_out
                 .rows
                 .into_iter()
-                .filter(|row| all || seen.insert(row.clone()))
+                .filter(|row| all || seen.insert(row_key(row)))
                 .collect();
             result_rows.extend(working.iter().cloned());
         }
@@ -232,12 +234,20 @@ impl<'a> SqlEngine<'a> {
                     columns: vec![].into(),
                     values: vec![],
                 };
-                let out: Vec<Vec<String>> = rows
+                let out: Vec<Vec<Value>> = rows
                     .iter()
-                    .map(|row| row.iter().map(|e| eval_expr(e, &empty).display()).collect())
+                    .map(|row| row.iter().map(|e| eval_expr(e, &empty)).collect())
                     .collect();
+                let width = out.first().map_or(0, Vec::len);
+                if let Some(bad) = out.iter().position(|r| r.len() != width) {
+                    return Err(MqdbError::SqlExec(format!(
+                        "VALUES row {} has {} values, expected {width}",
+                        bad + 1,
+                        out[bad].len()
+                    )));
+                }
                 Ok(QueryOutput {
-                    columns: vec![],
+                    columns: (1..=width).map(|i| format!("column{i}")).collect(),
                     rows: out,
                 })
             }
@@ -263,6 +273,9 @@ impl<'a> SqlEngine<'a> {
         limit: Option<&Expr>,
         offset: Option<&Expr>,
     ) -> Result<QueryOutput, MqdbError> {
+        if let Some(resolved) = self.resolve_projection_subqueries(select)? {
+            return self.exec_select(&resolved, order_by, limit, offset);
+        }
         // Match FROM's own tokenizer, not necessarily this engine's; the
         // default for an unqualified column, overridden per-alias below for
         // `match`/`score`/`bm25` calls against a non-driving joined table.
@@ -305,7 +318,9 @@ impl<'a> SqlEngine<'a> {
         // Unlike `hint`, a skip has no later row-by-row recheck, so only
         // allow it for a single un-joined FROM table (no alias ambiguity).
         let zone_filter = where_expr.filter(|_| single_unjoined_from);
-        if let Some(prefix) = self.streamable_blocks_prefix(select)
+        let windowed = window::has_window_or_qualify(select, order_by);
+        if !windowed
+            && let Some(prefix) = self.streamable_blocks_prefix(select)
             && let Some(out) = self.select_blocks_streaming(
                 select,
                 &prefix,
@@ -323,11 +338,12 @@ impl<'a> SqlEngine<'a> {
         // Best-effort "does this column exist" check, against the schema of
         // whatever FROM actually materialised (joins included). Skipped when
         // that's empty: a `FROM`-less `SELECT` (no schema at all) or a
-        // table with zero rows (nothing to infer a schema from), rather
-        // than false-reject; the tradeoff is a real typo against an empty
-        // table still silently passing, same as before this check existed.
-        let known_columns: Vec<String> =
-            rows.first().map(|r| r.columns.to_vec()).unwrap_or_default();
+        // table with zero rows whose schema is not declared, rather than
+        // false-reject.
+        let known_columns: Vec<String> = match rows.first() {
+            Some(r) => r.columns.to_vec(),
+            None => self.declared_columns(&select.from),
+        };
         if !known_columns.is_empty() {
             if let Some(where_expr) = &select.selection {
                 validate_expr_columns(where_expr, &known_columns)?;
@@ -349,7 +365,29 @@ impl<'a> SqlEngine<'a> {
             && matches!(where_expr.map(unwrap_nested), Some(Expr::Function(_)))
             && from_names_unshadowed_blocks(&select.from[0], &self.cte_scopes.borrow());
         if !where_fully_indexed && let Some(where_expr) = &select.selection {
-            if expr_has_subquery(where_expr) && self.where_is_correlated(where_expr, rows.first()) {
+            let schema_sample;
+            let sample = match rows.first() {
+                Some(r) => Some(r),
+                None if !known_columns.is_empty() => {
+                    schema_sample = Row {
+                        columns: known_columns.clone().into(),
+                        values: vec![Value::Null; known_columns.len()],
+                    };
+                    Some(&schema_sample)
+                }
+                None => None,
+            };
+            if expr_has_subquery(where_expr) && self.where_is_correlated(where_expr, sample) {
+                if rows.is_empty() {
+                    // No row will execute the subquery, so an unknown table
+                    // in it would otherwise go unreported.
+                    let mut subqueries = Vec::new();
+                    collect_subqueries(where_expr, &mut subqueries);
+                    let mut ctes = Vec::new();
+                    for q in subqueries {
+                        self.check_query_relations(q, &mut ctes)?;
+                    }
+                }
                 // A subquery may be correlated (reference this row's
                 // columns), so it must be re-resolved per row rather than
                 // once up front.
@@ -375,8 +413,104 @@ impl<'a> SqlEngine<'a> {
             }
         }
 
-        // 3. PROJECT / GROUP / ORDER / LIMIT
+        // 3. WINDOW / QUALIFY, then PROJECT / GROUP / ORDER / LIMIT
+        if windowed {
+            if has_aggregate(&select.projection) || !group_by_of(select).is_empty() {
+                return Err(MqdbError::SqlExec(
+                    "window functions cannot be combined with GROUP BY or aggregates in one SELECT; \
+                     aggregate in a subquery or CTE first"
+                        .into(),
+                ));
+            }
+            let (select, order_by, rows, known_columns) =
+                window::apply(select, order_by, rows, known_columns)?;
+            return self.project_and_aggregate(
+                &select,
+                rows,
+                &order_by,
+                limit,
+                offset,
+                &known_columns,
+            );
+        }
         self.project_and_aggregate(select, rows, order_by, limit, offset, &known_columns)
+    }
+
+    /// `select` with each uncorrelated subquery in its SELECT list replaced by
+    /// its value, or `None` when the list has none.
+    fn resolve_projection_subqueries(&self, select: &Select) -> Result<Option<Select>, MqdbError> {
+        let has_subquery = select.projection.iter().any(|item| match item {
+            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                expr_has_subquery(e)
+            }
+            _ => false,
+        });
+        if !has_subquery {
+            return Ok(None);
+        }
+        let mut resolved = select.clone();
+        for item in &mut resolved.projection {
+            match item {
+                SelectItem::UnnamedExpr(e) if expr_has_subquery(e) => {
+                    // Keep the subquery text as the column name, as before resolving.
+                    let alias = Ident::new(e.to_string());
+                    *item = SelectItem::ExprWithAlias {
+                        expr: self.resolve_subqueries(e, None)?,
+                        alias,
+                    };
+                }
+                SelectItem::ExprWithAlias { expr, .. } if expr_has_subquery(expr) => {
+                    *expr = self.resolve_subqueries(expr, None)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(Some(resolved))
+    }
+
+    /// Qualified columns of a `CREATE TABLE` table that is the whole FROM
+    /// clause, so an empty one still has a schema for `*` and column checks.
+    fn declared_columns(&self, from: &[TableWithJoins]) -> Vec<String> {
+        let [twj] = from else { return Vec::new() };
+        let TableFactor::Table {
+            name,
+            alias,
+            args: None,
+            ..
+        } = &twj.relation
+        else {
+            return Vec::new();
+        };
+        let [ident] = name.0.as_slice() else {
+            return Vec::new();
+        };
+        let table = ident_value(ident).to_lowercase();
+        let shadowed = !twj.joins.is_empty()
+            || self
+                .cte_scopes
+                .borrow()
+                .iter()
+                .any(|scope| scope.contains_key(&table))
+            || self.store.views.read().unwrap().contains_key(&table);
+        if shadowed {
+            return Vec::new();
+        }
+        let prefix = alias
+            .as_ref()
+            .map_or(table.as_str(), |a| a.name.value.as_str());
+        self.store
+            .custom_tables
+            .read()
+            .unwrap()
+            .get(&table)
+            .map(|state| {
+                state
+                    .columns
+                    .iter()
+                    .map(|c| format!("{prefix}.{c}"))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn streamable_blocks_prefix(&self, select: &Select) -> Option<String> {
@@ -492,8 +626,9 @@ impl<'a> SqlEngine<'a> {
 
     /// Whether `expr` must be resolved per row: some subquery references the
     /// outer row's columns. Substitution depends only on column names, which are identical for
-    /// every row, so one sample row decides it for all of them. No rows
-    /// means nothing is evaluated per row, so "uncorrelated" is safe.
+    /// every row, so one sample row (or a null row of the declared schema)
+    /// decides it for all of them. Without either, nothing is known to
+    /// correlate.
     fn where_is_correlated(&self, expr: &Expr, sample: Option<&Row>) -> bool {
         let Some(sample) = sample else {
             return false;
@@ -503,6 +638,76 @@ impl<'a> SqlEngine<'a> {
         subqueries
             .into_iter()
             .any(|q| substitute_outer_refs_query(q, sample) != *q)
+    }
+
+    /// Errors on a plain table name in `query` (and its nested WHERE
+    /// subqueries) that no CTE, view, built-in or custom table provides.
+    /// Names only; nothing is executed.
+    fn check_query_relations(
+        &self,
+        query: &Query,
+        ctes: &mut Vec<String>,
+    ) -> Result<(), MqdbError> {
+        let before = ctes.len();
+        if let Some(with) = &query.with {
+            ctes.extend(
+                with.cte_tables
+                    .iter()
+                    .map(|c| c.alias.name.value.to_lowercase()),
+            );
+        }
+        let result = match query.body.as_ref() {
+            SetExpr::Select(select) => self.check_select_relations(select, ctes),
+            _ => Ok(()),
+        };
+        ctes.truncate(before);
+        result
+    }
+
+    fn check_select_relations(
+        &self,
+        select: &Select,
+        ctes: &mut Vec<String>,
+    ) -> Result<(), MqdbError> {
+        for twj in &select.from {
+            let factors =
+                std::iter::once(&twj.relation).chain(twj.joins.iter().map(|j| &j.relation));
+            for factor in factors {
+                let TableFactor::Table {
+                    name, args: None, ..
+                } = factor
+                else {
+                    continue;
+                };
+                let [ident] = name.0.as_slice() else { continue };
+                let table = ident_value(ident).to_lowercase();
+                let known = matches!(table.as_str(), "blocks" | "links" | "documents")
+                    || ctes.contains(&table)
+                    || self
+                        .cte_scopes
+                        .borrow()
+                        .iter()
+                        .any(|s| s.contains_key(&table))
+                    || self.store.views.read().unwrap().contains_key(&table)
+                    || self
+                        .store
+                        .custom_tables
+                        .read()
+                        .unwrap()
+                        .contains_key(&table);
+                if !known {
+                    return Err(MqdbError::SqlExec(format!("unknown table: {table}")));
+                }
+            }
+        }
+        if let Some(where_expr) = &select.selection {
+            let mut nested = Vec::new();
+            collect_subqueries(where_expr, &mut nested);
+            for q in nested {
+                self.check_query_relations(q, ctes)?;
+            }
+        }
+        Ok(())
     }
 
     /// Resolves scalar subqueries, `[NOT] IN (SELECT ...)`, and
@@ -560,19 +765,23 @@ impl<'a> SqlEngine<'a> {
             Expr::Subquery(q) => {
                 let q = self.correlate_subquery(q, outer_row);
                 let out = self.exec_query(&q)?;
-                let val = out
+                if out.columns.len() != 1 {
+                    return Err(MqdbError::SqlExec(format!(
+                        "scalar subquery must return one column, got {}",
+                        out.columns.len()
+                    )));
+                }
+                if out.rows.len() > 1 {
+                    return Err(MqdbError::SqlExec(format!(
+                        "scalar subquery returned {} rows, expected at most one",
+                        out.rows.len()
+                    )));
+                }
+                Ok(out
                     .rows
                     .first()
                     .and_then(|r| r.first())
-                    .map(|s| {
-                        if let Ok(n) = s.parse::<i64>() {
-                            Expr::Value(SqlValue::Number(n.to_string(), false).with_empty_span())
-                        } else {
-                            Expr::Value(SqlValue::SingleQuotedString(s.clone()).with_empty_span())
-                        }
-                    })
-                    .unwrap_or(Expr::Value(SqlValue::Null.with_empty_span()));
-                Ok(val)
+                    .map_or(Expr::Value(SqlValue::Null.with_empty_span()), value_to_expr))
             }
             Expr::In {
                 expr: e,
@@ -587,19 +796,12 @@ impl<'a> SqlEngine<'a> {
                     // No row to evaluate the left-hand side against yet (the
                     // subquery is uncorrelated and resolved once), so expand
                     // into a literal list evaluated per row later.
-                    // Cells are rendered text, so offer each numeric-looking
-                    // one as both a string and a number rather than guess.
-                    let mut list = Vec::new();
-                    for s in out.rows.iter().filter_map(|r| r.first()) {
-                        list.push(Expr::Value(
-                            SqlValue::SingleQuotedString(s.clone()).with_empty_span(),
-                        ));
-                        if s.parse::<i64>().is_ok() || s.parse::<f64>().is_ok() {
-                            list.push(Expr::Value(
-                                SqlValue::Number(s.clone(), false).with_empty_span(),
-                            ));
-                        }
-                    }
+                    let list = out
+                        .rows
+                        .iter()
+                        .filter_map(|r| r.first())
+                        .map(value_to_expr)
+                        .collect();
                     return Ok(Expr::In {
                         expr: Box::new(needle_expr),
                         target: InTarget::List(list),
@@ -608,13 +810,11 @@ impl<'a> SqlEngine<'a> {
                     });
                 };
                 let needle_val = eval_expr(&needle_expr, row);
-                let found = out.rows.iter().any(|r| {
-                    r.first().is_some_and(|s| {
-                        !matches!(needle_val, super::value::Value::Null)
-                            && (needle_val.as_str() == Some(s.as_str())
-                                || parse_display_value(s) == needle_val)
-                    })
-                });
+                let found = !needle_val.is_null()
+                    && out
+                        .rows
+                        .iter()
+                        .any(|r| r.first().is_some_and(|v| v.sql_eq(&needle_val)));
                 let result = if *negated { !found } else { found };
                 Ok(Expr::Value(SqlValue::Boolean(result).with_empty_span()))
             }

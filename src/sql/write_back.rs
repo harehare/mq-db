@@ -2,7 +2,9 @@
 
 use super::engine::SqlEngine;
 use super::expr::{eval_expr, retain_matching};
+use super::inline_edit;
 use super::output::QueryOutput;
+use super::parsed::{Kind, ParsedStatement};
 use super::rewrite::fold_constants;
 use super::rows::{ident_value, ok_result, require_unqualified};
 use super::source_file;
@@ -16,8 +18,6 @@ use sqlparser::ast::{
     AssignmentTarget, Expr, FromTable, Insert, SetExpr, Statement, TableFactor, TableObject,
     TableWithJoins, Values,
 };
-use sqlparser::dialect::GenericDialect;
-use sqlparser::parser::Parser;
 
 /// A single matched `blocks` row targeted by `UPDATE`/`DELETE`, identified
 /// by `(document_id, pre)`: `pre` is a unique per-document DFS number, so
@@ -50,20 +50,21 @@ fn single_table_name(twj: &TableWithJoins) -> Result<String, MqdbError> {
 /// that does not parse needs nothing, since executing it only reports the
 /// parse error.
 pub fn statement_needs_write_back(sql: &str) -> bool {
-    let Ok(stmts) = Parser::parse_sql(&GenericDialect {}, sql) else {
-        return false;
-    };
+    ParsedStatement::parse(sql).is_ok_and(|p| p.needs_write_back())
+}
+
+pub(super) fn statement_writes_markdown(stmt: &Statement) -> bool {
     let is_blocks = |twj: &TableWithJoins| single_table_name(twj).is_ok_and(|n| n == "blocks");
-    match stmts.first() {
-        Some(Statement::Update(update)) => {
+    match stmt {
+        Statement::Update(update) => {
             single_table_name(&update.table).map_or(true, |n| n == "blocks")
         }
-        Some(Statement::Delete(delete)) => {
+        Statement::Delete(delete) => {
             let (FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables)) =
                 &delete.from;
             tables.len() != 1 || tables.iter().any(is_blocks) || !delete.tables.is_empty()
         }
-        Some(Statement::Insert(ins)) => match &ins.table {
+        Statement::Insert(ins) => match &ins.table {
             TableObject::TableName(name) => {
                 require_unqualified(name).map_or(true, |n| n == "blocks")
             }
@@ -285,6 +286,7 @@ fn plan_edit(
     block: &Block,
     edit: &MatchedBlockEdit,
     matched: &FxHashSet<u32>,
+    original: &str,
 ) -> Result<Action, MqdbError> {
     let span = block.span.as_ref().ok_or_else(|| {
         MqdbError::SqlExec("write-back requires source spans; reindex without --no-spans".into())
@@ -338,6 +340,34 @@ fn plan_edit(
                 line: span.start_line,
                 column,
                 text: new_content.to_string(),
+            })
+        }
+        BlockType::Paragraph => {
+            let source = original
+                .lines()
+                .skip(span.start_line.saturating_sub(1))
+                .take(span.end_line + 1 - span.start_line.max(1))
+                .collect::<Vec<_>>()
+                .join("\n");
+            // `content` is the paragraph without its link/emphasis markup;
+            // edit only the changed text so that markup survives.
+            let text = if source == block.content {
+                render_replacement(block, new_content)?
+            } else {
+                inline_edit::splice_paragraph(original, span, &block.content, new_content)
+                    .ok_or_else(|| {
+                        MqdbError::SqlExec(format!(
+                            "paragraph '{}' contains links or formatting, and this change cannot be \
+                             placed in its Markdown unambiguously; to replace the whole paragraph, \
+                             DELETE it and INSERT a new one",
+                            block.content.lines().next().unwrap_or("")
+                        ))
+                    })?
+            };
+            Ok(Action::ReplaceLines {
+                start_line: span.start_line,
+                end_line: span.end_line,
+                text,
             })
         }
         _ => Ok(Action::ReplaceLines {
@@ -530,7 +560,7 @@ fn apply_matched_edits(
                     .iter()
                     .find(|b| b.pre == edit.pre)
                     .ok_or_else(|| MqdbError::SqlExec("matched block no longer exists".into()))?;
-                actions.push(plan_edit(&doc.blocks, block, edit, &matched)?);
+                actions.push(plan_edit(&doc.blocks, block, edit, &matched, &original)?);
             }
             (path, original, actions)
         };
@@ -934,30 +964,21 @@ impl DocumentStore {
     /// behind an explicit opt-in before calling this: write-back mutates
     /// the user's Markdown source on disk.
     pub fn execute_sql_mut(&mut self, sql: &str) -> Result<QueryOutput, MqdbError> {
-        let trimmed = sql.trim().trim_end_matches(';');
-        let upper = trimmed.to_ascii_uppercase();
-        if upper.starts_with("DESC ")
-            || upper.starts_with("DESCRIBE ")
-            || upper == "SHOW TABLES"
-            || upper == "SHOW INDEXES"
-            || upper == "SHOW INDEX"
-        {
-            return SqlEngine::with_session(self, self.write_session)?.execute(sql);
-        }
+        self.execute_parsed_mut(&ParsedStatement::parse(sql)?)
+    }
 
-        let stmts = Parser::parse_sql(&GenericDialect {}, sql)
-            .map_err(|e| MqdbError::SqlParse(e.to_string()))?;
-        let stmt = stmts
-            .into_iter()
-            .next()
-            .ok_or_else(|| MqdbError::SqlParse("empty query".into()))?;
-
-        match stmt {
-            Statement::Update(_) if !statement_needs_write_back(sql) => {
-                SqlEngine::with_session(self, self.write_session)?.execute(sql)
-            }
-            Statement::Delete(_) if !statement_needs_write_back(sql) => {
-                SqlEngine::with_session(self, self.write_session)?.execute(sql)
+    /// [`execute_sql_mut`](Self::execute_sql_mut) for an already parsed statement.
+    pub fn execute_parsed_mut(
+        &mut self,
+        parsed: &ParsedStatement,
+    ) -> Result<QueryOutput, MqdbError> {
+        let Kind::Sql(stmt, _) = &parsed.kind else {
+            return SqlEngine::with_session(self, self.write_session)?.execute_parsed(parsed);
+        };
+        let writes_markdown = statement_writes_markdown(stmt);
+        match stmt.as_ref() {
+            Statement::Update(_) | Statement::Delete(_) if !writes_markdown => {
+                SqlEngine::with_session(self, self.write_session)?.execute_parsed(parsed)
             }
             Statement::Update(update) => {
                 if update.from.is_some() {
@@ -997,7 +1018,7 @@ impl DocumentStore {
                 let n = apply_matched_edits(self, edits)?;
                 Ok(QueryOutput {
                     columns: vec!["updated".to_string()],
-                    rows: vec![vec![n.to_string()]],
+                    rows: vec![vec![Value::Int(n as i64)]],
                 })
             }
             Statement::Delete(delete) => {
@@ -1016,7 +1037,7 @@ impl DocumentStore {
                 let n = apply_matched_edits(self, edits)?;
                 Ok(QueryOutput {
                     columns: vec!["deleted".to_string()],
-                    rows: vec![vec![n.to_string()]],
+                    rows: vec![vec![Value::Int(n as i64)]],
                 })
             }
             Statement::Insert(ins) => {
@@ -1025,14 +1046,14 @@ impl DocumentStore {
                     _ => return Err(MqdbError::SqlExec("unsupported INSERT target".into())),
                 };
                 if table_name == "blocks" {
-                    let specs = collect_new_blocks(&ins)?;
+                    let specs = collect_new_blocks(ins)?;
                     let n = apply_new_blocks(self, specs)?;
                     Ok(QueryOutput {
                         columns: vec!["inserted".to_string()],
-                        rows: vec![vec![n.to_string()]],
+                        rows: vec![vec![Value::Int(n as i64)]],
                     })
                 } else {
-                    SqlEngine::with_session(self, self.write_session)?.execute(sql)
+                    SqlEngine::with_session(self, self.write_session)?.execute_parsed(parsed)
                 }
             }
             Statement::Rollback { .. } => {
@@ -1042,15 +1063,15 @@ impl DocumentStore {
                 } else {
                     Ok(QueryOutput {
                         columns: vec!["result".to_string()],
-                        rows: vec![vec![format!(
+                        rows: vec![vec![Value::str(format!(
                             "rolled back (note: {} source file(s) were already modified by write-back and cannot be reverted: {})",
                             unrevertable.len(),
                             unrevertable.join(", ")
-                        )]],
+                        ))]],
                     })
                 }
             }
-            _ => SqlEngine::with_session(self, self.write_session)?.execute(sql),
+            _ => SqlEngine::with_session(self, self.write_session)?.execute_parsed(parsed),
         }
     }
 }

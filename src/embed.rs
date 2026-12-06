@@ -183,7 +183,7 @@ pub fn sync_embeddings(
         engine.execute(&format!("DELETE FROM {table}"))?;
     } else {
         let models = engine.execute(&format!("SELECT DISTINCT model FROM {table}"))?;
-        if let Some(other) = models.rows.iter().find(|r| r[0] != cfg.model) {
+        if let Some(other) = models.text_rows().iter().find(|r| r[0] != cfg.model) {
             return Err(MqdbError::Embed(format!(
                 "table '{table}' holds embeddings from model '{}', not '{}'; \
                  use --rebuild to replace them or a different --table",
@@ -196,7 +196,7 @@ pub fn sync_embeddings(
         .execute(&format!(
             "DELETE FROM {table} WHERE content_hash NOT IN (SELECT content_hash FROM blocks)"
         ))?
-        .rows
+        .text_rows()
         .first()
         .and_then(|r| r.first())
         .and_then(|n| n.parse::<usize>().ok())
@@ -207,7 +207,7 @@ pub fn sync_embeddings(
             "SELECT count(DISTINCT content_hash) FROM blocks \
              WHERE block_type NOT IN ('yaml', 'toml') AND content <> ''",
         )?
-        .rows[0][0]
+        .text_rows()[0][0]
         .parse::<usize>()
         .unwrap_or(0);
     let pending = engine.execute(&format!(
@@ -215,7 +215,7 @@ pub fn sync_embeddings(
          WHERE block_type NOT IN ('yaml', 'toml') AND content <> '' \
          AND content_hash NOT IN (SELECT content_hash FROM {table})"
     ))?;
-    let todo = pending.rows;
+    let todo = pending.text_rows();
     let mut report = EmbedReport {
         embedded: 0,
         up_to_date: total_blocks.saturating_sub(todo.len()),
@@ -246,7 +246,7 @@ pub fn sync_embeddings(
     // Vectors of different lengths cannot share an index or be compared.
     let mut dims = engine
         .execute(&format!("SELECT embedding FROM {table} LIMIT 1"))?
-        .rows
+        .text_rows()
         .first()
         .and_then(|r| crate::vector::parse_vector_text(&r[0]))
         .map(|v| v.len());
@@ -298,7 +298,7 @@ pub fn sync_embeddings(
     if cfg.build_index && store.find_vector_index(table, "embedding").is_none() {
         let has_rows = engine
             .execute(&format!("SELECT count(*) FROM {table}"))?
-            .rows[0][0]
+            .text_rows()[0][0]
             != "0";
         if has_rows {
             let index = format!("{table}_hnsw");
@@ -336,7 +336,7 @@ pub fn semantic_hits(
                 "table '{table}' does not exist; run `mq-db embed` first"
             ))
         })?
-        .rows;
+        .text_rows();
     let model = match models.as_slice() {
         [] => {
             return Err(MqdbError::Embed(format!(
@@ -352,7 +352,7 @@ pub fn semantic_hits(
     };
     let stored_dims = engine
         .execute(&format!("SELECT embedding FROM {table} LIMIT 1"))?
-        .rows
+        .text_rows()
         .first()
         .and_then(|r| crate::vector::parse_vector_text(&r[0]))
         .map(|v| v.len());
@@ -379,7 +379,7 @@ pub fn semantic_hits(
     // set until enough blocks come back or every embedding has been tried.
     let total = engine
         .execute(&format!("SELECT count(*) FROM {table}"))?
-        .rows[0][0]
+        .text_rows()[0][0]
         .parse::<usize>()
         .unwrap_or(0);
     let max_k = total.clamp(1, 100_000);
@@ -393,8 +393,8 @@ pub fn semantic_hits(
              ORDER BY v.score DESC, d.path ASC LIMIT {limit}",
             sql_quote(&vector_json(&vector))
         ))?;
-        if out.rows.len() >= limit || k >= max_k {
-            break out.rows;
+        if out.text_rows().len() >= limit || k >= max_k {
+            break out.text_rows();
         }
         k = k.saturating_mul(4).min(max_k);
     };
@@ -577,9 +577,9 @@ mod tests {
         // Same content under a different document: shares the embedding.
         let engine = SqlEngine::new(&store).unwrap();
         let rows = engine.execute("SELECT count(*) FROM emb").unwrap();
-        assert_eq!(rows.rows[0][0], "3");
+        assert_eq!(rows.text_rows()[0][0], "3");
         let sample = engine.execute("SELECT embedding FROM emb LIMIT 1").unwrap();
-        assert!(sample.rows[0][0].starts_with('['));
+        assert!(sample.text_rows()[0][0].starts_with('['));
 
         // A stale row for a vanished block is removed.
         engine
@@ -637,7 +637,7 @@ mod tests {
             .unwrap()
             .execute("SELECT count(*) FROM emb")
             .unwrap()
-            .rows[0][0]
+            .text_rows()[0][0]
             .parse()
             .unwrap();
         assert_eq!(store.get_vector_index(&name).unwrap().unwrap().len(), total);
@@ -714,7 +714,11 @@ mod tests {
             .unwrap()
             .execute("SELECT count(*) FROM emb")
             .unwrap();
-        assert_eq!(rows.rows, all.rows, "nothing incompatible was stored");
+        assert_eq!(
+            rows.text_rows(),
+            all.text_rows(),
+            "nothing incompatible was stored"
+        );
 
         let mut rebuild = c;
         rebuild.rebuild = true;
@@ -825,7 +829,8 @@ mod tests {
             .execute("SELECT count(*) FROM emb")
             .unwrap();
         assert_eq!(
-            kept.rows[0][0], "6",
+            kept.text_rows()[0][0],
+            "6",
             "the three finished batches were saved"
         );
 

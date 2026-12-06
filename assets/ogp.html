@@ -17,16 +17,16 @@
 <style>
   :root {
     /* dark palette — matches docs/index.html @media (prefers-color-scheme: dark) */
-    --c-paper: #1b1714;
-    --c-paper-alt: #231e1a;
-    --c-paper-deep: #383028;
-    --c-line: #2c2620;
-    --c-term: #131010;
-    --c-ink: #ece4d8;
-    --c-ink-dim: #a89c8c;
-    --c-ink-faint: #6b6156;
-    --c-accent: #d9714f;
-    --c-mark: #d6a84c;
+    --c-paper: #0d1220;
+    --c-paper-alt: #141b2d;
+    --c-paper-deep: #27314a;
+    --c-line: #1f2740;
+    --c-term: #101728;
+    --c-ink: #f4f4f5;
+    --c-ink-dim: #a5adc2;
+    --c-ink-faint: #737c94;
+    --c-accent: #f97316;
+    --c-mark: #86d6aa;
   }
   * { box-sizing: border-box; }
   html, body {
@@ -66,7 +66,7 @@
     padding: 0 22px;
     display: flex; align-items: center; gap: 10px;
     border: 1px solid var(--c-paper-deep);
-    border-radius: 4px;
+    border-radius: 0;
     background: var(--c-paper-alt);
     font-size: 17px; font-weight: 500;
   }
@@ -76,7 +76,7 @@
   .card {
     left: 664px; top: 65px; width: 490px; height: 500px;
     border: 1px solid var(--c-paper-deep);
-    border-radius: 8px;
+    border-radius: 0;
     background: var(--c-paper-alt);
     overflow: hidden;
   }
@@ -95,7 +95,7 @@
     font-size: 20px; font-weight: 500;
   }
   .row:last-child { border-bottom: 0; }
-  .row .bar { width: 4px; height: 26px; border-radius: 2px; background: transparent; }
+  .row .bar { width: 4px; height: 26px; border-radius: 0; background: transparent; }
   .row .name { flex: 1; }
   .row .iv { font-size: 14px; font-weight: 400; color: var(--c-ink-dim); }
   .row.sec .name { font-weight: 700; color: var(--c-ink); }
@@ -117,14 +117,13 @@
 </head>
 <body>
   <svg class="abs logo" viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg">
-    <ellipse cx="50" cy="78" rx="32" ry="12" fill="#B3402C"/>
-    <rect x="18" y="28" width="64" height="50" fill="#B3402C"/>
-    <ellipse cx="50" cy="28" rx="32" ry="12" fill="#B3402C"/>
-    <path d="M30 66 L30 46 L40 58 L50 46 L60 58 L70 46 L70 66" fill="none" stroke="#FAF6EF" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M14 24 V76 A36 12 0 0 0 86 76 V24 Z" fill="#F97316"/>
+    <ellipse cx="50" cy="24" rx="36" ry="12" fill="#F97316"/>
+    <path d="M30 72 V46 L40 59 L50 46 L60 59 L70 46 V72" fill="none" stroke="#0D1220" stroke-width="8" stroke-linecap="square" stroke-linejoin="miter"/>
   </svg>
   <div class="abs brand">mq-db</div>
 
-  <div class="abs tagline">Your Markdown is<br />already <em>a database.</em></div>
+  <div class="abs tagline">SQL for your<br /><em>Markdown.</em></div>
 
   <div class="abs desc">
     Interval-indexed block storage for Markdown.<br />

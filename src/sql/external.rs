@@ -1,11 +1,32 @@
-//! `read_csv()` / `read_json()` table functions.
+//! `read_csv()` / `read_json()` / `read_markdown()` table functions.
 
+use super::engine::SqlEngine;
+use super::join::output_to_rows;
 use super::join::parse_display_value;
 use super::plan::expr_str_val;
+use super::rows::BLOCK_COLUMNS;
 use super::rows::{ident_value, qualify_row};
 use super::value::{Row, Value};
-use crate::MqdbError;
+use crate::{DocumentStore, MqdbError};
+use rustc_hash::FxHashMap;
 use sqlparser::ast::{FunctionArg, FunctionArgExpr, TableFactor, TableFunctionArgs};
+use std::rc::Rc;
+
+/// The glob of a `read_markdown('…')` relation, else `None`.
+pub(super) fn read_markdown_pattern(factor: &TableFactor) -> Option<String> {
+    let TableFactor::Table {
+        name,
+        args: Some(args),
+        ..
+    } = factor
+    else {
+        return None;
+    };
+    if name.0.last().map(ident_value)?.to_lowercase() != "read_markdown" {
+        return None;
+    }
+    table_function_path_arg("read_markdown", args).ok()
+}
 
 pub(super) fn table_factor_ident(factor: &TableFactor) -> Option<String> {
     match factor {
@@ -25,10 +46,58 @@ pub(super) fn resolve_table_function(
     match name {
         "read_csv" => read_csv_rows(&path, prefix),
         "read_json" => read_json_rows(&path, prefix),
+        "read_markdown" => read_markdown_rows(&path, prefix),
         _ => Err(MqdbError::SqlExec(format!(
             "unknown table function: {name}"
         ))),
     }
+}
+
+thread_local! {
+    static MARKDOWN_STORES: std::cell::RefCell<FxHashMap<String, Rc<DocumentStore>>> =
+        std::cell::RefCell::new(FxHashMap::default());
+}
+
+/// Forget the scratch stores `read_markdown()` parsed during this query.
+pub(super) fn clear_markdown_stores() {
+    MARKDOWN_STORES.with(|c| c.borrow_mut().clear());
+}
+
+/// The files `pattern` names, parsed into a scratch store that lives for the
+/// current query, so the rows and the full-text statistics come from one parse.
+pub(super) fn markdown_store(pattern: &str) -> Result<Rc<DocumentStore>, MqdbError> {
+    if let Some(store) = MARKDOWN_STORES.with(|c| c.borrow().get(pattern).cloned()) {
+        return Ok(store);
+    }
+    let files = crate::discover::expand_markdown_glob(pattern)?;
+    let mut store = DocumentStore::new();
+    store.set_tokenizer(crate::indexes::detect_tokenizer(&files))?;
+    let report = store.reindex_paths(&files, false)?;
+    if let Some((path, err)) = report.failed.first() {
+        return Err(MqdbError::SqlExec(format!(
+            "read_markdown('{pattern}'): {}: {err}",
+            path.display()
+        )));
+    }
+    let store = Rc::new(store);
+    MARKDOWN_STORES.with(|c| c.borrow_mut().insert(pattern.to_string(), store.clone()));
+    Ok(store)
+}
+
+/// `blocks` rows of the files `pattern` names, each with the source file's `path`.
+fn read_markdown_rows(pattern: &str, prefix: &str) -> Result<Vec<Row>, MqdbError> {
+    let store = markdown_store(pattern)?;
+    let columns: Vec<String> = BLOCK_COLUMNS
+        .iter()
+        .map(|c| format!("b.{c} AS {c}"))
+        .collect();
+    let sql = format!(
+        "SELECT d.path AS path, {} FROM blocks b JOIN documents d ON d.id = b.document_id \
+         ORDER BY b.document_id, b.pre",
+        columns.join(", ")
+    );
+    let out = SqlEngine::new(&store)?.execute(&sql)?;
+    Ok(output_to_rows(&out, prefix))
 }
 
 fn table_function_path_arg(name: &str, args: &TableFunctionArgs) -> Result<String, MqdbError> {

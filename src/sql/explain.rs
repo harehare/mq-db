@@ -8,6 +8,7 @@ use super::plan::{
     zone_map_skip,
 };
 use super::result_ops::{limit_expr_of, offset_expr_of, unwrap_nested};
+use super::value::Value;
 use crate::MqdbError;
 use crate::block::BlockType;
 use crate::indexes::IndexHint;
@@ -132,7 +133,10 @@ impl<'a> SqlEngine<'a> {
 
         Ok(QueryOutput {
             columns: vec!["step".to_string(), "detail".to_string()],
-            rows: rows.into_iter().map(|(s, d)| vec![s, d]).collect(),
+            rows: rows
+                .into_iter()
+                .map(|(s, d)| vec![Value::str(s), Value::str(d)])
+                .collect(),
         })
     }
 

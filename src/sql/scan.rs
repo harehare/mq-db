@@ -7,10 +7,11 @@ use super::join::{
     combine_rows, combined_columns, cross_join, hash_equi_join, null_extend_row, output_to_rows,
 };
 use super::output::QueryOutput;
+use super::parsed::StatementFacts;
 use super::plan::{find_equi_join_exprs, zone_map_skip};
 use super::rewrite::fold_constants;
 use super::rows::{
-    BlockRowBuilder, ColumnNeeds, QUERY_NEEDS, block_anchors, doc_to_row, ident_value, link_rows,
+    BlockRowBuilder, QUERY_NEEDS, block_anchors, doc_to_row, ident_value, link_rows,
     qualified_block_columns, qualify_row,
 };
 use super::value::{Row, Value};
@@ -35,8 +36,44 @@ impl<'a> SqlEngine<'a> {
                 values: vec![],
             }]);
         }
-        let mut rows = self.table_rows_with_hint(&from[0].relation, hint, zone_filter)?;
+        let mut rows = if matches!(from[0].relation, TableFactor::UNNEST { .. }) {
+            let unit = Row {
+                columns: Vec::<String>::new().into(),
+                values: vec![],
+            };
+            unnest_lateral(vec![unit], &from[0].relation, false, None)?
+        } else {
+            self.table_rows_with_hint(&from[0].relation, hint, zone_filter)?
+        };
         for join in &from[0].joins {
+            if matches!(join.relation, TableFactor::UNNEST { .. }) {
+                let (outer, constraint) = match &join.join_operator {
+                    JoinOperator::Join(c) | JoinOperator::Inner(c) | JoinOperator::CrossJoin(c) => {
+                        (false, c)
+                    }
+                    JoinOperator::Left(c) | JoinOperator::LeftOuter(c) => (true, c),
+                    JoinOperator::CrossApply => (false, &JoinConstraint::None),
+                    JoinOperator::OuterApply => (true, &JoinConstraint::None),
+                    other => {
+                        return Err(MqdbError::SqlExec(format!(
+                            "unsupported join type with UNNEST: {other:?}"
+                        )));
+                    }
+                };
+                let on = match constraint {
+                    JoinConstraint::On(on) => {
+                        Some(fold_constants(&self.resolve_subqueries(on, None)?))
+                    }
+                    JoinConstraint::None => None,
+                    _ => {
+                        return Err(MqdbError::SqlExec(
+                            "a join with UNNEST supports only ON".into(),
+                        ));
+                    }
+                };
+                rows = unnest_lateral(rows, &join.relation, outer, on.as_ref())?;
+                continue;
+            }
             // Joined tables always full-scan (join partner)
             let right = self.table_rows_with_hint(&join.relation, &IndexHint::FullScan, None)?;
             let outer = matches!(
@@ -90,12 +127,15 @@ impl<'a> SqlEngine<'a> {
             }
         }
         for twj in from.iter().skip(1) {
-            let right = self.table_rows_with_hint(&twj.relation, &IndexHint::FullScan, None)?;
-            rows = cross_join(rows, right);
-            for join in &twj.joins {
-                let right2 =
-                    self.table_rows_with_hint(&join.relation, &IndexHint::FullScan, None)?;
-                rows = cross_join(rows, right2);
+            for factor in
+                std::iter::once(&twj.relation).chain(twj.joins.iter().map(|j| &j.relation))
+            {
+                rows = if matches!(factor, TableFactor::UNNEST { .. }) {
+                    unnest_lateral(rows, factor, false, None)?
+                } else {
+                    let right = self.table_rows_with_hint(factor, &IndexHint::FullScan, None)?;
+                    cross_join(rows, right)
+                };
             }
         }
         Ok(rows)
@@ -123,6 +163,25 @@ impl<'a> SqlEngine<'a> {
                 let a = alias.as_ref().map(|a| a.name.value.clone());
                 (schema, n, a, args.clone())
             }
+            TableFactor::Derived {
+                subquery, alias, ..
+            } => {
+                let prefix = alias.as_ref().map_or("subquery", |a| a.name.value.as_str());
+                let mut out = self.exec_query(subquery)?;
+                if let Some(a) = alias
+                    && !a.columns.is_empty()
+                {
+                    if a.columns.len() != out.columns.len() {
+                        return Err(MqdbError::SqlExec(format!(
+                            "subquery '{prefix}' has {} column aliases but returns {} columns",
+                            a.columns.len(),
+                            out.columns.len()
+                        )));
+                    }
+                    out.columns = a.columns.iter().map(|c| c.name.value.clone()).collect();
+                }
+                return Ok(output_to_rows(&out, prefix));
+            }
             _ => return Err(MqdbError::SqlExec("unsupported FROM clause".into())),
         };
 
@@ -131,6 +190,7 @@ impl<'a> SqlEngine<'a> {
             if table_name == "vector_search" {
                 return self.vector_search_rows(func_args, &prefix);
             }
+            self.check_files_allowed(&table_name)?;
             return resolve_table_function(&table_name, func_args, &prefix);
         }
 
@@ -299,18 +359,18 @@ impl<'a> SqlEngine<'a> {
         }
         self.view_stack.borrow_mut().push(name.to_string());
         let outer_needs = QUERY_NEEDS.with(std::cell::Cell::get);
-        QUERY_NEEDS.with(|c| c.set(outer_needs.merge(ColumnNeeds::of_sql(sql_text))));
         let result = (|| {
-            let stmts = Parser::parse_sql(&GenericDialect {}, sql_text)
-                .map_err(|e| MqdbError::SqlParse(e.to_string()))?;
-            let stmt = stmts
+            let stmt = Parser::parse_sql(&GenericDialect {}, sql_text)
+                .map_err(|e| MqdbError::SqlParse(e.to_string()))?
                 .into_iter()
                 .next()
                 .ok_or_else(|| MqdbError::SqlParse("empty view query".into()))?;
-            let Statement::Query(query) = stmt else {
+            let Statement::Query(query) = &stmt else {
                 return Err(MqdbError::SqlExec("view query is not a SELECT".into()));
             };
-            self.exec_query(&query)
+            let view_needs = StatementFacts::of(&stmt).needs;
+            QUERY_NEEDS.with(|c| c.set(outer_needs.merge(view_needs)));
+            self.exec_query(query)
         })();
         QUERY_NEEDS.with(|c| c.set(outer_needs));
         self.view_stack.borrow_mut().pop();
@@ -328,4 +388,134 @@ impl<'a> SqlEngine<'a> {
             prefix,
         ))
     }
+}
+
+/// `UNNEST(expr, ...)`: for each row of `rows`, one output row per element of
+/// the JSON array each `expr` gives for it (several arrays are zipped, the
+/// shorter padded with NULL). With `outer`, a row whose arrays are all empty
+/// is kept once with NULLs.
+fn unnest_lateral(
+    rows: Vec<Row>,
+    factor: &TableFactor,
+    outer: bool,
+    on: Option<&Expr>,
+) -> Result<Vec<Row>, MqdbError> {
+    let TableFactor::UNNEST {
+        alias,
+        array_exprs,
+        with_offset,
+        with_ordinality,
+        with_offset_alias,
+    } = factor
+    else {
+        unreachable!("caller checked UNNEST");
+    };
+    let prefix = alias.as_ref().map_or("unnest", |a| a.name.value.as_str());
+    let mut names: Vec<String> = match alias {
+        Some(a) if !a.columns.is_empty() => {
+            a.columns.iter().map(|c| c.name.value.clone()).collect()
+        }
+        _ if array_exprs.len() == 1 => vec!["unnest".to_string()],
+        _ => (1..=array_exprs.len())
+            .map(|i| format!("unnest{i}"))
+            .collect(),
+    };
+    let numbered = *with_ordinality || *with_offset;
+    if numbered && names.len() == array_exprs.len() {
+        names.push(match with_offset_alias {
+            Some(a) => a.value.clone(),
+            None if *with_offset => "offset".to_string(),
+            None => "ordinality".to_string(),
+        });
+    }
+    let expected = array_exprs.len() + usize::from(numbered);
+    if names.len() != expected {
+        return Err(MqdbError::SqlExec(format!(
+            "UNNEST alias names {} columns but produces {expected}",
+            names.len()
+        )));
+    }
+    let element_columns: Arc<[String]> = names.iter().map(|n| format!("{prefix}.{n}")).collect();
+    let Some(first) = rows.first() else {
+        return Ok(rows);
+    };
+    let left_columns = Arc::clone(&first.columns);
+    let compiled: Vec<CompiledExpr> = array_exprs
+        .iter()
+        .map(|e| CompiledExpr::new(e, &left_columns))
+        .collect();
+
+    let predicate =
+        on.map(|e| CompiledExpr::new(e, &combined_columns(&left_columns, &element_columns)));
+    let mut out = Vec::new();
+    for row in &rows {
+        let before = out.len();
+        let arrays = compiled
+            .iter()
+            .map(|e| json_array_elements(&e.eval(row)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let len = arrays.iter().map(Vec::len).max().unwrap_or(0);
+        for i in 0..len {
+            let mut values: Vec<Value> = arrays
+                .iter()
+                .map(|a| a.get(i).cloned().unwrap_or(Value::Null))
+                .collect();
+            if numbered {
+                values.push(Value::Int(i as i64 + i64::from(!*with_offset)));
+            }
+            let combined = combine_rows(
+                row,
+                &Row {
+                    columns: Arc::clone(&element_columns),
+                    values,
+                },
+            );
+            if predicate.as_ref().is_none_or(|p| p.is_truthy(&combined)) {
+                out.push(combined);
+            }
+        }
+        if outer && out.len() == before {
+            out.push(combine_rows(
+                row,
+                &Row {
+                    columns: Arc::clone(&element_columns),
+                    values: vec![Value::Null; element_columns.len()],
+                },
+            ));
+        }
+    }
+    Ok(out)
+}
+
+fn json_array_elements(v: &Value) -> Result<Vec<Value>, MqdbError> {
+    let text = match v {
+        Value::Null => return Ok(Vec::new()),
+        Value::Str(s) => s,
+        other => {
+            return Err(MqdbError::SqlExec(format!(
+                "UNNEST expects a JSON array, got {}",
+                other.display()
+            )));
+        }
+    };
+    let parsed: serde_json::Value = serde_json::from_str(text)
+        .map_err(|_| MqdbError::SqlExec(format!("UNNEST expects a JSON array, got '{text}'")))?;
+    let serde_json::Value::Array(items) = parsed else {
+        return Err(MqdbError::SqlExec(format!(
+            "UNNEST expects a JSON array, got '{text}'"
+        )));
+    };
+    Ok(items
+        .into_iter()
+        .map(|item| match item {
+            serde_json::Value::Null => Value::Null,
+            serde_json::Value::Bool(b) => Value::Bool(b),
+            serde_json::Value::Number(n) => n
+                .as_i64()
+                .map(Value::Int)
+                .unwrap_or_else(|| Value::Float(n.as_f64().unwrap_or(f64::NAN))),
+            serde_json::Value::String(s) => Value::str(s),
+            nested => Value::str(nested.to_string()),
+        })
+        .collect())
 }

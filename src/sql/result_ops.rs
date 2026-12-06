@@ -3,9 +3,9 @@
 use super::compiled::CompiledExpr;
 use super::expr::eval_expr;
 use super::output::QueryOutput;
-use super::value::{Row, Value};
+use super::value::{Row, Value, ValueKey, row_key};
 use crate::MqdbError;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use sqlparser::ast::{
     Expr, LimitClause, OrderByExpr, OrderBySort, Query, SetOperator, SetQuantifier,
 };
@@ -62,17 +62,21 @@ pub(super) fn apply_order_by_exprs(
     *rows = order.into_iter().filter_map(|i| taken[i].take()).collect();
 }
 
-fn multiset_counts(rows: &[Vec<String>]) -> FxHashMap<Vec<String>, usize> {
+fn multiset_counts(rows: &[Vec<Value>]) -> FxHashMap<Vec<ValueKey>, usize> {
     let mut counts = FxHashMap::default();
     for r in rows {
-        *counts.entry(r.clone()).or_insert(0) += 1;
+        *counts.entry(row_key(r)).or_insert(0) += 1;
     }
     counts
 }
 
-fn dedup_rows(mut rows: Vec<Vec<String>>) -> Vec<Vec<String>> {
-    let mut seen = std::collections::HashSet::new();
-    rows.retain(|r| seen.insert(r.clone()));
+fn key_set(rows: &[Vec<Value>]) -> FxHashSet<Vec<ValueKey>> {
+    rows.iter().map(|r| row_key(r)).collect()
+}
+
+pub(super) fn dedup_rows(mut rows: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
+    let mut seen = FxHashSet::default();
+    rows.retain(|r| seen.insert(row_key(r)));
     rows
 }
 
@@ -112,7 +116,7 @@ pub(super) fn combine_set_operation(
             let mut right_counts = multiset_counts(&right.rows);
             left.rows
                 .into_iter()
-                .filter(|r| match right_counts.get_mut(r) {
+                .filter(|r| match right_counts.get_mut(&row_key(r)) {
                     Some(c) if *c > 0 => {
                         *c -= 1;
                         true
@@ -122,11 +126,11 @@ pub(super) fn combine_set_operation(
                 .collect()
         }
         (SetOperator::Intersect, false) => {
-            let right_set: std::collections::HashSet<_> = right.rows.into_iter().collect();
+            let right_set = key_set(&right.rows);
             dedup_rows(
                 left.rows
                     .into_iter()
-                    .filter(|r| right_set.contains(r))
+                    .filter(|r| right_set.contains(&row_key(r)))
                     .collect(),
             )
         }
@@ -134,7 +138,7 @@ pub(super) fn combine_set_operation(
             let mut right_counts = multiset_counts(&right.rows);
             left.rows
                 .into_iter()
-                .filter(|r| match right_counts.get_mut(r) {
+                .filter(|r| match right_counts.get_mut(&row_key(r)) {
                     Some(c) if *c > 0 => {
                         *c -= 1;
                         false
@@ -144,11 +148,11 @@ pub(super) fn combine_set_operation(
                 .collect()
         }
         (SetOperator::Except | SetOperator::Minus, false) => {
-            let right_set: std::collections::HashSet<_> = right.rows.into_iter().collect();
+            let right_set = key_set(&right.rows);
             dedup_rows(
                 left.rows
                     .into_iter()
-                    .filter(|r| !right_set.contains(r))
+                    .filter(|r| !right_set.contains(&row_key(r)))
                     .collect(),
             )
         }

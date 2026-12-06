@@ -9,7 +9,8 @@ use super::result_ops::{
     apply_limit_offset, apply_order_by_exprs, expr_structurally_eq, limit_offset_counts,
 };
 use super::rows::{eval_sql_value, ident_value};
-use super::value::{Row, Value};
+use super::value::{Row, Value, ValueKey, row_key, value_key};
+use super::window::HIDDEN_PREFIX;
 use crate::MqdbError;
 use rustc_hash::FxHashMap;
 use sqlparser::ast::{
@@ -29,6 +30,7 @@ fn projection_columns(
         let cols: &[String] = first_row.map_or(known_columns, |r| &r.columns);
         return cols
             .iter()
+            .filter(|c| !c.starts_with(HIDDEN_PREFIX))
             .map(|c| c.split('.').next_back().unwrap_or(c).to_string())
             .collect();
     }
@@ -63,12 +65,18 @@ enum ProjItem<'e> {
 
 struct Projector<'e> {
     wildcard_only: bool,
+    // Window results computed for this SELECT live in trailing hidden columns.
+    visible: usize,
     items: Vec<ProjItem<'e>>,
 }
 
 impl<'e> Projector<'e> {
     fn new(projection: &'e [SelectItem], columns: &Arc<[String]>) -> Self {
         Self {
+            visible: columns
+                .iter()
+                .position(|c| c.starts_with(HIDDEN_PREFIX))
+                .unwrap_or(columns.len()),
             wildcard_only: projection.len() == 1
                 && matches!(projection[0], SelectItem::Wildcard(_)),
             items: projection
@@ -85,14 +93,14 @@ impl<'e> Projector<'e> {
         }
     }
 
-    fn project(&self, row: &Row) -> Vec<String> {
+    fn project(&self, row: &Row) -> Vec<Value> {
         if self.wildcard_only {
-            return row.values.iter().map(Value::display).collect();
+            return row.values[..self.visible.min(row.values.len())].to_vec();
         }
         self.items
             .iter()
             .map(|item| match item {
-                ProjItem::Expr(e) => e.eval(row).display(),
+                ProjItem::Expr(e) => e.eval(row),
                 ProjItem::Other(SelectItem::QualifiedWildcard(kind, _)) => {
                     let prefix = match kind {
                         sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(name) => {
@@ -101,30 +109,68 @@ impl<'e> Projector<'e> {
                         _ => String::new(),
                     };
                     let prefix = format!("{prefix}.");
-                    row.columns
-                        .iter()
-                        .zip(row.values.iter())
-                        .filter(|(c, _)| c.starts_with(&prefix))
-                        .map(|(_, v)| v.display())
-                        .collect::<Vec<_>>()
-                        .join(",")
+                    Value::str(
+                        row.columns
+                            .iter()
+                            .zip(row.values.iter())
+                            .filter(|(c, _)| c.starts_with(&prefix))
+                            .map(|(_, v)| v.display())
+                            .collect::<Vec<_>>()
+                            .join(","),
+                    )
                 }
-                ProjItem::Other(_) => row
-                    .values
-                    .iter()
-                    .map(Value::display)
-                    .collect::<Vec<_>>()
-                    .join(","),
+                ProjItem::Other(_) => Value::str(
+                    row.values
+                        .iter()
+                        .map(Value::display)
+                        .collect::<Vec<_>>()
+                        .join(","),
+                ),
             })
             .collect()
     }
 }
 
-/// The `GROUP BY` expressions of `select`; empty for none or `GROUP BY ALL`.
+/// The `GROUP BY` expressions of `select`, with `GROUP BY 2` read as the
+/// second SELECT item and `GROUP BY ALL` as every non-aggregate item.
 pub(super) fn group_by_of(select: &Select) -> Vec<Expr> {
     match &select.group_by {
-        GroupByExpr::Expressions(exprs, _) => exprs.clone(),
-        _ => vec![],
+        GroupByExpr::Expressions(exprs, _) => exprs
+            .iter()
+            .map(|e| projection_ordinal(e, &select.projection).unwrap_or_else(|| e.clone()))
+            .collect(),
+        GroupByExpr::All(_) => {
+            if !has_aggregate(&select.projection) {
+                return vec![];
+            }
+            select
+                .projection
+                .iter()
+                .filter_map(|item| match item {
+                    SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }
+                        if !is_agg_expr(e) && !matches!(e, Expr::Value(_)) =>
+                    {
+                        Some(e.clone())
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+}
+
+/// The SELECT item an integer literal `n` names (1-based), as in `ORDER BY 2`.
+fn projection_ordinal(expr: &Expr, projection: &[SelectItem]) -> Option<Expr> {
+    let Expr::Value(v) = expr else {
+        return None;
+    };
+    let sqlparser::ast::Value::Number(n, _) = &v.value else {
+        return None;
+    };
+    let idx = n.parse::<usize>().ok()?.checked_sub(1)?;
+    match projection.get(idx)? {
+        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e.clone()),
+        _ => None,
     }
 }
 
@@ -136,7 +182,7 @@ pub(super) fn has_aggregate(projection: &[SelectItem]) -> bool {
 }
 
 fn is_agg_expr(expr: &Expr) -> bool {
-    matches!(expr, Expr::Function(f) if {
+    matches!(expr, Expr::Function(f) if f.over.is_none() && {
         let name = f.name.0.last().map(ident_value).unwrap_or("").to_lowercase();
         is_aggregate_name(&name)
     })
@@ -178,26 +224,26 @@ fn eval_agg_row(
     key_vals: &[Value],
     first_row: Option<&Row>,
     agg_value: &dyn Fn(&Function) -> Value,
-) -> Vec<String> {
+) -> Vec<Value> {
     projection
         .iter()
         .map(|item| {
             let expr = match item {
                 SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => e,
-                _ => return String::new(),
+                _ => return Value::Null,
             };
             match expr {
-                Expr::Function(f) => agg_value(f).display(),
+                Expr::Function(f) if is_agg_expr(expr) => agg_value(f),
                 other => {
                     if let Some(ki) = group_by_exprs
                         .iter()
                         .position(|e| expr_structurally_eq(e, other))
                     {
-                        key_vals.get(ki).map(|v| v.display()).unwrap_or_default()
+                        key_vals.get(ki).cloned().unwrap_or(Value::Null)
                     } else {
                         first_row
-                            .map(|r| eval_expr(other, r).display())
-                            .unwrap_or_default()
+                            .map(|r| eval_expr(other, r))
+                            .unwrap_or(Value::Null)
                     }
                 }
             }
@@ -250,7 +296,8 @@ enum Acc {
     Count(i64),
     CountDistinct(Vec<Value>),
     Concat(String, String, bool),
-    Sum(f64),
+    // Float total, plus the exact integer total while every input is an integer.
+    Sum(f64, Option<i64>, bool),
     Min(Option<Value>),
     Max(Option<Value>),
     Avg(f64, usize),
@@ -263,7 +310,7 @@ impl Acc {
             "count" if is_distinct(f) => Acc::CountDistinct(Vec::new()),
             "count" => Acc::Count(0),
             "group_concat" | "string_agg" => Acc::Concat(String::new(), agg_separator(f), false),
-            "sum" => Acc::Sum(empty_f64_sum()),
+            "sum" => Acc::Sum(empty_f64_sum(), Some(0), false),
             "min" => Acc::Min(None),
             "max" => Acc::Max(None),
             "avg" => Acc::Avg(empty_f64_sum(), 0),
@@ -292,9 +339,14 @@ impl Acc {
                     *any = true;
                 }
             }
-            Acc::Sum(sum) => {
+            Acc::Sum(sum, int_sum, any) => {
                 if let Some(x) = v.as_f64() {
                     *sum += x;
+                    *any = true;
+                    *int_sum = match v {
+                        Value::Int(i) => int_sum.and_then(|s| s.checked_add(i)),
+                        _ => None,
+                    };
                 }
             }
             Acc::Min(cur) => {
@@ -324,7 +376,8 @@ impl Acc {
             Acc::Count(n) => Value::Int(*n),
             Acc::CountDistinct(seen) => Value::Int(seen.len() as i64),
             Acc::Concat(out, _, _) => Value::str(out.as_str()),
-            Acc::Sum(sum) => Value::Float(*sum),
+            Acc::Sum(_, Some(i), true) => Value::Int(*i),
+            Acc::Sum(sum, _, _) => Value::Float(*sum),
             Acc::Min(v) | Acc::Max(v) => v.clone().unwrap_or(Value::Null),
             Acc::Avg(_, 0) => Value::Null,
             Acc::Avg(sum, n) => Value::Float(*sum / *n as f64),
@@ -488,8 +541,8 @@ pub(super) struct Aggregator<'p> {
     plan: &'p AggPlan<'p>,
     compiled: Option<Compiled<'p>>,
     groups: Vec<Group>,
-    single: FxHashMap<String, usize>,
-    multi: FxHashMap<Vec<String>, usize>,
+    single: FxHashMap<ValueKey, usize>,
+    multi: FxHashMap<Vec<ValueKey>, usize>,
 }
 
 impl<'p> Aggregator<'p> {
@@ -519,24 +572,15 @@ impl<'p> Aggregator<'p> {
             0
         } else {
             let key: Vec<Value> = compiled.keys.iter().map(|e| e.eval(row)).collect();
+            let next = self.groups.len();
             let found = if let [k] = key.as_slice() {
-                match k {
-                    Value::Str(s) => self.single.get(&**s).copied(),
-                    other => self.single.get(&other.display()).copied(),
-                }
+                *self.single.entry(value_key(k)).or_insert(next)
             } else {
-                let strs: Vec<String> = key.iter().map(Value::display).collect();
-                self.multi.get(&strs).copied()
+                *self.multi.entry(row_key(&key)).or_insert(next)
             };
             match found {
-                Some(i) => i,
-                None => {
-                    if let [k] = key.as_slice() {
-                        self.single.insert(k.display(), self.groups.len());
-                    } else {
-                        let strs: Vec<String> = key.iter().map(Value::display).collect();
-                        self.multi.insert(strs, self.groups.len());
-                    }
+                i if i < next => i,
+                _ => {
                     let g = self.new_group(key);
                     self.groups.push(g);
                     self.groups.len() - 1
@@ -612,7 +656,7 @@ impl<'p> Aggregator<'p> {
             });
             kept = order.into_iter().map(|i| kept[i]).collect();
         }
-        let out_rows: Vec<Vec<String>> = kept
+        let out_rows: Vec<Vec<Value>> = kept
             .iter()
             .map(|g| {
                 eval_agg_row(
@@ -635,6 +679,9 @@ impl<'p> Aggregator<'p> {
 /// <name>` alias rather than an input column; resolve that one level so
 /// `eval_agg_expr_value` sees the aliased expression itself.
 fn resolve_order_expr_alias(expr: &Expr, projection: &[SelectItem]) -> Expr {
+    if let Some(e) = projection_ordinal(expr, projection) {
+        return e;
+    }
     if let Expr::Identifier(id) = expr {
         for item in projection {
             if let SelectItem::ExprWithAlias { expr: inner, alias } = item
@@ -725,7 +772,7 @@ impl<'a> SqlEngine<'a> {
             apply_order_by_exprs(&mut rows, &resolved, keep);
         }
 
-        let project = |rows: Vec<Row>| -> Vec<Vec<String>> {
+        let project = |rows: Vec<Row>| -> Vec<Vec<Value>> {
             let Some(first) = rows.first() else {
                 return Vec::new();
             };
@@ -734,9 +781,9 @@ impl<'a> SqlEngine<'a> {
         };
         let result = if distinct {
             let mut seen = std::collections::HashSet::new();
-            let cells: Vec<Vec<String>> = project(rows)
+            let cells: Vec<Vec<Value>> = project(rows)
                 .into_iter()
-                .filter(|cells| seen.insert(cells.clone()))
+                .filter(|cells| seen.insert(row_key(cells)))
                 .collect();
             apply_limit_offset(cells, limit, offset)
         } else {

@@ -104,7 +104,7 @@ impl SqlEngine<'_> {
             if ci.if_not_exists {
                 return Ok(QueryOutput {
                     columns: vec!["result".to_string()],
-                    rows: vec![vec!["already exists".to_string()]],
+                    rows: vec![vec![Value::str("already exists".to_string())]],
                 });
             }
             return Err(err(format!("index '{name}' already exists")));
@@ -130,7 +130,7 @@ impl SqlEngine<'_> {
         self.store.note_catalog_mutation(self.session_id);
         Ok(QueryOutput {
             columns: vec!["result".to_string()],
-            rows: vec![vec![summary]],
+            rows: vec![vec![Value::str(summary)]],
         })
     }
 
@@ -159,7 +159,7 @@ impl SqlEngine<'_> {
         }
         Ok(QueryOutput {
             columns: vec!["result".to_string()],
-            rows: vec![vec![format!("{dropped} index(es) dropped")]],
+            rows: vec![vec![Value::str(format!("{dropped} index(es) dropped"))]],
         })
     }
 
@@ -302,11 +302,11 @@ impl SqlEngine<'_> {
                 .into_iter()
                 .map(|(name, table, column, current)| {
                     vec![
-                        name,
-                        table,
-                        column,
-                        "hnsw".to_string(),
-                        if current { "ready" } else { "stale" }.to_string(),
+                        Value::str(name),
+                        Value::str(table),
+                        Value::str(column),
+                        Value::str("hnsw"),
+                        Value::str(if current { "ready" } else { "stale" }),
                     ]
                 })
                 .collect(),
@@ -370,14 +370,14 @@ mod tests {
             vec_text(i)
         ))
         .unwrap()
-        .rows
+        .text_rows()
         .into_iter()
         .map(|r| r[0].clone())
         .collect()
     }
 
     fn indexes(e: &SqlEngine) -> Vec<Vec<String>> {
-        e.execute("SHOW INDEXES").unwrap().rows
+        e.execute("SHOW INDEXES").unwrap().text_rows()
     }
 
     #[test]
@@ -390,9 +390,13 @@ mod tests {
                 vec_text(12)
             ))
             .unwrap();
-        assert_eq!(out.rows.len(), 3);
-        assert_eq!(out.rows[0][0], "12");
-        let scores: Vec<f64> = out.rows.iter().map(|r| r[1].parse().unwrap()).collect();
+        assert_eq!(out.text_rows().len(), 3);
+        assert_eq!(out.text_rows()[0][0], "12");
+        let scores: Vec<f64> = out
+            .text_rows()
+            .iter()
+            .map(|r| r[1].parse().unwrap())
+            .collect();
         assert!((scores[0] - 1.0).abs() < 1e-4);
         assert!(scores.windows(2).all(|w| w[0] >= w[1]));
     }
@@ -405,7 +409,7 @@ mod tests {
         let out = e
             .execute("CREATE INDEX emb_hnsw ON emb USING hnsw (v)")
             .unwrap();
-        assert!(out.rows[0][0].starts_with("ok (300 vectors, 3 dimensions"));
+        assert!(out.text_rows()[0][0].starts_with("ok (300 vectors, 3 dimensions"));
         let indexed: Vec<Vec<String>> = (0..300).step_by(23).map(|i| search(&e, i, 5)).collect();
         assert_eq!(indexed, exact);
         assert_eq!(
@@ -454,7 +458,11 @@ mod tests {
         let hits = e
             .execute("SELECT id FROM vector_search('emb', 'v', '[0.3, 0.3, 0.3]', 1)")
             .unwrap();
-        assert_eq!(hits.rows[0][0], "extra", "the new row must be findable");
+        assert_eq!(
+            hits.text_rows()[0][0],
+            "extra",
+            "the new row must be findable"
+        );
     }
 
     #[test]
@@ -505,10 +513,10 @@ mod tests {
         let again = e
             .execute("CREATE INDEX IF NOT EXISTS i ON emb USING hnsw (v)")
             .unwrap();
-        assert_eq!(again.rows[0][0], "already exists");
+        assert_eq!(again.text_rows()[0][0], "already exists");
         e.execute("DROP INDEX IF EXISTS nothing").unwrap();
         assert_eq!(
-            e.execute("DROP INDEX i").unwrap().rows[0][0],
+            e.execute("DROP INDEX i").unwrap().text_rows()[0][0],
             "1 index(es) dropped"
         );
         assert!(indexes(&e).is_empty());
@@ -521,7 +529,11 @@ mod tests {
         e.execute("INSERT INTO emb VALUES ('bad', 'oops'), ('short', '[1,2]')")
             .unwrap();
         let out = e.execute("CREATE INDEX ON emb USING hnsw (v)").unwrap();
-        assert!(out.rows[0][0].contains("2 rows skipped"), "{:?}", out.rows);
+        assert!(
+            out.text_rows()[0][0].contains("2 rows skipped"),
+            "{:?}",
+            out.text_rows()
+        );
         assert_eq!(indexes(&e)[0][0], "emb_v_hnsw");
     }
 
@@ -548,12 +560,12 @@ mod tests {
         let none = e
             .execute("SELECT * FROM vector_search('emb', 'v', '[1,0]', 3)")
             .unwrap();
-        assert!(none.rows.is_empty());
+        assert!(none.text_rows().is_empty());
         e.execute("CREATE INDEX ON emb USING hnsw (v)").unwrap();
         let none = e
             .execute("SELECT * FROM vector_search('emb', 'v', '[1,0]', 3)")
             .unwrap();
-        assert!(none.rows.is_empty());
+        assert!(none.text_rows().is_empty());
     }
 
     #[test]
@@ -585,7 +597,8 @@ mod tests {
                  JOIN blocks b ON b.content_hash = v.content_hash ORDER BY v.score DESC",
             )
             .unwrap();
-        let got: Vec<&str> = out.rows.iter().map(|r| r[0].as_str()).collect();
+        let out_text = out.text_rows();
+        let got: Vec<&str> = out_text.iter().map(|r| r[0].as_str()).collect();
         assert_eq!(got, vec!["Cats", "About cats"]);
     }
 
@@ -605,7 +618,7 @@ mod tests {
         let hit = e
             .execute("SELECT id FROM vector_search('emb', 'v', '[0.9, 0.1, 0.9]', 1)")
             .unwrap();
-        assert_eq!(hit.rows[0][0], "new");
+        assert_eq!(hit.text_rows()[0][0], "new");
 
         // And a later INSERT keeps extending it.
         e.execute("INSERT INTO emb VALUES ('newer', '[-0.5, 0.7, 0.2]')")
@@ -617,7 +630,7 @@ mod tests {
         let hit = e
             .execute("SELECT id FROM vector_search('emb', 'v', '[-0.5, 0.7, 0.2]', 1)")
             .unwrap();
-        assert_eq!(hit.rows[0][0], "newer");
+        assert_eq!(hit.text_rows()[0][0], "newer");
     }
 
     #[test]
@@ -717,7 +730,7 @@ mod tests {
         let hit = e
             .execute("SELECT id FROM vector_search('emb', 'v', '[1, 1, 1]', 1)")
             .unwrap();
-        assert_eq!(hit.rows[0][0], "z");
+        assert_eq!(hit.text_rows()[0][0], "z");
 
         // An UPDATE cannot be applied in place, so it drops the index, and
         // that drop is persisted too.

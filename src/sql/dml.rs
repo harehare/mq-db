@@ -243,6 +243,6 @@ fn check_constraints(
 fn count_result(label: &str, n: usize) -> QueryOutput {
     QueryOutput {
         columns: vec![label.to_string()],
-        rows: vec![vec![n.to_string()]],
+        rows: vec![vec![Value::Int(n as i64)]],
     }
 }

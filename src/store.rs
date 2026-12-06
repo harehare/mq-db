@@ -287,8 +287,15 @@ fn containing_dir(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
+// Bump when `index::build_blocks` turns the same Markdown into different
+// blocks: stored hashes stop matching, so `reindex_paths` re-parses every
+// document instead of keeping blocks built by the old rules.
+// 2: one block per paragraph, link text instead of URLs in `content`.
+const BLOCK_MODEL_VERSION: u32 = 2;
+
 fn hash_bytes(bytes: &[u8]) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    BLOCK_MODEL_VERSION.hash(&mut hasher);
     bytes.hash(&mut hasher);
     hasher.finish()
 }
@@ -649,6 +656,32 @@ mod reindex_tests {
     }
 
     #[test]
+    fn reindex_reparses_documents_hashed_by_an_older_block_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = write_md(&dir, "a.md", "# A\n\nSee [docs](d.md) now.\n");
+        let mut store = DocumentStore::new();
+        store
+            .reindex_paths(std::slice::from_ref(&a), false)
+            .unwrap();
+        let doc_id = store.documents()[0].id;
+        // What a store written before BLOCK_MODEL_VERSION existed holds.
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::fs::read_to_string(&a)
+            .unwrap()
+            .as_bytes()
+            .hash(&mut hasher);
+        store.content_hashes.insert(doc_id, hasher.finish());
+
+        let report = store
+            .reindex_paths(std::slice::from_ref(&a), false)
+            .unwrap();
+
+        assert_eq!(report.updated, vec![a]);
+        assert_eq!(report.unchanged, 0);
+        assert_eq!(store.documents()[0].id, doc_id);
+    }
+
+    #[test]
     fn reindex_replaces_changed_file_keeping_document_id() {
         let dir = tempfile::tempdir().unwrap();
         let a = write_md(&dir, "a.md", "# A\n\nHello\n");
@@ -904,9 +937,9 @@ mod vacuum_tests {
         opened.vacuum(&db_path).unwrap();
 
         let out = opened.execute_sql_mut("SELECT content FROM v").unwrap();
-        assert_eq!(out.rows, vec![vec!["A".to_string()]]);
+        assert_eq!(out.text_rows(), vec![vec!["A".to_string()]]);
         let out = opened.execute_sql_mut("SELECT x FROM t").unwrap();
-        assert_eq!(out.rows, vec![vec!["hello".to_string()]]);
+        assert_eq!(out.text_rows(), vec![vec!["hello".to_string()]]);
 
         // Also confirm a *fresh* open of the vacuumed file (not just the
         // live handle vacuum() reopened) sees the same state.
@@ -1082,7 +1115,7 @@ mod vacuum_then_write_tests {
             .unwrap()
             .execute("SELECT count(*) FROM t")
             .unwrap()
-            .rows[0][0]
+            .text_rows()[0][0]
             .clone()
     }
 

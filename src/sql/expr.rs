@@ -60,7 +60,7 @@ pub(super) fn eval_expr(expr: &Expr, row: &Row) -> Value {
             ..
         } => {
             let val = eval_expr(expr, row);
-            let found = list.iter().any(|e| eval_expr(e, row) == val);
+            let found = list.iter().any(|e| eval_expr(e, row).sql_eq(&val));
             Value::Bool(if *negated { !found } else { found })
         }
         Expr::Between {

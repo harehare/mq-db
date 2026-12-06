@@ -7,22 +7,19 @@
 //! | [`BitmapIndex`] | `block_type` | Inverted list per type | 15 variants → very low cardinality |
 //! | [`BTreeIndex`] | `pre`, `post` | Sorted Vec + binary search | Monotonically increasing integers, range queries |
 //! | [`HashIndex`] | `content`, `lang`, `depth` | HashMap | Point/equality lookups |
-//! | [`TermIndex`] | `content` (tokenized) | Inverted postings list | Full-text `match()`/`score()` |
+//! | [`TermIndex`] | `content` (tokenized) | Inverted postings list | Full-text `match()`/`score()`/`bm25()` |
 //!
-//! ## How it compares to DuckDB
+//! ## Complexity
 //!
-//! DuckDB uses an **ART (Adaptive Radix Tree)** for general indexes and
-//! **RoaringBitmap** for low-cardinality columns. Here we use simpler
-//! structures that achieve the same asymptotic complexity for the query
-//! patterns in mq-db:
+//! Block counts per document are small, so plain structures are enough:
 //!
 //! - Bitmap lookup: `O(1)` key + `O(k)` iteration (k = matching blocks)
 //! - B-Tree range: `O(log n)` to find start + `O(k)` iteration
 //! - Hash lookup: `O(1)` average
 //!
-//! All three beat the `O(n)` full-scan baseline when `k << n`.
+//! All three beat the `O(n)` full scan when `k << n`.
 //!
-//! ## Zone Maps (already implemented)
+//! ## Zone maps
 //!
 //! [`crate::document::ZoneMaps`] provides document-level skipping (skip entire
 //! files that cannot match). These indexes operate *within* a document once

@@ -1,16 +1,16 @@
 //! Query output and its text/JSON/CSV/HTML renderers.
 
-fn json_value_str(s: &str) -> String {
-    if let Ok(n) = s.parse::<i64>() {
-        return n.to_string();
+use super::value::Value;
+
+fn json_value(v: &Value) -> String {
+    match v {
+        Value::Str(s) => json_string(s),
+        Value::Int(n) => n.to_string(),
+        Value::Float(f) if f.is_finite() => f.to_string(),
+        Value::Float(f) => json_string(&f.to_string()),
+        Value::Bool(b) => b.to_string(),
+        Value::Null => "null".to_string(),
     }
-    if let Ok(f) = s.parse::<f64>() {
-        return f.to_string();
-    }
-    if s == "true" || s == "false" || s == "null" || s == "NULL" {
-        return s.to_lowercase();
-    }
-    json_string(s)
 }
 
 /// `s` as a JSON string literal, escaping quotes, backslashes and control characters.
@@ -26,10 +26,10 @@ fn csv_cell(s: &str) -> String {
     }
 }
 
-fn csv_row(fields: &[String]) -> String {
+fn csv_row<T: std::fmt::Display>(fields: &[T]) -> String {
     let mut row = fields
         .iter()
-        .map(|f| csv_cell(f))
+        .map(|f| csv_cell(&f.to_string()))
         .collect::<Vec<_>>()
         .join(",");
     row.push('\n');
@@ -43,14 +43,54 @@ pub fn html_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
+pub(super) fn text_cells(rows: Vec<Vec<String>>) -> Vec<Vec<Value>> {
+    rows.into_iter()
+        .map(|r| r.into_iter().map(Value::str).collect())
+        .collect()
+}
+
 /// The tabular output of a SQL query.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct QueryOutput {
     pub columns: Vec<String>,
-    pub rows: Vec<Vec<String>>,
+    pub rows: Vec<Vec<Value>>,
 }
 
 impl QueryOutput {
+    /// Every cell as its display text (`NULL` for a null), as the table renderers show it.
+    pub fn text_rows(&self) -> Vec<Vec<String>> {
+        self.rows
+            .iter()
+            .map(|r| r.iter().map(Value::display).collect())
+            .collect()
+    }
+
+    /// Render as a `serde_json` array of objects, one per row, keeping value types.
+    pub fn to_json_value(&self) -> serde_json::Value {
+        let to_json = |v: &Value| match v {
+            Value::Str(s) => serde_json::Value::String(s.to_string()),
+            Value::Int(n) => serde_json::Value::from(*n),
+            Value::Float(f) => serde_json::Number::from_f64(*f)
+                .map_or_else(|| serde_json::Value::String(f.to_string()), Into::into),
+            Value::Bool(b) => serde_json::Value::Bool(*b),
+            Value::Null => serde_json::Value::Null,
+        };
+        serde_json::Value::Array(
+            self.rows
+                .iter()
+                .map(|row| {
+                    serde_json::Value::Object(
+                        self.columns
+                            .iter()
+                            .zip(row)
+                            .map(|(c, v)| (c.clone(), to_json(v)))
+                            .collect(),
+                    )
+                })
+                .collect(),
+        )
+    }
+
     /// Render as a JSON array of objects, one object per row.
     pub fn to_json(&self) -> String {
         if self.rows.is_empty() {
@@ -64,12 +104,24 @@ impl QueryOutput {
                     .columns
                     .iter()
                     .zip(row.iter())
-                    .map(|(col, val)| format!("{}:{}", json_string(col), json_value_str(val)))
+                    .map(|(col, val)| format!("{}:{}", json_string(col), json_value(val)))
                     .collect();
                 format!("{{{}}}", pairs.join(","))
             })
             .collect();
         format!("[{}]\n", objects.join(","))
+    }
+
+    /// Render as newline-delimited JSON, one object per line.
+    pub fn to_ndjson(&self) -> String {
+        let mut out = String::new();
+        if let serde_json::Value::Array(rows) = self.to_json_value() {
+            for row in rows {
+                out.push_str(&row.to_string());
+                out.push('\n');
+            }
+        }
+        out
     }
 
     /// Render as RFC 4180 CSV with a header row.
@@ -84,15 +136,19 @@ impl QueryOutput {
         out
     }
 
-    /// Render as tab-separated values with a header row.
+    /// Render as tab-separated values with a header row. Backslash, tab,
+    /// newline and carriage return inside a cell are written as `\\`, `\t`,
+    /// `\n` and `\r`, so every record stays on one line.
     pub fn to_tsv(&self) -> String {
         let mut out = String::new();
         if !self.columns.is_empty() {
-            out.push_str(&self.columns.join("\t"));
+            let cells: Vec<String> = self.columns.iter().map(|c| tsv_escape(c)).collect();
+            out.push_str(&cells.join("\t"));
             out.push('\n');
         }
         for row in &self.rows {
-            out.push_str(&row.join("\t"));
+            let cells: Vec<String> = row.iter().map(|v| tsv_escape(&v.display())).collect();
+            out.push_str(&cells.join("\t"));
             out.push('\n');
         }
         out
@@ -103,8 +159,9 @@ impl QueryOutput {
         if self.columns.is_empty() {
             return String::new();
         }
+        let rows = self.text_rows();
         let mut widths: Vec<usize> = self.columns.iter().map(|h| h.len().max(3)).collect();
-        for row in &self.rows {
+        for row in &rows {
             for (i, cell) in row.iter().enumerate() {
                 if i < widths.len() {
                     widths[i] = widths[i].max(cell.len());
@@ -125,7 +182,7 @@ impl QueryOutput {
         }
         out.push('\n');
 
-        for row in &self.rows {
+        for row in &rows {
             out.push('|');
             for (i, &w) in widths.iter().enumerate() {
                 let cell = row.get(i).map(String::as_str).unwrap_or("");
@@ -151,7 +208,7 @@ impl QueryOutput {
             out.push_str("</tr></thead>\n");
         }
         out.push_str("<tbody>\n");
-        for row in &self.rows {
+        for row in &self.text_rows() {
             out.push_str("<tr>");
             for (i, _) in self.columns.iter().enumerate() {
                 let cell = row.get(i).map(String::as_str).unwrap_or("");
@@ -174,8 +231,9 @@ impl QueryOutput {
             return "(0 rows)\n".to_string();
         }
 
+        let rows = self.text_rows();
         let mut widths: Vec<usize> = self.columns.iter().map(|h| h.len()).collect();
-        for row in &self.rows {
+        for row in &rows {
             for (i, cell) in row.iter().enumerate() {
                 if i < widths.len() {
                     let display_len = cell.replace('\r', "").replace('\n', " ").chars().count();
@@ -207,7 +265,7 @@ impl QueryOutput {
         }
         out.push('\n');
 
-        for row in &self.rows {
+        for row in &rows {
             out.push('│');
             for (i, &w) in widths.iter().enumerate() {
                 let cell = row.get(i).map(String::as_str).unwrap_or("");
@@ -237,4 +295,18 @@ impl QueryOutput {
         ));
         out
     }
+}
+
+fn tsv_escape(cell: &str) -> String {
+    let mut out = String::with_capacity(cell.len());
+    for c in cell.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
