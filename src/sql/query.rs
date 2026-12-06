@@ -378,6 +378,16 @@ impl<'a> SqlEngine<'a> {
                 None => None,
             };
             if expr_has_subquery(where_expr) && self.where_is_correlated(where_expr, sample) {
+                if rows.is_empty() {
+                    // No row will execute the subquery, so an unknown table
+                    // in it would otherwise go unreported.
+                    let mut subqueries = Vec::new();
+                    collect_subqueries(where_expr, &mut subqueries);
+                    let mut ctes = Vec::new();
+                    for q in subqueries {
+                        self.check_query_relations(q, &mut ctes)?;
+                    }
+                }
                 // A subquery may be correlated (reference this row's
                 // columns), so it must be re-resolved per row rather than
                 // once up front.
@@ -628,6 +638,76 @@ impl<'a> SqlEngine<'a> {
         subqueries
             .into_iter()
             .any(|q| substitute_outer_refs_query(q, sample) != *q)
+    }
+
+    /// Errors on a plain table name in `query` (and its nested WHERE
+    /// subqueries) that no CTE, view, built-in or custom table provides.
+    /// Names only; nothing is executed.
+    fn check_query_relations(
+        &self,
+        query: &Query,
+        ctes: &mut Vec<String>,
+    ) -> Result<(), MqdbError> {
+        let before = ctes.len();
+        if let Some(with) = &query.with {
+            ctes.extend(
+                with.cte_tables
+                    .iter()
+                    .map(|c| c.alias.name.value.to_lowercase()),
+            );
+        }
+        let result = match query.body.as_ref() {
+            SetExpr::Select(select) => self.check_select_relations(select, ctes),
+            _ => Ok(()),
+        };
+        ctes.truncate(before);
+        result
+    }
+
+    fn check_select_relations(
+        &self,
+        select: &Select,
+        ctes: &mut Vec<String>,
+    ) -> Result<(), MqdbError> {
+        for twj in &select.from {
+            let factors =
+                std::iter::once(&twj.relation).chain(twj.joins.iter().map(|j| &j.relation));
+            for factor in factors {
+                let TableFactor::Table {
+                    name, args: None, ..
+                } = factor
+                else {
+                    continue;
+                };
+                let [ident] = name.0.as_slice() else { continue };
+                let table = ident_value(ident).to_lowercase();
+                let known = matches!(table.as_str(), "blocks" | "links" | "documents")
+                    || ctes.contains(&table)
+                    || self
+                        .cte_scopes
+                        .borrow()
+                        .iter()
+                        .any(|s| s.contains_key(&table))
+                    || self.store.views.read().unwrap().contains_key(&table)
+                    || self
+                        .store
+                        .custom_tables
+                        .read()
+                        .unwrap()
+                        .contains_key(&table);
+                if !known {
+                    return Err(MqdbError::SqlExec(format!("unknown table: {table}")));
+                }
+            }
+        }
+        if let Some(where_expr) = &select.selection {
+            let mut nested = Vec::new();
+            collect_subqueries(where_expr, &mut nested);
+            for q in nested {
+                self.check_query_relations(q, ctes)?;
+            }
+        }
+        Ok(())
     }
 
     /// Resolves scalar subqueries, `[NOT] IN (SELECT ...)`, and

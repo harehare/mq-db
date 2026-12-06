@@ -5895,6 +5895,23 @@ fn window_order_by_alias_on_empty_declared_table() {
 }
 
 #[test]
+fn correlated_exists_on_empty_table_reports_unknown_inner_table() {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    engine
+        .execute("CREATE TABLE accounts (account_id INT)")
+        .unwrap();
+    let err = engine
+        .execute(
+            "SELECT a.account_id FROM accounts a WHERE EXISTS \
+             (SELECT 1 FROM orders o WHERE o.customer_id = a.account_id)",
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("unknown table: orders"), "{err}");
+}
+
+#[test]
 fn correlated_exists_on_empty_tables_returns_no_rows() {
     let store = DocumentStore::new();
     let engine = SqlEngine::new(&store).unwrap();
