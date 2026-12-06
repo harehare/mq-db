@@ -40,6 +40,7 @@ pub mod embed;
 pub mod error;
 pub mod index;
 pub mod indexes;
+pub mod metrics;
 pub mod mq_engine;
 pub mod search;
 pub mod sql;

@@ -55,12 +55,28 @@ If both `--api-key` and `--basic-auth` are set, either credential grants access.
 | `GET` | `/version` | (none) | `{"version","store_format","store_bytes","documents"}` |
 | `PUT` | `/documents` | `{"path":"notes/a.md","content":"# …"}` | Add a Markdown document, or replace the one with that path (same `document_id`). `--writable` only. Returns `{"path","document_id","created"}` |
 | `DELETE` | `/documents?path=notes/a.md` | (none) | Remove the document with that path; `404` if there is none. `--writable` only |
+| `GET` | `/metrics` | (none) | Prometheus text format; requires the API key like the query endpoints. See below |
 | `POST` | `/sql` | `{"query":"SELECT …"}` | Execute a SQL query, returns JSON rows |
 | `POST` | `/mq` | `{"code":".h1"}` | Evaluate an mq expression, returns `{"results":[…]}` |
 
 `/sql` returns values with their JSON types (numbers, strings, booleans, `null`). It rejects with `403` any statement that reads or writes files on the server: `read_markdown()`, `read_csv()`, `read_json()`, `COPY ... TO 'file'` and `ATTACH`.
 
 `path` is only a name inside the store: it must be relative, with no `..`, `.`, empty parts, backslashes or control characters (otherwise `400`). Nothing is written to the server's file system, and the change is durable when the request returns. Writes are one at a time; queries wait for the short write to finish.
+
+## Metrics
+
+`GET /metrics` exposes request and store metrics. Labels are a fixed set (route and HTTP status); SQL text, paths and client addresses are never used as labels.
+
+| Metric | Type | Description |
+| --- | --- | --- |
+| `mqdb_requests_total{route,status}` | counter | Requests by route (`sql`, `mq`, `documents`, `health`, `version`, `metrics`, `other`) and status, including those refused by auth or the rate limiter |
+| `mqdb_request_duration_seconds{route}` | histogram | Latency by route |
+| `mqdb_inflight_requests` | gauge | Requests being handled now |
+| `mqdb_documents`, `mqdb_store_bytes` | gauge | Documents in the store and the size of the store file |
+| `mqdb_writable` | gauge | `1` when started with `--writable` |
+| `mqdb_build_info{version,store_format}` | gauge | Always `1`; the labels carry the version |
+
+`mq-db stats --format json` prints the same store figures (and block types and code languages) as one JSON object for scripts.
 
 ## Examples
 
