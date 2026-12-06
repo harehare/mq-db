@@ -96,13 +96,18 @@ fn test_sql_links_table() {
     assert_eq!(
         out.text_rows(),
         vec![
-            row("link", "https://a.com/x", "docs", "tt"),
             row("image", "p.png", "img", ""),
+            row("link", "https://a.com/x", "docs", "tt"),
             row("ref", "r", "ref", ""),
             row("link", "other.md#sec", "l2", ""),
             row("link", "q.md", "q", ""),
         ]
     );
+    // The first three are in one paragraph, so one block.
+    let out = engine
+        .execute("SELECT count(DISTINCT block_id) FROM links WHERE kind IN ('link', 'image', 'ref') AND url NOT LIKE '%.md%'")
+        .unwrap();
+    assert_eq!(out.text_rows(), vec![vec!["1"]]);
 }
 
 #[test]
@@ -5581,4 +5586,94 @@ fn group_by_a_scalar_function_projects_its_value(#[case] sql: &str) {
         engine.execute(sql).unwrap().text_rows(),
         vec![vec!["BASH", "1"], vec!["RUST", "2"]]
     );
+}
+
+#[test]
+fn a_bare_fence_adds_no_empty_code_language() {
+    let mut store = DocumentStore::new();
+    store
+        .add_str("```\nplain\n```\n\n```rust\nfn f() {}\n```\n")
+        .unwrap();
+    let engine = SqlEngine::new(&store).unwrap();
+    let out = engine
+        .execute("SELECT content FROM blocks WHERE block_type = 'code' AND lang = ''")
+        .unwrap();
+    assert_eq!(out.text_rows(), vec![vec!["plain"]]);
+    let out = engine
+        .execute("SELECT code_languages FROM documents")
+        .unwrap();
+    assert_eq!(out.text_rows(), vec![vec![r#"["rust"]"#]]);
+}
+
+#[test]
+fn a_paragraph_with_inline_markup_is_one_block_of_readable_text() {
+    let mut store = DocumentStore::new();
+    store
+        .add_str("Rotate keys, see [Error codes](errors.md) and *notes*.\nSecond line with `code`.\n\nNext.\n")
+        .unwrap();
+    let engine = SqlEngine::new(&store).unwrap();
+    let out = engine
+        .execute("SELECT content FROM blocks WHERE block_type = 'paragraph' ORDER BY pre")
+        .unwrap();
+    assert_eq!(
+        out.text_rows(),
+        vec![
+            vec!["Rotate keys, see Error codes and notes.\nSecond line with code."],
+            vec!["Next."]
+        ]
+    );
+}
+
+#[rstest]
+#[case(
+    "replace(content, '90 days', '30 days')",
+    "Rotate every 30 days, see [Error codes](errors.md) for *details*."
+)]
+#[case(
+    "replace(content, 'Error codes', 'Errors')",
+    "Rotate every 90 days, see [Errors](errors.md) for *details*."
+)]
+#[case(
+    "replace(content, 'details', 'more')",
+    "Rotate every 90 days, see [Error codes](errors.md) for *more*."
+)]
+#[case(
+    "content || ' Thanks.'",
+    "Rotate every 90 days, see [Error codes](errors.md) for *details*. Thanks."
+)]
+fn write_back_update_keeps_inline_markup_in_a_paragraph(#[case] set: &str, #[case] expected: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_md(
+        &dir,
+        "doc.md",
+        "# T\n\nRotate every 90 days, see [Error codes](errors.md) for *details*.\n",
+    );
+    let mut store = DocumentStore::new();
+    store.add_file(&path).unwrap();
+
+    store
+        .execute_sql_mut(&format!(
+            "UPDATE blocks SET content = {set} WHERE block_type = 'paragraph'"
+        ))
+        .unwrap();
+
+    let on_disk = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(on_disk, format!("# T\n\n{expected}\n"));
+}
+
+#[test]
+fn write_back_refuses_a_paragraph_change_it_cannot_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = "# T\n\nSee [docs](d.md) now.\n";
+    let path = write_md(&dir, "doc.md", source);
+    let mut store = DocumentStore::new();
+    store.add_file(&path).unwrap();
+
+    let err = store
+        .execute_sql_mut(
+            "UPDATE blocks SET content = 'Something else' WHERE block_type = 'paragraph'",
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("DELETE it and INSERT"), "{err}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
 }

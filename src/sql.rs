@@ -67,6 +67,7 @@ mod explain;
 mod expr;
 mod external;
 mod fts;
+mod inline_edit;
 mod join;
 mod output;
 mod parsed;

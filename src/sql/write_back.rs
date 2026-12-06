@@ -2,6 +2,7 @@
 
 use super::engine::SqlEngine;
 use super::expr::{eval_expr, retain_matching};
+use super::inline_edit;
 use super::output::QueryOutput;
 use super::parsed::{Kind, ParsedStatement};
 use super::rewrite::fold_constants;
@@ -285,6 +286,7 @@ fn plan_edit(
     block: &Block,
     edit: &MatchedBlockEdit,
     matched: &FxHashSet<u32>,
+    original: &str,
 ) -> Result<Action, MqdbError> {
     let span = block.span.as_ref().ok_or_else(|| {
         MqdbError::SqlExec("write-back requires source spans; reindex without --no-spans".into())
@@ -338,6 +340,34 @@ fn plan_edit(
                 line: span.start_line,
                 column,
                 text: new_content.to_string(),
+            })
+        }
+        BlockType::Paragraph => {
+            let source = original
+                .lines()
+                .skip(span.start_line.saturating_sub(1))
+                .take(span.end_line + 1 - span.start_line.max(1))
+                .collect::<Vec<_>>()
+                .join("\n");
+            // `content` is the paragraph without its link/emphasis markup;
+            // edit only the changed text so that markup survives.
+            let text = if source == block.content {
+                render_replacement(block, new_content)?
+            } else {
+                inline_edit::splice_paragraph(original, span, &block.content, new_content)
+                    .ok_or_else(|| {
+                        MqdbError::SqlExec(format!(
+                            "paragraph '{}' contains links or formatting, and this change cannot be \
+                             placed in its Markdown unambiguously; to replace the whole paragraph, \
+                             DELETE it and INSERT a new one",
+                            block.content.lines().next().unwrap_or("")
+                        ))
+                    })?
+            };
+            Ok(Action::ReplaceLines {
+                start_line: span.start_line,
+                end_line: span.end_line,
+                text,
             })
         }
         _ => Ok(Action::ReplaceLines {
@@ -530,7 +560,7 @@ fn apply_matched_edits(
                     .iter()
                     .find(|b| b.pre == edit.pre)
                     .ok_or_else(|| MqdbError::SqlExec("matched block no longer exists".into()))?;
-                actions.push(plan_edit(&doc.blocks, block, edit, &matched)?);
+                actions.push(plan_edit(&doc.blocks, block, edit, &matched, &original)?);
             }
             (path, original, actions)
         };

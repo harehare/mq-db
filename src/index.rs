@@ -14,6 +14,76 @@ fn node_to_span(node: &Node) -> Option<Span> {
     })
 }
 
+// Readable text of inline nodes: link text rather than the URL, image alt
+// text, and emphasis without its markers.
+fn push_inline_text(node: &Node, out: &mut String) {
+    match node {
+        Node::Text(t) => out.push_str(&t.value),
+        Node::Link(l) => l.values.iter().for_each(|c| push_inline_text(c, out)),
+        Node::LinkRef(l) => l.values.iter().for_each(|c| push_inline_text(c, out)),
+        Node::Emphasis(e) => e.values.iter().for_each(|c| push_inline_text(c, out)),
+        Node::Strong(e) => e.values.iter().for_each(|c| push_inline_text(c, out)),
+        Node::Delete(e) => e.values.iter().for_each(|c| push_inline_text(c, out)),
+        Node::Image(i) => out.push_str(&i.alt),
+        Node::ImageRef(i) => out.push_str(&i.alt),
+        Node::CodeInline(c) => out.push_str(&c.value),
+        Node::MathInline(m) => out.push_str(&m.value),
+        Node::FootnoteRef(_) => {}
+        Node::Break(_) => out.push('\n'),
+        other => out.push_str(&other.value()),
+    }
+}
+
+pub(crate) fn inline_text(nodes: &[Node]) -> String {
+    let mut out = String::new();
+    for node in nodes {
+        push_inline_text(node, &mut out);
+    }
+    out
+}
+
+// mq-markdown flattens a paragraph's inline children into the top-level node
+// list; these are the variants that can come from one paragraph.
+fn is_paragraph_inline(node: &Node) -> bool {
+    matches!(
+        node,
+        Node::Text(_)
+            | Node::Emphasis(_)
+            | Node::Strong(_)
+            | Node::Delete(_)
+            | Node::Link(_)
+            | Node::LinkRef(_)
+            | Node::Image(_)
+            | Node::ImageRef(_)
+            | Node::CodeInline(_)
+            | Node::MathInline(_)
+            | Node::FootnoteRef(_)
+            | Node::Break(_)
+            | Node::MdxJsxTextElement(_)
+            | Node::MdxTextExpression(_)
+    )
+}
+
+// Splits top-level nodes into blocks: consecutive inline nodes with no blank
+// line between them are one paragraph, every other node is a block of its own.
+fn block_units(nodes: &[Node]) -> Vec<std::ops::Range<usize>> {
+    let mut units: Vec<std::ops::Range<usize>> = Vec::with_capacity(nodes.len());
+    for (i, node) in nodes.iter().enumerate() {
+        if let Some(last) = units.last_mut()
+            && last.end == i
+            && is_paragraph_inline(node)
+            && is_paragraph_inline(&nodes[i - 1])
+            && let (Some(prev), Some(cur)) = (nodes[i - 1].position(), node.position())
+            && cur.start.line <= prev.end.line + 1
+        {
+            last.end = i + 1;
+            continue;
+        }
+        units.push(i..i + 1);
+    }
+    units
+}
+
 // Helper: if a node is a Heading, return its depth
 
 fn heading_depth(node: &Node) -> Option<u8> {
@@ -84,7 +154,7 @@ fn node_to_parts(node: &Node) -> Option<(BlockType, String, Properties)> {
     match node {
         Node::Heading(h) => {
             props.set("depth", PropertyValue::Int(i64::from(h.depth)));
-            let content: String = h.values.iter().map(|n| n.value()).collect();
+            let content = inline_text(&h.values);
             let slug = content
                 .to_lowercase()
                 .chars()
@@ -104,7 +174,8 @@ fn node_to_parts(node: &Node) -> Option<(BlockType, String, Properties)> {
         }
 
         Node::Code(c) => {
-            if let Some(lang) = &c.lang {
+            // A bare ``` fence parses as an empty language; store it as absent.
+            if let Some(lang) = c.lang.as_ref().filter(|l| !l.is_empty()) {
                 props.set("lang", PropertyValue::String(lang.clone()));
             }
             if let Some(meta) = &c.meta {
@@ -120,26 +191,26 @@ fn node_to_parts(node: &Node) -> Option<(BlockType, String, Properties)> {
             if let Some(checked) = l.checked {
                 props.set("checked", PropertyValue::Bool(checked));
             }
-            let content: String = l.values.iter().map(|n| n.value()).collect();
+            let content = inline_text(&l.values);
             Some((BlockType::List, content, props))
         }
 
         Node::TableRow(r) => {
-            let content: String = r.values.iter().map(|n| n.value()).collect();
+            let content = inline_text(&r.values);
             Some((BlockType::TableRow, content, props))
         }
 
         Node::TableCell(c) => {
             props.set("row", PropertyValue::Int(c.row as i64));
             props.set("column", PropertyValue::Int(c.column as i64));
-            let content: String = c.values.iter().map(|n| n.value()).collect();
+            let content = inline_text(&c.values);
             Some((BlockType::TableCell, content, props))
         }
 
         Node::TableAlign(_) => Some((BlockType::TableAlign, String::new(), props)),
 
         Node::Blockquote(b) => {
-            let content: String = b.values.iter().map(|n| n.value()).collect();
+            let content = inline_text(&b.values);
             Some((BlockType::Blockquote, content, props))
         }
 
@@ -173,7 +244,7 @@ fn node_to_parts(node: &Node) -> Option<(BlockType, String, Properties)> {
         }
 
         Node::Footnote(f) => {
-            let content: String = f.values.iter().map(|n| n.value()).collect();
+            let content = inline_text(&f.values);
             props.set("ident", PropertyValue::String(f.ident.clone()));
             Some((BlockType::Footnote, content, props))
         }
@@ -200,7 +271,11 @@ fn node_to_parts(node: &Node) -> Option<(BlockType, String, Properties)> {
         | Node::MdxJsxFlowElement(_)
         | Node::MdxJsxTextElement(_)
         | Node::MdxTextExpression(_)
-        | Node::MdxJsEsm(_) => Some((BlockType::Paragraph, node.value(), props)),
+        | Node::MdxJsEsm(_) => Some((
+            BlockType::Paragraph,
+            inline_text(std::slice::from_ref(node)),
+            props,
+        )),
 
         Node::Fragment(_) | Node::Empty => None,
 
@@ -234,7 +309,8 @@ fn node_to_parts(node: &Node) -> Option<(BlockType, String, Properties)> {
 /// Each accepted node is converted to a [`Block`] using the slot's pre/post
 /// pair and the type-specific properties extracted in [`node_to_parts`].
 pub fn build_blocks(doc_id: DocumentId, nodes: &[Node]) -> Vec<Block> {
-    let n = nodes.len();
+    let units = block_units(nodes);
+    let n = units.len();
     if n == 0 {
         return Vec::new();
     }
@@ -253,12 +329,12 @@ pub fn build_blocks(doc_id: DocumentId, nodes: &[Node]) -> Vec<Block> {
     // Stack: (slot_index, heading_depth). Starts with the virtual root at depth 0.
     let mut stack: Vec<(usize, u8)> = vec![(0, 0)];
 
-    for node in nodes.iter() {
+    for unit in &units {
         let slot = children.len();
         children.push(Vec::new());
         node_slot.push(slot);
 
-        if let Some(depth) = heading_depth(node) {
+        if let Some(depth) = heading_depth(&nodes[unit.start]) {
             // Close sections that are at the same or deeper nesting level
             while let Some(&(_, d)) = stack.last() {
                 if d >= depth {
@@ -311,20 +387,44 @@ pub fn build_blocks(doc_id: DocumentId, nodes: &[Node]) -> Vec<Block> {
     let mut blocks: Vec<Block> = Vec::with_capacity(n);
     let mut next_id: BlockId = 0;
 
-    for (idx, node) in nodes.iter().enumerate() {
+    for (idx, unit) in units.iter().enumerate() {
         let slot = node_slot[idx];
-        if let Some((block_type, content, mut properties)) = node_to_parts(node) {
+        let unit_nodes = &nodes[unit.clone()];
+        let parts = if unit_nodes.len() == 1 {
+            node_to_parts(&unit_nodes[0])
+        } else {
+            Some((
+                BlockType::Paragraph,
+                inline_text(unit_nodes),
+                Properties::new(),
+            ))
+        };
+        if let Some((block_type, content, mut properties)) = parts {
             let mut links = Vec::new();
-            collect_links(node, &mut links);
+            for node in unit_nodes {
+                collect_links(node, &mut links);
+            }
             if !links.is_empty() {
                 properties.set("links", PropertyValue::Array(links));
             }
+            let span = match (unit_nodes.first(), unit_nodes.last()) {
+                (Some(first), Some(last)) => {
+                    node_to_span(first)
+                        .zip(node_to_span(last))
+                        .map(|(a, b)| Span {
+                            end_line: b.end_line,
+                            end_col: b.end_col,
+                            ..a
+                        })
+                }
+                _ => None,
+            };
             blocks.push(Block {
                 id: next_id,
                 document_id: doc_id,
                 block_type,
                 content,
-                span: node_to_span(node),
+                span,
                 pre: pre[slot],
                 post: post[slot],
                 properties,
