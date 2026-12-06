@@ -1688,8 +1688,8 @@ fn cte_shadowing_across_nested_subquery_with_same_name() {
             "WITH x AS (SELECT content FROM blocks WHERE content = 'Doc')
              SELECT content FROM blocks
              WHERE block_type = 'heading'
-               AND (content = (WITH x AS (SELECT content FROM blocks WHERE content = 'Other') SELECT content FROM x)
-                    OR content = (SELECT content FROM x))
+               AND (content = (WITH x AS (SELECT content FROM blocks WHERE content = 'Other') SELECT content FROM x LIMIT 1)
+                    OR content = (SELECT content FROM x LIMIT 1))
              ORDER BY content",
         )
         .unwrap();
@@ -5676,4 +5676,190 @@ fn write_back_refuses_a_paragraph_change_it_cannot_place() {
         .unwrap_err();
     assert!(err.to_string().contains("DELETE it and INSERT"), "{err}");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+}
+
+#[test]
+fn deny_files_blocks_every_path_to_the_filesystem() {
+    let dir = tempfile::tempdir().unwrap();
+    let csv = dir.path().join("secret.csv");
+    std::fs::write(&csv, "a\n1\n").unwrap();
+    let out_path = dir.path().join("out.csv");
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap().deny_files();
+    for sql in [
+        format!("SELECT * FROM read_csv('{}')", csv.display()),
+        format!("SUMMARIZE SELECT * FROM read_csv('{}')", csv.display()),
+        format!(
+            "SELECT * FROM (SELECT * FROM read_json('{}')) s",
+            csv.display()
+        ),
+        format!("COPY (SELECT 1) TO '{}'", out_path.display()),
+        format!("ATTACH DATABASE '{}' AS x", csv.display()),
+    ] {
+        assert!(engine.execute(&sql).is_err(), "{sql}");
+    }
+    assert!(!out_path.exists());
+
+    let open = SqlEngine::new(&store).unwrap();
+    open.execute(&format!(
+        "CREATE VIEW v AS SELECT * FROM read_csv('{}')",
+        csv.display()
+    ))
+    .unwrap();
+    assert!(open.execute("SELECT * FROM v").is_ok());
+    assert!(engine.execute("SELECT * FROM v").is_err());
+}
+
+#[test]
+fn whole_table_copy_keeps_lazily_loaded_columns() {
+    let mut store = DocumentStore::new();
+    store.add_str("# Title\n").unwrap();
+    let engine = SqlEngine::new(&store).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for sql in [
+        "COPY blocks TO '{}'",
+        "COPY blocks (block_type, content) TO '{}'",
+    ] {
+        let path = dir.path().join("blocks.json");
+        engine
+            .execute(&sql.replace("{}", &path.display().to_string()))
+            .unwrap();
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("\"content\":\"Title\""),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn tsv_export_escapes_tabs_and_newlines() {
+    let mut store = DocumentStore::new();
+    store.add_str("```text\na\tb\nc\n```\n").unwrap();
+    let engine = SqlEngine::new(&store).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("out.tsv");
+    engine
+        .execute(&format!(
+            "COPY (SELECT content FROM blocks WHERE block_type = 'code') TO '{}'",
+            path.display()
+        ))
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "content\na\\tb\\nc\n"
+    );
+}
+
+#[test]
+fn unnest_join_applies_its_on_condition() {
+    let mut store = DocumentStore::new();
+    store
+        .add_str_with_path("---\ntags: [api, ops]\n---\n# One\n", Some("one.md".into()))
+        .unwrap();
+    let engine = SqlEngine::new(&store).unwrap();
+    let out = engine
+        .execute("SELECT t.tag FROM documents d JOIN UNNEST(d.tags) AS t(tag) ON t.tag = 'api'")
+        .unwrap();
+    assert_eq!(out.text_rows(), vec![vec!["api"]]);
+    let out = engine
+        .execute(
+            "SELECT d.path, t.tag FROM documents d LEFT JOIN UNNEST(d.tags) AS t(tag) \
+             ON t.tag = 'security'",
+        )
+        .unwrap();
+    assert_eq!(out.text_rows(), vec![vec!["one.md", "NULL"]]);
+    assert!(
+        engine
+            .execute("SELECT 1 FROM documents d JOIN UNNEST(d.tags) AS t(tag) USING (tag)")
+            .is_err()
+    );
+}
+
+#[test]
+fn window_aggregates_over_growing_and_fixed_frames() {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    let out = engine
+        .execute(&format!(
+            "{WINDOW_DATA} SELECT k, sum(x) OVER (ORDER BY k) AS run, count(*) OVER () AS c, \
+             max(x) OVER (ORDER BY x) AS m, avg(x) OVER (ORDER BY k) AS a FROM t ORDER BY k LIMIT 3"
+        ))
+        .unwrap();
+    assert_eq!(out.rows[0][1], Value::Int(1));
+    assert_eq!(out.rows[1][1], Value::Int(3));
+    assert_eq!(out.rows[2][1], Value::Int(5));
+    assert!(out.rows.iter().all(|r| r[2] == out.rows[0][2]));
+    assert_eq!(out.rows[1][4], Value::Float(1.5));
+}
+
+#[test]
+fn unpartitioned_window_count_scales_linearly() {
+    let mut store = DocumentStore::new();
+    let md: String = (0..40_000).map(|i| format!("para {i}\n\n")).collect();
+    store.add_str(&md).unwrap();
+    let engine = SqlEngine::new(&store).unwrap();
+    let started = std::time::Instant::now();
+    let out = engine
+        .execute("SELECT count(*) OVER () AS c, sum(pre) OVER (ORDER BY pre) AS s FROM blocks")
+        .unwrap();
+    assert_eq!(out.rows.len(), 40_000);
+    assert_eq!(out.rows[0][0], Value::Int(40_000));
+    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+}
+
+#[test]
+fn uneven_values_rows_are_an_error() {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    assert!(engine.execute("SUMMARIZE (VALUES (1, 2), (3))").is_err());
+    assert!(
+        engine
+            .execute("SELECT * FROM (VALUES (1, 2), (3)) v")
+            .is_err()
+    );
+}
+
+#[test]
+fn scalar_subquery_checks_its_shape() {
+    let mut store = DocumentStore::new();
+    store.add_str("# A\n\n# B\n").unwrap();
+    let engine = SqlEngine::new(&store).unwrap();
+    assert!(engine.execute("SELECT (SELECT id FROM documents)").is_ok());
+    assert!(
+        engine
+            .execute("SELECT (SELECT block_type FROM blocks) AS x")
+            .is_err()
+    );
+    assert!(
+        engine
+            .execute("SELECT (SELECT id, path FROM documents) AS x")
+            .is_err()
+    );
+    let out = engine
+        .execute("SELECT (SELECT id FROM documents WHERE 1 = 0) AS x")
+        .unwrap();
+    assert_eq!(out.rows, vec![vec![Value::Null]]);
+}
+
+#[test]
+fn read_markdown_bm25_ranks_by_term_frequency_without_a_store() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("a.md"),
+        "widget widget widget gadget\n\nwidget plain filler text here\n\nunrelated words only\n",
+    )
+    .unwrap();
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    let out = engine
+        .execute(&format!(
+            "SELECT content, bm25(content, 'widget') AS s FROM read_markdown('{}/*.md') \
+             WHERE block_type = 'paragraph' ORDER BY s DESC",
+            dir.path().display()
+        ))
+        .unwrap();
+    let scores: Vec<f64> = out.rows.iter().map(|r| r[1].as_f64().unwrap()).collect();
+    assert!(scores[0] > scores[1] && scores[1] > 0.0, "{scores:?}");
 }

@@ -239,6 +239,13 @@ impl<'a> SqlEngine<'a> {
                     .map(|row| row.iter().map(|e| eval_expr(e, &empty)).collect())
                     .collect();
                 let width = out.first().map_or(0, Vec::len);
+                if let Some(bad) = out.iter().position(|r| r.len() != width) {
+                    return Err(MqdbError::SqlExec(format!(
+                        "VALUES row {} has {} values, expected {width}",
+                        bad + 1,
+                        out[bad].len()
+                    )));
+                }
                 Ok(QueryOutput {
                     columns: (1..=width).map(|i| format!("column{i}")).collect(),
                     rows: out,
@@ -619,12 +626,23 @@ impl<'a> SqlEngine<'a> {
             Expr::Subquery(q) => {
                 let q = self.correlate_subquery(q, outer_row);
                 let out = self.exec_query(&q)?;
-                let val = out
+                if out.columns.len() != 1 {
+                    return Err(MqdbError::SqlExec(format!(
+                        "scalar subquery must return one column, got {}",
+                        out.columns.len()
+                    )));
+                }
+                if out.rows.len() > 1 {
+                    return Err(MqdbError::SqlExec(format!(
+                        "scalar subquery returned {} rows, expected at most one",
+                        out.rows.len()
+                    )));
+                }
+                Ok(out
                     .rows
                     .first()
                     .and_then(|r| r.first())
-                    .map_or(Expr::Value(SqlValue::Null.with_empty_span()), value_to_expr);
-                Ok(val)
+                    .map_or(Expr::Value(SqlValue::Null.with_empty_span()), value_to_expr))
             }
             Expr::In {
                 expr: e,

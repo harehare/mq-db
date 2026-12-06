@@ -1,6 +1,7 @@
 //! Full-text search state: tokenizer scopes and BM25 corpus stats.
 
 use super::engine::SqlEngine;
+use super::external::{markdown_store, read_markdown_pattern};
 use super::rows::ident_value;
 use crate::indexes::{DocumentIndex, TokenizerKind, for_each_token, tokenize};
 use crate::{DocumentStore, MqdbError};
@@ -224,12 +225,36 @@ impl Bm25Corpus {
 }
 
 impl<'a> SqlEngine<'a> {
+    /// The scratch store behind a `read_markdown()` relation. `None` for any
+    /// other relation, or when it can't be read (the scan reports why).
+    fn markdown_relation_store(&self, factor: &TableFactor) -> Option<std::rc::Rc<DocumentStore>> {
+        let pattern = read_markdown_pattern(factor)?;
+        self.check_files_allowed("read_markdown").ok()?;
+        markdown_store(&pattern).ok()
+    }
+
+    fn markdown_relation_corpus(
+        &self,
+        store: &DocumentStore,
+    ) -> Result<std::rc::Rc<Bm25Corpus>, MqdbError> {
+        let engine = SqlEngine::new(store)?;
+        Ok(std::rc::Rc::new(Bm25Corpus::build(
+            engine.indexes.iter().map(|i| &**i),
+            store.tokenizer(),
+        )))
+    }
+
     /// Tokenizer of `from`'s driving (first) table, an attached store's own
     /// tokenizer for `<alias>.<table>`, not this engine's.
     pub(super) fn tokenizer_for_from(
         &self,
         from: &[sqlparser::ast::TableWithJoins],
     ) -> TokenizerKind {
+        if let Some(twj) = from.first()
+            && let Some(store) = self.markdown_relation_store(&twj.relation)
+        {
+            return store.tokenizer();
+        }
         if let Some(twj) = from.first()
             && let TableFactor::Table { name, .. } = &twj.relation
             && name.0.len() >= 2
@@ -260,6 +285,10 @@ impl<'a> SqlEngine<'a> {
                 Some(a) => a.name.value.to_lowercase(),
                 None => name.0.last().map(ident_value).unwrap_or("").to_lowercase(),
             };
+            if let Some(store) = self.markdown_relation_store(factor) {
+                map.insert(key, store.tokenizer());
+                return;
+            }
             let tokenizer = if name.0.len() >= 2 {
                 let schema = ident_value(&name.0[name.0.len() - 2]).to_lowercase();
                 self.store
@@ -330,6 +359,11 @@ impl<'a> SqlEngine<'a> {
         from: &[sqlparser::ast::TableWithJoins],
     ) -> Result<std::rc::Rc<Bm25Corpus>, MqdbError> {
         if let Some(twj) = from.first()
+            && let Some(store) = self.markdown_relation_store(&twj.relation)
+        {
+            return self.markdown_relation_corpus(&store);
+        }
+        if let Some(twj) = from.first()
             && let TableFactor::Table { name, .. } = &twj.relation
             && name.0.len() >= 2
         {
@@ -364,6 +398,10 @@ impl<'a> SqlEngine<'a> {
                 Some(a) => a.name.value.to_lowercase(),
                 None => name.0.last().map(ident_value).unwrap_or("").to_lowercase(),
             };
+            if let Some(store) = self.markdown_relation_store(factor) {
+                map.insert(key, self.markdown_relation_corpus(&store)?);
+                return Ok(());
+            }
             let schema = if name.0.len() >= 2 {
                 let s = ident_value(&name.0[name.0.len() - 2]).to_lowercase();
                 self.store

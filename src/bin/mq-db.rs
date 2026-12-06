@@ -1492,7 +1492,7 @@ async fn serve_sql(State(store): State<SharedStore>, Json(req): Json<SqlRequest>
         ));
     }
     let out = tokio::task::spawn_blocking(move || {
-        SqlEngine::new(&store).and_then(|engine| engine.execute_parsed(&parsed))
+        SqlEngine::new(&store).and_then(|engine| engine.deny_files().execute_parsed(&parsed))
     })
     .await
     .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?

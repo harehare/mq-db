@@ -30,6 +30,7 @@ pub struct SqlEngine<'a> {
     /// Identifies this engine as a transaction owner; `ThreadId` can't, since
     /// engines may share a thread or a session may move between threads.
     pub(super) session_id: u64,
+    deny_files: bool,
 }
 
 impl<'a> SqlEngine<'a> {
@@ -62,7 +63,28 @@ impl<'a> SqlEngine<'a> {
             cte_scopes: std::cell::RefCell::new(Vec::new()),
             view_stack: std::cell::RefCell::new(Vec::new()),
             session_id,
+            deny_files: false,
         })
+    }
+
+    /// Refuse every operation that reads or writes files named in SQL
+    /// (`read_csv`/`read_json`/`read_markdown`, `COPY ... TO 'file'`,
+    /// `ATTACH DATABASE`), however execution reaches it: nested queries,
+    /// `SUMMARIZE` and saved views included. For servers running SQL from
+    /// remote clients.
+    #[must_use]
+    pub fn deny_files(mut self) -> Self {
+        self.deny_files = true;
+        self
+    }
+
+    pub(super) fn check_files_allowed(&self, what: &str) -> Result<(), MqdbError> {
+        if self.deny_files {
+            return Err(MqdbError::SqlExec(format!(
+                "{what}: file access is disabled for this connection"
+            )));
+        }
+        Ok(())
     }
 
     pub(super) fn documents_with_indexes(
@@ -101,6 +123,7 @@ impl<'a> SqlEngine<'a> {
             fn drop(&mut self) {
                 QUERY_HAS_BM25.with(|c| c.set(self.0));
                 BM25_CACHE.with(|c| c.borrow_mut().clear());
+                super::external::clear_markdown_stores();
             }
         }
         let prev_has_bm25 = QUERY_HAS_BM25.with(std::cell::Cell::get);
@@ -173,6 +196,7 @@ impl<'a> SqlEngine<'a> {
                 database_file_name,
                 ..
             } => {
+                self.check_files_allowed("ATTACH DATABASE")?;
                 let path = expr_str_val(database_file_name).ok_or_else(|| {
                     MqdbError::SqlExec(
                         "ATTACH DATABASE: file path must be a string literal".into(),

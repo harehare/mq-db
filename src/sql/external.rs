@@ -8,7 +8,25 @@ use super::rows::BLOCK_COLUMNS;
 use super::rows::{ident_value, qualify_row};
 use super::value::{Row, Value};
 use crate::{DocumentStore, MqdbError};
+use rustc_hash::FxHashMap;
 use sqlparser::ast::{FunctionArg, FunctionArgExpr, TableFactor, TableFunctionArgs};
+use std::rc::Rc;
+
+/// The glob of a `read_markdown('…')` relation, else `None`.
+pub(super) fn read_markdown_pattern(factor: &TableFactor) -> Option<String> {
+    let TableFactor::Table {
+        name,
+        args: Some(args),
+        ..
+    } = factor
+    else {
+        return None;
+    };
+    if name.0.last().map(ident_value)?.to_lowercase() != "read_markdown" {
+        return None;
+    }
+    table_function_path_arg("read_markdown", args).ok()
+}
 
 pub(super) fn table_factor_ident(factor: &TableFactor) -> Option<String> {
     match factor {
@@ -35,9 +53,22 @@ pub(super) fn resolve_table_function(
     }
 }
 
-/// Parses the files `pattern` names into a scratch store and returns its
-/// `blocks` rows, each with the source file's `path`.
-fn read_markdown_rows(pattern: &str, prefix: &str) -> Result<Vec<Row>, MqdbError> {
+thread_local! {
+    static MARKDOWN_STORES: std::cell::RefCell<FxHashMap<String, Rc<DocumentStore>>> =
+        std::cell::RefCell::new(FxHashMap::default());
+}
+
+/// Forget the scratch stores `read_markdown()` parsed during this query.
+pub(super) fn clear_markdown_stores() {
+    MARKDOWN_STORES.with(|c| c.borrow_mut().clear());
+}
+
+/// The files `pattern` names, parsed into a scratch store that lives for the
+/// current query, so the rows and the full-text statistics come from one parse.
+pub(super) fn markdown_store(pattern: &str) -> Result<Rc<DocumentStore>, MqdbError> {
+    if let Some(store) = MARKDOWN_STORES.with(|c| c.borrow().get(pattern).cloned()) {
+        return Ok(store);
+    }
     let files = crate::discover::expand_markdown_glob(pattern)?;
     let mut store = DocumentStore::new();
     store.set_tokenizer(crate::indexes::detect_tokenizer(&files))?;
@@ -48,6 +79,14 @@ fn read_markdown_rows(pattern: &str, prefix: &str) -> Result<Vec<Row>, MqdbError
             path.display()
         )));
     }
+    let store = Rc::new(store);
+    MARKDOWN_STORES.with(|c| c.borrow_mut().insert(pattern.to_string(), store.clone()));
+    Ok(store)
+}
+
+/// `blocks` rows of the files `pattern` names, each with the source file's `path`.
+fn read_markdown_rows(pattern: &str, prefix: &str) -> Result<Vec<Row>, MqdbError> {
+    let store = markdown_store(pattern)?;
     let columns: Vec<String> = BLOCK_COLUMNS
         .iter()
         .map(|c| format!("b.{c} AS {c}"))

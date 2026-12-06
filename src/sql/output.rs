@@ -136,15 +136,18 @@ impl QueryOutput {
         out
     }
 
-    /// Render as tab-separated values with a header row.
+    /// Render as tab-separated values with a header row. Backslash, tab,
+    /// newline and carriage return inside a cell are written as `\\`, `\t`,
+    /// `\n` and `\r`, so every record stays on one line.
     pub fn to_tsv(&self) -> String {
         let mut out = String::new();
         if !self.columns.is_empty() {
-            out.push_str(&self.columns.join("\t"));
+            let cells: Vec<String> = self.columns.iter().map(|c| tsv_escape(c)).collect();
+            out.push_str(&cells.join("\t"));
             out.push('\n');
         }
         for row in &self.rows {
-            let cells: Vec<String> = row.iter().map(Value::display).collect();
+            let cells: Vec<String> = row.iter().map(|v| tsv_escape(&v.display())).collect();
             out.push_str(&cells.join("\t"));
             out.push('\n');
         }
@@ -292,4 +295,18 @@ impl QueryOutput {
         ));
         out
     }
+}
+
+fn tsv_escape(cell: &str) -> String {
+    let mut out = String::with_capacity(cell.len());
+    for c in cell.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(c),
+        }
+    }
+    out
 }

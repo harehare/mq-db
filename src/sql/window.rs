@@ -470,9 +470,13 @@ fn compute(
                     .iter()
                     .map(|&i| if star { Value::Int(1) } else { eval0(i) })
                     .collect();
-                for pos in 0..n {
-                    let (s, e) = frame_bounds(spec.window_frame.as_ref(), has_order, &part, pos)?;
-                    out[part.order[pos]] = aggregate(&name, &vals[s..e]);
+                let frames = (0..n)
+                    .map(|pos| frame_bounds(spec.window_frame.as_ref(), has_order, &part, pos));
+                for (pos, v) in frame_aggregates(&name, &vals, frames)?
+                    .into_iter()
+                    .enumerate()
+                {
+                    out[part.order[pos]] = v;
                 }
             }
             other => {
@@ -485,49 +489,96 @@ fn compute(
     Ok(out)
 }
 
-fn aggregate(name: &str, vals: &[Value]) -> Value {
-    let present = vals.iter().filter(|v| !v.is_null());
-    match name {
-        "count" => Value::Int(present.count() as i64),
-        "sum" => {
-            let mut int_sum: Option<i64> = Some(0);
-            let mut float_sum = 0.0;
-            let mut any = false;
-            for v in present {
-                any = true;
-                match v {
-                    Value::Int(i) => {
-                        int_sum = int_sum.and_then(|s| s.checked_add(*i));
-                        float_sum += *i as f64;
-                    }
-                    other => {
-                        int_sum = None;
-                        float_sum += other.as_f64().unwrap_or(0.0);
-                    }
-                }
+/// Running state of `count`/`sum`/`avg`/`min`/`max` over a frame, so a frame
+/// that only grows is extended instead of rescanned.
+#[derive(Default)]
+struct FrameAcc {
+    start: usize,
+    end: usize,
+    count: i64,
+    any: bool,
+    int_sum: Option<i64>,
+    float_sum: f64,
+    nums: usize,
+    num_sum: f64,
+    min: Option<Value>,
+    max: Option<Value>,
+}
+
+impl FrameAcc {
+    fn new(start: usize) -> Self {
+        Self {
+            start,
+            end: start,
+            int_sum: Some(0),
+            ..Self::default()
+        }
+    }
+
+    fn add(&mut self, v: &Value) {
+        self.end += 1;
+        if v.is_null() {
+            return;
+        }
+        self.count += 1;
+        self.any = true;
+        match v {
+            Value::Int(i) => {
+                self.int_sum = self.int_sum.and_then(|s| s.checked_add(*i));
+                self.float_sum += *i as f64;
             }
-            match (any, int_sum) {
+            other => {
+                self.int_sum = None;
+                self.float_sum += other.as_f64().unwrap_or(0.0);
+            }
+        }
+        if let Some(x) = v.as_f64() {
+            self.nums += 1;
+            self.num_sum += x;
+        }
+        // Ties keep the first minimum and the last maximum, as `min_by`/`max_by` do.
+        if self.min.as_ref().is_none_or(|m| v.sort_cmp(m).is_lt()) {
+            self.min = Some(v.clone());
+        }
+        if self.max.as_ref().is_none_or(|m| v.sort_cmp(m).is_ge()) {
+            self.max = Some(v.clone());
+        }
+    }
+
+    fn value(&self, name: &str) -> Value {
+        match name {
+            "count" => Value::Int(self.count),
+            "sum" => match (self.any, self.int_sum) {
                 (false, _) => Value::Null,
                 (true, Some(i)) => Value::Int(i),
-                (true, None) => Value::Float(float_sum),
-            }
+                (true, None) => Value::Float(self.float_sum),
+            },
+            "avg" if self.nums > 0 => Value::Float(self.num_sum / self.nums as f64),
+            "min" => self.min.clone().unwrap_or(Value::Null),
+            "max" => self.max.clone().unwrap_or(Value::Null),
+            _ => Value::Null,
         }
-        "avg" => {
-            let nums: Vec<f64> = present.filter_map(Value::as_f64).collect();
-            if nums.is_empty() {
-                Value::Null
-            } else {
-                Value::Float(nums.iter().sum::<f64>() / nums.len() as f64)
-            }
-        }
-        "min" => present
-            .min_by(|a, b| a.sort_cmp(b))
-            .cloned()
-            .unwrap_or(Value::Null),
-        "max" => present
-            .max_by(|a, b| a.sort_cmp(b))
-            .cloned()
-            .unwrap_or(Value::Null),
-        _ => Value::Null,
     }
+}
+
+/// `name` over `vals[s..e]` for each position, reusing the previous frame's
+/// result when the frame is unchanged and extending it when only `e` grew.
+fn frame_aggregates(
+    name: &str,
+    vals: &[Value],
+    frames: impl Iterator<Item = Result<(usize, usize), MqdbError>>,
+) -> Result<Vec<Value>, MqdbError> {
+    let mut acc = FrameAcc::new(0);
+    let mut results = Vec::new();
+    for frame in frames {
+        let (s, e) = frame?;
+        if acc.start != s || e < acc.end {
+            acc = FrameAcc::new(s);
+        }
+        for v in &vals[acc.end..e] {
+            acc.add(v);
+        }
+        results.push(acc.value(name));
+    }
+    Ok(results)
 }

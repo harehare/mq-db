@@ -2,7 +2,7 @@
 
 use super::engine::SqlEngine;
 use super::output::QueryOutput;
-use super::parsed::{Kind, ParsedStatement};
+use super::parsed::ParsedStatement;
 use super::value::Value;
 use crate::MqdbError;
 use sqlparser::ast::{CopyOption, CopySource, CopyTarget, Statement};
@@ -69,6 +69,9 @@ impl SqlEngine<'_> {
                     .into(),
             ));
         }
+        if matches!(target, CopyTarget::File { .. }) {
+            self.check_files_allowed("COPY ... TO file")?;
+        }
         let out = match source {
             CopySource::Query(q) => self.exec_query(q)?,
             CopySource::Table {
@@ -85,13 +88,7 @@ impl SqlEngine<'_> {
                         .join(", ")
                 };
                 let parsed = ParsedStatement::parse(&format!("SELECT {cols} FROM {table_name}"))?;
-                let Kind::Sql(stmt, _) = &parsed.kind else {
-                    unreachable!("a SELECT is never a meta command");
-                };
-                let Statement::Query(q) = stmt.as_ref() else {
-                    unreachable!("parsed a SELECT");
-                };
-                self.exec_query(q)?
+                self.execute_parsed(&parsed)?
             }
         };
         let path = match target {

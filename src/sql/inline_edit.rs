@@ -64,12 +64,16 @@ pub(super) fn splice_paragraph(
     let src = segment.source.as_ref()?;
     let from = src.start + (start - segment.plain.start);
     let to = src.start + (old_end - segment.plain.start);
-    Some(format!(
+    let spliced = format!(
         "{}{}{}",
         &source[..from],
         &new[start..new_end],
         &source[to..]
-    ))
+    );
+    // New text can hold markup characters (`]` in a link label, a backtick in
+    // inline code); keep the edit only if it still reads back as `new`.
+    let reparsed = Markdown::from_markdown_str(&spliced).ok()?;
+    (inline_text(&reparsed.nodes) == new).then_some(spliced)
 }
 
 fn walk(
@@ -201,6 +205,40 @@ mod tests {
         assert_eq!(
             splice_paragraph(SRC, &span(), old, new).as_deref(),
             expected
+        );
+    }
+
+    #[rstest]
+    #[case("docs", "docs [v2]", Some("[docs [v2]](d.md)"))]
+    #[case("docs", "docs] v2", None)]
+    #[case("docs", "docs [v2", None)]
+    fn link_label_edits_must_keep_the_link(
+        #[case] old: &str,
+        #[case] new: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        let src = "[docs](d.md)";
+        let span = Span {
+            start_line: 1,
+            start_col: 1,
+            end_line: 1,
+            end_col: src.len() + 1,
+        };
+        assert_eq!(splice_paragraph(src, &span, old, new).as_deref(), expected);
+    }
+
+    #[test]
+    fn backtick_in_inline_code_edit_is_refused() {
+        let src = "run `ls` now";
+        let span = Span {
+            start_line: 1,
+            start_col: 1,
+            end_line: 1,
+            end_col: src.len() + 1,
+        };
+        assert_eq!(
+            splice_paragraph(src, &span, "run ls now", "run l`s now"),
+            None
         );
     }
 

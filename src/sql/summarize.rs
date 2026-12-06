@@ -48,7 +48,12 @@ impl SqlEngine<'_> {
         Ok(QueryOutput {
             columns: COLUMNS.iter().map(|c| c.to_string()).collect(),
             rows: (0..out.columns.len())
-                .map(|c| summarize_column(&out.columns[c], out.rows.iter().map(|r| &r[c])))
+                .map(|c| {
+                    summarize_column(
+                        &out.columns[c],
+                        out.rows.iter().map(|r| r.get(c).unwrap_or(&Value::Null)),
+                    )
+                })
                 .collect(),
         })
     }

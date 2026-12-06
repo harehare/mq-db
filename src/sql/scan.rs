@@ -41,17 +41,37 @@ impl<'a> SqlEngine<'a> {
                 columns: Vec::<String>::new().into(),
                 values: vec![],
             };
-            unnest_lateral(vec![unit], &from[0].relation, false)?
+            unnest_lateral(vec![unit], &from[0].relation, false, None)?
         } else {
             self.table_rows_with_hint(&from[0].relation, hint, zone_filter)?
         };
         for join in &from[0].joins {
             if matches!(join.relation, TableFactor::UNNEST { .. }) {
-                let outer = matches!(
-                    &join.join_operator,
-                    JoinOperator::Left(_) | JoinOperator::LeftOuter(_)
-                );
-                rows = unnest_lateral(rows, &join.relation, outer)?;
+                let (outer, constraint) = match &join.join_operator {
+                    JoinOperator::Join(c) | JoinOperator::Inner(c) | JoinOperator::CrossJoin(c) => {
+                        (false, c)
+                    }
+                    JoinOperator::Left(c) | JoinOperator::LeftOuter(c) => (true, c),
+                    JoinOperator::CrossApply => (false, &JoinConstraint::None),
+                    JoinOperator::OuterApply => (true, &JoinConstraint::None),
+                    other => {
+                        return Err(MqdbError::SqlExec(format!(
+                            "unsupported join type with UNNEST: {other:?}"
+                        )));
+                    }
+                };
+                let on = match constraint {
+                    JoinConstraint::On(on) => {
+                        Some(fold_constants(&self.resolve_subqueries(on, None)?))
+                    }
+                    JoinConstraint::None => None,
+                    _ => {
+                        return Err(MqdbError::SqlExec(
+                            "a join with UNNEST supports only ON".into(),
+                        ));
+                    }
+                };
+                rows = unnest_lateral(rows, &join.relation, outer, on.as_ref())?;
                 continue;
             }
             // Joined tables always full-scan (join partner)
@@ -111,7 +131,7 @@ impl<'a> SqlEngine<'a> {
                 std::iter::once(&twj.relation).chain(twj.joins.iter().map(|j| &j.relation))
             {
                 rows = if matches!(factor, TableFactor::UNNEST { .. }) {
-                    unnest_lateral(rows, factor, false)?
+                    unnest_lateral(rows, factor, false, None)?
                 } else {
                     let right = self.table_rows_with_hint(factor, &IndexHint::FullScan, None)?;
                     cross_join(rows, right)
@@ -170,6 +190,7 @@ impl<'a> SqlEngine<'a> {
             if table_name == "vector_search" {
                 return self.vector_search_rows(func_args, &prefix);
             }
+            self.check_files_allowed(&table_name)?;
             return resolve_table_function(&table_name, func_args, &prefix);
         }
 
@@ -377,6 +398,7 @@ fn unnest_lateral(
     rows: Vec<Row>,
     factor: &TableFactor,
     outer: bool,
+    on: Option<&Expr>,
 ) -> Result<Vec<Row>, MqdbError> {
     let TableFactor::UNNEST {
         alias,
@@ -423,22 +445,16 @@ fn unnest_lateral(
         .map(|e| CompiledExpr::new(e, &left_columns))
         .collect();
 
+    let predicate =
+        on.map(|e| CompiledExpr::new(e, &combined_columns(&left_columns, &element_columns)));
     let mut out = Vec::new();
     for row in &rows {
+        let before = out.len();
         let arrays = compiled
             .iter()
             .map(|e| json_array_elements(&e.eval(row)))
             .collect::<Result<Vec<_>, _>>()?;
         let len = arrays.iter().map(Vec::len).max().unwrap_or(0);
-        if len == 0 && outer {
-            out.push(combine_rows(
-                row,
-                &Row {
-                    columns: Arc::clone(&element_columns),
-                    values: vec![Value::Null; element_columns.len()],
-                },
-            ));
-        }
         for i in 0..len {
             let mut values: Vec<Value> = arrays
                 .iter()
@@ -447,11 +463,23 @@ fn unnest_lateral(
             if numbered {
                 values.push(Value::Int(i as i64 + i64::from(!*with_offset)));
             }
-            out.push(combine_rows(
+            let combined = combine_rows(
                 row,
                 &Row {
                     columns: Arc::clone(&element_columns),
                     values,
+                },
+            );
+            if predicate.as_ref().is_none_or(|p| p.is_truthy(&combined)) {
+                out.push(combined);
+            }
+        }
+        if outer && out.len() == before {
+            out.push(combine_rows(
+                row,
+                &Row {
+                    columns: Arc::clone(&element_columns),
+                    values: vec![Value::Null; element_columns.len()],
                 },
             ));
         }
