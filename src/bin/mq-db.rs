@@ -664,7 +664,10 @@ async fn main() -> anyhow::Result<()> {
         } => {
             let files = mq_db::discover::collect_markdown_files(&paths, recursive);
             if files.is_empty() {
-                anyhow::bail!("No Markdown files found in the specified paths.");
+                if let Some(missing) = paths.iter().find(|p| !p.exists()) {
+                    anyhow::bail!("Path not found: {}", missing.display());
+                }
+                eprintln!("note: no Markdown files found in the specified paths");
             }
 
             let is_new_store = !output.exists();
