@@ -1,0 +1,174 @@
+//! Opening stores: format migration, loading, attaching.
+
+use std::{
+    io::{BufRead, IsTerminal, Write},
+    path::{Path, PathBuf},
+};
+
+use mq_db::{DatabaseAlias, DocumentStore};
+
+/// What `maybe_migrate` does: 0 asks on a terminal, 1 never migrates, 2 always does.
+pub(crate) static MIGRATE_POLICY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// If `db` was written by an older but still-readable `mq-db` file format,
+/// offers to migrate it in place before any command opens it.
+///
+/// Only prompts on an interactive terminal; non-interactive runs (scripts,
+/// `serve`) are left alone so they never block waiting on stdin; the current
+/// store file formats stay readable without migrating (see
+/// `DocumentStore::open`'s doc comment for the one mode that still requires
+/// it: in-place writes to an existing store).
+pub(crate) fn maybe_migrate(db: &Path) -> anyhow::Result<()> {
+    let version = match DocumentStore::file_version(db) {
+        Ok(v) => v,
+        Err(_) => return Ok(()), // let the real loader below surface the error
+    };
+    let policy = MIGRATE_POLICY.load(std::sync::atomic::Ordering::SeqCst);
+    if version == mq_db::storage::page::FILE_VERSION
+        || policy == 1
+        || (policy == 0 && !std::io::stdin().is_terminal())
+    {
+        return Ok(());
+    }
+
+    if policy == 0 {
+        eprint!(
+            "'{}' uses mq-db file format v{version}; the current format is v{}.\n\
+             Migrate it now? Secondary indexes will be rebuilt and the original \
+             file backed up. [y/N] ",
+            db.display(),
+            mq_db::storage::page::FILE_VERSION
+        );
+        std::io::stderr().flush().ok();
+        let mut answer = String::new();
+        std::io::stdin().lock().read_line(&mut answer)?;
+        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            return Ok(());
+        }
+    }
+
+    let backup = PathBuf::from(format!("{}.v{version}.bak", db.display()));
+    if backup.exists() {
+        anyhow::bail!(
+            "Refusing to migrate: backup path already exists: {}",
+            backup.display()
+        );
+    }
+    std::fs::copy(db, &backup)?;
+
+    match DocumentStore::migrate(db) {
+        Ok(_) => {
+            eprintln!(
+                "Migrated '{}' to v{}. Backup kept at '{}'.",
+                db.display(),
+                mq_db::storage::page::FILE_VERSION,
+                backup.display()
+            );
+            Ok(())
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&backup);
+            anyhow::bail!("Migration failed: {e}");
+        }
+    }
+}
+
+pub(crate) fn load_store(db: &Path) -> anyhow::Result<DocumentStore> {
+    if !db.exists() {
+        anyhow::bail!(
+            "Store file not found: {}\nRun `mq-db index <files...>` to create it.",
+            db.display()
+        );
+    }
+    maybe_migrate(db)?;
+    DocumentStore::load(db).map_err(|e| anyhow::anyhow!("Failed to load store: {}", e))
+}
+
+pub(crate) const DEFAULT_DB: &str = "store.mq-db";
+
+pub(crate) fn store_from_files(patterns: &[String]) -> anyhow::Result<DocumentStore> {
+    let mut files = Vec::new();
+    for pattern in patterns {
+        files.extend(mq_db::discover::expand_markdown_glob(pattern)?);
+    }
+    files.sort();
+    files.dedup();
+    if files.is_empty() {
+        anyhow::bail!("--files matched no Markdown files");
+    }
+    let mut store = DocumentStore::new();
+    store.set_tokenizer(mq_db::indexes::detect_tokenizer(&files))?;
+    let report = store.reindex_paths(&files, false)?;
+    for (path, err) in &report.failed {
+        eprintln!("Warning: {}: {}", path.display(), err);
+    }
+    store.load_all_indexes()?;
+    Ok(store)
+}
+
+// Long-lived stores would otherwise rebuild every index in each `SqlEngine::new`.
+pub(crate) fn load_store_for_queries(db: &Path) -> anyhow::Result<DocumentStore> {
+    let mut store = load_store(db)?;
+    store
+        .load_all_indexes()
+        .map_err(|e| anyhow::anyhow!("Failed to build indexes: {}", e))?;
+    Ok(store)
+}
+
+/// Open the store in lazy mode and load blocks + indexes ready for SQL execution.
+pub(crate) fn open_store_for_sql(db: &Path) -> anyhow::Result<DocumentStore> {
+    open_store(db, true)
+}
+
+/// Like [`open_store_for_sql`], but skips loading blocks and indexes when
+/// `with_blocks` is false (the query reads catalog metadata only).
+pub(crate) fn open_store(db: &Path, with_blocks: bool) -> anyhow::Result<DocumentStore> {
+    if !db.exists() {
+        anyhow::bail!(
+            "Store file not found: {}\nRun `mq-db index <files...>` to create it.",
+            db.display()
+        );
+    }
+    maybe_migrate(db)?;
+    let mut store =
+        DocumentStore::open(db).map_err(|e| anyhow::anyhow!("Failed to open store: {}", e))?;
+    if !with_blocks {
+        return Ok(store);
+    }
+    store
+        .load_all_blocks()
+        .map_err(|e| anyhow::anyhow!("Failed to load blocks: {}", e))?;
+    store
+        .load_all_indexes()
+        .map_err(|e| anyhow::anyhow!("Failed to load indexes: {}", e))?;
+    Ok(store)
+}
+
+/// Parses `--attach PATH:ALIAS` values and attaches each to `store`. Splits
+/// on the *last* `:` so a Windows drive-letter path still works.
+pub(crate) fn attach_all(store: &DocumentStore, specs: &[String]) -> anyhow::Result<()> {
+    for spec in specs {
+        let (path, alias) = spec.rsplit_once(':').ok_or_else(|| {
+            anyhow::anyhow!("--attach expects PATH:ALIAS, e.g. other.mq-db:other")
+        })?;
+        let alias = DatabaseAlias::parse(alias)
+            .map_err(|e| anyhow::anyhow!("Failed to attach '{}': {}", path, e))?;
+        store
+            .attach(alias, Path::new(path))
+            .map_err(|e| anyhow::anyhow!("Failed to attach '{}': {}", path, e))?;
+    }
+    Ok(())
+}
+
+/// Load only catalog metadata (zone maps, paths, block counts), no block data.
+/// Use this for commands that don't need block content.
+pub(crate) fn load_catalog_store(db: &Path) -> anyhow::Result<DocumentStore> {
+    if !db.exists() {
+        anyhow::bail!(
+            "Store file not found: {}\nRun `mq-db index <files...>` to create it.",
+            db.display()
+        );
+    }
+    maybe_migrate(db)?;
+    DocumentStore::load_catalog_only(db).map_err(|e| anyhow::anyhow!("Failed to load store: {}", e))
+}

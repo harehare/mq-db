@@ -1,0 +1,282 @@
+//! The HTTP handlers of `mq-db serve`.
+
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use axum::{
+    extract::{Request, State},
+    http::{HeaderValue, StatusCode, header},
+    middleware::Next,
+    response::{IntoResponse, Json, Response},
+};
+use mq_db::{DocumentStore, MqEngine, SqlEngine, sql::ParsedStatement};
+use serde::Deserialize;
+
+pub(crate) type SharedStore = Arc<std::sync::RwLock<DocumentStore>>;
+
+#[derive(Clone)]
+pub(crate) struct ServeState {
+    pub(crate) store: SharedStore,
+    pub(crate) writable: bool,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SqlRequest {
+    pub(crate) query: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct MqRequest {
+    pub(crate) code: String,
+}
+
+pub(crate) type ApiResult = Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)>;
+
+pub(crate) async fn serve_sql(
+    State(state): State<ServeState>,
+    Json(req): Json<SqlRequest>,
+) -> ApiResult {
+    let ServeState { store, writable } = state;
+    let parsed = ParsedStatement::parse(&req.query).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    if parsed.modifies_data() && !writable {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "this server is read-only; start it with --writable to change data",
+        ));
+    }
+    if parsed.touches_files() {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "reading or writing files (read_csv/read_json/read_markdown/COPY) is disabled over HTTP",
+        ));
+    }
+    let out = tokio::task::spawn_blocking(move || {
+        let guard = store.read().unwrap_or_else(|p| p.into_inner());
+        SqlEngine::new(&guard).and_then(|engine| engine.deny_files().execute_parsed(&parsed))
+    })
+    .await
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?
+    .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(out.to_json_value()))
+}
+
+pub(crate) async fn serve_mq(
+    State(ServeState { store, .. }): State<ServeState>,
+    Json(req): Json<MqRequest>,
+) -> ApiResult {
+    let results = tokio::task::spawn_blocking(move || {
+        let guard = store.read().unwrap_or_else(|p| p.into_inner());
+        MqEngine::eval_store(&req.code, &guard)
+    })
+    .await
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?
+    .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(serde_json::json!({ "results": results })))
+}
+
+pub(crate) async fn serve_health(
+    State(ServeState { store, .. }): State<ServeState>,
+) -> Json<serde_json::Value> {
+    Json(
+        serde_json::json!({ "status": "ok", "documents": store.read().unwrap_or_else(|p| p.into_inner()).len() }),
+    )
+}
+
+#[derive(Clone)]
+pub(crate) struct HealthState {
+    pub(crate) metrics: Arc<mq_db::metrics::Metrics>,
+    pub(crate) writable: bool,
+    pub(crate) store: SharedStore,
+    pub(crate) db: PathBuf,
+    pub(crate) draining: Arc<AtomicBool>,
+}
+
+/// Liveness: the process answers. No authentication.
+pub(crate) async fn serve_live() -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "status": "live" }))
+}
+
+/// Readiness: the store is loaded (it always is once we listen) and we are not
+/// shutting down. No authentication.
+pub(crate) async fn serve_ready(
+    State(h): State<HealthState>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    if h.draining.load(Ordering::SeqCst) {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "status": "draining" })),
+        )
+    } else {
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({ "status": "ready" })),
+        )
+    }
+}
+
+/// Outermost layer: counts every request, including those refused by auth or
+/// the rate limiter.
+pub(crate) async fn serve_metrics_layer(
+    State(obs): State<Arc<Observe>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let route = mq_db::metrics::route_label(request.uri().path());
+    let trace = request
+        .headers()
+        .get("traceparent")
+        .and_then(|v| v.to_str().ok())
+        .and_then(mq_db::accesslog::parse_traceparent);
+    let started = Instant::now();
+    obs.metrics.start();
+    let response = next.run(request).await;
+    let took = started.elapsed();
+    let status = response.status().as_u16();
+    obs.metrics.finish(route, status, took);
+
+    let slow = matches!(route, "sql" | "mq") && obs.slow.is_some_and(|t| took >= t);
+    if obs.log_requests || slow {
+        let entry = mq_db::accesslog::Entry {
+            route,
+            status,
+            took,
+            trace: trace.as_ref(),
+        };
+        eprintln!(
+            "{}",
+            mq_db::accesslog::render(std::time::SystemTime::now(), &entry, slow)
+        );
+    }
+    response
+}
+
+/// What the outermost layer needs to count and log a request.
+pub(crate) struct Observe {
+    pub(crate) metrics: Arc<mq_db::metrics::Metrics>,
+    pub(crate) log_requests: bool,
+    pub(crate) slow: Option<Duration>,
+}
+
+pub(crate) async fn serve_metrics(State(h): State<HealthState>) -> Response {
+    let facts = mq_db::metrics::StoreFacts {
+        version: env!("CARGO_PKG_VERSION"),
+        store_format: mq_db::storage::page::FILE_VERSION,
+        documents: h.store.read().unwrap_or_else(|p| p.into_inner()).len(),
+        store_bytes: std::fs::metadata(&h.db).map(|m| m.len()).unwrap_or(0),
+        writable: h.writable,
+    };
+    (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+        )],
+        h.metrics.render(&facts),
+    )
+        .into_response()
+}
+
+pub(crate) async fn serve_version(State(h): State<HealthState>) -> Json<serde_json::Value> {
+    let store_bytes = std::fs::metadata(&h.db).map(|m| m.len()).unwrap_or(0);
+    Json(serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "store_format": mq_db::storage::page::FILE_VERSION,
+        "store_bytes": store_bytes,
+        "documents": h.store.read().unwrap_or_else(|p| p.into_inner()).len(),
+    }))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct PutDocument {
+    pub(crate) path: String,
+    pub(crate) content: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct DocumentPath {
+    pub(crate) path: String,
+}
+
+/// A document name is a relative path inside the store, never a file-system
+/// location: no `..`, no root, no empty parts, no control characters.
+pub(crate) fn valid_document_path(path: &str) -> Result<PathBuf, String> {
+    if path.is_empty() || path.len() > 1024 {
+        return Err("path must be 1 to 1024 bytes".into());
+    }
+    if path.chars().any(char::is_control) || path.contains('\\') {
+        return Err("path must not contain control characters or backslashes".into());
+    }
+    if path.starts_with('/')
+        || path
+            .split('/')
+            .any(|c| c.is_empty() || c == "." || c == "..")
+    {
+        return Err("path must be relative, without '.', '..' or empty parts".into());
+    }
+    Ok(PathBuf::from(path))
+}
+
+pub(crate) fn require_writable(
+    state: &ServeState,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    if state.writable {
+        Ok(())
+    } else {
+        Err(err(
+            StatusCode::FORBIDDEN,
+            "this server is read-only; start it with --writable to change data",
+        ))
+    }
+}
+
+pub(crate) async fn serve_put_document(
+    State(state): State<ServeState>,
+    Json(req): Json<PutDocument>,
+) -> ApiResult {
+    require_writable(&state)?;
+    let path = valid_document_path(&req.path).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let store = state.store;
+    let (id, created) = tokio::task::spawn_blocking(move || {
+        let mut guard = store.write().unwrap_or_else(|p| p.into_inner());
+        guard.upsert_document(&path, &req.content)
+    })
+    .await
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?
+    .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(
+        serde_json::json!({ "path": req.path, "document_id": id, "created": created }),
+    ))
+}
+
+pub(crate) async fn serve_delete_document(
+    State(state): State<ServeState>,
+    axum::extract::Query(q): axum::extract::Query<DocumentPath>,
+) -> ApiResult {
+    require_writable(&state)?;
+    let path = valid_document_path(&q.path).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let store = state.store;
+    let removed = tokio::task::spawn_blocking(move || {
+        let mut guard = store.write().unwrap_or_else(|p| p.into_inner());
+        guard.remove_document(&path)
+    })
+    .await
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    if removed {
+        Ok(Json(serde_json::json!({ "path": q.path, "deleted": true })))
+    } else {
+        Err(err(StatusCode::NOT_FOUND, "no document with that path"))
+    }
+}
+
+pub(crate) fn err(
+    status: StatusCode,
+    e: impl std::fmt::Display,
+) -> (StatusCode, Json<serde_json::Value>) {
+    (status, Json(serde_json::json!({ "error": e.to_string() })))
+}

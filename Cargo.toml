@@ -48,7 +48,7 @@ harness = false
 
 [[bin]]
 name = "mq-db"
-path = "src/bin/mq-db.rs"
+path = "src/main.rs"
 
 [profile.release]
 codegen-units = 1
