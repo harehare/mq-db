@@ -362,6 +362,16 @@ enum Commands {
         #[arg(long, env = "MQ_DB_WRITABLE")]
         writable: bool,
 
+        /// Log one JSON line per request to stderr (with the caller's
+        /// `traceparent` trace id). The SQL text is never logged.
+        #[arg(long, value_enum, default_value_t = LogFormat::Off, env = "MQ_DB_LOG_FORMAT")]
+        log_format: LogFormat,
+
+        /// Also log (as a warning, in JSON) every /sql and /mq request that
+        /// takes at least this many milliseconds, whatever --log-format is
+        #[arg(long, env = "MQ_DB_SLOW_QUERY_MS")]
+        slow_query_ms: Option<u64>,
+
         /// On SIGTERM/SIGINT stop accepting connections and wait up to this many
         /// seconds for running requests; exit with status 1 if they do not finish
         #[arg(long, default_value_t = 30, env = "MQ_DB_SHUTDOWN_TIMEOUT")]
@@ -388,6 +398,14 @@ enum Commands {
         #[arg(long, value_name = "PATH:ALIAS")]
         attach: Vec<String>,
     },
+}
+
+#[derive(Clone, Copy, ValueEnum, Debug)]
+enum LogFormat {
+    /// No per-request log (default)
+    Off,
+    /// One JSON object per line on stderr
+    Json,
 }
 
 #[derive(Clone, Copy, ValueEnum, Debug)]
@@ -1331,6 +1349,8 @@ async fn main() -> anyhow::Result<()> {
             rate_limit,
             shutdown_timeout,
             writable,
+            log_format,
+            slow_query_ms,
             api_key,
             basic_auth,
             tls_cert,
@@ -1388,7 +1408,14 @@ async fn main() -> anyhow::Result<()> {
                         .with_state(health),
                 )
                 .layer(middleware::from_fn_with_state(security, serve_security))
-                .layer(middleware::from_fn_with_state(metrics, serve_metrics_layer));
+                .layer(middleware::from_fn_with_state(
+                    Arc::new(Observe {
+                        metrics,
+                        log_requests: matches!(log_format, LogFormat::Json),
+                        slow: slow_query_ms.map(Duration::from_millis),
+                    }),
+                    serve_metrics_layer,
+                ));
 
             let grace = Duration::from_secs(shutdown_timeout);
             let tls = tls_cert.is_some();
@@ -1729,16 +1756,44 @@ async fn serve_ready(State(h): State<HealthState>) -> (StatusCode, Json<serde_js
 /// Outermost layer: counts every request, including those refused by auth or
 /// the rate limiter.
 async fn serve_metrics_layer(
-    State(metrics): State<Arc<mq_db::metrics::Metrics>>,
+    State(obs): State<Arc<Observe>>,
     request: Request,
     next: Next,
 ) -> Response {
     let route = mq_db::metrics::route_label(request.uri().path());
+    let trace = request
+        .headers()
+        .get("traceparent")
+        .and_then(|v| v.to_str().ok())
+        .and_then(mq_db::accesslog::parse_traceparent);
     let started = Instant::now();
-    metrics.start();
+    obs.metrics.start();
     let response = next.run(request).await;
-    metrics.finish(route, response.status().as_u16(), started.elapsed());
+    let took = started.elapsed();
+    let status = response.status().as_u16();
+    obs.metrics.finish(route, status, took);
+
+    let slow = matches!(route, "sql" | "mq") && obs.slow.is_some_and(|t| took >= t);
+    if obs.log_requests || slow {
+        let entry = mq_db::accesslog::Entry {
+            route,
+            status,
+            took,
+            trace: trace.as_ref(),
+        };
+        eprintln!(
+            "{}",
+            mq_db::accesslog::render(std::time::SystemTime::now(), &entry, slow)
+        );
+    }
     response
+}
+
+/// What the outermost layer needs to count and log a request.
+struct Observe {
+    metrics: Arc<mq_db::metrics::Metrics>,
+    log_requests: bool,
+    slow: Option<Duration>,
 }
 
 async fn serve_metrics(State(h): State<HealthState>) -> Response {
