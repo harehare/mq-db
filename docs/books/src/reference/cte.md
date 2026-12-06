@@ -9,7 +9,7 @@ WITH headings AS (SELECT content, pre, post FROM blocks WHERE block_type = 'head
 SELECT content FROM headings WHERE pre < 10 ORDER BY pre;
 ```
 
-A CTE's (and a [view](sql-ddl.md#views)'s) output columns are recovered from their rendered text, so arithmetic/numeric comparisons on them (`WHERE pre < 10` above) work as expected, but this is a heuristic, not a real type system: a value that merely *looks* numeric (e.g. a text cell containing `"007"`) round-trips as a number, and a float's trailing zeros aren't preserved.
+A CTE's (and a [view](sql-ddl.md)'s) columns keep their types, so `WHERE pre < 10` above compares integers and a text value such as `'007'` stays text. See [typed results](select.md#typed-results).
 
 ## `WITH RECURSIVE`
 
@@ -37,4 +37,4 @@ WITH RECURSIVE ancestors AS (
 SELECT content FROM ancestors ORDER BY pre;
 ```
 
-A plain top-level `SELECT ... UNION SELECT ...` outside a recursive CTE is not supported. A CTE name identical to `blocks`, `documents`, or a custom table shadows it for the duration of the `WITH` clause's scope.
+A CTE name identical to `blocks`, `documents`, or a custom table shadows it for the duration of the `WITH` clause's scope.

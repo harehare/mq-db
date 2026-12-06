@@ -1,0 +1,177 @@
+# Queries (`SELECT`)
+
+<!-- verify: handbook -->
+
+mq-db runs standard `SELECT` statements: `WHERE`, `JOIN` (inner, left, right, full, cross), `GROUP BY` / `HAVING`, `ORDER BY`, `LIMIT` / `OFFSET`, `DISTINCT`, `UNION` / `INTERSECT` / `EXCEPT`, subqueries and [CTEs](cte.md). This page covers the parts that go beyond that, plus how values are typed. The examples run against the [sample handbook](../cookbook/index.md#the-sample-handbook).
+
+## Typed results
+
+Every value keeps its type (integer, float, text, boolean or `NULL`) through CTEs, views, subqueries, joins and set operations, so `'007'` stays text and `7` stays a number:
+
+```sql
+WITH t AS (SELECT '007' AS code, 7 AS n, 1.5 AS f, NULL AS missing)
+SELECT code, typeof(code), n, typeof(n), f, typeof(f), typeof(missing) FROM t
+```
+
+```text
+┌──────┬────────┬───┬─────────┬─────┬────────┬────────┐
+│ code │ typeof │ n │ typeof  │ f   │ typeof │ typeof │
+├──────┼────────┼───┼─────────┼─────┼────────┼────────┤
+│ 007  │ text   │ 7 │ integer │ 1.5 │ float  │ null   │
+└──────┴────────┴───┴─────────┴─────┴────────┴────────┘
+(1 row)
+```
+
+JSON output (`-F json`) writes numbers as numbers, text as strings and `NULL` as `null`. `SUM` over integers returns an integer.
+
+> Custom tables created with `CREATE TABLE` still store their cells as text; numeric-looking text compares and sums like a number.
+
+## Shorthands
+
+`GROUP BY ALL` groups by every `SELECT` item that is not an aggregate. `ORDER BY 2` and `GROUP BY 1` refer to `SELECT` items by position:
+
+```sql
+SELECT block_type, count(*) AS n FROM blocks GROUP BY ALL ORDER BY 2 DESC, 1 LIMIT 4
+```
+
+```text
+┌────────────┬────┐
+│ block_type │ n  │
+├────────────┼────┤
+│ heading    │ 25 │
+│ paragraph  │ 16 │
+│ list       │ 14 │
+│ table_cell │ 12 │
+└────────────┴────┘
+(4 rows)
+```
+
+## Subqueries in `FROM`
+
+A subquery in `FROM` needs an alias. Column aliases after it rename its columns:
+
+```sql
+SELECT t.kind, t.total
+FROM (SELECT block_type, count(*) FROM blocks GROUP BY block_type) AS t(kind, total)
+WHERE t.total > 10
+ORDER BY t.total DESC
+```
+
+```text
+┌────────────┬───────┐
+│ kind       │ total │
+├────────────┼───────┤
+│ heading    │ 25    │
+│ paragraph  │ 16    │
+│ list       │ 14    │
+│ table_cell │ 12    │
+└────────────┴───────┘
+(4 rows)
+```
+
+A subquery in the `SELECT` list must return one row and one column:
+
+```sql
+SELECT path, block_count,
+       (SELECT max(block_count) FROM documents) AS largest
+FROM documents
+ORDER BY block_count DESC
+LIMIT 3
+```
+
+```text
+┌──────────────────────────┬─────────────┬─────────┐
+│ path                     │ block_count │ largest │
+├──────────────────────────┼─────────────┼─────────┤
+│ handbook/api/errors.md   │ 15          │ 15      │
+│ handbook/architecture.md │ 14          │ 15      │
+│ handbook/onboarding.md   │ 12          │ 15      │
+└──────────────────────────┴─────────────┴─────────┘
+(3 rows)
+```
+
+## `UNNEST`
+
+`UNNEST(array)` expands a JSON array into one row per element. Use it after a comma or in a `JOIN` to expand a column of each row, such as `documents.tags`:
+
+```sql
+SELECT t.tag, count(*) AS docs
+FROM documents d, UNNEST(d.tags) AS t(tag)
+GROUP BY t.tag
+ORDER BY docs DESC, t.tag
+```
+
+```text
+┌──────────┬──────┐
+│ tag      │ docs │
+├──────────┼──────┤
+│ api      │ 2    │
+│ ops      │ 2    │
+│ security │ 2    │
+│ design   │ 1    │
+│ meta     │ 1    │
+│ people   │ 1    │
+│ setup    │ 1    │
+└──────────┴──────┘
+(7 rows)
+```
+
+- `WITH ORDINALITY` adds a 1-based position column: `UNNEST(d.tags) WITH ORDINALITY AS t(tag, i)`.
+- A comma or inner join drops rows whose array is empty. `LEFT JOIN UNNEST(...) ON true` keeps them with `NULL`:
+
+```sql
+SELECT d.path, t.tag
+FROM documents d LEFT JOIN UNNEST(d.tags) AS t(tag) ON true
+WHERE d.path LIKE '%glossary%' OR d.path LIKE '%incident%'
+ORDER BY d.path, t.tag
+```
+
+```text
+┌───────────────────────────────┬──────────┐
+│ path                          │ tag      │
+├───────────────────────────────┼──────────┤
+│ handbook/glossary.md          │ NULL     │
+│ handbook/runbooks/incident.md │ ops      │
+│ handbook/runbooks/incident.md │ security │
+└───────────────────────────────┴──────────┘
+(3 rows)
+```
+
+## `SUMMARIZE`
+
+`SUMMARIZE <table>` or `SUMMARIZE <SELECT ...>` profiles every column: type, minimum, maximum, distinct count, average (numeric columns), most common value, count, and `NULL` count and percentage.
+
+```sql
+SUMMARIZE SELECT path, block_count, max_heading_depth FROM documents
+```
+
+```text
+┌───────────────────┬─────────────┬──────────────────────┬───────────────────────────────┬────────┬──────┬──────────────────────┬───────┬────────────┬─────────────────┐
+│ column_name       │ column_type │ min                  │ max                           │ unique │ avg  │ top                  │ count │ null_count │ null_percentage │
+├───────────────────┼─────────────┼──────────────────────┼───────────────────────────────┼────────┼──────┼──────────────────────┼───────┼────────────┼─────────────────┤
+│ path              │ text        │ handbook/api/auth.md │ handbook/runbooks/incident.md │ 8      │ NULL │ handbook/api/auth.md │ 8     │ 0          │ 0               │
+│ block_count       │ integer     │ 7                    │ 15                            │ 7      │ 10.5 │ 9                    │ 8     │ 0          │ 0               │
+│ max_heading_depth │ integer     │ 1                    │ 3                             │ 3      │ 2    │ 2                    │ 8     │ 0          │ 0               │
+└───────────────────┴─────────────┴──────────────────────┴───────────────────────────────┴────────┴──────┴──────────────────────┴───────┴────────────┴─────────────────┘
+(3 rows)
+```
+
+## `VALUES`
+
+A `VALUES` list is a table. Its columns are named `column1`, `column2`, …:
+
+```sql
+SELECT column1 AS lang, column2 AS label
+FROM (VALUES ('rust', 'Rust'), ('bash', 'Shell')) AS v
+ORDER BY 1
+```
+
+```text
+┌──────┬───────┐
+│ lang │ label │
+├──────┼───────┤
+│ bash │ Shell │
+│ rust │ Rust  │
+└──────┴───────┘
+(2 rows)
+```

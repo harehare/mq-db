@@ -61,17 +61,24 @@ mq-db find "error handling" --db store.mq-db -n 5 -F json   # top 5, JSON
 
 ## `sql`
 
-Run a SQL query over the store. See the [Reference](../reference/index.md) for the virtual schema and function library, including [CTEs](../reference/cte.md), [full-text search](../reference/full-text-search.md), [`EXPLAIN`](../reference/explain.md), [external files](../reference/external-files.md), and [write-back](../reference/write-back.md).
+Run a SQL query over a store, or directly over Markdown files with `--files`. See the [Reference](../reference/index.md) for the virtual schema and function library, including [CTEs](../reference/cte.md), [full-text search](../reference/full-text-search.md), [`EXPLAIN`](../reference/explain.md), [external files](../reference/external-files.md), and [write-back](../reference/write-back.md).
 
 ```bash
 mq-db sql "SELECT block_type, count(*) FROM blocks GROUP BY block_type" --db store.mq-db
 mq-db sql --file query.sql --db store.mq-db
 mq-db sql "SELECT ..." --db store.mq-db --format json
+
+# No index needed: parse the files in memory for this one query
+mq-db sql --files 'docs/**/*.md' "SELECT path, title FROM documents"
 ```
+
+Without `--db` or `--files`, `sql` uses `./store.mq-db` if it exists, and otherwise an empty in-memory store, which can still read files with [`read_markdown()`](../reference/external-files.md#read_markdownglob). The [Cookbook](../cookbook/index.md) has recipes for common questions.
 
 | Flag | Description |
 | --- | --- |
 | `query` | SQL query string (omit when using `--file`) |
+| `-d, --db <PATH>` | Store to query (default `./store.mq-db` when it exists) |
+| `--files <PATH\|GLOB>` | Query Markdown files directly instead of a store: a file, a directory or a glob such as `'docs/**/*.md'` (repeatable) |
 | `-f, --file <PATH>` | Read SQL from a file |
 | `--attach <PATH:ALIAS>` | Mount another `.mq-db` store as `alias.<table>` (repeatable) |
 | `--write-back` | Allow `INSERT`/`UPDATE`/`DELETE` on `blocks` to write back to the source file, see [Write-Back](../reference/write-back.md) |
