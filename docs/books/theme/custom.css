@@ -160,7 +160,7 @@ body {
 
 .chapter-item > a:hover {
     background-color: rgba(239, 59, 45, 0.08);
-    border-radius: 4px;
+    border-radius: 0;
 }
 
 /* Content */
@@ -232,7 +232,7 @@ a:hover {
 pre {
     background-color: var(--quote-bg);
     border: 1px solid var(--table-border-color);
-    border-radius: 4px;
+    border-radius: 0;
     padding: 1rem;
 }
 
@@ -247,7 +247,7 @@ pre {
     font-family: "JetBrains Mono", "Consolas", "Monaco", monospace;
     background-color: var(--mqdb-code-bg-inline);
     color: var(--inline-code-color);
-    border-radius: 3px;
+    border-radius: 0;
     padding: 2px 6px;
     white-space: normal;
 }
@@ -265,7 +265,7 @@ blockquote {
     border-left: 3px solid var(--quote-border);
     margin: 1.5rem 0;
     padding: 0.75rem 1.25rem;
-    border-radius: 0 4px 4px 0;
+    border-radius: 0;
     color: var(--mqdb-ink-dim);
 }
 
@@ -274,7 +274,7 @@ table {
     border-collapse: collapse;
     margin: 1.5rem 0;
     width: 100%;
-    border-radius: 4px;
+    border-radius: 0;
     overflow: hidden;
 }
 
@@ -313,7 +313,7 @@ table tbody tr:hover {
     border: 1px solid var(--searchbar-border-color);
     background-color: var(--searchbar-bg);
     color: var(--searchbar-fg);
-    border-radius: 4px;
+    border-radius: 0;
     font-family: "Inter", sans-serif;
 }
 
@@ -327,7 +327,7 @@ table tbody tr:hover {
 .nav-chapters a {
     color: var(--mqdb-accent);
     background-color: rgba(239, 59, 45, 0.06);
-    border-radius: 4px;
+    border-radius: 0;
     padding: 10px 14px;
     transition: all 0.2s;
     border: 1px solid rgba(239, 59, 45, 0.15);
@@ -350,7 +350,7 @@ table tbody tr:hover {
 
 /* Theme popup */
 #theme-list {
-    border-radius: 4px;
+    border-radius: 0;
     border: 1px solid var(--theme-popup-border);
 }
 
@@ -366,7 +366,7 @@ table tbody tr:hover {
 
 ::-webkit-scrollbar-thumb {
     background: var(--scrollbar);
-    border-radius: 3px;
+    border-radius: 0;
 }
 
 ::-webkit-scrollbar-thumb:hover {
@@ -386,7 +386,7 @@ table tbody tr:hover {
     background: var(--mqdb-code-bg) !important;
     color: var(--mqdb-ink);
     padding: 1rem;
-    border-radius: 4px;
+    border-radius: 0;
 }
 
 .coal :not(pre) > .hljs {
@@ -394,7 +394,7 @@ table tbody tr:hover {
     overflow-x: initial;
     background: var(--mqdb-code-bg-inline) !important;
     padding: 0.1em 0.3em;
-    border-radius: 3px;
+    border-radius: 0;
 }
 
 .light .hljs {
@@ -402,7 +402,7 @@ table tbody tr:hover {
     overflow-x: auto;
     background: var(--mqdb-paper-alt) !important;
     padding: 1rem;
-    border-radius: 4px;
+    border-radius: 0;
 }
 
 /* highlight.js tags inline code too; keep it inline */
@@ -411,5 +411,5 @@ table tbody tr:hover {
     overflow-x: initial;
     background: var(--mqdb-code-bg-inline) !important;
     padding: 2px 6px;
-    border-radius: 3px;
+    border-radius: 0;
 }
