@@ -5,7 +5,10 @@ use std::{
     io::{BufRead, IsTerminal, Write},
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -225,7 +228,12 @@ enum Commands {
 
         /// Attach another .mq-db store, queryable as <alias>.blocks etc.
         /// Format: PATH:ALIAS. Repeatable.
-        #[arg(long, value_name = "PATH:ALIAS")]
+        #[arg(
+            long,
+            value_name = "PATH:ALIAS",
+            env = "MQ_DB_ATTACH",
+            value_delimiter = ','
+        )]
         attach: Vec<String>,
     },
 
@@ -324,24 +332,30 @@ enum Commands {
     /// Start an HTTP server that accepts SQL and mq queries
     Serve {
         /// Path to .mq-db store file
-        #[arg(short, long, default_value = "store.mq-db")]
+        #[arg(short, long, default_value = "store.mq-db", env = "MQ_DB_DB")]
         db: PathBuf,
 
         /// Host to listen on
-        #[arg(long, default_value = "127.0.0.1")]
+        #[arg(long, default_value = "127.0.0.1", env = "MQ_DB_HOST")]
         host: String,
 
-        /// Port to listen on
-        #[arg(short, long, default_value_t = 7878)]
+        /// Port to listen on (0 picks a free port; the chosen address is printed
+        /// as a JSON line on stdout)
+        #[arg(short, long, default_value_t = 7878, env = "MQ_DB_PORT")]
         port: u16,
 
         /// Request timeout in seconds
-        #[arg(long)]
+        #[arg(long, env = "MQ_DB_TIMEOUT")]
         timeout: Option<u64>,
 
         /// Rate limit: max requests per second per IP
-        #[arg(long)]
+        #[arg(long, env = "MQ_DB_RATE_LIMIT")]
         rate_limit: Option<u32>,
+
+        /// On SIGTERM/SIGINT stop accepting connections and wait up to this many
+        /// seconds for running requests; exit with status 1 if they do not finish
+        #[arg(long, default_value_t = 30, env = "MQ_DB_SHUTDOWN_TIMEOUT")]
+        shutdown_timeout: u64,
 
         /// Required API key (via Api-Key header or Authorization: Bearer <key>)
         #[arg(long, env = "MQ_DB_API_KEY")]
@@ -352,11 +366,11 @@ enum Commands {
         basic_auth: Option<String>,
 
         /// Path to TLS certificate file (PEM); requires --tls-key
-        #[arg(long, requires = "tls_key")]
+        #[arg(long, requires = "tls_key", env = "MQ_DB_TLS_CERT")]
         tls_cert: Option<PathBuf>,
 
         /// Path to TLS private key file (PEM); requires --tls-cert
-        #[arg(long, requires = "tls_cert")]
+        #[arg(long, requires = "tls_cert", env = "MQ_DB_TLS_KEY")]
         tls_key: Option<PathBuf>,
 
         /// Attach another .mq-db store, queryable as <alias>.blocks etc.
@@ -1274,6 +1288,7 @@ async fn main() -> anyhow::Result<()> {
             port,
             timeout,
             rate_limit,
+            shutdown_timeout,
             api_key,
             basic_auth,
             tls_cert,
@@ -1294,38 +1309,117 @@ async fn main() -> anyhow::Result<()> {
                 timeout: timeout.map(Duration::from_secs),
             });
 
+            let health = HealthState {
+                store: store.clone(),
+                db: db.clone(),
+                draining: Arc::new(AtomicBool::new(false)),
+            };
+            let draining = health.draining.clone();
             let app = Router::new()
                 .route("/sql", post(serve_sql))
                 .route("/mq", post(serve_mq))
                 .route("/health", get(serve_health))
                 .with_state(store)
+                .merge(
+                    Router::new()
+                        .route("/health/live", get(serve_live))
+                        .route("/health/ready", get(serve_ready))
+                        .route("/version", get(serve_version))
+                        .with_state(health),
+                )
                 .layer(middleware::from_fn_with_state(security, serve_security));
 
-            if let (Some(cert), Some(key)) = (tls_cert, tls_key) {
+            let grace = Duration::from_secs(shutdown_timeout);
+            let tls = tls_cert.is_some();
+            let outcome = if let (Some(cert), Some(key)) = (tls_cert, tls_key) {
                 let tls_config = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key)
                     .await
                     .map_err(|e| anyhow::anyhow!("Failed to load TLS certificate/key: {}", e))?;
-                println!("mq-db listening on https://{}", addr);
-                axum_server::bind_rustls(addr, tls_config)
+                let listener = std::net::TcpListener::bind(addr)
+                    .map_err(|e| anyhow::anyhow!("Cannot bind {}: {}", addr, e))?;
+                listener.set_nonblocking(true)?;
+                announce(listener.local_addr()?, true);
+                let handle = axum_server::Handle::new();
+                let h = handle.clone();
+                tokio::spawn(async move {
+                    shutdown_signal().await;
+                    draining.store(true, Ordering::SeqCst);
+                    h.graceful_shutdown(Some(grace));
+                });
+                let started = Instant::now();
+                let r = axum_server::from_tcp_rustls(listener, tls_config)?
+                    .handle(handle)
                     .serve(app.into_make_service_with_connect_info::<SocketAddr>())
                     .await
-                    .map_err(|e| anyhow::anyhow!("{}", e))?;
+                    .map_err(|e| anyhow::anyhow!("{}", e));
+                r.map(|_| started.elapsed() >= grace)
             } else {
                 let listener = tokio::net::TcpListener::bind(&addr)
                     .await
                     .map_err(|e| anyhow::anyhow!("Cannot bind {}: {}", addr, e))?;
-                println!("mq-db listening on http://{}", addr);
-                axum::serve(
+                announce(listener.local_addr()?, tls);
+                let (signalled_tx, signalled_rx) = tokio::sync::oneshot::channel::<()>();
+                let serve = axum::serve(
                     listener,
                     app.into_make_service_with_connect_info::<SocketAddr>(),
                 )
-                .await
-                .map_err(|e| anyhow::anyhow!("{}", e))?;
+                .with_graceful_shutdown(async move {
+                    shutdown_signal().await;
+                    draining.store(true, Ordering::SeqCst);
+                    let _ = signalled_tx.send(());
+                });
+                let serve = std::future::IntoFuture::into_future(serve);
+                tokio::pin!(serve);
+                tokio::select! {
+                    r = &mut serve => r.map(|_| false).map_err(|e| anyhow::anyhow!("{}", e)),
+                    _ = async {
+                        let _ = signalled_rx.await;
+                        tokio::time::sleep(grace).await;
+                    } => Ok(true),
+                }
+            };
+            if outcome? {
+                eprintln!(
+                    "mq-db: running requests did not finish within {}s; exiting",
+                    shutdown_timeout
+                );
+                std::process::exit(1);
             }
         }
     }
 
     Ok(())
+}
+
+/// Print the bound address as the first stdout line, machine-readable, so a
+/// supervisor can start with `--port 0`.
+fn announce(addr: SocketAddr, tls: bool) {
+    println!(
+        "{}",
+        serde_json::json!({"event": "listening", "addr": addr.to_string(), "tls": tls})
+    );
+    eprintln!(
+        "mq-db listening on {}://{}",
+        if tls { "https" } else { "http" },
+        addr
+    );
+}
+
+/// Resolves on SIGTERM or SIGINT (Ctrl-C on Windows).
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 // HTTP server security: auth, rate limiting, and request timeout
@@ -1391,7 +1485,9 @@ async fn serve_security(
             .into_response();
     }
 
-    if (security.api_key.is_some() || security.basic_auth.is_some())
+    let probe = matches!(request.uri().path(), "/health/live" | "/health/ready");
+    if !probe
+        && (security.api_key.is_some() || security.basic_auth.is_some())
         && !check_auth(&security, &request)
     {
         return auth_error_response(&security);
@@ -1511,6 +1607,44 @@ async fn serve_mq(State(store): State<SharedStore>, Json(req): Json<MqRequest>) 
 
 async fn serve_health(State(store): State<SharedStore>) -> Json<serde_json::Value> {
     Json(serde_json::json!({ "status": "ok", "documents": store.len() }))
+}
+
+#[derive(Clone)]
+struct HealthState {
+    store: SharedStore,
+    db: PathBuf,
+    draining: Arc<AtomicBool>,
+}
+
+/// Liveness: the process answers. No authentication.
+async fn serve_live() -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "status": "live" }))
+}
+
+/// Readiness: the store is loaded (it always is once we listen) and we are not
+/// shutting down. No authentication.
+async fn serve_ready(State(h): State<HealthState>) -> (StatusCode, Json<serde_json::Value>) {
+    if h.draining.load(Ordering::SeqCst) {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "status": "draining" })),
+        )
+    } else {
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({ "status": "ready" })),
+        )
+    }
+}
+
+async fn serve_version(State(h): State<HealthState>) -> Json<serde_json::Value> {
+    let store_bytes = std::fs::metadata(&h.db).map(|m| m.len()).unwrap_or(0);
+    Json(serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "store_format": mq_db::storage::page::FILE_VERSION,
+        "store_bytes": store_bytes,
+        "documents": h.store.len(),
+    }))
 }
 
 fn err(status: StatusCode, e: impl std::fmt::Display) -> (StatusCode, Json<serde_json::Value>) {
