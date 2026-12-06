@@ -19,7 +19,7 @@ use super::result_ops::{
     unwrap_nested,
 };
 use super::rewrite::{fold_constants, substitute_outer_refs_query};
-use super::rows::qualified_block_columns;
+use super::rows::{ident_value, qualified_block_columns};
 use super::value::{Row, Value, ValueKey, row_key};
 use super::window;
 use crate::MqdbError;
@@ -27,8 +27,8 @@ use crate::indexes::IndexHint;
 use rustc_hash::FxHashMap;
 use sqlparser::ast::{
     Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, InTarget, Query,
-    Select, SelectItem, SetExpr, SetOperator, SetQuantifier, TableFactor, Value as SqlValue,
-    Values,
+    Select, SelectItem, SetExpr, SetOperator, SetQuantifier, TableFactor, TableWithJoins,
+    Value as SqlValue, Values,
 };
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -338,11 +338,12 @@ impl<'a> SqlEngine<'a> {
         // Best-effort "does this column exist" check, against the schema of
         // whatever FROM actually materialised (joins included). Skipped when
         // that's empty: a `FROM`-less `SELECT` (no schema at all) or a
-        // table with zero rows (nothing to infer a schema from), rather
-        // than false-reject; the tradeoff is a real typo against an empty
-        // table still silently passing, same as before this check existed.
-        let known_columns: Vec<String> =
-            rows.first().map(|r| r.columns.to_vec()).unwrap_or_default();
+        // table with zero rows whose schema is not declared, rather than
+        // false-reject.
+        let known_columns: Vec<String> = match rows.first() {
+            Some(r) => r.columns.to_vec(),
+            None => self.declared_columns(&select.from),
+        };
         if !known_columns.is_empty() {
             if let Some(where_expr) = &select.selection {
                 validate_expr_columns(where_expr, &known_columns)?;
@@ -443,6 +444,51 @@ impl<'a> SqlEngine<'a> {
             }
         }
         Ok(Some(resolved))
+    }
+
+    /// Qualified columns of a `CREATE TABLE` table that is the whole FROM
+    /// clause, so an empty one still has a schema for `*` and column checks.
+    fn declared_columns(&self, from: &[TableWithJoins]) -> Vec<String> {
+        let [twj] = from else { return Vec::new() };
+        let TableFactor::Table {
+            name,
+            alias,
+            args: None,
+            ..
+        } = &twj.relation
+        else {
+            return Vec::new();
+        };
+        let [ident] = name.0.as_slice() else {
+            return Vec::new();
+        };
+        let table = ident_value(ident).to_lowercase();
+        let shadowed = !twj.joins.is_empty()
+            || self
+                .cte_scopes
+                .borrow()
+                .iter()
+                .any(|scope| scope.contains_key(&table))
+            || self.store.views.read().unwrap().contains_key(&table);
+        if shadowed {
+            return Vec::new();
+        }
+        let prefix = alias
+            .as_ref()
+            .map_or(table.as_str(), |a| a.name.value.as_str());
+        self.store
+            .custom_tables
+            .read()
+            .unwrap()
+            .get(&table)
+            .map(|state| {
+                state
+                    .columns
+                    .iter()
+                    .map(|c| format!("{prefix}.{c}"))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn streamable_blocks_prefix(&self, select: &Select) -> Option<String> {

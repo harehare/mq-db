@@ -21,18 +21,20 @@ const COLUMNS: [&str; 10] = [
     "null_percentage",
 ];
 
+/// The query `SUMMARIZE <target>` runs.
+pub(super) fn summarize_query(target: &str) -> String {
+    let target = target.trim();
+    let upper = target.to_ascii_uppercase();
+    if upper.starts_with("SELECT") || upper.starts_with("WITH") || target.starts_with('(') {
+        target.to_string()
+    } else {
+        format!("SELECT * FROM {target}")
+    }
+}
+
 impl SqlEngine<'_> {
     pub(super) fn exec_summarize(&self, target: &str) -> Result<QueryOutput, MqdbError> {
-        let target = target.trim();
-        let upper = target.to_ascii_uppercase();
-        let sql = if upper.starts_with("SELECT")
-            || upper.starts_with("WITH")
-            || target.starts_with('(')
-        {
-            target.to_string()
-        } else {
-            format!("SELECT * FROM {target}")
-        };
+        let sql = summarize_query(target);
         let parsed = ParsedStatement::parse(&sql)?;
         let Kind::Sql(stmt, _) = &parsed.kind else {
             return Err(MqdbError::SqlExec(

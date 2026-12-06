@@ -5863,3 +5863,22 @@ fn read_markdown_bm25_ranks_by_term_frequency_without_a_store() {
     let scores: Vec<f64> = out.rows.iter().map(|r| r[1].as_f64().unwrap()).collect();
     assert!(scores[0] > scores[1] && scores[1] > 0.0, "{scores:?}");
 }
+
+#[test]
+fn scalar_subquery_over_empty_table_uses_declared_columns() {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    engine.execute("CREATE TABLE pending (name TEXT)").unwrap();
+    engine
+        .execute("CREATE TABLE pair (a TEXT, b TEXT)")
+        .unwrap();
+    let out = engine
+        .execute("SELECT (SELECT * FROM pending) AS v")
+        .unwrap();
+    assert_eq!(out.rows, vec![vec![Value::Null]]);
+    let err = engine
+        .execute("SELECT (SELECT * FROM pair)")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("one column, got 2"), "{err}");
+}

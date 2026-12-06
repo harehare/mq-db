@@ -46,10 +46,7 @@ pub(super) fn splice_paragraph(
     let doc = Markdown::from_markdown_str(original).ok()?;
     let mut plain = String::new();
     let mut segments = Vec::new();
-    for node in doc.nodes.iter().filter(|n| {
-        n.position()
-            .is_some_and(|p| (span.start_line..=span.end_line).contains(&(p.start.line as usize)))
-    }) {
+    for node in nodes_on_lines(&doc, span.start_line, span.end_line) {
         walk(node, 0, &source, &offset, &mut plain, &mut segments);
     }
     if plain != old {
@@ -71,9 +68,33 @@ pub(super) fn splice_paragraph(
         &source[to..]
     );
     // New text can hold markup characters (`]` in a link label, a backtick in
-    // inline code); keep the edit only if it still reads back as `new`.
-    let reparsed = Markdown::from_markdown_str(&spliced).ok()?;
-    (inline_text(&reparsed.nodes) == new).then_some(spliced)
+    // inline code); keep the edit only if it still reads back as `new`. Reparse
+    // the whole file so reference definitions elsewhere still resolve.
+    let all: Vec<&str> = original.lines().collect();
+    let before = span.start_line - 1;
+    let after = (span.start_line - 1 + lines.len()).min(all.len());
+    let mut edited = all[..before].join("\n");
+    if before > 0 {
+        edited.push('\n');
+    }
+    edited.push_str(&spliced);
+    for line in &all[after..] {
+        edited.push('\n');
+        edited.push_str(line);
+    }
+    let end_line = span.start_line + spliced.lines().count().max(1) - 1;
+    let reparsed = Markdown::from_markdown_str(&edited).ok()?;
+    let nodes: Vec<Node> = nodes_on_lines(&reparsed, span.start_line, end_line)
+        .cloned()
+        .collect();
+    (inline_text(&nodes) == new).then_some(spliced)
+}
+
+fn nodes_on_lines(doc: &Markdown, first: usize, last: usize) -> impl Iterator<Item = &Node> {
+    doc.nodes.iter().filter(move |n| {
+        n.position()
+            .is_some_and(|p| (first..=last).contains(&(p.start.line as usize)))
+    })
 }
 
 fn walk(
@@ -225,6 +246,21 @@ mod tests {
             end_col: src.len() + 1,
         };
         assert_eq!(splice_paragraph(src, &span, old, new).as_deref(), expected);
+    }
+
+    #[test]
+    fn reference_link_definition_outside_the_paragraph_is_kept() {
+        let src = "intro\n\nSee [docs][guide] today.\n\n[guide]: guide.md\n";
+        let span = Span {
+            start_line: 3,
+            start_col: 1,
+            end_line: 3,
+            end_col: 24,
+        };
+        assert_eq!(
+            splice_paragraph(src, &span, "See docs today.", "See docs tomorrow.").as_deref(),
+            Some("See [docs][guide] tomorrow.")
+        );
     }
 
     #[test]

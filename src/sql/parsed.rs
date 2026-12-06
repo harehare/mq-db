@@ -80,7 +80,13 @@ impl ParsedStatement {
     /// A server taking SQL from remote clients should refuse these.
     pub fn touches_files(&self) -> bool {
         match &self.kind {
-            Kind::Meta(_) => false,
+            Kind::Meta(text) => match text.get(..10) {
+                Some(head) if head.eq_ignore_ascii_case("SUMMARIZE ") => {
+                    Self::parse(&super::summarize::summarize_query(&text[10..]))
+                        .map_or(true, |inner| inner.touches_files())
+                }
+                _ => false,
+            },
             Kind::Sql(_, facts) => facts.touches_files,
         }
     }
@@ -287,6 +293,18 @@ mod tests {
     fn needs_blocks(#[case] sql: &str, #[case] expected: bool) {
         assert_eq!(
             ParsedStatement::parse(sql).unwrap().needs_blocks(),
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case("SUMMARIZE SELECT * FROM read_csv('x.csv')", true)]
+    #[case("SUMMARIZE read_json('x.json')", true)]
+    #[case("SUMMARIZE blocks", false)]
+    #[case("DESC blocks", false)]
+    fn touches_files_looks_inside_summarize(#[case] sql: &str, #[case] expected: bool) {
+        assert_eq!(
+            ParsedStatement::parse(sql).unwrap().touches_files(),
             expected
         );
     }
