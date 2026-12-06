@@ -87,7 +87,25 @@ pub(super) fn splice_paragraph(
     let nodes: Vec<Node> = nodes_on_lines(&reparsed, span.start_line, end_line)
         .cloned()
         .collect();
-    (inline_text(&nodes) == new).then_some(spliced)
+    // A shortcut or collapsed reference (`[docs][]`) is identified by its
+    // label, so editing the label can silently point it at another definition.
+    let before_refs = link_targets(nodes_on_lines(&doc, span.start_line, span.end_line));
+    (inline_text(&nodes) == new && link_targets(nodes.iter()) == before_refs).then_some(spliced)
+}
+
+/// Every link's destination or reference identifier, in document order.
+fn link_targets<'a>(nodes: impl Iterator<Item = &'a Node>) -> Vec<String> {
+    fn go(node: &Node, out: &mut Vec<String>) {
+        match node {
+            Node::Link(l) => out.push(format!("url:{}", l.url.as_str())),
+            Node::LinkRef(l) => out.push(format!("ref:{}", l.ident)),
+            _ => {}
+        }
+        node.children().iter().for_each(|c| go(c, out));
+    }
+    let mut out = Vec::new();
+    nodes.for_each(|n| go(n, &mut out));
+    out
 }
 
 fn nodes_on_lines(doc: &Markdown, first: usize, last: usize) -> impl Iterator<Item = &Node> {
@@ -260,6 +278,39 @@ mod tests {
         assert_eq!(
             splice_paragraph(src, &span, "See docs today.", "See docs tomorrow.").as_deref(),
             Some("See [docs][guide] tomorrow.")
+        );
+    }
+
+    #[rstest]
+    #[case("See docs today.", "See guide today.", "See [docs][] today.", None)]
+    #[case(
+        "See docs today.",
+        "See docs tomorrow.",
+        "See [docs][] today.",
+        Some("See [docs][] tomorrow.")
+    )]
+    #[case(
+        "See docs today.",
+        "See guide today.",
+        "See [docs][old] today.",
+        Some("See [guide][old] today.")
+    )]
+    fn label_edit_keeps_reference_identifier(
+        #[case] old: &str,
+        #[case] new: &str,
+        #[case] para: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        let src = format!("{para}\n\n[docs]: old.md\n[guide]: new.md\n[old]: o.md\n");
+        let span = Span {
+            start_line: 1,
+            start_col: 1,
+            end_line: 1,
+            end_col: para.len() + 1,
+        };
+        assert_eq!(
+            splice_paragraph(&src, &span, old, new),
+            expected.map(String::from)
         );
     }
 

@@ -37,11 +37,15 @@ pub(super) fn has_window_or_qualify(select: &Select, order_by: &Option<OrderBy>)
 
 /// Computes every window call in `select` over `rows`, applies `QUALIFY`, and
 /// returns the rewritten SELECT and ORDER BY that read the hidden columns.
+/// Rewritten select, ORDER BY, rows, and the schema they resolve against.
+pub(super) type Windowed = (Select, Option<OrderBy>, Vec<Row>, Vec<String>);
+
 pub(super) fn apply(
     select: &Select,
     order_by: &Option<OrderBy>,
     mut rows: Vec<Row>,
-) -> Result<(Select, Option<OrderBy>, Vec<Row>), MqdbError> {
+    known_columns: Vec<String>,
+) -> Result<Windowed, MqdbError> {
     let mut select = select.clone();
     let mut order_by = order_by.clone();
     let named = named_windows(&select)?;
@@ -80,6 +84,12 @@ pub(super) fn apply(
     let _ = visit_expressions_mut(&mut order_by, &mut replace);
     let _ = visit_expressions_mut(&mut select.qualify, &mut replace);
 
+    // The schema ORDER BY / projection resolve against, hidden columns
+    // included, even when no row carries it.
+    let mut schema = rows.first().map_or(known_columns, |r| r.columns.to_vec());
+    if !schema.is_empty() {
+        schema.extend((0..calls.len()).map(|i| format!("{HIDDEN_PREFIX}{i}")));
+    }
     if !calls.is_empty() && !rows.is_empty() {
         let base = Arc::clone(&rows[0].columns);
         let mut values: Vec<Vec<Value>> = Vec::with_capacity(calls.len());
@@ -104,7 +114,7 @@ pub(super) fn apply(
             rows.retain(|row| pred.is_truthy(row));
         }
     }
-    Ok((select, order_by, rows))
+    Ok((select, order_by, rows, schema))
 }
 
 /// `QUALIFY rn = 1` may name a SELECT alias; substitute the aliased expression.

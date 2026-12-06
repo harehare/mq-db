@@ -7,7 +7,8 @@ use super::rows::ColumnNeeds;
 use super::write_back::statement_writes_markdown;
 use crate::MqdbError;
 use sqlparser::ast::{
-    Expr, JoinConstraint, JoinOperator, Query, SelectItem, SetExpr, Statement, Visit, Visitor,
+    Expr, JoinConstraint, JoinOperator, Query, SelectItem, SetExpr, Statement, TableFactor, Visit,
+    Visitor,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
@@ -50,6 +51,10 @@ impl ParsedStatement {
             )
             || upper.starts_with("DETACH")
         {
+            if upper.starts_with("SUMMARIZE ") {
+                // Surface a syntax error here, before any permission check.
+                Self::parse(&super::summarize::summarize_query(&trimmed[10..]))?;
+            }
             return Ok(Self {
                 kind: Kind::Meta(trimmed.to_string()),
             });
@@ -118,9 +123,7 @@ impl StatementFacts {
                 && v.relations.iter().all(|r| r == "documents"),
             touches_files: writes_files(stmt)
                 || matches!(stmt, Statement::AttachDatabase { .. })
-                || v.relations
-                    .iter()
-                    .any(|r| matches!(r.as_str(), "read_csv" | "read_json" | "read_markdown")),
+                || v.calls_file_reader,
         }
     }
 }
@@ -138,6 +141,8 @@ struct FactsVisitor {
     all_columns: bool,
     uses_bm25: bool,
     relations: Vec<String>,
+    /// A `read_csv(..)`-style table function call, not a table of that name.
+    calls_file_reader: bool,
 }
 
 impl Default for FactsVisitor {
@@ -147,6 +152,7 @@ impl Default for FactsVisitor {
             all_columns: false,
             uses_bm25: false,
             relations: Vec::new(),
+            calls_file_reader: false,
         }
     }
 }
@@ -205,6 +211,22 @@ impl Visitor for FactsVisitor {
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
         self.note_set_expr(&query.body);
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        if let TableFactor::Table {
+            name,
+            args: Some(_),
+            ..
+        } = factor
+            && matches!(
+                name.to_string().to_ascii_lowercase().as_str(),
+                "read_csv" | "read_json" | "read_markdown"
+            )
+        {
+            self.calls_file_reader = true;
+        }
         ControlFlow::Continue(())
     }
 
@@ -302,11 +324,22 @@ mod tests {
     #[case("SUMMARIZE read_json('x.json')", true)]
     #[case("SUMMARIZE blocks", false)]
     #[case("DESC blocks", false)]
+    #[case("SUMMARIZE read_csv", false)]
+    #[case("SELECT * FROM read_csv", false)]
+    #[case("SELECT * FROM read_markdown('a.md')", true)]
     fn touches_files_looks_inside_summarize(#[case] sql: &str, #[case] expected: bool) {
         assert_eq!(
             ParsedStatement::parse(sql).unwrap().touches_files(),
             expected
         );
+    }
+
+    #[test]
+    fn summarize_syntax_error_is_a_parse_error() {
+        assert!(matches!(
+            ParsedStatement::parse("SUMMARIZE SELECT * FROM"),
+            Err(MqdbError::SqlParse(_))
+        ));
     }
 
     #[test]

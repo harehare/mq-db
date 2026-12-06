@@ -5882,3 +5882,33 @@ fn scalar_subquery_over_empty_table_uses_declared_columns() {
         .to_string();
     assert!(err.contains("one column, got 2"), "{err}");
 }
+
+#[test]
+fn window_order_by_alias_on_empty_declared_table() {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    engine.execute("CREATE TABLE pending (name TEXT)").unwrap();
+    let out = engine
+        .execute("SELECT ROW_NUMBER() OVER (ORDER BY name) AS rn FROM pending ORDER BY rn")
+        .unwrap();
+    assert!(out.text_rows().is_empty());
+}
+
+#[test]
+fn correlated_exists_on_empty_tables_returns_no_rows() {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    engine
+        .execute("CREATE TABLE accounts (account_id INT)")
+        .unwrap();
+    engine
+        .execute("CREATE TABLE orders (customer_id INT)")
+        .unwrap();
+    let out = engine
+        .execute(
+            "SELECT a.account_id FROM accounts a WHERE EXISTS \
+             (SELECT 1 FROM orders o WHERE o.customer_id = a.account_id)",
+        )
+        .unwrap();
+    assert!(out.text_rows().is_empty());
+}

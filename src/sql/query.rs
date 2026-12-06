@@ -365,7 +365,19 @@ impl<'a> SqlEngine<'a> {
             && matches!(where_expr.map(unwrap_nested), Some(Expr::Function(_)))
             && from_names_unshadowed_blocks(&select.from[0], &self.cte_scopes.borrow());
         if !where_fully_indexed && let Some(where_expr) = &select.selection {
-            if expr_has_subquery(where_expr) && self.where_is_correlated(where_expr, rows.first()) {
+            let schema_sample;
+            let sample = match rows.first() {
+                Some(r) => Some(r),
+                None if !known_columns.is_empty() => {
+                    schema_sample = Row {
+                        columns: known_columns.clone().into(),
+                        values: vec![Value::Null; known_columns.len()],
+                    };
+                    Some(&schema_sample)
+                }
+                None => None,
+            };
+            if expr_has_subquery(where_expr) && self.where_is_correlated(where_expr, sample) {
                 // A subquery may be correlated (reference this row's
                 // columns), so it must be re-resolved per row rather than
                 // once up front.
@@ -400,8 +412,8 @@ impl<'a> SqlEngine<'a> {
                         .into(),
                 ));
             }
-            let (select, order_by, rows) = window::apply(select, order_by, rows)?;
-            let known_columns = rows.first().map_or(known_columns, |r| r.columns.to_vec());
+            let (select, order_by, rows, known_columns) =
+                window::apply(select, order_by, rows, known_columns)?;
             return self.project_and_aggregate(
                 &select,
                 rows,
@@ -604,8 +616,9 @@ impl<'a> SqlEngine<'a> {
 
     /// Whether `expr` must be resolved per row: some subquery references the
     /// outer row's columns. Substitution depends only on column names, which are identical for
-    /// every row, so one sample row decides it for all of them. No rows
-    /// means nothing is evaluated per row, so "uncorrelated" is safe.
+    /// every row, so one sample row (or a null row of the declared schema)
+    /// decides it for all of them. Without either, nothing is known to
+    /// correlate.
     fn where_is_correlated(&self, expr: &Expr, sample: Option<&Row>) -> bool {
         let Some(sample) = sample else {
             return false;
