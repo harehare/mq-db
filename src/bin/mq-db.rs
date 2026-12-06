@@ -1670,18 +1670,23 @@ async fn main() -> anyhow::Result<()> {
                 announce(listener.local_addr()?, true);
                 let handle = axum_server::Handle::new();
                 let h = handle.clone();
+                // When shutdown began, so that "did the grace period run out"
+                // is measured from the signal, not from server start.
+                let signalled_at = Arc::new(Mutex::new(None::<Instant>));
+                let marker = signalled_at.clone();
                 tokio::spawn(async move {
                     shutdown_signal().await;
+                    *marker.lock().unwrap() = Some(Instant::now());
                     draining.store(true, Ordering::SeqCst);
                     h.graceful_shutdown(Some(grace));
                 });
-                let started = Instant::now();
                 let r = axum_server::from_tcp_rustls(listener, tls_config)?
                     .handle(handle)
                     .serve(app.into_make_service_with_connect_info::<SocketAddr>())
                     .await
                     .map_err(|e| anyhow::anyhow!("{}", e));
-                r.map(|_| started.elapsed() >= grace)
+                let at = *signalled_at.lock().unwrap();
+                r.map(|_| at.is_some_and(|t| t.elapsed() >= grace))
             } else {
                 let listener = tokio::net::TcpListener::bind(&addr)
                     .await
