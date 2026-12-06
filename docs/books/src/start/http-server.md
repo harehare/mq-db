@@ -53,10 +53,14 @@ If both `--api-key` and `--basic-auth` are set, either credential grants access.
 | `GET` | `/health/live` | (none) | `{"status":"live"}` while the process answers. No authentication |
 | `GET` | `/health/ready` | (none) | `200 {"status":"ready"}`, or `503 {"status":"draining"}` once shutdown has begun. No authentication |
 | `GET` | `/version` | (none) | `{"version","store_format","store_bytes","documents"}` |
+| `PUT` | `/documents` | `{"path":"notes/a.md","content":"# …"}` | Add a Markdown document, or replace the one with that path (same `document_id`). `--writable` only. Returns `{"path","document_id","created"}` |
+| `DELETE` | `/documents?path=notes/a.md` | (none) | Remove the document with that path; `404` if there is none. `--writable` only |
 | `POST` | `/sql` | `{"query":"SELECT …"}` | Execute a SQL query, returns JSON rows |
 | `POST` | `/mq` | `{"code":".h1"}` | Evaluate an mq expression, returns `{"results":[…]}` |
 
 `/sql` returns values with their JSON types (numbers, strings, booleans, `null`). It rejects with `403` any statement that reads or writes files on the server: `read_markdown()`, `read_csv()`, `read_json()`, `COPY ... TO 'file'` and `ATTACH`.
+
+`path` is only a name inside the store: it must be relative, with no `..`, `.`, empty parts, backslashes or control characters (otherwise `400`). Nothing is written to the server's file system, and the change is durable when the request returns. Writes are one at a time; queries wait for the short write to finish.
 
 ## Examples
 

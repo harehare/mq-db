@@ -298,3 +298,172 @@ fn a_writable_server_holds_the_write_lock() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("already open"));
 }
+
+fn send(
+    addr: &str,
+    method: &str,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> (u16, serde_json::Value) {
+    let body = body.map(|b| b.to_string()).unwrap_or_default();
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(
+        s,
+        "{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    let code = out[9..12].parse().unwrap();
+    let text = out.split("\r\n\r\n").nth(1).unwrap_or("");
+    (
+        code,
+        serde_json::from_str(text).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+fn put_doc(addr: &str, path: &str, content: &str) -> (u16, serde_json::Value) {
+    send(
+        addr,
+        "PUT",
+        "/documents",
+        Some(serde_json::json!({"path": path, "content": content})),
+    )
+}
+
+fn paths_in(addr: &str) -> Vec<String> {
+    let (code, rows) = post_sql(addr, "SELECT path FROM documents ORDER BY path");
+    assert_eq!(code, 200, "{rows}");
+    rows.as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["path"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn documents_can_be_added_replaced_and_removed_and_are_searchable_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let mut srv = start(&db, |c| {
+        c.args(["--port", "0", "--writable"]);
+    });
+    let (code, body) = put_doc(&srv.addr, "notes/one.md", "# Zebra crossing\n\nstripes\n");
+    assert_eq!(
+        (code, body["created"].as_bool()),
+        (200, Some(true)),
+        "{body}"
+    );
+    let id = body["document_id"].clone();
+    assert_eq!(paths_in(&srv.addr), ["a.md", "notes/one.md"]);
+
+    // Visible to blocks right away, not after a restart.
+    let (_, rows) = post_sql(
+        &srv.addr,
+        "SELECT count(*) AS n FROM blocks WHERE content LIKE '%Zebra%'",
+    );
+    assert_eq!(rows[0]["n"], 1, "{rows}");
+
+    // Same path again replaces in place: same id, new content.
+    let (code, body) = put_doc(&srv.addr, "notes/one.md", "# Giraffe\n");
+    assert_eq!(
+        (code, body["created"].as_bool(), &body["document_id"]),
+        (200, Some(false), &id)
+    );
+    let (_, rows) = post_sql(
+        &srv.addr,
+        "SELECT count(*) AS n FROM blocks WHERE content LIKE '%Zebra%'",
+    );
+    assert_eq!(rows[0]["n"], 0, "{rows}");
+    assert_eq!(paths_in(&srv.addr).len(), 2);
+
+    assert_eq!(
+        send(&srv.addr, "DELETE", "/documents?path=notes/one.md", None).0,
+        200
+    );
+    assert_eq!(
+        send(&srv.addr, "DELETE", "/documents?path=notes/one.md", None).0,
+        404
+    );
+    assert_eq!(paths_in(&srv.addr), ["a.md"]);
+
+    // Durable: add one more, restart read-only, it is there.
+    put_doc(&srv.addr, "kept.md", "# Kept\n");
+    stop(&mut srv);
+    let srv = start(&db, |c| {
+        c.args(["--port", "0"]);
+    });
+    assert_eq!(paths_in(&srv.addr), ["a.md", "kept.md"]);
+}
+
+#[test]
+fn document_writes_need_writable_and_a_plain_relative_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let ro = start(&db, |c| {
+        c.args(["--port", "0"]);
+    });
+    assert_eq!(put_doc(&ro.addr, "x.md", "# x\n").0, 403);
+    assert_eq!(
+        send(&ro.addr, "DELETE", "/documents?path=a.md", None).0,
+        403
+    );
+    drop(ro);
+
+    let rw = start(&db, |c| {
+        c.args(["--port", "0", "--writable"]);
+    });
+    for bad in [
+        "",
+        "/etc/passwd",
+        "../x.md",
+        "a/../b.md",
+        "a//b.md",
+        "./a.md",
+        "a\\b.md",
+        "a\u{0}b.md",
+    ] {
+        let (code, body) = put_doc(&rw.addr, bad, "# x\n");
+        assert_eq!(code, 400, "{bad:?}: {body}");
+    }
+    assert_eq!(paths_in(&rw.addr), ["a.md"]);
+}
+
+#[test]
+fn reads_keep_working_while_documents_are_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let srv = start(&db, |c| {
+        c.args(["--port", "0", "--writable"]);
+    });
+    let addr = srv.addr.clone();
+    let reader = std::thread::spawn(move || {
+        let mut worst = Duration::ZERO;
+        for _ in 0..200 {
+            let t = Instant::now();
+            assert_eq!(
+                post_sql(&addr, "SELECT count(*) AS n FROM documents").0,
+                200
+            );
+            worst = worst.max(t.elapsed());
+        }
+        worst
+    });
+    for i in 0..50 {
+        assert_eq!(
+            put_doc(
+                &srv.addr,
+                &format!("d/{i}.md"),
+                &format!("# Doc {i}\n\ntext {i}\n")
+            )
+            .0,
+            200
+        );
+    }
+    let worst = reader.join().unwrap();
+    assert_eq!(paths_in(&srv.addr).len(), 51);
+    eprintln!("slowest read while writing: {worst:?}");
+    assert!(worst < Duration::from_secs(2), "{worst:?}");
+}

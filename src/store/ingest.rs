@@ -241,6 +241,67 @@ impl DocumentStore {
         Ok(())
     }
 
+    /// Stores `content` under the logical `path`: replaces the document that
+    /// already has that path (same `DocumentId`) or appends a new one, and
+    /// flushes the catalog so the change is durable when a backing file is
+    /// open. Returns the id and whether the document is new.
+    ///
+    /// Unlike [`reindex_paths`](Self::reindex_paths) this never touches the
+    /// file system: `path` is only a name.
+    pub fn upsert_document(
+        &mut self,
+        path: &Path,
+        content: &str,
+    ) -> Result<(DocumentId, bool), MqdbError> {
+        let hash = hash_bytes(content.as_bytes());
+        let existing = self
+            .documents
+            .iter()
+            .find(|d| d.path.as_deref() == Some(path))
+            .map(|d| d.id);
+        match existing {
+            Some(id) => {
+                self.do_replace(id, content, Some(path.to_path_buf()), true)?;
+                self.content_hashes.insert(id, hash);
+                Ok((id, false))
+            }
+            None => {
+                let id = if self.storage.lock().unwrap().is_some() {
+                    self.do_append(content, Some(path.to_path_buf()), true)?
+                } else {
+                    self.add_str_with_path(content, Some(path.to_path_buf()))?
+                };
+                self.content_hashes.insert(id, hash);
+                Ok((id, true))
+            }
+        }
+    }
+
+    /// Removes the document stored under `path` and flushes the catalog.
+    /// Returns `false` if there is none. Its pages become dead space until
+    /// [`vacuum`](Self::vacuum). On a failed flush the store is unchanged.
+    pub fn remove_document(&mut self, path: &Path) -> Result<bool, MqdbError> {
+        let Some(pos) = self
+            .documents
+            .iter()
+            .position(|d| d.path.as_deref() == Some(path))
+        else {
+            return Ok(false);
+        };
+        let doc = self.documents.remove(pos);
+        let idx = self.doc_indexes.remove(pos);
+        let hash = self.content_hashes.remove(&doc.id);
+        if let Err(err) = self.flush_catalog_to_storage() {
+            if let Some(h) = hash {
+                self.content_hashes.insert(doc.id, h);
+            }
+            self.documents.insert(pos, doc);
+            self.doc_indexes.insert(pos, idx);
+            return Err(err);
+        }
+        Ok(true)
+    }
+
     /// Index `files`, skipping any whose content hash matches what's already
     /// catalogued (see `content_hashes`), replacing changed ones in place via
     /// [`replace_document`](DocumentStore::replace_document) (same
@@ -367,5 +428,142 @@ mod replace_documents_tests {
         ];
         store.replace_documents(&items).unwrap();
         assert_ne!(store.documents()[0].blocks, store.documents()[1].blocks);
+    }
+}
+
+#[cfg(test)]
+mod upsert_tests {
+    use crate::DocumentStore;
+    use std::path::Path;
+
+    fn paths(store: &DocumentStore) -> Vec<String> {
+        store
+            .documents()
+            .iter()
+            .filter_map(|d| d.path.as_ref().map(|p| p.display().to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn upsert_adds_then_replaces_in_place_keeping_the_id() {
+        let mut store = DocumentStore::new();
+        let (id, created) = store.upsert_document(Path::new("a.md"), "# One\n").unwrap();
+        assert!(created);
+        let (again, created) = store.upsert_document(Path::new("a.md"), "# Two\n").unwrap();
+        assert!(!created);
+        assert_eq!(id, again);
+        assert_eq!(store.len(), 1);
+        let (other, _) = store.upsert_document(Path::new("b.md"), "# B\n").unwrap();
+        assert_ne!(other, id);
+        assert_eq!(paths(&store), ["a.md", "b.md"]);
+    }
+
+    #[test]
+    fn remove_drops_only_the_named_document() {
+        let mut store = DocumentStore::new();
+        store.upsert_document(Path::new("a.md"), "# A\n").unwrap();
+        store.upsert_document(Path::new("b.md"), "# B\n").unwrap();
+        assert!(store.remove_document(Path::new("a.md")).unwrap());
+        assert!(!store.remove_document(Path::new("a.md")).unwrap());
+        assert_eq!(paths(&store), ["b.md"]);
+    }
+
+    #[test]
+    fn changes_survive_a_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("s.mq-db");
+        let mut seed = DocumentStore::new();
+        seed.upsert_document(Path::new("keep.md"), "# Keep\n")
+            .unwrap();
+        seed.upsert_document(Path::new("gone.md"), "# Gone\n")
+            .unwrap();
+        seed.save(&db).unwrap();
+
+        let mut store = DocumentStore::open(&db).unwrap();
+        store
+            .upsert_document(Path::new("keep.md"), "# Kept, edited\n")
+            .unwrap();
+        store
+            .upsert_document(Path::new("new.md"), "# New\n")
+            .unwrap();
+        assert!(store.remove_document(Path::new("gone.md")).unwrap());
+        drop(store);
+
+        let mut again = DocumentStore::open(&db).unwrap();
+        again.load_all_blocks().unwrap();
+        assert_eq!(paths(&again), ["keep.md", "new.md"]);
+        let text: String = again.documents()[0]
+            .blocks
+            .iter()
+            .map(|b| b.content.clone())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(text.contains("edited"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod durability_tests {
+    use crate::DocumentStore;
+    use std::path::Path;
+
+    fn seeded() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("s.mq-db");
+        let mut seed = DocumentStore::new();
+        seed.upsert_document(Path::new("a.md"), "# Original\n")
+            .unwrap();
+        seed.save(&db).unwrap();
+        (dir, db)
+    }
+
+    fn text(db: &Path) -> Vec<String> {
+        let mut s = DocumentStore::open(db).unwrap();
+        s.load_all_blocks().unwrap();
+        s.documents()
+            .iter()
+            .map(|d| {
+                d.blocks
+                    .iter()
+                    .map(|b| b.content.clone())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect()
+    }
+
+    // Each operation alone must be on disk when it returns: a later write
+    // would flush the catalog again and hide a missing flush.
+    #[test]
+    fn a_replace_alone_is_durable() {
+        let (_d, db) = seeded();
+        DocumentStore::open(&db)
+            .unwrap()
+            .upsert_document(Path::new("a.md"), "# Edited\n")
+            .unwrap();
+        assert_eq!(text(&db).len(), 1);
+        assert!(text(&db)[0].contains("Edited"));
+    }
+
+    #[test]
+    fn an_add_alone_is_durable() {
+        let (_d, db) = seeded();
+        DocumentStore::open(&db)
+            .unwrap()
+            .upsert_document(Path::new("b.md"), "# B\n")
+            .unwrap();
+        assert_eq!(text(&db).len(), 2);
+    }
+
+    #[test]
+    fn a_remove_alone_is_durable() {
+        let (_d, db) = seeded();
+        assert!(
+            DocumentStore::open(&db)
+                .unwrap()
+                .remove_document(Path::new("a.md"))
+                .unwrap()
+        );
+        assert!(text(&db).is_empty());
     }
 }
