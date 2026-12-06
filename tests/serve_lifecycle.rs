@@ -577,3 +577,109 @@ fn stats_can_print_json() {
         .unwrap();
     assert!(String::from_utf8_lossy(&t.stdout).contains("Documents"));
 }
+
+/// Starts a server with stderr captured and returns the lines it printed
+/// after it is stopped.
+fn run_logged(
+    db: &std::path::Path,
+    extra: &[&str],
+    drive: impl FnOnce(&str),
+) -> Vec<serde_json::Value> {
+    let mut cmd = Command::new(BIN);
+    cmd.args(["serve", "--port", "0"])
+        .args(extra)
+        .env("MQ_DB_DB", db);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    out.read_line(&mut line).unwrap();
+    let addr = serde_json::from_str::<serde_json::Value>(&line).unwrap()["addr"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    drive(&addr);
+    term(&child);
+    let o = child.wait_with_output().unwrap();
+    String::from_utf8_lossy(&o.stderr)
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
+}
+
+#[test]
+fn json_request_logs_carry_the_trace_id_and_never_the_sql() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let trace = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let lines = run_logged(&db, &["--log-format", "json"], |addr| {
+        let body = r#"{"query":"SELECT 'top-secret-literal' AS x"}"#;
+        let mut s = TcpStream::connect(addr).unwrap();
+        write!(
+            s,
+            "POST /sql HTTP/1.1\r\nHost: x\r\ntraceparent: 00-{trace}-00f067aa0ba902b7-01\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut o = String::new();
+        s.read_to_string(&mut o).unwrap();
+        assert!(o.starts_with("HTTP/1.1 200"), "{o}");
+        get(addr, "/health/live", None);
+        // A malformed header is ignored, not an error.
+        let mut s = TcpStream::connect(addr).unwrap();
+        write!(
+            s,
+            "GET /version HTTP/1.1\r\nHost: x\r\ntraceparent: nope\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut o = String::new();
+        s.read_to_string(&mut o).unwrap();
+        assert!(o.starts_with("HTTP/1.1 200"));
+    });
+    let reqs: Vec<_> = lines.iter().filter(|l| l["msg"] == "request").collect();
+    assert_eq!(reqs.len(), 3, "{lines:?}");
+    let sql = reqs.iter().find(|l| l["route"] == "sql").unwrap();
+    assert_eq!(
+        (sql["status"].as_u64(), sql["trace_id"].as_str()),
+        (Some(200), Some(trace))
+    );
+    assert_eq!(sql["parent_span_id"], "00f067aa0ba902b7");
+    assert!(sql["duration_ms"].as_f64().unwrap() >= 0.0);
+    assert!(sql["ts"].as_str().unwrap().ends_with('Z'));
+    assert!(
+        reqs.iter()
+            .filter(|l| l["route"] != "sql")
+            .all(|l| l.get("trace_id").is_none())
+    );
+    assert!(!format!("{lines:?}").contains("top-secret-literal"));
+}
+
+#[test]
+fn without_log_format_nothing_is_logged_per_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let lines = run_logged(&db, &[], |addr| {
+        assert_eq!(post_sql(addr, "SELECT 1 AS n").0, 200);
+    });
+    assert!(lines.is_empty(), "{lines:?}");
+}
+
+#[test]
+fn slow_queries_are_logged_even_without_log_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    // 0 ms: every query counts as slow; health probes are never "queries".
+    let lines = run_logged(&db, &["--slow-query-ms", "0"], |addr| {
+        assert_eq!(post_sql(addr, "SELECT 1 AS n").0, 200);
+        get(addr, "/health/live", None);
+    });
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(
+        (
+            lines[0]["msg"].as_str(),
+            lines[0]["level"].as_str(),
+            lines[0]["route"].as_str()
+        ),
+        (Some("slow query"), Some("warn"), Some("sql"))
+    );
+}

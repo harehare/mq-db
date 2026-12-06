@@ -32,6 +32,7 @@
 //! assert_eq!(out.rows.len(), 2);
 //! ```
 
+pub mod accesslog;
 pub mod block;
 pub mod discover;
 pub mod document;

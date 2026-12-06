@@ -63,6 +63,18 @@ If both `--api-key` and `--basic-auth` are set, either credential grants access.
 
 `path` is only a name inside the store: it must be relative, with no `..`, `.`, empty parts, backslashes or control characters (otherwise `400`). Nothing is written to the server's file system, and the change is durable when the request returns. Writes are one at a time; queries wait for the short write to finish.
 
+## Logs and tracing
+
+`--log-format json` (env `MQ_DB_LOG_FORMAT`) writes one JSON object per request to stderr:
+
+```json
+{"ts":"2026-12-06T09:05:03.042Z","level":"info","msg":"request","route":"sql","status":200,"duration_ms":12.345,"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","parent_span_id":"00f067aa0ba902b7"}
+```
+
+`trace_id` and `parent_span_id` come from the request's W3C `traceparent` header; they are left out when the header is missing or malformed. The SQL text, the request body and the client address are never logged. Server errors (5xx) are logged at `warn`.
+
+`--slow-query-ms <N>` (env `MQ_DB_SLOW_QUERY_MS`) additionally logs every `/sql` and `/mq` request that took at least N milliseconds, as a `warn` line with `"msg":"slow query"`, whatever `--log-format` is. Spans are not exported: the trace id is only carried into the log.
+
 ## Metrics
 
 `GET /metrics` exposes request and store metrics. Labels are a fixed set (route and HTTP status); SQL text, paths and client addresses are never used as labels.
