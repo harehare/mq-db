@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
 
@@ -15,21 +15,25 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 
+use super::keys::{Access, KeySet};
+
 pub(crate) struct ServeSecurity {
-    pub(crate) api_key: Option<String>,
-    /// A key that authenticates but may not change data.
-    pub(crate) read_api_key: Option<String>,
+    /// The keys accepted now; replaced as a whole when the keys file is reloaded.
+    pub(crate) keys: RwLock<Arc<KeySet>>,
     pub(crate) basic_auth: Option<String>,
     pub(crate) rate_limiter: Option<RateLimiter>,
     pub(crate) timeout: Option<Duration>,
 }
 
-/// What an authenticated request may do. Handlers that change data check it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Access {
-    Full,
-    ReadOnly,
+impl ServeSecurity {
+    fn keys(&self) -> Arc<KeySet> {
+        self.keys.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
 }
+
+/// The id of the key a request used, put on the response so the request log can name it.
+#[derive(Clone, Debug)]
+pub(crate) struct KeyId(pub(crate) Arc<str>);
 
 /// Fixed-window per-IP rate limiter (1-second windows).
 pub(crate) struct RateLimiter {
@@ -87,23 +91,26 @@ pub(crate) async fn serve_security(
 
     let probe = matches!(request.uri().path(), "/health/live" | "/health/ready");
     let access = if probe {
-        Access::Full // answers nothing but liveness
+        Access::full("probe") // answers nothing but liveness
     } else {
         match authenticate(&security, &request) {
             Some(access) => access,
             None => return auth_error_response(&security),
         }
     };
+    let key_id = KeyId(access.key_id.clone());
     let mut request = request;
     request.extensions_mut().insert(access);
 
-    match security.timeout {
+    let mut response = match security.timeout {
         Some(d) => match tokio::time::timeout(d, next.run(request)).await {
             Ok(resp) => resp,
             Err(_) => (StatusCode::REQUEST_TIMEOUT, "Request timed out").into_response(),
         },
         None => next.run(request).await,
-    }
+    };
+    response.extensions_mut().insert(key_id);
+    response
 }
 
 /// Compares secrets without stopping at the first difference.
@@ -117,7 +124,12 @@ fn same(a: &str, b: &str) -> bool {
 
 /// What the request is allowed to do, or `None` if it is not authenticated.
 pub(crate) fn authenticate(security: &ServeSecurity, request: &Request) -> Option<Access> {
-    if let Some(expected) = &security.api_key {
+    let keys = security.keys();
+    if keys.is_empty() && security.basic_auth.is_none() {
+        return Some(Access::full("anonymous")); // no authentication configured
+    }
+
+    if !keys.is_empty() {
         let provided = [
             request
                 .headers()
@@ -126,34 +138,25 @@ pub(crate) fn authenticate(security: &ServeSecurity, request: &Request) -> Optio
                 .map(str::to_owned),
             bearer_token(request),
         ];
-        let is = |key: &str| provided.iter().flatten().any(|p| same(p, key));
-        if is(expected) {
-            return Some(Access::Full);
+        if let Some(access) = provided.iter().flatten().find_map(|k| keys.authenticate(k)) {
+            return Some(access);
         }
-        if security.read_api_key.as_deref().is_some_and(is) {
-            return Some(Access::ReadOnly);
-        }
-
-        // API key configured but not matched; only continue to basic-auth if it is also set.
+        // Not a key; only continue to basic auth if it is also set.
         security.basic_auth.as_ref()?;
     }
 
-    if let Some(expected) = &security.basic_auth {
-        let provided = request
-            .headers()
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Basic "))
-            .and_then(|encoded| STANDARD.decode(encoded).ok())
-            .and_then(|bytes| String::from_utf8(bytes).ok());
-
-        return provided
-            .as_deref()
-            .is_some_and(|p| same(p, expected))
-            .then_some(Access::Full);
-    }
-
-    Some(Access::Full)
+    let expected = security.basic_auth.as_ref()?;
+    let provided = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Basic "))
+        .and_then(|encoded| STANDARD.decode(encoded).ok())
+        .and_then(|bytes| String::from_utf8(bytes).ok());
+    provided
+        .as_deref()
+        .is_some_and(|p| same(p, expected))
+        .then(|| Access::full("basic"))
 }
 
 pub(crate) fn bearer_token(request: &Request) -> Option<String> {
@@ -184,14 +187,18 @@ pub(crate) fn auth_error_response(security: &ServeSecurity) -> Response {
 #[cfg(test)]
 mod serve_security_tests {
     use super::*;
+    use crate::serve::keys::{Scope, Scopes};
     use axum::body::Body;
     use axum::http::Request as HttpRequest;
     use rstest::rstest;
 
     fn security(api_key: Option<&str>, basic_auth: Option<&str>) -> ServeSecurity {
+        let mut keys = KeySet::default();
+        if let Some(k) = api_key {
+            keys = keys.with_secret("api-key", k, Scopes::all());
+        }
         ServeSecurity {
-            api_key: api_key.map(str::to_owned),
-            read_api_key: None,
+            keys: RwLock::new(Arc::new(keys)),
             basic_auth: basic_auth.map(str::to_owned),
             rate_limiter: None,
             timeout: None,
@@ -328,39 +335,41 @@ mod serve_security_tests {
     }
 
     #[test]
-    fn a_read_key_authenticates_but_only_to_read() {
-        let mut sec = security(Some("full"), None);
-        sec.read_api_key = Some("look".into());
+    fn a_key_authenticates_with_its_own_scopes_only() {
+        let keys = KeySet::default()
+            .with_secret("full", "full", Scopes::all())
+            .with_secret("look", "look", Scopes::of(&[Scope::Read, Scope::Metrics]));
+        let mut sec = security(None, None);
+        sec.keys = RwLock::new(Arc::new(keys));
         let with = |header: &str, value: &str| {
             HttpRequest::builder()
                 .header(header, value)
                 .body(Body::empty())
                 .unwrap()
         };
+        let id = |r: &Request| authenticate(&sec, r).map(|a| a.key_id.to_string());
+        assert_eq!(id(&with("api-key", "full")).as_deref(), Some("full"));
         assert_eq!(
-            authenticate(&sec, &with("api-key", "full")),
-            Some(Access::Full)
+            id(&with("authorization", "Bearer full")).as_deref(),
+            Some("full")
         );
-        assert_eq!(
-            authenticate(&sec, &with("authorization", "Bearer full")),
-            Some(Access::Full)
-        );
-        assert_eq!(
-            authenticate(&sec, &with("api-key", "look")),
-            Some(Access::ReadOnly)
-        );
-        assert_eq!(
-            authenticate(&sec, &with("authorization", "Bearer look")),
-            Some(Access::ReadOnly)
-        );
-        assert_eq!(authenticate(&sec, &with("api-key", "other")), None);
-        assert_eq!(authenticate(&sec, &with("api-key", "loo")), None);
-        assert_eq!(authenticate(&sec, &with("api-key", "")), None);
+        assert_eq!(id(&with("api-key", "look")).as_deref(), Some("look"));
+        let look = authenticate(&sec, &with("authorization", "Bearer look")).unwrap();
+        assert!(look.has(Scope::Read) && look.has(Scope::Metrics));
+        assert!(!look.has(Scope::Write) && !look.has(Scope::Schema) && !look.has(Scope::Documents));
+        assert_eq!(id(&with("api-key", "other")), None);
+        assert_eq!(id(&with("api-key", "loo")), None);
+        assert_eq!(id(&with("api-key", "")), None);
         let none = HttpRequest::builder().body(Body::empty()).unwrap();
-        assert_eq!(authenticate(&sec, &none), None);
-        // Without a read key configured, nothing is read-only.
-        let sec = security(Some("full"), None);
-        assert_eq!(authenticate(&sec, &with("api-key", "look")), None);
+        assert_eq!(id(&none), None);
+    }
+
+    #[test]
+    fn without_any_authentication_everything_is_allowed() {
+        let sec = security(None, None);
+        let req = HttpRequest::builder().body(Body::empty()).unwrap();
+        let access = authenticate(&sec, &req).unwrap();
+        assert!(access.has(Scope::Schema) && access.has(Scope::Metrics));
     }
 
     #[test]

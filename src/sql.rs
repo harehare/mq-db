@@ -92,6 +92,6 @@ mod write_back;
 pub use analysis::statement_needs_blocks;
 pub use engine::SqlEngine;
 pub use output::{QueryOutput, html_escape};
-pub use parsed::ParsedStatement;
+pub use parsed::{ParsedStatement, StatementClass};
 pub use value::Value;
 pub use write_back::statement_needs_write_back;

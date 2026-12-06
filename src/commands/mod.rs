@@ -2,6 +2,7 @@
 
 mod backup;
 mod index;
+mod keys;
 mod maintenance;
 mod query;
 
@@ -26,6 +27,7 @@ pub(crate) async fn run(command: Commands) -> anyhow::Result<()> {
         Commands::Backups(a) => backup::backups(a),
         Commands::Restore(a) => backup::restore(a),
         Commands::Wal(a) => backup::wal(a),
+        Commands::Key(a) => keys::key(a),
         Commands::Serve(a) => crate::serve::run(a).await,
     }
 }

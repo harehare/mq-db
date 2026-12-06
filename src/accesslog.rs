@@ -68,6 +68,8 @@ pub struct Entry<'a> {
     pub status: u16,
     pub took: Duration,
     pub trace: Option<&'a TraceContext>,
+    /// The id of the API key the request used, if it was authenticated.
+    pub key_id: Option<&'a str>,
 }
 
 /// One log line (no trailing newline). `slow` marks a query over the
@@ -84,6 +86,9 @@ pub fn render(at: SystemTime, e: &Entry<'_>, slow: bool) -> String {
     if let Some(t) = e.trace {
         v["trace_id"] = t.trace_id.clone().into();
         v["parent_span_id"] = t.parent_id.clone().into();
+    }
+    if let Some(k) = e.key_id {
+        v["key_id"] = k.into();
     }
     v.to_string()
 }
@@ -150,6 +155,7 @@ mod tests {
                 status: 200,
                 took: Duration::from_micros(12_345),
                 trace: Some(&ctx),
+                key_id: Some("gateway"),
             },
             false,
         );
@@ -161,7 +167,8 @@ mod tests {
         assert_eq!(v["duration_ms"], 12.345);
         assert_eq!(v["trace_id"], TRACE);
         assert_eq!(v["parent_span_id"], PARENT);
-        assert_eq!(v.as_object().unwrap().len(), 8);
+        assert_eq!(v["key_id"], "gateway");
+        assert_eq!(v.as_object().unwrap().len(), 9);
         assert!(!line.contains('\n'));
     }
 
@@ -172,18 +179,20 @@ mod tests {
             status: 200,
             took: Duration::from_secs(2),
             trace: None,
+            key_id: None,
         };
         let v: serde_json::Value = serde_json::from_str(&render(UNIX_EPOCH, &e, true)).unwrap();
         assert_eq!(
             (v["level"].as_str(), v["msg"].as_str()),
             (Some("warn"), Some("slow query"))
         );
-        assert!(v.get("trace_id").is_none());
+        assert!(v.get("trace_id").is_none() && v.get("key_id").is_none());
         let e = Entry {
             route: "mq",
             status: 500,
             took: Duration::ZERO,
             trace: None,
+            key_id: None,
         };
         let v: serde_json::Value = serde_json::from_str(&render(UNIX_EPOCH, &e, false)).unwrap();
         assert_eq!(v["level"], "warn");

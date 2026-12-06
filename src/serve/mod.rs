@@ -18,6 +18,7 @@ use axum::{
 use crate::{cli::*, open::*};
 
 mod handlers;
+pub(crate) mod keys;
 mod security;
 
 use self::{handlers::*, security::*};
@@ -66,6 +67,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         slow_query_ms,
         api_key,
         read_api_key,
+        keys_file,
         basic_auth,
         tls_cert,
         tls_key,
@@ -91,9 +93,24 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
     if read_api_key.is_some() && read_api_key == api_key {
         anyhow::bail!("--read-api-key must differ from --api-key, or it would not be read-only");
     }
+    // Keys given on the command line, which a reload of the keys file leaves alone.
+    let mut fixed = keys::KeySet::default();
+    if let Some(k) = &api_key {
+        fixed = fixed.with_secret("api-key", k, keys::Scopes::all());
+    }
+    if let Some(k) = &read_api_key {
+        fixed = fixed.with_secret(
+            "read-api-key",
+            k,
+            keys::Scopes::of(&[keys::Scope::Read, keys::Scope::Metrics]),
+        );
+    }
+    let initial = match &keys_file {
+        Some(path) => fixed.clone().with_file_at(path)?,
+        None => fixed.clone(),
+    };
     let security = Arc::new(ServeSecurity {
-        api_key,
-        read_api_key,
+        keys: std::sync::RwLock::new(Arc::new(initial)),
         basic_auth,
         rate_limiter: rate_limit.map(RateLimiter::new),
         timeout: timeout.map(Duration::from_secs),
@@ -125,7 +142,10 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
                 .route("/metrics", get(serve_metrics))
                 .with_state(health),
         )
-        .layer(middleware::from_fn_with_state(security, serve_security))
+        .layer(middleware::from_fn_with_state(
+            security.clone(),
+            serve_security,
+        ))
         .layer(middleware::from_fn_with_state(
             Arc::new(Observe {
                 metrics,
@@ -134,6 +154,11 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
             }),
             serve_metrics_layer,
         ));
+
+    #[cfg(unix)]
+    if let Some(path) = keys_file {
+        spawn_key_reload(path, fixed, security.clone());
+    }
 
     let grace = Duration::from_secs(shutdown_timeout);
     let tls = tls_cert.is_some();
@@ -198,4 +223,26 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+/// On SIGHUP, reads the keys file again. A file that does not pass the checks
+/// leaves the keys that were working in place.
+#[cfg(unix)]
+fn spawn_key_reload(path: std::path::PathBuf, fixed: keys::KeySet, security: Arc<ServeSecurity>) {
+    use tokio::signal::unix::{SignalKind, signal};
+    let Ok(mut hup) = signal(SignalKind::hangup()) else {
+        eprintln!("mq-db: cannot listen for SIGHUP; the keys file will not be reloaded");
+        return;
+    };
+    tokio::spawn(async move {
+        while hup.recv().await.is_some() {
+            match fixed.clone().with_file_at(&path) {
+                Ok(new) => {
+                    *security.keys.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(new);
+                    eprintln!("mq-db: reloaded the keys from {}", path.display());
+                }
+                Err(e) => eprintln!("mq-db: keeping the previous keys: {e}"),
+            }
+        }
+    });
 }

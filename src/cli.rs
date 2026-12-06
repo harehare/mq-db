@@ -60,6 +60,8 @@ pub(crate) enum Commands {
     Restore(RestoreArgs),
     /// Manage the write-ahead log (<db>.wal)
     Wal(WalArgs),
+    /// Make API keys for `serve --keys-file`
+    Key(KeyArgs),
     /// Compact the store file, reclaiming dead space left by write-back
     /// edits, DROP TABLE/VIEW, and re-indexing changed files
     Vacuum(VacuumArgs),
@@ -296,6 +298,29 @@ pub(crate) struct WalArgs {
 }
 
 #[derive(Args)]
+pub(crate) struct KeyArgs {
+    #[command(subcommand)]
+    pub(crate) command: KeyCommands,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum KeyCommands {
+    /// Make a random secret and the keys-file entry for it (JSON). The secret is
+    /// shown once and not kept; put `entry` in the keys file and give the secret
+    /// to whoever will call the server.
+    New {
+        /// Name of the key, shown in the request log
+        #[arg(long)]
+        id: String,
+        /// What the key may do (comma-separated): read (queries and /mq), write
+        /// (INSERT/UPDATE/DELETE), schema (CREATE/DROP/ALTER and the like),
+        /// documents (PUT/DELETE /documents), metrics (/metrics and /version)
+        #[arg(long, value_enum, value_delimiter = ',', required = true)]
+        scopes: Vec<crate::serve::keys::Scope>,
+    },
+}
+
+#[derive(Args)]
 pub(crate) struct VacuumArgs {
     /// Path to .mq-db store file
     #[arg(short, long, default_value = "store.mq-db")]
@@ -406,6 +431,12 @@ pub(crate) struct ServeArgs {
     /// data (SQL writes, PUT/DELETE /documents). Needs --api-key.
     #[arg(long, env = "MQ_DB_READ_API_KEY", requires = "api_key")]
     pub(crate) read_api_key: Option<String>,
+
+    /// JSON file of API keys, each with an id, the SHA-256 of its secret and the scopes it
+    /// grants (read, write, schema, documents, metrics). Reloaded on SIGHUP. Make entries
+    /// with `mq-db key new`.
+    #[arg(long, env = "MQ_DB_KEYS_FILE", value_name = "PATH")]
+    pub(crate) keys_file: Option<PathBuf>,
 
     /// Required Basic auth credentials in user:password format
     #[arg(long, env = "MQ_DB_BASIC_AUTH")]
