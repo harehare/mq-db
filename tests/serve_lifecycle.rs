@@ -849,10 +849,7 @@ fn a_read_key_can_read_and_never_change_anything() {
     ] {
         let (code, body) = sql(Some("read-key"), q);
         assert_eq!(code, 403, "{q}: {body}");
-        assert!(
-            body["error"].as_str().unwrap().contains("read-only"),
-            "{body}"
-        );
+        assert!(body["error"].as_str().unwrap().contains("lacks"), "{body}");
     }
     assert_eq!(
         send_as(
@@ -901,4 +898,286 @@ fn a_read_key_must_differ_from_the_api_key_and_needs_one() {
     let alone = run(&["--read-api-key", "k"]);
     assert!(!alone.status.success());
     assert!(String::from_utf8_lossy(&alone.stderr).contains("--api-key"));
+}
+
+/// A new key and its keys-file entry, made by `mq-db key new`.
+fn new_key(id: &str, scopes: &str) -> (String, serde_json::Value) {
+    let out = Command::new(BIN)
+        .args(["key", "new", "--id", id, "--scopes", scopes])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    (v["secret"].as_str().unwrap().to_owned(), v["entry"].clone())
+}
+
+fn write_keys(path: &std::path::Path, entries: &[&serde_json::Value]) {
+    std::fs::write(path, serde_json::json!({ "keys": entries }).to_string()).unwrap();
+}
+
+#[test]
+fn each_scope_allows_exactly_its_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let (reader, e_reader) = new_key("reader", "read");
+    let (writer, e_writer) = new_key("writer", "read,write");
+    let (schemer, e_schemer) = new_key("schemer", "read,write,schema");
+    let (docs, e_docs) = new_key("docs", "documents");
+    let (mon, e_mon) = new_key("mon", "metrics");
+    let (blank, _) = new_key("blank", "read"); // a secret nobody registered
+    let keys = dir.path().join("keys.json");
+    write_keys(&keys, &[&e_reader, &e_writer, &e_schemer, &e_docs, &e_mon]);
+    let srv = start(&db, |c| {
+        c.args(["--port", "0", "--writable", "--api-key", "root"])
+            .arg("--keys-file")
+            .arg(&keys);
+    });
+    let a = srv.addr.as_str();
+    let sql = |key: &str, q: &str| {
+        send_as(
+            a,
+            Some(key),
+            "POST",
+            "/sql",
+            Some(serde_json::json!({ "query": q })),
+        )
+    };
+    let status = |key: &str, method: &str, path: &str, body: Option<serde_json::Value>| {
+        send_as(a, Some(key), method, path, body).0
+    };
+    let doc = serde_json::json!({"path": "n/x.md", "content": "# x"});
+    let mq = serde_json::json!({"code": ".h1"});
+
+    // (key, what it does, expected status). `root` is --api-key and may do everything.
+    assert_eq!(sql("root", "CREATE TABLE t (n INTEGER)").0, 200);
+    let table: &[(&str, &str, u16)] = &[
+        (&reader, "SELECT count(*) AS n FROM t", 200),
+        (&reader, "INSERT INTO t VALUES (1)", 403),
+        (&reader, "CREATE TABLE r (n INTEGER)", 403),
+        (&writer, "SELECT count(*) AS n FROM t", 200),
+        (&writer, "INSERT INTO t VALUES (1)", 200),
+        (&writer, "UPDATE t SET n = 2", 200),
+        (&writer, "DELETE FROM t", 200),
+        (&writer, "CREATE TABLE w (n INTEGER)", 403),
+        (&writer, "DROP TABLE t", 403),
+        (&writer, "TRUNCATE TABLE t", 403),
+        (&schemer, "CREATE TABLE s (n INTEGER)", 200),
+        (&schemer, "DROP TABLE s", 200),
+        (&docs, "SELECT 1", 403),
+        (&docs, "INSERT INTO t VALUES (1)", 403),
+        (&mon, "SELECT 1", 403),
+        (&blank, "SELECT 1", 401),
+    ];
+    for (key, q, want) in table {
+        assert_eq!(sql(key, q).0, *want, "{q} with {key}");
+    }
+    let calls: &[(&str, &str, &str, Option<serde_json::Value>, u16)] = &[
+        (&reader, "POST", "/mq", Some(mq.clone()), 200),
+        (&writer, "POST", "/mq", Some(mq.clone()), 200),
+        (&docs, "POST", "/mq", Some(mq.clone()), 403),
+        (&reader, "PUT", "/documents", Some(doc.clone()), 403),
+        (&writer, "PUT", "/documents", Some(doc.clone()), 403),
+        (&schemer, "PUT", "/documents", Some(doc.clone()), 403),
+        (&mon, "PUT", "/documents", Some(doc.clone()), 403),
+        (&docs, "PUT", "/documents", Some(doc.clone()), 200),
+        (&reader, "DELETE", "/documents?path=n/x.md", None, 403),
+        (&docs, "DELETE", "/documents?path=n/x.md", None, 200),
+        (&reader, "GET", "/metrics", None, 403),
+        (&reader, "GET", "/version", None, 403),
+        (&docs, "GET", "/metrics", None, 403),
+        (&mon, "GET", "/metrics", None, 200),
+        (&mon, "GET", "/version", None, 200),
+        (&blank, "GET", "/metrics", None, 401),
+        (&blank, "PUT", "/documents", Some(doc.clone()), 401),
+        ("root", "GET", "/metrics", None, 200),
+    ];
+    for (key, method, path, body, want) in calls {
+        assert_eq!(
+            status(key, method, path, body.clone()),
+            *want,
+            "{method} {path} with {key}"
+        );
+    }
+    // The refusals changed nothing; the writes that were allowed did.
+    let (_, rows) = sql("root", "SELECT count(*) AS n FROM t");
+    assert_eq!(rows[0]["n"].as_i64(), Some(0), "{rows}");
+    let (_, rows) = sql("root", "SELECT path FROM documents ORDER BY path");
+    assert_eq!(rows.as_array().unwrap().len(), 1, "{rows}"); // a.md; n/x.md was removed again
+    // The message says which scope was missing.
+    let (code, body) = sql(&reader, "DROP TABLE t");
+    assert_eq!(code, 403);
+    assert!(
+        body["error"].as_str().unwrap().contains("\"schema\""),
+        "{body}"
+    );
+    // The probes need no key.
+    assert_eq!(send_as(a, None, "GET", "/health/live", None).0, 200);
+}
+
+#[cfg(unix)]
+#[test]
+fn sighup_reloads_the_keys_and_a_bad_file_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let (old, e_old) = new_key("old", "read");
+    let (new, e_new) = new_key("new", "read");
+    let keys = dir.path().join("keys.json");
+    write_keys(&keys, &[&e_old]);
+    let srv = start(&db, |c| {
+        c.args(["--port", "0", "--api-key", "root"])
+            .arg("--keys-file")
+            .arg(&keys);
+    });
+    let a = srv.addr.as_str();
+    let ok = |key: &str| {
+        send_as(
+            a,
+            Some(key),
+            "POST",
+            "/sql",
+            Some(serde_json::json!({"query": "SELECT 1"})),
+        )
+        .0
+    };
+    let hup = || {
+        let st = Command::new("kill")
+            .args(["-HUP", &srv.child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(st.success());
+    };
+    let until = |key: &str, want: u16| {
+        for _ in 0..100 {
+            if ok(key) == want {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("{key} never answered {want}");
+    };
+
+    assert_eq!((ok(&old), ok(&new)), (200, 401));
+    // Add a key: both work (the old one keeps working while the new one arrives).
+    write_keys(&keys, &[&e_old, &e_new]);
+    hup();
+    until(&new, 200);
+    assert_eq!(ok(&old), 200);
+    // Remove one: it stops working. The command-line key is never affected.
+    write_keys(&keys, &[&e_new]);
+    hup();
+    until(&old, 401);
+    assert_eq!((ok(&new), ok("root")), (200, 200));
+    // A file that is wrong, empty or missing changes nothing.
+    for bad in ["{not json", r#"{"keys":[]}"#] {
+        std::fs::write(&keys, bad).unwrap();
+        hup();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!((ok(&new), ok(&old), ok("root")), (200, 401, 200), "{bad}");
+    }
+    std::fs::remove_file(&keys).unwrap();
+    hup();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!((ok(&new), ok("root")), (200, 200));
+}
+
+#[test]
+fn a_keys_file_that_would_leave_the_server_open_stops_it_starting() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let (_, entry) = new_key("a", "read");
+    let run = |text: Option<String>, extra: &[&str]| {
+        let path = dir.path().join("k.json");
+        match text {
+            Some(t) => std::fs::write(&path, t).unwrap(),
+            None => {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+        let out = Command::new(BIN)
+            .args(["serve", "--port", "0", "--db"])
+            .arg(&db)
+            .arg("--keys-file")
+            .arg(&path)
+            .args(extra)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    for (text, expect) in [
+        (None, "cannot read keys file"),
+        (Some("nonsense".into()), "invalid keys file"),
+        (Some(r#"{"keys":[]}"#.into()), "no keys"),
+        (
+            Some(serde_json::json!({"keys":[entry.clone(), entry.clone()]}).to_string()),
+            "used twice",
+        ),
+    ] {
+        let (ok, err) = run(text, &[]);
+        assert!(!ok && err.contains(expect), "{expect}: {err}");
+    }
+    // A command-line key's secret may not also be registered under another id.
+    let (secret, e) = new_key("clash", "read");
+    let (ok, err) = run(
+        Some(serde_json::json!({"keys":[e]}).to_string()),
+        &["--api-key", &secret],
+    );
+    assert!(!ok && err.contains("same secret"), "{err}");
+}
+
+#[test]
+fn the_request_log_names_the_key_and_never_its_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let (secret, entry) = new_key("gateway", "read");
+    let keys = dir.path().join("keys.json");
+    write_keys(&keys, &[&entry]);
+    let lines = run_logged(
+        &db,
+        &[
+            "--log-format",
+            "json",
+            "--keys-file",
+            keys.to_str().unwrap(),
+        ],
+        |addr| {
+            assert_eq!(
+                send_as(
+                    addr,
+                    Some(&secret),
+                    "POST",
+                    "/sql",
+                    Some(serde_json::json!({"query":"SELECT 1"}))
+                )
+                .0,
+                200
+            );
+            assert_eq!(
+                send_as(
+                    addr,
+                    Some("nope"),
+                    "POST",
+                    "/sql",
+                    Some(serde_json::json!({"query":"SELECT 1"}))
+                )
+                .0,
+                401
+            );
+        },
+    );
+    let reqs: Vec<_> = lines.iter().filter(|l| l["msg"] == "request").collect();
+    assert_eq!(reqs.len(), 2, "{lines:?}");
+    assert_eq!(reqs[0]["key_id"], "gateway");
+    assert!(
+        reqs[1].get("key_id").is_none(),
+        "an unauthenticated request has no key: {:?}",
+        reqs[1]
+    );
+    assert!(!lines.iter().any(|l| l.to_string().contains(&secret)));
 }

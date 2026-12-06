@@ -26,13 +26,37 @@ mq-db serve --db store.mq-db --host 0.0.0.0 \
 | `--rate-limit <N>` | Max requests per second per client IP; excess requests get `429` |
 | `--api-key <KEY>` | Require `Api-Key: <KEY>` or `Authorization: Bearer <KEY>` (env `MQ_DB_API_KEY`) |
 | `--read-api-key <KEY>` | A second key that can only read: it may query but never change data (SQL writes, `PUT`/`DELETE /documents` get `403`). Must differ from `--api-key` and needs it (env `MQ_DB_READ_API_KEY`) |
+| `--keys-file <PATH>` | JSON file of keys, each with its own scopes (below). Reloaded on `SIGHUP`; a file that fails the checks leaves the working keys in place (env `MQ_DB_KEYS_FILE`) |
 | `--basic-auth <USER:PASS>` | Require HTTP Basic auth (env `MQ_DB_BASIC_AUTH`) |
 | `--tls-cert` / `--tls-key` | PEM certificate/key pair to serve over HTTPS instead of plain HTTP |
 | `--attach <PATH:ALIAS>` | Mount another `.mq-db` store as `alias.<table>` at startup (repeatable; env `MQ_DB_ATTACH`, comma-separated) |
 | `--writable` | Allow `CREATE`/`DROP TABLE`, `INSERT`, `UPDATE`, `DELETE` on your own tables and keep the changes across restarts (env `MQ_DB_WRITABLE`). Without it the server is read-only and refuses these with `403`. A writable server holds the store's write lock, so no other process can write the same file |
 | `--shutdown-timeout <SECS>` | On `SIGTERM`/`SIGINT`, stop accepting connections and wait this long (default 30) for running requests; exit `1` if they do not finish |
 
-Every option can also be set with an environment variable: `MQ_DB_DB`, `MQ_DB_HOST`, `MQ_DB_PORT`, `MQ_DB_TIMEOUT`, `MQ_DB_RATE_LIMIT`, `MQ_DB_SHUTDOWN_TIMEOUT`, `MQ_DB_TLS_CERT`, `MQ_DB_TLS_KEY`, `MQ_DB_API_KEY`, `MQ_DB_READ_API_KEY`, `MQ_DB_BASIC_AUTH`.
+Every option can also be set with an environment variable: `MQ_DB_DB`, `MQ_DB_HOST`, `MQ_DB_PORT`, `MQ_DB_TIMEOUT`, `MQ_DB_RATE_LIMIT`, `MQ_DB_SHUTDOWN_TIMEOUT`, `MQ_DB_TLS_CERT`, `MQ_DB_TLS_KEY`, `MQ_DB_API_KEY`, `MQ_DB_READ_API_KEY`, `MQ_DB_KEYS_FILE`, `MQ_DB_BASIC_AUTH`.
+
+## Keys and scopes
+
+`--api-key` may do everything. For anything narrower, make keys with `mq-db key new` and list them in a keys file:
+
+```console
+$ mq-db key new --id gateway --scopes read,write
+{ "secret": "mqk_…", "entry": { "id": "gateway", "sha256": "…", "scopes": ["read", "write"] } }
+```
+
+The secret is shown once and not stored. Put `entry` in the file (`{"keys": [ … ]}`) and give the secret to the caller. The file holds only SHA-256 hashes, so reading it does not reveal a key.
+
+| Scope | Allows |
+|---|---|
+| `read` | `POST /sql` for queries that change nothing, and `POST /mq` |
+| `write` | `INSERT`, `UPDATE`, `DELETE` |
+| `schema` | `CREATE`, `DROP`, `ALTER` and every other statement (anything not recognised counts as schema) |
+| `documents` | `PUT` and `DELETE /documents` |
+| `metrics` | `GET /metrics` and `/version` |
+
+Scopes do not imply each other: a key that can `write` cannot `read` unless it also has `read`. A request missing a scope gets `403` naming it. Changes still need `--writable`. `--read-api-key` is a key with `read` and `metrics`.
+
+Rotate without a restart: add the new key to the file, `kill -HUP` the server, move callers over, then remove the old entry and `SIGHUP` again. The request log (`--log-format json`) carries each request's `key_id`, never the secret.
 
 ## Running under a supervisor
 

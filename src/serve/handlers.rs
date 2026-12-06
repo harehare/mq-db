@@ -16,10 +16,14 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Json, Response},
 };
-use mq_db::{DocumentStore, MqEngine, SqlEngine, sql::ParsedStatement};
+use mq_db::{
+    DocumentStore, MqEngine, SqlEngine,
+    sql::{ParsedStatement, StatementClass},
+};
 use serde::Deserialize;
 
-use super::security::Access;
+use super::keys::{Access, Scope};
+use super::security::KeyId;
 
 pub(crate) type SharedStore = Arc<std::sync::RwLock<DocumentStore>>;
 
@@ -47,8 +51,17 @@ pub(crate) async fn serve_sql(
     Json(req): Json<SqlRequest>,
 ) -> ApiResult {
     let parsed = ParsedStatement::parse(&req.query).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
-    if parsed.modifies_data() {
-        require_writable(&state, access)?;
+    let class = parsed.class();
+    require(
+        &access,
+        match class {
+            StatementClass::Read => Scope::Read,
+            StatementClass::Write => Scope::Write,
+            StatementClass::Schema => Scope::Schema,
+        },
+    )?;
+    if class != StatementClass::Read {
+        require_writable(&state)?;
     }
     let store = state.store;
     if parsed.touches_files() {
@@ -69,8 +82,10 @@ pub(crate) async fn serve_sql(
 
 pub(crate) async fn serve_mq(
     State(ServeState { store, .. }): State<ServeState>,
+    Extension(access): Extension<Access>,
     Json(req): Json<MqRequest>,
 ) -> ApiResult {
+    require(&access, Scope::Read)?;
     let results = tokio::task::spawn_blocking(move || {
         let guard = store.read().unwrap_or_else(|p| p.into_inner());
         MqEngine::eval_store(&req.code, &guard)
@@ -141,6 +156,10 @@ pub(crate) async fn serve_metrics_layer(
     let status = response.status().as_u16();
     obs.metrics.finish(route, status, took);
 
+    let key_id = response
+        .extensions()
+        .get::<KeyId>()
+        .map(|k| k.0.to_string());
     let slow = matches!(route, "sql" | "mq") && obs.slow.is_some_and(|t| took >= t);
     if obs.log_requests || slow {
         let entry = mq_db::accesslog::Entry {
@@ -148,6 +167,7 @@ pub(crate) async fn serve_metrics_layer(
             status,
             took,
             trace: trace.as_ref(),
+            key_id: key_id.as_deref(),
         };
         eprintln!(
             "{}",
@@ -164,7 +184,13 @@ pub(crate) struct Observe {
     pub(crate) slow: Option<Duration>,
 }
 
-pub(crate) async fn serve_metrics(State(h): State<HealthState>) -> Response {
+pub(crate) async fn serve_metrics(
+    State(h): State<HealthState>,
+    Extension(access): Extension<Access>,
+) -> Response {
+    if let Err((status, body)) = require(&access, Scope::Metrics) {
+        return (status, body).into_response();
+    }
     let facts = mq_db::metrics::StoreFacts {
         version: env!("CARGO_PKG_VERSION"),
         store_format: mq_db::storage::page::FILE_VERSION,
@@ -182,14 +208,18 @@ pub(crate) async fn serve_metrics(State(h): State<HealthState>) -> Response {
         .into_response()
 }
 
-pub(crate) async fn serve_version(State(h): State<HealthState>) -> Json<serde_json::Value> {
+pub(crate) async fn serve_version(
+    State(h): State<HealthState>,
+    Extension(access): Extension<Access>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    require(&access, Scope::Metrics)?;
     let store_bytes = std::fs::metadata(&h.db).map(|m| m.len()).unwrap_or(0);
-    Json(serde_json::json!({
+    Ok(Json(serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
         "store_format": mq_db::storage::page::FILE_VERSION,
         "store_bytes": store_bytes,
         "documents": h.store.read().unwrap_or_else(|p| p.into_inner()).len(),
-    }))
+    })))
 }
 
 #[derive(Deserialize)]
@@ -224,14 +254,8 @@ pub(crate) fn valid_document_path(path: &str) -> Result<PathBuf, String> {
 
 pub(crate) fn require_writable(
     state: &ServeState,
-    access: Access,
 ) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
-    if access == Access::ReadOnly {
-        Err(err(
-            StatusCode::FORBIDDEN,
-            "this key is read-only and cannot change data",
-        ))
-    } else if state.writable {
+    if state.writable {
         Ok(())
     } else {
         Err(err(
@@ -241,12 +265,28 @@ pub(crate) fn require_writable(
     }
 }
 
+/// Refuses a request whose key does not grant `scope`.
+pub(crate) fn require(
+    access: &Access,
+    scope: Scope,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    if access.has(scope) {
+        Ok(())
+    } else {
+        Err(err(
+            StatusCode::FORBIDDEN,
+            format!("this key lacks the \"{}\" scope", scope.name()),
+        ))
+    }
+}
+
 pub(crate) async fn serve_put_document(
     State(state): State<ServeState>,
     Extension(access): Extension<Access>,
     Json(req): Json<PutDocument>,
 ) -> ApiResult {
-    require_writable(&state, access)?;
+    require(&access, Scope::Documents)?;
+    require_writable(&state)?;
     let path = valid_document_path(&req.path).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     let store = state.store;
     let (id, created) = tokio::task::spawn_blocking(move || {
@@ -266,7 +306,8 @@ pub(crate) async fn serve_delete_document(
     Extension(access): Extension<Access>,
     axum::extract::Query(q): axum::extract::Query<DocumentPath>,
 ) -> ApiResult {
-    require_writable(&state, access)?;
+    require(&access, Scope::Documents)?;
+    require_writable(&state)?;
     let path = valid_document_path(&q.path).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     let store = state.store;
     let removed = tokio::task::spawn_blocking(move || {

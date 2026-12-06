@@ -1906,6 +1906,7 @@ dependencies = [
  "criterion",
  "crossterm",
  "fs2",
+ "getrandom 0.3.4",
  "mimalloc",
  "mq-lang",
  "mq-markdown",
