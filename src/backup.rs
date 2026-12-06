@@ -1,0 +1,725 @@
+//! Backups, point-in-time restore and integrity checks for store files.
+//!
+//! A backup directory holds base copies of the store (`base-*.mq-db` with a
+//! `.json` description each) and mirrors of the write-ahead logs
+//! (`wal/<timeline>.wal`). A base copy plus the log that continues it can be
+//! replayed to any commit made after the base was taken.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::accesslog::format_timestamp;
+use crate::error::MqdbError;
+use crate::storage::Storage;
+use crate::storage::page::{FILE_VERSION, PAGE_SIZE, readable_versions};
+use crate::wal;
+
+fn err(msg: impl Into<String>) -> MqdbError {
+    MqdbError::Storage(msg.into())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn at(millis: u64) -> String {
+    format_timestamp(std::time::UNIX_EPOCH + std::time::Duration::from_millis(millis))
+}
+
+fn sync_dir(dir: &Path) -> Result<(), MqdbError> {
+    File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+/// Parses `2026-12-06T09:05:03Z`, optionally with fractional seconds and a
+/// `±hh:mm` offset, into Unix milliseconds.
+pub fn parse_timestamp(s: &str) -> Option<u64> {
+    let (date, rest) = s.trim().split_once(['T', 't', ' '])?;
+    let mut d = date.split('-');
+    let (y, m, day): (i64, i64, i64) = (
+        d.next()?.parse().ok()?,
+        d.next()?.parse().ok()?,
+        d.next()?.parse().ok()?,
+    );
+    if d.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let (clock, offset_secs) = if let Some(c) = rest.strip_suffix(['Z', 'z']) {
+        (c, 0i64)
+    } else {
+        let i = rest.rfind(['+', '-'])?;
+        let (c, off) = rest.split_at(i);
+        let sign = if off.starts_with('-') { -1 } else { 1 };
+        let (oh, om) = off[1..].split_once(':')?;
+        (
+            c,
+            sign * (oh.parse::<i64>().ok()? * 3600 + om.parse::<i64>().ok()? * 60),
+        )
+    };
+    let (hms, frac) = clock.split_once('.').unwrap_or((clock, ""));
+    let mut t = hms.split(':');
+    let (h, mi, sec): (i64, i64, i64) = (
+        t.next()?.parse().ok()?,
+        t.next()?.parse().ok()?,
+        t.next()?.parse().ok()?,
+    );
+    if t.next().is_some() || h > 23 || mi > 59 || sec > 60 {
+        return None;
+    }
+    let ms: i64 = if frac.is_empty() {
+        0
+    } else if frac.bytes().all(|b| b.is_ascii_digit()) {
+        format!("{:0<3}", &frac[..frac.len().min(3)]).parse().ok()?
+    } else {
+        return None;
+    };
+    // Civil date to days since 1970-01-01 (Howard Hinnant's algorithm).
+    let yy = if m <= 2 { y - 1 } else { y };
+    let era = yy.div_euclid(400);
+    let yoe = yy.rem_euclid(400);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + h * 3600 + mi * 60 + sec - offset_secs;
+    u64::try_from(secs * 1000 + ms).ok()
+}
+
+/// Description of one base copy, stored next to it as JSON.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackupInfo {
+    pub file: String,
+    pub taken_at: String,
+    pub taken_unix_millis: u64,
+    pub generation: u64,
+    pub committed_pages: u32,
+    pub bytes: u64,
+    pub sha256: String,
+    pub store_format: u32,
+    /// Log timeline that continues this base, if the store had a log.
+    pub timeline: Option<String>,
+}
+
+fn base_name(millis: u64, generation: u64) -> String {
+    format!("base-{millis:013}-g{generation}.mq-db")
+}
+
+/// Copies the store to `dir` as a consistent base backup, without taking the
+/// write lock (a server may be running). The copy is of one committed
+/// generation; if a commit lands while copying, it is retried.
+pub fn take_backup(db: &Path, dir: &Path) -> Result<BackupInfo, MqdbError> {
+    fs::create_dir_all(dir)?;
+    for attempt in 0..30 {
+        let before = Storage::peek_commit(db)?;
+        if before.file_version != FILE_VERSION {
+            return Err(err(
+                "backup needs the current file format; run any command on it with `--yes` to migrate it first",
+            ));
+        }
+        let millis = now_millis();
+        let name = base_name(millis, before.generation);
+        let tmp = dir.join(format!(".{name}.tmp"));
+        let (bytes, sha) = {
+            let mut src = File::open(db)?;
+            let mut out = File::create(&tmp)?;
+            let mut left = u64::from(before.committed_pages) * PAGE_SIZE as u64;
+            let total = left;
+            let mut h = Sha256::new();
+            let mut buf = vec![0u8; 1 << 20];
+            while left > 0 {
+                let n = buf.len().min(left as usize);
+                src.read_exact(&mut buf[..n])?;
+                h.update(&buf[..n]);
+                out.write_all(&buf[..n])?;
+                left -= n as u64;
+            }
+            out.sync_all()?;
+            (total, hex(&h.finalize()))
+        };
+        let after = Storage::peek_commit(db)?;
+        let copy = Storage::peek_commit(&tmp);
+        if after.generation != before.generation
+            || copy.map(|c| c.generation).ok() != Some(before.generation)
+        {
+            let _ = fs::remove_file(&tmp);
+            std::thread::sleep(std::time::Duration::from_millis(10 * (attempt + 1)));
+            continue;
+        }
+        let timeline = wal::read_header(&wal::path_for(db))
+            .ok()
+            .filter(|h| h.base_generation <= before.generation)
+            .map(|h| format!("{:016x}", h.timeline));
+        let info = BackupInfo {
+            file: name.clone(),
+            taken_at: at(millis),
+            taken_unix_millis: millis,
+            generation: before.generation,
+            committed_pages: before.committed_pages,
+            bytes,
+            sha256: sha,
+            store_format: before.file_version,
+            timeline,
+        };
+        fs::rename(&tmp, dir.join(&name))?;
+        let json_tmp = dir.join(format!(".{name}.json.tmp"));
+        let mut j = File::create(&json_tmp)?;
+        j.write_all(
+            serde_json::to_string_pretty(&info)
+                .map_err(|e| err(e.to_string()))?
+                .as_bytes(),
+        )?;
+        j.sync_all()?;
+        fs::rename(&json_tmp, dir.join(format!("{name}.json")))?;
+        sync_dir(dir)?;
+        return Ok(info);
+    }
+    Err(err(
+        "the store kept changing while it was being copied; try again",
+    ))
+}
+
+/// One log mirrored in a backup directory.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ArchivedLog {
+    pub timeline: String,
+    pub base_generation: u64,
+    pub first_generation: Option<u64>,
+    pub last_generation: Option<u64>,
+    pub first_taken_at: Option<String>,
+    pub last_taken_at: Option<String>,
+    pub commits: u64,
+    pub bytes: u64,
+}
+
+fn log_sources(db: &Path) -> Vec<PathBuf> {
+    let live = wal::path_for(db);
+    let mut v = vec![live.clone()];
+    if let (Some(dir), Some(name)) = (live.parent(), live.file_name()) {
+        let prefix = format!("{}.", name.to_string_lossy());
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        if let Ok(rd) = fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let n = e.file_name().to_string_lossy().into_owned();
+                if n.starts_with(&prefix) && n.ends_with(".old") {
+                    v.push(e.path());
+                }
+            }
+        }
+    }
+    v.retain(|p| p.exists());
+    v
+}
+
+/// Copies the committed part of the store's logs (the live one and the ones
+/// set aside by `vacuum` etc.) into `dir/wal/`, appending only what is new.
+pub fn archive_wal(db: &Path, dir: &Path) -> Result<Vec<ArchivedLog>, MqdbError> {
+    let wal_dir = dir.join("wal");
+    fs::create_dir_all(&wal_dir)?;
+    let mut done = Vec::new();
+    for src in log_sources(db) {
+        let mut groups = wal::Groups::open(&src)?;
+        while groups.next_group().is_some() {}
+        let (header, end) = (groups.header, groups.committed_end);
+        drop(groups);
+        let mirror = wal_dir.join(format!("{:016x}.wal", header.timeline));
+        let have = if mirror.exists() {
+            let h = wal::read_header(&mirror)?;
+            if h != header {
+                return Err(err(format!(
+                    "{} is a different log than {}",
+                    mirror.display(),
+                    src.display()
+                )));
+            }
+            let len = fs::metadata(&mirror)?.len();
+            if len > end {
+                return Err(err(format!(
+                    "the archived log {} is longer than its source",
+                    mirror.display()
+                )));
+            }
+            // The overlap must be identical, or the archive is not a prefix of the log.
+            let probe = len.min(4096);
+            let (mut a, mut b) = (vec![0u8; probe as usize], vec![0u8; probe as usize]);
+            let mut f = File::open(&mirror)?;
+            f.seek(SeekFrom::Start(len - probe))?;
+            f.read_exact(&mut a)?;
+            let mut s = File::open(&src)?;
+            s.seek(SeekFrom::Start(len - probe))?;
+            s.read_exact(&mut b)?;
+            if a != b {
+                return Err(err(format!(
+                    "{} does not continue {}",
+                    src.display(),
+                    mirror.display()
+                )));
+            }
+            len
+        } else {
+            0
+        };
+        if end > have {
+            let mut s = File::open(&src)?;
+            s.seek(SeekFrom::Start(have))?;
+            let mut chunk = s.take(end - have);
+            let mut out = OpenOptions::new().create(true).append(true).open(&mirror)?;
+            std::io::copy(&mut chunk, &mut out)?;
+            out.sync_all()?;
+        }
+        done.push(describe_log(&mirror)?);
+    }
+    sync_dir(&wal_dir)?;
+    Ok(done)
+}
+
+fn describe_log(path: &Path) -> Result<ArchivedLog, MqdbError> {
+    let mut g = wal::Groups::open(path)?;
+    let header = g.header;
+    let (mut first, mut last, mut commits) = (None, None::<(u64, u64)>, 0u64);
+    let mut expect = header.base_generation + 1;
+    while let Some(group) = g.next_group() {
+        if group.commit.generation != expect {
+            break; // a gap ends the usable chain
+        }
+        expect += 1;
+        commits += 1;
+        first.get_or_insert((group.commit.generation, group.commit.unix_millis));
+        last = Some((group.commit.generation, group.commit.unix_millis));
+    }
+    Ok(ArchivedLog {
+        timeline: format!("{:016x}", header.timeline),
+        base_generation: header.base_generation,
+        first_generation: first.map(|f| f.0),
+        last_generation: last.map(|l| l.0),
+        first_taken_at: first.map(|f| at(f.1)),
+        last_taken_at: last.map(|l| at(l.1)),
+        commits,
+        bytes: g.committed_end,
+    })
+}
+
+/// What a backup directory contains.
+#[derive(Debug, Serialize)]
+pub struct Listing {
+    pub bases: Vec<BackupInfo>,
+    pub logs: Vec<ArchivedLog>,
+}
+
+pub fn list_backups(dir: &Path) -> Result<Listing, MqdbError> {
+    let mut bases = Vec::new();
+    for e in fs::read_dir(dir)? {
+        let p = e?.path();
+        let n = p
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if n.starts_with("base-") && n.ends_with(".mq-db.json") {
+            let info: BackupInfo = serde_json::from_slice(&fs::read(&p)?)
+                .map_err(|e| err(format!("{}: {e}", p.display())))?;
+            bases.push(info);
+        }
+    }
+    bases.sort_by_key(|b| (b.taken_unix_millis, b.generation));
+    let mut logs = Vec::new();
+    if let Ok(rd) = fs::read_dir(dir.join("wal")) {
+        for e in rd.flatten() {
+            if e.path().extension().is_some_and(|x| x == "wal") {
+                logs.push(describe_log(&e.path())?);
+            }
+        }
+    }
+    logs.sort_by(|a, b| {
+        (a.first_taken_at.clone(), &a.timeline).cmp(&(b.first_taken_at.clone(), &b.timeline))
+    });
+    Ok(Listing { bases, logs })
+}
+
+/// How far to restore.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    /// Everything that was archived.
+    Latest,
+    /// The last commit made at or before this Unix time (milliseconds).
+    Time(u64),
+    /// The commit with this generation.
+    Generation(u64),
+}
+
+impl Target {
+    fn admits_commit(self, c: &wal::Commit) -> bool {
+        match self {
+            Target::Latest => true,
+            Target::Time(t) => c.unix_millis <= t,
+            Target::Generation(g) => c.generation <= g,
+        }
+    }
+
+    fn admits_base(self, b: &BackupInfo) -> bool {
+        match self {
+            Target::Latest => true,
+            Target::Time(t) => b.taken_unix_millis <= t,
+            Target::Generation(g) => b.generation <= g,
+        }
+    }
+}
+
+/// What a restore did.
+#[derive(Debug, Serialize)]
+pub struct RestoreReport {
+    pub output: String,
+    pub base: String,
+    pub base_generation: u64,
+    pub generation: u64,
+    pub applied_commits: u64,
+    /// When the last applied commit was made (or the base was taken).
+    pub restored_to: String,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+struct Plan {
+    base: BackupInfo,
+    log: Option<PathBuf>,
+    commits: u64,
+    generation: u64,
+    /// When the state this plan reaches was committed (or the base was taken).
+    reached_millis: u64,
+}
+
+fn plan(dir: &Path, target: Target) -> Result<Plan, MqdbError> {
+    let listing = list_backups(dir)?;
+    let mut best: Option<Plan> = None;
+    for base in listing.bases.iter().filter(|b| target.admits_base(b)) {
+        let mut p = Plan {
+            base: base.clone(),
+            log: None,
+            commits: 0,
+            generation: base.generation,
+            reached_millis: base.taken_unix_millis,
+        };
+        if let Some(tl) = &base.timeline {
+            let path = dir.join("wal").join(format!("{tl}.wal"));
+            if path.exists() {
+                let mut g = wal::Groups::open(&path)?;
+                let mut expect = base.generation + 1;
+                while let Some(group) = g.next_group() {
+                    if group.commit.generation < expect {
+                        continue; // already in the base
+                    }
+                    if group.commit.generation != expect || !target.admits_commit(&group.commit) {
+                        break;
+                    }
+                    expect += 1;
+                    p.commits += 1;
+                    p.generation = group.commit.generation;
+                    p.reached_millis = group.commit.unix_millis;
+                }
+                p.log = Some(path);
+            }
+        }
+        // Generations restart on every timeline (after a vacuum), so only a
+        // generation target compares them; otherwise the furthest point in
+        // time wins. Ties go to the newer base.
+        let score = |p: &Plan| match target {
+            Target::Generation(_) => (p.generation, p.base.taken_unix_millis),
+            _ => (p.reached_millis, p.base.taken_unix_millis),
+        };
+        if best.as_ref().is_none_or(|b| score(&p) >= score(b)) {
+            best = Some(p);
+        }
+    }
+    best.ok_or_else(|| match target {
+        Target::Latest => err("the backup directory has no base backup"),
+        _ => err("no base backup was taken before that point; the oldest one is newer"),
+    })
+}
+
+fn file_sha256(path: &Path) -> Result<String, MqdbError> {
+    let mut f = File::open(path)?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(hex(&h.finalize()))
+}
+
+/// Rebuilds a store at `output` from the backups in `dir`, as of `target`.
+/// Never modifies `dir` and refuses to overwrite `output`.
+pub fn restore(dir: &Path, target: Target, output: &Path) -> Result<RestoreReport, MqdbError> {
+    if output.exists() {
+        return Err(err(format!(
+            "{} already exists; restore writes a new file",
+            output.display()
+        )));
+    }
+    let plan = plan(dir, target)?;
+    let base_path = dir.join(&plan.base.file);
+    if file_sha256(&base_path)? != plan.base.sha256 {
+        return Err(err(format!(
+            "{} does not match its recorded checksum",
+            plan.base.file
+        )));
+    }
+    let mut tmp_name = output.as_os_str().to_owned();
+    tmp_name.push(".restoring");
+    let tmp = PathBuf::from(tmp_name);
+    let result = (|| -> Result<(u64, u64), MqdbError> {
+        fs::copy(&base_path, &tmp)?;
+        let mut f = OpenOptions::new().read(true).write(true).open(&tmp)?;
+        let mut last_millis = plan.base.taken_unix_millis;
+        let mut final_pages = plan.base.committed_pages;
+        if let Some(log) = &plan.log {
+            let mut g = wal::Groups::open(log)?;
+            let mut applied = 0;
+            while applied < plan.commits {
+                let group = g
+                    .next_group()
+                    .ok_or_else(|| err("the archived log ended early"))?;
+                if group.commit.generation <= plan.base.generation {
+                    continue;
+                }
+                for (id, image) in &group.pages {
+                    f.seek(SeekFrom::Start(u64::from(*id) * PAGE_SIZE as u64))?;
+                    f.write_all(&image[..])?;
+                }
+                f.seek(SeekFrom::Start(
+                    u64::from(group.commit.slot) * PAGE_SIZE as u64,
+                ))?;
+                f.write_all(&group.commit.superblock[..])?;
+                last_millis = group.commit.unix_millis;
+                final_pages = group.commit.committed_pages;
+                applied += 1;
+            }
+        }
+        f.set_len(u64::from(final_pages) * PAGE_SIZE as u64)?;
+        f.sync_all()?;
+        drop(f);
+        let state = Storage::peek_commit(&tmp)?;
+        if state.generation != plan.generation {
+            return Err(err(format!(
+                "restored store is at generation {}, expected {}",
+                state.generation, plan.generation
+            )));
+        }
+        let report = check(&tmp);
+        if !report.ok {
+            return Err(err(format!(
+                "restored store failed its check: {}",
+                report.problems.join("; ")
+            )));
+        }
+        Ok((last_millis, u64::from(final_pages) * PAGE_SIZE as u64))
+    })();
+    let (last_millis, bytes) = match result {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+    };
+    let sha = file_sha256(&tmp)?;
+    fs::rename(&tmp, output)?;
+    if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+        sync_dir(parent)?;
+    }
+    Ok(RestoreReport {
+        output: output.display().to_string(),
+        base: plan.base.file,
+        base_generation: plan.base.generation,
+        generation: plan.generation,
+        applied_commits: plan.commits,
+        restored_to: at(last_millis),
+        bytes,
+        sha256: sha,
+    })
+}
+
+/// How the store file and its log relate.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct WalStatus {
+    pub timeline: String,
+    pub base_generation: u64,
+    pub last_generation: Option<u64>,
+    /// `in_sync`, `redo_pending` (the log is one commit ahead; a writable
+    /// open redoes it) or `out_of_step` (a writable open starts a new timeline).
+    pub state: &'static str,
+}
+
+/// Result of [`check`].
+#[derive(Debug, Serialize)]
+pub struct CheckReport {
+    pub path: String,
+    pub ok: bool,
+    pub store_format: Option<u32>,
+    pub readable_formats: Vec<u32>,
+    pub generation: Option<u64>,
+    pub committed_pages: Option<u32>,
+    pub physical_pages: Option<u32>,
+    /// Pages after the committed end (left by an interrupted commit).
+    pub unreachable_tail_pages: Option<u32>,
+    pub documents: Option<usize>,
+    pub blocks: Option<usize>,
+    pub wal: Option<WalStatus>,
+    pub problems: Vec<String>,
+}
+
+/// Verifies a store file without modifying it: header, newest commit,
+/// every page the catalog reaches (checksums, chains, decoding), indexes,
+/// and its log. Problems are collected, not thrown.
+pub fn check(path: &Path) -> CheckReport {
+    let mut r = CheckReport {
+        path: path.display().to_string(),
+        ok: false,
+        store_format: crate::DocumentStore::file_version(path).ok(),
+        readable_formats: readable_versions(),
+        generation: None,
+        committed_pages: None,
+        physical_pages: None,
+        unreachable_tail_pages: None,
+        documents: None,
+        blocks: None,
+        wal: None,
+        problems: Vec::new(),
+    };
+    match r.store_format {
+        None => r.problems.push("not a readable mq-db store file".into()),
+        Some(v) if !readable_versions().contains(&v) => {
+            r.problems.push(format!("store format {v} is not readable by this build"))
+        }
+        Some(v) if v != FILE_VERSION => r.problems.push(format!(
+            "store format {v} is older than the current {FILE_VERSION}; it can be read but not backed up or logged until migrated"
+        )),
+        Some(_) => {}
+    }
+    let commit = if r.store_format == Some(FILE_VERSION) {
+        match Storage::peek_commit(path) {
+            Ok(c) => {
+                r.generation = Some(c.generation);
+                r.committed_pages = Some(c.committed_pages);
+                r.physical_pages = Some(c.physical_pages);
+                r.unreachable_tail_pages = Some(c.physical_pages.saturating_sub(c.committed_pages));
+                Some(c)
+            }
+            Err(e) => {
+                r.problems.push(format!("no usable commit record: {e}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if r.problems.is_empty() || commit.is_some() {
+        match crate::DocumentStore::verify(path) {
+            Ok((documents, blocks)) => {
+                r.documents = Some(documents);
+                r.blocks = Some(blocks);
+            }
+            Err(e) => r.problems.push(format!("cannot read the contents: {e}")),
+        }
+    }
+    let wal_path = wal::path_for(path);
+    if wal_path.exists() {
+        match (wal::read_header(&wal_path), wal::last_commit(&wal_path)) {
+            (Ok(h), Ok(last)) => {
+                let state = match (&last, commit) {
+                    (None, Some(c)) if c.generation == h.base_generation => "in_sync",
+                    (Some(l), Some(c)) if l.generation == c.generation => "in_sync",
+                    (Some(l), Some(c)) if l.generation == c.generation + 1 => "redo_pending",
+                    _ => "out_of_step",
+                };
+                r.wal = Some(WalStatus {
+                    timeline: format!("{:016x}", h.timeline),
+                    base_generation: h.base_generation,
+                    last_generation: last.map(|l| l.generation),
+                    state,
+                });
+            }
+            (Err(e), _) | (_, Err(e)) => r
+                .problems
+                .push(format!("the write-ahead log is unreadable: {e}")),
+        }
+    }
+    r.ok = r.problems.is_empty();
+    r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timestamps_parse_with_zones_and_fractions() {
+        assert_eq!(parse_timestamp("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            parse_timestamp("2000-02-29T00:00:00.005Z"),
+            Some(951_782_400_005)
+        );
+        assert_eq!(
+            parse_timestamp("2027-01-01T01:05:03.042Z"),
+            Some(1_798_765_503_042)
+        );
+        assert_eq!(
+            parse_timestamp("2027-01-01T10:05:03+09:00"),
+            Some(1_798_765_503_000)
+        );
+        assert_eq!(
+            parse_timestamp("2026-12-31T20:05:03-05:00"),
+            Some(1_798_765_503_000)
+        );
+        assert_eq!(
+            parse_timestamp("2027-01-01 01:05:03Z"),
+            Some(1_798_765_503_000)
+        );
+        assert_eq!(
+            parse_timestamp("2027-01-01T01:05:03.5Z"),
+            Some(1_798_765_503_500)
+        );
+    }
+
+    #[test]
+    fn bad_timestamps_are_rejected() {
+        for bad in [
+            "",
+            "now",
+            "2027-13-01T00:00:00Z",
+            "2027-01-01",
+            "2027-01-01T25:00:00Z",
+            "2027-01-01T00:00:00",
+            "2027-01-01T00:00:00.xZ",
+        ] {
+            assert_eq!(parse_timestamp(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn formatting_and_parsing_agree() {
+        for ms in [
+            0u64,
+            1,
+            951_782_400_005,
+            1_798_765_503_042,
+            4_102_444_799_999,
+        ] {
+            assert_eq!(parse_timestamp(&at(ms)), Some(ms));
+        }
+    }
+}

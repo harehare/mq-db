@@ -28,6 +28,14 @@ pub const FILE_VERSION: u32 = 8;
 const LEGACY_VERSIONS: &[u32] = &[4, 5, 6, 7];
 const CATALOG_START_PAGE: u32 = 1;
 
+/// File-format versions this build can open (the current one and the older
+/// ones it still recognises).
+pub fn readable_versions() -> Vec<u32> {
+    let mut v = LEGACY_VERSIONS.to_vec();
+    v.push(FILE_VERSION);
+    v
+}
+
 fn invalid_data(message: impl Into<String>) -> MqdbError {
     MqdbError::Storage(message.into())
 }
@@ -92,6 +100,8 @@ pub struct PageFile {
     /// created by this build; an older value if `open` accepted a legacy
     /// version (see `LEGACY_VERSIONS`).
     pub version: u32,
+    /// Redo log every page write is copied to, when the store has one.
+    wal: Option<crate::wal::Writer>,
 }
 
 impl PageFile {
@@ -107,6 +117,7 @@ impl PageFile {
             num_pages: 1,
             header_dirty: false,
             version: FILE_VERSION,
+            wal: None,
         };
         page_file.write_file_header()?;
         Ok(page_file)
@@ -186,6 +197,7 @@ impl PageFile {
             num_pages: physical_pages,
             header_dirty: false,
             version,
+            wal: None,
         })
     }
 
@@ -219,7 +231,22 @@ impl PageFile {
         if page_id >= self.num_pages {
             return Err(invalid_data(format!("page out of bounds: {page_id}")));
         }
+        if let Some(wal) = &mut self.wal {
+            wal.log_page(page_id, data)?;
+        }
+        self.write_page_unlogged(page_id, data)
+    }
 
+    /// Writes a page without copying it to the redo log (the commit record
+    /// carries the superblock itself).
+    pub(crate) fn write_page_unlogged(
+        &mut self,
+        page_id: u32,
+        data: &[u8; PAGE_SIZE],
+    ) -> Result<(), MqdbError> {
+        if page_id >= self.num_pages {
+            return Err(invalid_data(format!("page out of bounds: {page_id}")));
+        }
         self.file
             .seek(SeekFrom::Start(u64::from(page_id) * PAGE_SIZE as u64))?;
         self.file.write_all(data)?;
@@ -228,6 +255,9 @@ impl PageFile {
 
     pub fn append_page(&mut self, data: &[u8; PAGE_SIZE]) -> Result<u32, MqdbError> {
         let page_id = self.num_pages;
+        if let Some(wal) = &mut self.wal {
+            wal.log_page(page_id, data)?;
+        }
         // Seek to the aligned logical end, not physical EOF: a crash can
         // leave a partial tail past `num_pages` (see `open`).
         self.file
@@ -255,6 +285,59 @@ impl PageFile {
             self.header_dirty = false;
         }
         Ok(())
+    }
+
+    /// Writes a page at `page_id` even past the current end (growing the
+    /// file), for replaying the redo log.
+    pub(crate) fn redo_page(
+        &mut self,
+        page_id: u32,
+        data: &[u8; PAGE_SIZE],
+    ) -> Result<(), MqdbError> {
+        self.file
+            .seek(SeekFrom::Start(u64::from(page_id) * PAGE_SIZE as u64))?;
+        self.file.write_all(data)?;
+        self.num_pages = self.num_pages.max(page_id + 1);
+        Ok(())
+    }
+
+    pub(crate) fn attach_wal(&mut self, wal: crate::wal::Writer) {
+        self.wal = Some(wal);
+    }
+
+    pub(crate) fn wal_header(&self) -> Option<crate::wal::Header> {
+        self.wal.as_ref().map(|w| w.header)
+    }
+
+    /// Logs the commit that is about to be published and syncs the log, so
+    /// the commit is durable before the store file's superblock changes.
+    pub(crate) fn wal_commit(
+        &mut self,
+        generation: u64,
+        catalog_root: u32,
+        slot: u32,
+        superblock: &[u8; PAGE_SIZE],
+    ) -> Result<(), MqdbError> {
+        if self.wal.is_none() {
+            return Ok(());
+        }
+        let root_digest = crate::wal::digest(&self.read_page(catalog_root)?);
+        let Some(wal) = &mut self.wal else {
+            return Ok(());
+        };
+        let millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        wal.commit(&crate::wal::Commit {
+            generation,
+            unix_millis: millis,
+            committed_pages: self.num_pages,
+            catalog_root,
+            slot,
+            root_digest,
+            superblock: Box::new(*superblock),
+        })
     }
 
     /// Durably flush appended data before publishing a new catalog root.

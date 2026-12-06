@@ -33,6 +33,7 @@
 //! ```
 
 pub mod accesslog;
+pub mod backup;
 pub mod block;
 pub mod discover;
 pub mod document;
@@ -49,6 +50,7 @@ pub mod storage;
 pub mod store;
 pub mod tui;
 pub mod vector;
+pub mod wal;
 
 pub use document::Document;
 pub use error::MqdbError;

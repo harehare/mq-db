@@ -235,3 +235,18 @@ The body bytes of each page are concatenated in chain order to reconstruct the o
 6. Rename `path.tmp` to `path`.
 
 Because the final rename is atomic on the same filesystem, readers either observe the old file or the new complete file, never a partially written database image.
+
+
+## Write-ahead log (`<db>.wal`)
+
+An optional sidecar, created by `mq-db wal enable`. It is a physical redo log: every page written to the store file is also appended here, and each commit ends with a commit record.
+
+```
+header   "MQDBWAL1" | timeline u64 | base_generation u64 | page_size u32 | crc32
+record   kind u8 | len u32 | payload | crc32
+  page   (1)  page_id u32 | 8192-byte page image
+  commit (2)  generation u64 | unix_millis u64 | committed_pages u32 | catalog_root u32 |
+              slot u32 | root_digest u64 | superblock page image
+```
+
+The commit record is made durable before the store file's superblock is written. `root_digest` fingerprints the catalog root page, so a log is only continued for the file it was written for. Records after the last commit, or after the first record that fails its checksum, are ignored.
