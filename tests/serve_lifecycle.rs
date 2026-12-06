@@ -73,6 +73,32 @@ fn get(addr: &str, path: &str, key: Option<&str>) -> (u16, String) {
     (code, out.split("\r\n\r\n").nth(1).unwrap_or("").to_owned())
 }
 
+fn post_sql(addr: &str, sql: &str) -> (u16, serde_json::Value) {
+    let body = serde_json::json!({ "query": sql }).to_string();
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(
+        s,
+        "POST /sql HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+    .unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    let code = out[9..12].parse().unwrap();
+    let body = out.split("\r\n\r\n").nth(1).unwrap_or("");
+    (
+        code,
+        serde_json::from_str(body).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+fn stop(srv: &mut Server) {
+    term(&srv.child);
+    assert_eq!(srv.child.wait().unwrap().code(), Some(0));
+}
+
 fn term(child: &Child) {
     let st = Command::new("kill")
         .args(["-TERM", &child.id().to_string()])
@@ -191,4 +217,84 @@ fn requests_that_outlast_the_grace_period_make_it_exit_with_one() {
         t.elapsed() >= Duration::from_millis(800),
         "gave up before the grace period"
     );
+}
+
+#[test]
+fn a_server_without_writable_refuses_every_kind_of_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let srv = start(&db, |c| {
+        c.args(["--port", "0"]);
+    });
+    for sql in [
+        "CREATE TABLE t (id INTEGER)",
+        "INSERT INTO t VALUES (1)",
+        "UPDATE t SET id = 2",
+        "DELETE FROM t",
+        "DROP TABLE t",
+        "CREATE VIEW v AS SELECT 1",
+        "DETACH x",
+    ] {
+        let (code, body) = post_sql(&srv.addr, sql);
+        assert_eq!(code, 403, "{sql}: {body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("--writable"),
+            "{sql}"
+        );
+    }
+    // Reads still work, including EXPLAIN / SHOW / DESC.
+    for sql in [
+        "SELECT count(*) AS n FROM documents",
+        "SHOW TABLES",
+        "DESC blocks",
+    ] {
+        assert_eq!(post_sql(&srv.addr, sql).0, 200, "{sql}");
+    }
+}
+
+#[test]
+fn writable_changes_survive_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let mut srv = start(&db, |c| {
+        c.args(["--port", "0", "--writable"]);
+    });
+    assert_eq!(
+        post_sql(&srv.addr, "CREATE TABLE notes (id INTEGER, body TEXT)").0,
+        200
+    );
+    assert_eq!(
+        post_sql(&srv.addr, "INSERT INTO notes VALUES (1, 'one'), (2, 'two')").0,
+        200
+    );
+    assert_eq!(post_sql(&srv.addr, "DELETE FROM notes WHERE id = 1").0, 200);
+    let (code, rows) = post_sql(&srv.addr, "SELECT body FROM notes");
+    assert_eq!((code, rows[0]["body"].as_str()), (200, Some("two")));
+    stop(&mut srv);
+
+    // A new process, read-only this time, sees exactly what was committed.
+    let srv = start(&db, |c| {
+        c.args(["--port", "0"]);
+    });
+    let (code, rows) = post_sql(&srv.addr, "SELECT id, body FROM notes");
+    assert_eq!(code, 200, "{rows}");
+    assert_eq!(rows.as_array().unwrap().len(), 1, "{rows}");
+    assert_eq!(rows[0]["body"], "two");
+}
+
+#[test]
+fn a_writable_server_holds_the_write_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let _srv = start(&db, |c| {
+        c.args(["--port", "0", "--writable"]);
+    });
+    // Another writer on the same file is refused while it runs.
+    let out = Command::new(BIN)
+        .args(["serve", "--port", "0", "--writable", "--db"])
+        .arg(&db)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("already open"));
 }

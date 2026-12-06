@@ -352,6 +352,12 @@ enum Commands {
         #[arg(long, env = "MQ_DB_RATE_LIMIT")]
         rate_limit: Option<u32>,
 
+        /// Allow statements that change data (CREATE/DROP TABLE, INSERT, UPDATE,
+        /// DELETE on your own tables) and keep them across restarts. Without
+        /// this flag the server is read-only. Holds the store's write lock.
+        #[arg(long, env = "MQ_DB_WRITABLE")]
+        writable: bool,
+
         /// On SIGTERM/SIGINT stop accepting connections and wait up to this many
         /// seconds for running requests; exit with status 1 if they do not finish
         #[arg(long, default_value_t = 30, env = "MQ_DB_SHUTDOWN_TIMEOUT")]
@@ -1289,15 +1295,26 @@ async fn main() -> anyhow::Result<()> {
             timeout,
             rate_limit,
             shutdown_timeout,
+            writable,
             api_key,
             basic_auth,
             tls_cert,
             tls_key,
             attach,
         } => {
-            let store = load_store_for_queries(&db)?;
+            // A writable server keeps the file open (and locked) so that every
+            // change is flushed to it; a read-only one reads it once.
+            let store = if writable {
+                open_store(&db, true)?
+            } else {
+                load_store_for_queries(&db)?
+            };
             attach_all(&store, &attach)?;
             let store = Arc::new(store);
+            let state = ServeState {
+                store: store.clone(),
+                writable,
+            };
             let addr: SocketAddr = format!("{}:{}", host, port)
                 .parse()
                 .map_err(|e| anyhow::anyhow!("Invalid address {}:{}: {}", host, port, e))?;
@@ -1319,7 +1336,7 @@ async fn main() -> anyhow::Result<()> {
                 .route("/sql", post(serve_sql))
                 .route("/mq", post(serve_mq))
                 .route("/health", get(serve_health))
-                .with_state(store)
+                .with_state(state)
                 .merge(
                     Router::new()
                         .route("/health/live", get(serve_live))
@@ -1570,6 +1587,12 @@ fn auth_error_response(security: &ServeSecurity) -> Response {
 
 type SharedStore = Arc<DocumentStore>;
 
+#[derive(Clone)]
+struct ServeState {
+    store: SharedStore,
+    writable: bool,
+}
+
 #[derive(Deserialize)]
 struct SqlRequest {
     query: String,
@@ -1582,8 +1605,15 @@ struct MqRequest {
 
 type ApiResult = Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)>;
 
-async fn serve_sql(State(store): State<SharedStore>, Json(req): Json<SqlRequest>) -> ApiResult {
+async fn serve_sql(State(state): State<ServeState>, Json(req): Json<SqlRequest>) -> ApiResult {
+    let ServeState { store, writable } = state;
     let parsed = ParsedStatement::parse(&req.query).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    if parsed.modifies_data() && !writable {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "this server is read-only; start it with --writable to change data",
+        ));
+    }
     if parsed.touches_files() {
         return Err(err(
             StatusCode::FORBIDDEN,
@@ -1599,13 +1629,18 @@ async fn serve_sql(State(store): State<SharedStore>, Json(req): Json<SqlRequest>
     Ok(Json(out.to_json_value()))
 }
 
-async fn serve_mq(State(store): State<SharedStore>, Json(req): Json<MqRequest>) -> ApiResult {
+async fn serve_mq(
+    State(ServeState { store, .. }): State<ServeState>,
+    Json(req): Json<MqRequest>,
+) -> ApiResult {
     let results =
         MqEngine::eval_store(&req.code, &store).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(serde_json::json!({ "results": results })))
 }
 
-async fn serve_health(State(store): State<SharedStore>) -> Json<serde_json::Value> {
+async fn serve_health(
+    State(ServeState { store, .. }): State<ServeState>,
+) -> Json<serde_json::Value> {
     Json(serde_json::json!({ "status": "ok", "documents": store.len() }))
 }
 

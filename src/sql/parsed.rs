@@ -79,6 +79,27 @@ impl ParsedStatement {
         }
     }
 
+    /// Whether this statement can change data or schema: anything but a plain
+    /// query, `EXPLAIN`, `DESC`, `SUMMARIZE` and `SHOW`. (`DETACH` counts, since
+    /// it changes what the session can see.) A server that is not writable
+    /// refuses these.
+    pub fn modifies_data(&self) -> bool {
+        match &self.kind {
+            Kind::Meta(text) => text
+                .get(..6)
+                .is_some_and(|h| h.eq_ignore_ascii_case("DETACH")),
+            Kind::Sql(stmt, _) => !matches!(
+                **stmt,
+                Statement::Query(_)
+                    | Statement::Explain { .. }
+                    | Statement::ExplainTable { .. }
+                    | Statement::ShowTables { .. }
+                    | Statement::ShowColumns { .. }
+                    | Statement::ShowVariable { .. }
+            ),
+        }
+    }
+
     /// Whether running this reads or writes files named in the SQL itself
     /// (`read_csv()`, `read_json()`, `read_markdown()`, `COPY ... TO 'file'`,
     /// `ATTACH DATABASE`).
