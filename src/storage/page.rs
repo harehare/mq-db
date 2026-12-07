@@ -124,7 +124,17 @@ impl PageFile {
     }
 
     pub fn open(path: &Path) -> Result<Self, MqdbError> {
-        let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+        Self::open_with(path, true)
+    }
+
+    /// Opens without write access, for inspecting a file on a read-only mount.
+    /// Writing through the result fails at the OS level.
+    pub fn open_read_only(path: &Path) -> Result<Self, MqdbError> {
+        Self::open_with(path, false)
+    }
+
+    fn open_with(path: &Path, writable: bool) -> Result<Self, MqdbError> {
+        let mut file = OpenOptions::new().read(true).write(writable).open(path)?;
         let mut page = [0u8; PAGE_SIZE];
         file.seek(SeekFrom::Start(0))?;
         file.read_exact(&mut page)?;

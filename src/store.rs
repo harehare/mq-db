@@ -781,6 +781,38 @@ mod reindex_tests {
         assert_eq!(report.failed.len(), 1);
         assert_eq!(report.failed[0].0, missing);
     }
+
+    #[test]
+    fn replaced_documents_stay_verified_files_after_reopening() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = write_md(&dir, "a.md", "# A\n");
+        let db = dir.path().join("s.mq-db");
+        let mut store = DocumentStore::new();
+        store
+            .reindex_paths(std::slice::from_ref(&a), false)
+            .unwrap();
+        store.save(&db).unwrap();
+        drop(store);
+
+        let mut store = DocumentStore::open(&db).unwrap();
+        store.load_all_blocks().unwrap();
+        store.load_all_indexes().unwrap();
+        let id = store.documents()[0].id;
+        let edited = "# Edited\n".to_string();
+        std::fs::write(&a, &edited).unwrap();
+        store
+            .replace_documents(&[(id, edited.clone(), Some(a.clone()))])
+            .unwrap();
+        assert_eq!(store.verified_file_contents().len(), 1);
+        drop(store);
+
+        let reopened = DocumentStore::load(&db).unwrap();
+        assert_eq!(
+            reopened.verified_file_contents(),
+            vec![(a, edited)],
+            "the edited file is still eligible for MQ queries"
+        );
+    }
 }
 
 #[cfg(test)]

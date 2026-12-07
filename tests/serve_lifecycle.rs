@@ -1181,3 +1181,31 @@ fn the_request_log_names_the_key_and_never_its_secret() {
     );
     assert!(!lines.iter().any(|l| l.to_string().contains(&secret)));
 }
+
+#[test]
+fn a_slow_upload_is_cut_off_at_the_request_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let mut srv = start(&db, |c| {
+        c.args(["--port", "0", "--timeout", "1"]);
+    });
+    let body = serde_json::json!({ "query": "SELECT 1" }).to_string();
+    let (head, tail) = body.split_at(5);
+    let mut s = TcpStream::connect(&srv.addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(
+        s,
+        "POST /sql HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{head}",
+        body.len()
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(2500));
+    let _ = write!(s, "{tail}");
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    assert!(out.starts_with("HTTP/1.1 408"), "{out}");
+
+    let (code, _) = post_sql(&srv.addr, "SELECT 1");
+    assert_eq!(code, 200, "a prompt upload still succeeds");
+    stop(&mut srv);
+}

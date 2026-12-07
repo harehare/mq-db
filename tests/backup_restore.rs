@@ -360,3 +360,78 @@ fn an_archive_that_is_not_a_prefix_of_the_log_is_refused() {
         .to_string();
     assert!(err.contains("does not continue"), "{err}");
 }
+
+#[test]
+#[cfg(unix)]
+fn a_read_only_backup_still_replays_its_archived_commits() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = env();
+    let mut s = DocumentStore::open(&e.db).unwrap();
+    s.enable_wal().unwrap();
+    let base = backup::take_backup(&e.db, &e.backups).unwrap();
+    let h = history(&e, &mut s, 2);
+    backup::archive_wal(&e.db, &e.backups).unwrap();
+
+    let set_mode = |file_mode: u32, dir_mode: u32| {
+        for entry in walk_files(&e.backups) {
+            std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(file_mode)).unwrap();
+        }
+        for entry in walk_dirs(&e.backups) {
+            std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(dir_mode)).unwrap();
+        }
+    };
+    set_mode(0o444, 0o555);
+    let out = e.root.join("ro.mq-db");
+    let r = backup::restore(&e.backups, Target::Latest, &out);
+    set_mode(0o644, 0o755);
+    let r = r.unwrap();
+    assert_eq!(r.base_generation, base.generation);
+    assert_eq!(r.applied_commits, 2);
+    assert_eq!(snapshot(&out), h[1].1);
+}
+
+fn walk_files(dir: &Path) -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        if e.metadata().unwrap().is_dir() {
+            v.extend(walk_files(&e.path()));
+        } else {
+            v.push(e.path());
+        }
+    }
+    v
+}
+
+fn walk_dirs(dir: &Path) -> Vec<PathBuf> {
+    let mut v = vec![dir.to_path_buf()];
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        if e.metadata().unwrap().is_dir() {
+            v.extend(walk_dirs(&e.path()));
+        }
+    }
+    v
+}
+
+#[test]
+#[cfg(unix)]
+fn a_store_served_through_a_symlink_is_logged_beside_its_target() {
+    let e = env();
+    let alias = e.root.join("alias.mq-db");
+    std::os::unix::fs::symlink(&e.db, &alias).unwrap();
+    {
+        let s = DocumentStore::open(&e.db).unwrap();
+        s.enable_wal().unwrap();
+    }
+    backup::take_backup(&e.db, &e.backups).unwrap();
+    {
+        let mut s = DocumentStore::open(&alias).unwrap();
+        s.upsert_document(Path::new("via-link.md"), "# Link\n")
+            .unwrap();
+    }
+    backup::archive_wal(&e.db, &e.backups).unwrap();
+    let out = e.root.join("r.mq-db");
+    backup::restore(&e.backups, Target::Latest, &out).unwrap();
+    let names: Vec<_> = snapshot(&out).into_iter().map(|p| p.0).collect();
+    assert!(names.contains(&"via-link.md".to_string()), "{names:?}");
+    assert!(!e.root.join("alias.mq-db.wal").exists());
+}
