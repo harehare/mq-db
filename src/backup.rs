@@ -131,7 +131,11 @@ pub fn take_backup(db: &Path, dir: &Path) -> Result<BackupInfo, MqdbError> {
         let tmp = dir.join(format!(".{name}.tmp"));
         let (bytes, sha) = {
             let mut src = File::open(db)?;
-            let mut out = File::create(&tmp)?;
+            let mut out = crate::wal::private_options()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp)?;
             let mut left = u64::from(before.committed_pages) * PAGE_SIZE as u64;
             let total = left;
             let mut h = Sha256::new();
@@ -155,9 +159,13 @@ pub fn take_backup(db: &Path, dir: &Path) -> Result<BackupInfo, MqdbError> {
             std::thread::sleep(std::time::Duration::from_millis(10 * (attempt + 1)));
             continue;
         }
-        let timeline = wal::read_header(&wal::path_for(db))
+        // Attach a log only if it provably builds on the copy; a stale log
+        // left by a replaced store would otherwise lend its history.
+        let live = wal::path_for(db);
+        let timeline = wal::read_header(&live)
             .ok()
             .filter(|h| h.base_generation <= before.generation)
+            .filter(|_| crate::storage::log_continues_store(&live, &tmp))
             .map(|h| format!("{:016x}", h.timeline));
         let info = BackupInfo {
             file: name.clone(),
@@ -172,7 +180,11 @@ pub fn take_backup(db: &Path, dir: &Path) -> Result<BackupInfo, MqdbError> {
         };
         fs::rename(&tmp, dir.join(&name))?;
         let json_tmp = dir.join(format!(".{name}.json.tmp"));
-        let mut j = File::create(&json_tmp)?;
+        let mut j = crate::wal::private_options()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&json_tmp)?;
         j.write_all(
             serde_json::to_string_pretty(&info)
                 .map_err(|e| err(e.to_string()))?
@@ -231,7 +243,10 @@ pub fn archive_wal(db: &Path, dir: &Path) -> Result<Vec<ArchivedLog>, MqdbError>
     fs::create_dir_all(&wal_dir)?;
     let mut done = Vec::new();
     for src in log_sources(db) {
-        let mut groups = wal::Groups::open(&src)?;
+        // One open file for the scan, the prefix check and the copy: a log
+        // replaced by `vacuum` meanwhile cannot be mistaken for this one.
+        let held = File::open(&src)?;
+        let mut groups = wal::Groups::from_file(held.try_clone()?)?;
         while groups.next_group().is_some() {}
         let (header, end) = (groups.header, groups.committed_end);
         drop(groups);
@@ -258,7 +273,7 @@ pub fn archive_wal(db: &Path, dir: &Path) -> Result<Vec<ArchivedLog>, MqdbError>
             let mut f = File::open(&mirror)?;
             f.seek(SeekFrom::Start(len - probe))?;
             f.read_exact(&mut a)?;
-            let mut s = File::open(&src)?;
+            let mut s = &held;
             s.seek(SeekFrom::Start(len - probe))?;
             s.read_exact(&mut b)?;
             if a != b {
@@ -276,7 +291,10 @@ pub fn archive_wal(db: &Path, dir: &Path) -> Result<Vec<ArchivedLog>, MqdbError>
             let mut s = File::open(&src)?;
             s.seek(SeekFrom::Start(have))?;
             let mut chunk = s.take(end - have);
-            let mut out = OpenOptions::new().create(true).append(true).open(&mirror)?;
+            let mut out = crate::wal::private_options()
+                .create(true)
+                .append(true)
+                .open(&mirror)?;
             std::io::copy(&mut chunk, &mut out)?;
             out.sync_all()?;
         }
@@ -413,7 +431,8 @@ fn plan(dir: &Path, target: Target) -> Result<Plan, MqdbError> {
         };
         if let Some(tl) = &base.timeline {
             let path = dir.join("wal").join(format!("{tl}.wal"));
-            if path.exists() {
+            // Recheck the binding: only a log that provably continues this base is replayed.
+            if path.exists() && crate::storage::log_continues_store(&path, &dir.join(&base.file)) {
                 let mut g = wal::Groups::open(&path)?;
                 let mut expect = base.generation + 1;
                 while let Some(group) = g.next_group() {

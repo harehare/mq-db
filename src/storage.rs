@@ -253,6 +253,68 @@ fn newest_superblock(
     best
 }
 
+/// Fingerprint of the file's current catalog root page (0 if it has none): what
+/// a log header records to say which file its first commit builds on.
+fn file_fingerprint(page_file: &mut PageFile) -> u64 {
+    let Some((_, _, image)) = newest_superblock(page_file) else {
+        return 0;
+    };
+    let root = u32::from_le_bytes(
+        image[PAGE_HEADER_SIZE + 12..PAGE_HEADER_SIZE + 16]
+            .try_into()
+            .expect("4 bytes"),
+    );
+    page_file
+        .read_page(root)
+        .map_or(0, |p| crate::wal::digest(&p))
+}
+
+/// Whether log commit `c` is the commit `page_file` is at: same superblock
+/// image and slot, and the same catalog root content (the superblock alone
+/// repeats across files of the same shape).
+fn commit_matches_file(
+    c: &crate::wal::Commit,
+    slot: u32,
+    image: &crate::wal::PageImage,
+    page_file: &mut PageFile,
+) -> bool {
+    let root = u32::from_le_bytes(
+        image[PAGE_HEADER_SIZE + 12..PAGE_HEADER_SIZE + 16]
+            .try_into()
+            .expect("4 bytes"),
+    );
+    c.slot == slot
+        && c.superblock[..] == image[..]
+        && page_file
+            .read_page(root)
+            .is_ok_and(|p| crate::wal::digest(&p) == c.root_digest)
+}
+
+/// Whether the log at `wal_path` provably continues the store file at
+/// `store`: its header fingerprints this file at the file's generation, or it
+/// holds the commit the file is at and that commit matches the file.
+pub fn log_continues_store(wal_path: &Path, store: &Path) -> bool {
+    use crate::wal;
+    let Ok(mut page_file) = PageFile::open(store) else {
+        return false;
+    };
+    let Some((generation, slot, image)) = newest_superblock(&mut page_file) else {
+        return false;
+    };
+    let Ok(mut groups) = wal::Groups::open(wal_path) else {
+        return false;
+    };
+    let header = groups.header;
+    let mut proven = header.base_generation == generation
+        && header.base_digest == file_fingerprint(&mut page_file);
+    while let Some(g) = groups.next_group() {
+        if g.commit.generation == generation {
+            proven |= commit_matches_file(&g.commit, slot, &image, &mut page_file);
+        }
+    }
+    proven
+}
+
 /// Brings the store file and its redo log (`<db>.wal`) into agreement and
 /// returns a writer for the log; `None` if the store has no log.
 ///
@@ -278,20 +340,12 @@ fn recover_wal(
     let db_generation = db.as_ref().map_or(0, |(g, _, _)| *g);
 
     let in_step = match (&last, &db) {
-        (None, _) => header.base_generation == db_generation,
+        (None, _) => {
+            header.base_generation == db_generation
+                && header.base_digest == file_fingerprint(page_file)
+        }
         (Some(c), Some((g, slot, image))) if c.generation == *g => {
-            // The superblock alone repeats across files of the same shape, so
-            // the catalog root's content has to agree as well.
-            let root = u32::from_le_bytes(
-                image[PAGE_HEADER_SIZE + 12..PAGE_HEADER_SIZE + 16]
-                    .try_into()
-                    .expect("4 bytes"),
-            );
-            c.slot == *slot
-                && c.superblock[..] == image[..]
-                && page_file
-                    .read_page(root)
-                    .is_ok_and(|p| crate::wal::digest(&p) == c.root_digest)
+            commit_matches_file(c, *slot, image, page_file)
         }
         _ => false,
     };
@@ -303,12 +357,24 @@ fn recover_wal(
         && c.generation == db_generation + 1
         && db_generation > 0
     {
+        // The log header records no fingerprint of the file the first commit
+        // builds on, so redo only when the log holds the commit this file is
+        // at and that commit matches the file. A foreign log is set aside.
         let mut groups = wal::Groups::open(&wal_path)?;
         let mut redo = None;
+        // The first commit has no predecessor in the log: the header's
+        // fingerprint of its base file vouches for it.
+        let mut proven = header.base_generation == db_generation
+            && header.base_digest == file_fingerprint(page_file);
         while let Some(g) = groups.next_group() {
+            if g.commit.generation == db_generation
+                && let Some((_, slot, image)) = &db
+            {
+                proven = commit_matches_file(&g.commit, *slot, image, page_file);
+            }
             redo = Some(g);
         }
-        if let Some(g) = redo {
+        if let (true, Some(g)) = (proven, redo) {
             for (id, image) in &g.pages {
                 page_file.redo_page(*id, image)?;
             }
@@ -326,6 +392,7 @@ fn recover_wal(
         wal::Header {
             timeline: wal::new_timeline_id(),
             base_generation: db_generation,
+            base_digest: file_fingerprint(page_file),
         },
     )?;
     Ok(Some(wal::Writer::open(&wal_path)?))
@@ -389,6 +456,7 @@ impl Storage {
         let header = crate::wal::Header {
             timeline: crate::wal::new_timeline_id(),
             base_generation: self.generation,
+            base_digest: file_fingerprint(&mut self.page_file),
         };
         crate::wal::create(&wal_path, header)?;
         self.page_file

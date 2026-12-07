@@ -1,5 +1,11 @@
 use super::*;
 
+fn check_document_encodable(doc: &Document) -> Result<(), MqdbError> {
+    use crate::storage::codec::{check_block_encodable, check_zone_map_encodable};
+    doc.blocks.iter().try_for_each(check_block_encodable)?;
+    check_zone_map_encodable(&doc.zone_maps)
+}
+
 impl DocumentStore {
     /// Parses and adds a Markdown file from disk.
     ///
@@ -89,6 +95,10 @@ impl DocumentStore {
             }
         }
         let mut doc = Document::new(doc_id, md_path, blocks);
+        if let Err(e) = check_document_encodable(&doc) {
+            self.next_doc_id -= 1;
+            return Err(e);
+        }
 
         let idx_opt = {
             let mut storage_guard = self.storage.lock().unwrap();
@@ -213,6 +223,7 @@ impl DocumentStore {
             }
         }
         let mut doc = Document::new(doc_id, path, blocks);
+        check_document_encodable(&doc)?;
 
         let idx_opt = {
             let mut storage_guard = self.storage.lock().unwrap();
@@ -259,20 +270,38 @@ impl DocumentStore {
             .iter()
             .find(|d| d.path.as_deref() == Some(path))
             .map(|d| d.id);
+        // The hash is part of the catalog the flush publishes, so it must be
+        // in place before the flush and rolled back if the flush fails.
         match existing {
             Some(id) => {
-                self.do_replace(id, content, Some(path.to_path_buf()), true)?;
-                self.content_hashes.insert(id, hash);
+                let previous = self.content_hashes.insert(id, hash);
+                if let Err(e) = self.do_replace(id, content, Some(path.to_path_buf()), true) {
+                    match previous {
+                        Some(h) => self.content_hashes.insert(id, h),
+                        None => self.content_hashes.remove(&id),
+                    };
+                    return Err(e);
+                }
                 Ok((id, false))
             }
             None => {
-                let id = if self.storage.lock().unwrap().is_some() {
-                    self.do_append(content, Some(path.to_path_buf()), true)?
-                } else {
-                    self.add_str_with_path(content, Some(path.to_path_buf()))?
-                };
+                let id = self.next_doc_id;
                 self.content_hashes.insert(id, hash);
-                Ok((id, true))
+                let added = if self.storage.lock().unwrap().is_some() {
+                    self.do_append(content, Some(path.to_path_buf()), true)
+                } else {
+                    self.add_str_with_path(content, Some(path.to_path_buf()))
+                };
+                match added {
+                    Ok(got) => {
+                        debug_assert_eq!(got, id);
+                        Ok((id, true))
+                    }
+                    Err(e) => {
+                        self.content_hashes.remove(&id);
+                        Err(e)
+                    }
+                }
             }
         }
     }
