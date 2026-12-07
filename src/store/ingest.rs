@@ -171,14 +171,31 @@ impl DocumentStore {
                 self.doc_indexes[pos].clone(),
             ));
         }
+        let saved_hashes: Vec<_> = items
+            .iter()
+            .map(|(id, _, _)| (*id, self.content_hashes.get(id).copied()))
+            .collect();
         let result = items
             .iter()
             .zip(&saved)
             .try_for_each(|((id, content, path), (pos, _, _))| {
-                self.do_replace_at(*pos, *id, content, path.clone(), false)
+                self.do_replace_at(*pos, *id, content, path.clone(), false)?;
+                // The file now holds `content`; keep its hash in step so the
+                // document stays eligible as a verified file.
+                if path.is_some() {
+                    self.content_hashes
+                        .insert(*id, super::hash_bytes(content.as_bytes()));
+                }
+                Ok(())
             })
             .and_then(|()| self.flush_catalog_to_storage());
         if result.is_err() {
+            for (id, hash) in saved_hashes {
+                match hash {
+                    Some(h) => self.content_hashes.insert(id, h),
+                    None => self.content_hashes.remove(&id),
+                };
+            }
             for (pos, doc, idx) in saved {
                 self.documents[pos] = doc;
                 self.doc_indexes[pos] = idx;

@@ -17,6 +17,9 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 
 use super::keys::{Access, KeySet};
 
+/// Largest request body received under the deadline (axum's default Json limit).
+const BODY_LIMIT: usize = 2 * 1024 * 1024;
+
 pub(crate) struct ServeSecurity {
     /// The keys accepted now; replaced as a whole when the keys file is reloaded.
     pub(crate) keys: RwLock<Arc<KeySet>>,
@@ -105,15 +108,30 @@ pub(crate) async fn serve_security(
     let key_id = KeyId(access.key_id.clone());
     let mut request = request;
     request.extensions_mut().insert(access);
-    request
-        .extensions_mut()
-        .insert(RequestTimeout(security.timeout));
 
-    // A write that has started cannot be abandoned: dropping the handler would
-    // answer 408 while the blocking worker still commits. `/sql` applies the
-    // timeout to reads only, and document writes wait for a definite outcome.
-    let applies_here = !matches!(request.uri().path(), "/sql" | "/documents");
-    let mut response = match security.timeout.filter(|_| applies_here) {
+    let started = Instant::now();
+    // `/sql` and `/documents` may start a write, which cannot be abandoned:
+    // dropping the handler would answer 408 while the blocking worker still
+    // commits. Their body is received here, under the deadline, before any
+    // work starts; `/sql` then applies the time left to reads, and document
+    // writes wait for a definite outcome.
+    let may_write = matches!(request.uri().path(), "/sql" | "/documents");
+    if may_write && let Some(d) = security.timeout {
+        let (parts, body) = request.into_parts();
+        match tokio::time::timeout(d, axum::body::to_bytes(body, BODY_LIMIT)).await {
+            Ok(Ok(bytes)) => request = Request::from_parts(parts, axum::body::Body::from(bytes)),
+            Ok(Err(_)) => {
+                return (StatusCode::PAYLOAD_TOO_LARGE, "Payload Too Large").into_response();
+            }
+            Err(_) => return (StatusCode::REQUEST_TIMEOUT, "Request timed out").into_response(),
+        }
+    }
+    let remaining = security
+        .timeout
+        .map(|d| d.saturating_sub(started.elapsed()));
+    request.extensions_mut().insert(RequestTimeout(remaining));
+
+    let mut response = match security.timeout.filter(|_| !may_write) {
         Some(d) => match tokio::time::timeout(d, next.run(request)).await {
             Ok(resp) => resp,
             Err(_) => (StatusCode::REQUEST_TIMEOUT, "Request timed out").into_response(),

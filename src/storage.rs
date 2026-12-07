@@ -295,7 +295,7 @@ fn commit_matches_file(
 /// holds the commit the file is at and that commit matches the file.
 pub fn log_continues_store(wal_path: &Path, store: &Path) -> bool {
     use crate::wal;
-    let Ok(mut page_file) = PageFile::open(store) else {
+    let Ok(mut page_file) = PageFile::open_read_only(store) else {
         return false;
     };
     let Some((generation, slot, image)) = newest_superblock(&mut page_file) else {
@@ -477,7 +477,11 @@ impl Storage {
     }
 
     fn open_with_lock(path: &Path, lock: Option<DatabaseLock>) -> Result<Self, MqdbError> {
-        let mut page_file = PageFile::open(path)?;
+        let mut page_file = if lock.is_some() {
+            PageFile::open(path)?
+        } else {
+            PageFile::open_read_only(path)?
+        };
         if lock.is_some()
             && page_file.version == FILE_VERSION
             && let Some(w) = recover_wal(path, &mut page_file)?

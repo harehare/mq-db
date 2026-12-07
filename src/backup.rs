@@ -502,8 +502,15 @@ pub fn restore(dir: &Path, target: Target, output: &Path) -> Result<RestoreRepor
     tmp_name.push(".restoring");
     let tmp = PathBuf::from(tmp_name);
     let result = (|| -> Result<(u64, u64), MqdbError> {
-        fs::copy(&base_path, &tmp)?;
-        let mut f = OpenOptions::new().read(true).write(true).open(&tmp)?;
+        // Not `fs::copy`: it carries over the base's permissions, and a base
+        // kept read-only would make the copy unwritable.
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        std::io::copy(&mut File::open(&base_path)?, &mut f)?;
         let mut last_millis = plan.base.taken_unix_millis;
         let mut final_pages = plan.base.committed_pages;
         if let Some(log) = &plan.log {
