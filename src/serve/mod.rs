@@ -93,6 +93,15 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
     if read_api_key.is_some() && read_api_key == api_key {
         anyhow::bail!("--read-api-key must differ from --api-key, or it would not be read-only");
     }
+    for (flag, key) in [("--api-key", &api_key), ("--read-api-key", &read_api_key)] {
+        if key.as_ref().is_some_and(|k| k.len() < keys::MIN_KEY_LEN) {
+            eprintln!(
+                "mq-db: warning: {flag} is shorter than {} characters and easy to guess; \
+                 generate one with `mq-db key new`",
+                keys::MIN_KEY_LEN
+            );
+        }
+    }
     // Keys given on the command line, which a reload of the keys file leaves alone.
     let mut fixed = keys::KeySet::default();
     if let Some(k) = &api_key {

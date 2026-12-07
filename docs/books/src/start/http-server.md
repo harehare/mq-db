@@ -68,7 +68,7 @@ With `--port 0` the OS picks a free port. The first line on stdout is then a JSO
 
 `SIGTERM` stops the server cleanly: it stops accepting connections, lets running requests finish, releases the store and exits `0`.
 
-If both `--api-key` and `--basic-auth` are set, either credential grants access. Keys are compared in constant time. `--tls-cert` and `--tls-key` must be provided together.
+If both `--api-key` and `--basic-auth` are set, either credential grants access. Keys are compared in constant time. Keys are stored and checked as plain SHA-256, which is safe only for long random values: use `mq-db key new` to make them. A `--api-key` or `--read-api-key` shorter than 16 characters prints a warning at startup. `--tls-cert` and `--tls-key` must be provided together.
 
 ## Endpoints
 
