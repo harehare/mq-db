@@ -265,58 +265,11 @@
             </div>
           </div>
 
-          <!-- Terminal -->
+          <!-- Demo -->
           <div class="fade-up">
             <div class="border border-line rounded-lg bg-surface overflow-hidden">
-              <div class="flex items-center justify-between px-4 py-2.5 border-b border-line text-xs font-mono text-ink-faint">
-                <div class="flex items-center gap-1.5">
-                  <span class="h-2.5 w-2.5 rounded-full bg-accent"></span>
-                  <span class="h-2.5 w-2.5 rounded-full bg-line"></span>
-                  <span class="h-2.5 w-2.5 rounded-full bg-line"></span>
-                </div>
-                <span>no index needed</span>
-              </div>
-              <pre class="px-5 pt-5 pb-3 text-xs md:text-sm font-mono leading-relaxed overflow-x-auto"><span class="text-accent">$</span> mq-db sql <span class="s">"
-  SELECT path, count(*) AS code_blocks
-  FROM read_markdown('**/*.md')
-  WHERE block_type = 'code'
-  GROUP BY ALL ORDER BY 2 DESC LIMIT 3"</span></pre>
-              <div class="px-5 pb-5 overflow-x-auto">
-                <table class="result text-xs md:text-sm">
-                  <thead>
-                    <tr><th>path</th><th>code_blocks</th></tr>
-                  </thead>
-                  <tbody>
-                    <tr><td>./start/cli.md</td><td class="n">18</td></tr>
-                    <tr><td>./reference/vector-search.md</td><td class="n">7</td></tr>
-                    <tr><td>./reference/storage-format.md</td><td class="n">5</td></tr>
-                  </tbody>
-                </table>
-                <p class="font-mono text-xs text-ink-faint mt-3">(3 rows)<span class="text-accent ml-2 cursor">▌</span></p>
-              </div>
+              <img src="./assets/demo.gif" alt="mq-db demo" class="block w-full h-auto" />
             </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- Stats -->
-      <section class="border-b border-line">
-        <div class="max-w-[1200px] mx-auto grid grid-cols-2 lg:grid-cols-4">
-          <div class="px-6 py-10 border-r border-line">
-            <p class="text-4xl sm:text-5xl font-headline font-bold text-ink tracking-tight">O(1)</p>
-            <p class="text-xs font-mono text-ink-dim uppercase tracking-wider mt-3">ancestor / descendant check</p>
-          </div>
-          <div class="px-6 py-10 lg:border-r border-line">
-            <p class="text-4xl sm:text-5xl font-headline font-bold text-ink tracking-tight">4</p>
-            <p class="text-xs font-mono text-ink-dim uppercase tracking-wider mt-3">indexes · bitmap · btree · hash · term</p>
-          </div>
-          <div class="px-6 py-10 border-r border-t lg:border-t-0 border-line">
-            <p class="text-4xl sm:text-5xl font-headline font-bold text-ink tracking-tight">8<span class="text-accent">KB</span></p>
-            <p class="text-xs font-mono text-ink-dim uppercase tracking-wider mt-3">checksummed pages, one file</p>
-          </div>
-          <div class="px-6 py-10 border-t lg:border-t-0 border-line">
-            <p class="text-4xl sm:text-5xl font-headline font-bold text-ink tracking-tight">0</p>
-            <p class="text-xs font-mono text-ink-dim uppercase tracking-wider mt-3">external database dependencies</p>
           </div>
         </div>
       </section>
