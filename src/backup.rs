@@ -504,11 +504,12 @@ pub fn restore(dir: &Path, target: Target, output: &Path) -> Result<RestoreRepor
     let result = (|| -> Result<(u64, u64), MqdbError> {
         // Not `fs::copy`: it carries over the base's permissions, and a base
         // kept read-only would make the copy unwritable.
-        let mut f = OpenOptions::new()
+        // Owner-only, and never reuse a stale staging file with looser bits.
+        let _ = fs::remove_file(&tmp);
+        let mut f = wal::private_options()
             .read(true)
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .open(&tmp)?;
         std::io::copy(&mut File::open(&base_path)?, &mut f)?;
         let mut last_millis = plan.base.taken_unix_millis;

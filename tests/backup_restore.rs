@@ -435,3 +435,18 @@ fn a_store_served_through_a_symlink_is_logged_beside_its_target() {
     assert!(names.contains(&"via-link.md".to_string()), "{names:?}");
     assert!(!e.root.join("alias.mq-db.wal").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn a_restored_store_is_owner_only_even_with_a_stale_staging_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = env();
+    backup::take_backup(&e.db, &e.backups).unwrap();
+    let out = e.root.join("private.mq-db");
+    let stale = e.root.join("private.mq-db.restoring");
+    std::fs::write(&stale, b"x").unwrap();
+    std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o644)).unwrap();
+    backup::restore(&e.backups, Target::Latest, &out).unwrap();
+    let mode = std::fs::metadata(&out).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+}
