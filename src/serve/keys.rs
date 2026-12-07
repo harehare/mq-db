@@ -111,6 +111,11 @@ pub(crate) struct FileKey {
     pub(crate) scopes: Vec<Scope>,
 }
 
+/// Keys shorter than this draw a startup warning.
+pub(crate) const MIN_KEY_LEN: usize = 16;
+
+/// A plain SHA-256 is enough only because keys are high-entropy random values
+/// (see `new_secret`); it would be too fast for human-chosen passwords.
 pub(crate) fn hash_secret(secret: &str) -> [u8; 32] {
     Sha256::digest(secret.as_bytes()).into()
 }
