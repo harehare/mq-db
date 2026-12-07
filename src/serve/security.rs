@@ -31,6 +31,10 @@ impl ServeSecurity {
     }
 }
 
+/// The request timeout, for handlers that apply it themselves.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RequestTimeout(pub(crate) Option<Duration>);
+
 /// The id of the key a request used, put on the response so the request log can name it.
 #[derive(Clone, Debug)]
 pub(crate) struct KeyId(pub(crate) Arc<str>);
@@ -101,8 +105,15 @@ pub(crate) async fn serve_security(
     let key_id = KeyId(access.key_id.clone());
     let mut request = request;
     request.extensions_mut().insert(access);
+    request
+        .extensions_mut()
+        .insert(RequestTimeout(security.timeout));
 
-    let mut response = match security.timeout {
+    // A write that has started cannot be abandoned: dropping the handler would
+    // answer 408 while the blocking worker still commits. `/sql` applies the
+    // timeout to reads only, and document writes wait for a definite outcome.
+    let applies_here = !matches!(request.uri().path(), "/sql" | "/documents");
+    let mut response = match security.timeout.filter(|_| applies_here) {
         Some(d) => match tokio::time::timeout(d, next.run(request)).await {
             Ok(resp) => resp,
             Err(_) => (StatusCode::REQUEST_TIMEOUT, "Request timed out").into_response(),

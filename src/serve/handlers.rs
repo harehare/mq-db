@@ -23,7 +23,7 @@ use mq_db::{
 use serde::Deserialize;
 
 use super::keys::{Access, Scope};
-use super::security::KeyId;
+use super::security::{KeyId, RequestTimeout};
 
 pub(crate) type SharedStore = Arc<std::sync::RwLock<DocumentStore>>;
 
@@ -48,6 +48,7 @@ pub(crate) type ApiResult = Result<Json<serde_json::Value>, (StatusCode, Json<se
 pub(crate) async fn serve_sql(
     State(state): State<ServeState>,
     Extension(access): Extension<Access>,
+    Extension(RequestTimeout(timeout)): Extension<RequestTimeout>,
     Json(req): Json<SqlRequest>,
 ) -> ApiResult {
     let parsed = ParsedStatement::parse(&req.query).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
@@ -60,8 +61,17 @@ pub(crate) async fn serve_sql(
             StatementClass::Schema => Scope::Schema,
         },
     )?;
+    if parsed.reads_existing_data() {
+        require(&access, Scope::Read)?;
+    }
     if class != StatementClass::Read {
         require_writable(&state)?;
+    }
+    if parsed.is_transaction_control() {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "transactions are not supported over HTTP: each request is its own transaction",
+        ));
     }
     let store = state.store;
     if parsed.touches_files() {
@@ -70,13 +80,27 @@ pub(crate) async fn serve_sql(
             "reading or writing files (read_csv/read_json/read_markdown/COPY) is disabled over HTTP",
         ));
     }
-    let out = tokio::task::spawn_blocking(move || {
-        let guard = store.read().unwrap_or_else(|p| p.into_inner());
-        SqlEngine::new(&guard).and_then(|engine| engine.deny_files().execute_parsed(&parsed))
-    })
-    .await
-    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?
-    .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let task = tokio::task::spawn_blocking(move || {
+        // A change takes the exclusive guard so it cannot interleave with
+        // another change (a stale column offset, a replaced table).
+        if class == StatementClass::Read {
+            let guard = store.read().unwrap_or_else(|p| p.into_inner());
+            SqlEngine::new(&guard).and_then(|engine| engine.deny_files().execute_parsed(&parsed))
+        } else {
+            let guard = store.write().unwrap_or_else(|p| p.into_inner());
+            SqlEngine::new(&guard).and_then(|engine| engine.deny_files().execute_parsed(&parsed))
+        }
+    });
+    // Only a read may be abandoned at the deadline; a change is awaited.
+    let joined = match timeout.filter(|_| class == StatementClass::Read) {
+        Some(d) => tokio::time::timeout(d, task)
+            .await
+            .map_err(|_| err(StatusCode::REQUEST_TIMEOUT, "Request timed out"))?,
+        None => task.await,
+    };
+    let out = joined
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(out.to_json_value()))
 }
 
@@ -88,7 +112,7 @@ pub(crate) async fn serve_mq(
     require(&access, Scope::Read)?;
     let results = tokio::task::spawn_blocking(move || {
         let guard = store.read().unwrap_or_else(|p| p.into_inner());
-        MqEngine::eval_store(&req.code, &guard)
+        MqEngine::eval_store_indexed(&req.code, &guard)
     })
     .await
     .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?

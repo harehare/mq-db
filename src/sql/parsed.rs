@@ -131,6 +131,41 @@ impl ParsedStatement {
         }
     }
 
+    /// Whether this is `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT` or similar.
+    pub fn is_transaction_control(&self) -> bool {
+        match &self.kind {
+            Kind::Meta(_) => false,
+            Kind::Sql(stmt, _) => matches!(
+                **stmt,
+                Statement::StartTransaction { .. }
+                    | Statement::Commit { .. }
+                    | Statement::Rollback { .. }
+                    | Statement::Savepoint { .. }
+                    | Statement::ReleaseSavepoint { .. }
+            ),
+        }
+    }
+
+    /// Whether the outcome of this change depends on rows already stored
+    /// (`UPDATE`/`DELETE` filters, `INSERT .. SELECT`, `CREATE TABLE .. AS`).
+    /// Its result (a row count, an error) then reveals data, so a key allowed
+    /// to change data but not to read it must be refused.
+    pub fn reads_existing_data(&self) -> bool {
+        match &self.kind {
+            Kind::Meta(_) => false,
+            Kind::Sql(stmt, _) => match &**stmt {
+                Statement::Insert(i) => i
+                    .source
+                    .as_ref()
+                    .is_some_and(|q| !matches!(*q.body, sqlparser::ast::SetExpr::Values(_))),
+                Statement::Update(_) | Statement::Delete(_) => true,
+                Statement::CreateTable(c) => c.query.is_some(),
+                Statement::CreateView { .. } => true,
+                _ => false,
+            },
+        }
+    }
+
     /// Whether running this reads or writes files named in the SQL itself
     /// (`read_csv()`, `read_json()`, `read_markdown()`, `COPY ... TO 'file'`,
     /// `ATTACH DATABASE`).

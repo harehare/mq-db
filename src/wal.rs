@@ -25,8 +25,8 @@ use std::path::{Path, PathBuf};
 use crate::error::MqdbError;
 use crate::storage::page::PAGE_SIZE;
 
-const MAGIC: &[u8; 8] = b"MQDBWAL1";
-const HEADER_LEN: u64 = 32;
+const MAGIC: &[u8; 8] = b"MQDBWAL2";
+const HEADER_LEN: u64 = 40;
 const KIND_PAGE: u8 = 1;
 const KIND_COMMIT: u8 = 2;
 const COMMIT_FIXED: usize = 8 + 8 + 4 + 4 + 4 + 8;
@@ -38,9 +38,11 @@ fn wal_err(msg: impl Into<String>) -> MqdbError {
     MqdbError::Storage(format!("wal: {}", msg.into()))
 }
 
-/// `<db>.wal` next to the store file.
+/// `<db>.wal` next to the store file. A symlinked store resolves to its
+/// target first, so the store is reached through one log whichever path names it.
 pub fn path_for(db: &Path) -> PathBuf {
-    let mut s = db.as_os_str().to_owned();
+    let resolved = std::fs::canonicalize(db).unwrap_or_else(|_| db.to_path_buf());
+    let mut s = resolved.into_os_string();
     s.push(".wal");
     PathBuf::from(s)
 }
@@ -76,6 +78,10 @@ fn crc32(data: &[u8]) -> u32 {
 pub struct Header {
     pub timeline: u64,
     pub base_generation: u64,
+    /// [`digest`] of the catalog root page of the store file at
+    /// `base_generation`: it binds the log to the file its first commit builds
+    /// on, which no earlier commit in the log can vouch for.
+    pub base_digest: u64,
 }
 
 /// What a commit record says about the store after the commit.
@@ -140,9 +146,10 @@ fn encode_header(h: &Header) -> [u8; HEADER_LEN as usize] {
     b[0..8].copy_from_slice(MAGIC);
     b[8..16].copy_from_slice(&h.timeline.to_le_bytes());
     b[16..24].copy_from_slice(&h.base_generation.to_le_bytes());
-    b[24..28].copy_from_slice(&(PAGE_SIZE as u32).to_le_bytes());
-    let crc = crc32(&b[..28]);
-    b[28..32].copy_from_slice(&crc.to_le_bytes());
+    b[24..32].copy_from_slice(&h.base_digest.to_le_bytes());
+    b[32..36].copy_from_slice(&(PAGE_SIZE as u32).to_le_bytes());
+    let crc = crc32(&b[..36]);
+    b[36..40].copy_from_slice(&crc.to_le_bytes());
     b
 }
 
@@ -150,15 +157,16 @@ fn decode_header(b: &[u8]) -> Result<Header, MqdbError> {
     if b.len() < HEADER_LEN as usize || &b[0..8] != MAGIC {
         return Err(wal_err("not a write-ahead log"));
     }
-    if crc32(&b[..28]) != u32::from_le_bytes(b[28..32].try_into().expect("4 bytes")) {
+    if crc32(&b[..36]) != u32::from_le_bytes(b[36..40].try_into().expect("4 bytes")) {
         return Err(wal_err("header checksum mismatch"));
     }
-    if u32::from_le_bytes(b[24..28].try_into().expect("4 bytes")) != PAGE_SIZE as u32 {
+    if u32::from_le_bytes(b[32..36].try_into().expect("4 bytes")) != PAGE_SIZE as u32 {
         return Err(wal_err("unsupported page size"));
     }
     Ok(Header {
         timeline: u64::from_le_bytes(b[8..16].try_into().expect("8 bytes")),
         base_generation: u64::from_le_bytes(b[16..24].try_into().expect("8 bytes")),
+        base_digest: u64::from_le_bytes(b[24..32].try_into().expect("8 bytes")),
     })
 }
 
@@ -171,9 +179,20 @@ fn sync_dir(path: &Path) -> Result<(), MqdbError> {
     Ok(())
 }
 
+/// Options for a file only the owner may read or write (`0600` on Unix).
+pub(crate) fn private_options() -> OpenOptions {
+    let mut o = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o
+}
+
 /// Creates a new log (failing if one exists) and makes it durable.
 pub fn create(path: &Path, header: Header) -> Result<(), MqdbError> {
-    let mut f = OpenOptions::new().write(true).create_new(true).open(path)?;
+    let mut f = private_options().write(true).create_new(true).open(path)?;
     f.write_all(&encode_header(&header))?;
     f.sync_all()?;
     sync_dir(path)
@@ -200,7 +219,14 @@ pub struct Groups {
 
 impl Groups {
     pub fn open(path: &Path) -> Result<Self, MqdbError> {
-        let mut r = BufReader::new(File::open(path)?);
+        Self::from_file(File::open(path)?)
+    }
+
+    /// Like [`open`](Self::open) on a file the caller already holds, so what
+    /// was scanned and what is read afterwards are the same file even if the
+    /// path is replaced in between.
+    pub fn from_file(file: File) -> Result<Self, MqdbError> {
+        let mut r = BufReader::new(file);
         let mut b = [0u8; HEADER_LEN as usize];
         r.read_exact(&mut b)
             .map_err(|_| wal_err("truncated header"))?;
@@ -439,6 +465,7 @@ mod tests {
             Header {
                 timeline: 7,
                 base_generation: 4,
+                base_digest: 0,
             },
         )
         .unwrap();
@@ -454,7 +481,8 @@ mod tests {
             g.header,
             Header {
                 timeline: 7,
-                base_generation: 4
+                base_generation: 4,
+                base_digest: 0,
             }
         );
         let a = g.next_group().unwrap();
@@ -490,6 +518,7 @@ mod tests {
             Header {
                 timeline: 1,
                 base_generation: 1,
+                base_digest: 0,
             },
         )
         .unwrap();
@@ -517,6 +546,7 @@ mod tests {
             Header {
                 timeline: 1,
                 base_generation: 1,
+                base_digest: 0,
             },
         )
         .unwrap();
@@ -543,6 +573,7 @@ mod tests {
             Header {
                 timeline: 1,
                 base_generation: 1,
+                base_digest: 0,
             },
         )
         .unwrap();
@@ -561,7 +592,8 @@ mod tests {
                 &p,
                 Header {
                     timeline: 1,
-                    base_generation: 1
+                    base_generation: 1,
+                    base_digest: 0,
                 }
             )
             .is_err(),
@@ -577,6 +609,7 @@ mod tests {
             Header {
                 timeline: 1,
                 base_generation: 1,
+                base_digest: 0,
             },
         )
         .unwrap();
