@@ -565,23 +565,6 @@ impl DocumentStore {
             .collect()
     }
 
-    /// The stored documents whose file at `path` still holds exactly the
-    /// bytes that were indexed, as `(path, bytes)`. A document whose path
-    /// names some other file (such as one uploaded over HTTP) is left out, so
-    /// a path can never be used to read a file the store did not index.
-    pub fn verified_file_contents(&self) -> Vec<(PathBuf, String)> {
-        self.documents
-            .iter()
-            .filter_map(|d| {
-                let path = d.path.as_deref()?;
-                let want = self.content_hashes.get(&d.id)?;
-                let bytes = std::fs::read(path).ok()?;
-                (hash_bytes(&bytes) == *want).then_some(())?;
-                Some((path.to_path_buf(), String::from_utf8(bytes).ok()?))
-            })
-            .collect()
-    }
-
     /// Builds the `(document_id, content_hash)` pairs to persist alongside the catalog.
     fn content_hash_pairs(&self) -> Vec<(u32, u64)> {
         self.content_hashes.iter().map(|(k, v)| (*k, *v)).collect()
@@ -780,38 +763,6 @@ mod reindex_tests {
         assert_eq!(report.added, vec![a]);
         assert_eq!(report.failed.len(), 1);
         assert_eq!(report.failed[0].0, missing);
-    }
-
-    #[test]
-    fn replaced_documents_stay_verified_files_after_reopening() {
-        let dir = tempfile::tempdir().unwrap();
-        let a = write_md(&dir, "a.md", "# A\n");
-        let db = dir.path().join("s.mq-db");
-        let mut store = DocumentStore::new();
-        store
-            .reindex_paths(std::slice::from_ref(&a), false)
-            .unwrap();
-        store.save(&db).unwrap();
-        drop(store);
-
-        let mut store = DocumentStore::open(&db).unwrap();
-        store.load_all_blocks().unwrap();
-        store.load_all_indexes().unwrap();
-        let id = store.documents()[0].id;
-        let edited = "# Edited\n".to_string();
-        std::fs::write(&a, &edited).unwrap();
-        store
-            .replace_documents(&[(id, edited.clone(), Some(a.clone()))])
-            .unwrap();
-        assert_eq!(store.verified_file_contents().len(), 1);
-        drop(store);
-
-        let reopened = DocumentStore::load(&db).unwrap();
-        assert_eq!(
-            reopened.verified_file_contents(),
-            vec![(a, edited)],
-            "the edited file is still eligible for MQ queries"
-        );
     }
 }
 

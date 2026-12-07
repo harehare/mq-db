@@ -37,17 +37,6 @@ pub(super) struct StatementFacts {
     touches_files: bool,
 }
 
-/// How much a statement can change; see [`ParsedStatement::class`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StatementClass {
-    /// Changes nothing.
-    Read,
-    /// Changes rows: `INSERT`, `UPDATE`, `DELETE`.
-    Write,
-    /// Changes tables, indexes or what the session can see, or is not recognised.
-    Schema,
-}
-
 impl ParsedStatement {
     /// Parses the first statement of `sql`.
     pub fn parse(sql: &str) -> Result<Self, MqdbError> {
@@ -87,82 +76,6 @@ impl ParsedStatement {
         match &self.kind {
             Kind::Meta(_) => true,
             Kind::Sql(_, facts) => !facts.reads_only_documents,
-        }
-    }
-
-    /// Whether this statement can change data or schema: anything but a plain
-    /// query, `EXPLAIN`, `DESC`, `SUMMARIZE` and `SHOW`. (`DETACH` counts, since
-    /// it changes what the session can see.) A server that is not writable
-    /// refuses these.
-    pub fn modifies_data(&self) -> bool {
-        self.class() != StatementClass::Read
-    }
-
-    /// What kind of change this statement can make. Only plain queries,
-    /// `EXPLAIN`, `DESC`, `SUMMARIZE` and `SHOW` are [`StatementClass::Read`],
-    /// and only `INSERT`, `UPDATE` and `DELETE` are [`StatementClass::Write`];
-    /// everything else (including anything not recognised) is
-    /// [`StatementClass::Schema`], so a new kind of statement is refused to the
-    /// narrower keys until it is classified here.
-    pub fn class(&self) -> StatementClass {
-        match &self.kind {
-            Kind::Meta(text) => {
-                if text
-                    .get(..6)
-                    .is_some_and(|h| h.eq_ignore_ascii_case("DETACH"))
-                {
-                    StatementClass::Schema
-                } else {
-                    StatementClass::Read
-                }
-            }
-            Kind::Sql(stmt, _) => match **stmt {
-                Statement::Query(_)
-                | Statement::Explain { .. }
-                | Statement::ExplainTable { .. }
-                | Statement::ShowTables { .. }
-                | Statement::ShowColumns { .. }
-                | Statement::ShowVariable { .. } => StatementClass::Read,
-                Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => {
-                    StatementClass::Write
-                }
-                _ => StatementClass::Schema,
-            },
-        }
-    }
-
-    /// Whether this is `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT` or similar.
-    pub fn is_transaction_control(&self) -> bool {
-        match &self.kind {
-            Kind::Meta(_) => false,
-            Kind::Sql(stmt, _) => matches!(
-                **stmt,
-                Statement::StartTransaction { .. }
-                    | Statement::Commit { .. }
-                    | Statement::Rollback { .. }
-                    | Statement::Savepoint { .. }
-                    | Statement::ReleaseSavepoint { .. }
-            ),
-        }
-    }
-
-    /// Whether the outcome of this change depends on rows already stored
-    /// (`UPDATE`/`DELETE` filters, `INSERT .. SELECT`, `CREATE TABLE .. AS`).
-    /// Its result (a row count, an error) then reveals data, so a key allowed
-    /// to change data but not to read it must be refused.
-    pub fn reads_existing_data(&self) -> bool {
-        match &self.kind {
-            Kind::Meta(_) => false,
-            Kind::Sql(stmt, _) => match &**stmt {
-                Statement::Insert(i) => i
-                    .source
-                    .as_ref()
-                    .is_some_and(|q| !matches!(*q.body, sqlparser::ast::SetExpr::Values(_))),
-                Statement::Update(_) | Statement::Delete(_) => true,
-                Statement::CreateTable(c) => c.query.is_some(),
-                Statement::CreateView { .. } => true,
-                _ => false,
-            },
         }
     }
 
@@ -433,34 +346,5 @@ mod tests {
     fn bm25_is_found_in_the_ast_not_in_string_literals() {
         assert!(facts("SELECT bm25(content, 'q') FROM blocks").uses_bm25);
         assert!(!facts("SELECT 'bm25(' FROM blocks").uses_bm25);
-    }
-
-    #[rstest]
-    #[case("SELECT * FROM blocks", StatementClass::Read)]
-    #[case("WITH x AS (SELECT 1 AS a) SELECT a FROM x", StatementClass::Read)]
-    #[case("EXPLAIN SELECT * FROM blocks", StatementClass::Read)]
-    #[case("SHOW TABLES", StatementClass::Read)]
-    #[case("DESC blocks", StatementClass::Read)]
-    #[case("SUMMARIZE blocks", StatementClass::Read)]
-    #[case("INSERT INTO t VALUES (1)", StatementClass::Write)]
-    #[case("INSERT INTO t SELECT * FROM blocks", StatementClass::Write)]
-    #[case("UPDATE t SET a = 1", StatementClass::Write)]
-    #[case("DELETE FROM t", StatementClass::Write)]
-    #[case("CREATE TABLE t (a INTEGER)", StatementClass::Schema)]
-    #[case("CREATE TABLE t AS SELECT 1 AS a", StatementClass::Schema)]
-    #[case("DROP TABLE t", StatementClass::Schema)]
-    #[case("ALTER TABLE t ADD COLUMN b INTEGER", StatementClass::Schema)]
-    #[case("CREATE INDEX i ON t (a)", StatementClass::Schema)]
-    #[case("TRUNCATE TABLE t", StatementClass::Schema)]
-    #[case("DETACH DATABASE other", StatementClass::Schema)]
-    #[case("ATTACH DATABASE 'x.mq-db' AS other", StatementClass::Schema)]
-    #[case("COPY t TO 'out.csv'", StatementClass::Schema)]
-    fn statements_are_classified_by_what_they_can_change(
-        #[case] sql: &str,
-        #[case] class: StatementClass,
-    ) {
-        let parsed = ParsedStatement::parse(sql).unwrap();
-        assert_eq!(parsed.class(), class, "{sql}");
-        assert_eq!(parsed.modifies_data(), class != StatementClass::Read);
     }
 }

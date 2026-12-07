@@ -180,22 +180,8 @@ impl DocumentStore {
             .unwrap()
             .take()
             .expect("vacuum checked that storage was open");
-        let mut reopened = Storage::reopen_after_replace(path, previous, replacement)?;
+        let reopened = Storage::reopen_after_replace(path, previous, replacement)?;
         let pages_after = reopened.num_pages();
-        // The rewritten file lays documents out afresh: point every document
-        // at its new block and index pages, or the next catalog flush would
-        // publish the old file's page numbers.
-        let (entries, ..) = reopened.load_catalog()?;
-        let moved: FxHashMap<_, _> = entries
-            .into_iter()
-            .map(|e| (e.document_id, (e.first_block_page, e.index_start_page)))
-            .collect();
-        for doc in &mut self.documents {
-            if let Some((blocks, index)) = moved.get(&doc.id) {
-                doc.first_block_page = *blocks;
-                doc.index_start_page = *index;
-            }
-        }
         *self.storage.lock().unwrap() = Some(reopened);
 
         // The replacement file wrote each table's rows to new pages, but the
@@ -215,54 +201,6 @@ impl DocumentStore {
             pages_before,
             pages_after,
         })
-    }
-
-    /// Starts the write-ahead log (`<db>.wal`) for a store opened with
-    /// [`open`](Self::open): from now on every commit is logged first, which
-    /// allows crash redo and point-in-time recovery. Fails if one exists.
-    pub fn enable_wal(&self) -> Result<crate::wal::Header, MqdbError> {
-        self.storage
-            .lock()
-            .unwrap()
-            .as_mut()
-            .ok_or_else(|| MqdbError::Storage("no backing file open".into()))?
-            .enable_wal()
-    }
-
-    /// The generation of the last committed state, or `None` for a store
-    /// with no backing file.
-    pub fn generation(&self) -> Option<u64> {
-        self.storage
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|s| s.generation())
-    }
-
-    /// Reads every page the committed catalog reaches (block chains, stored
-    /// indexes, table rows, vector indexes) and checks checksums, chains and
-    /// decoding, without taking the write lock. Returns `(documents, blocks)`;
-    /// the first problem found is the error.
-    pub fn verify(path: impl AsRef<Path>) -> Result<(usize, usize), MqdbError> {
-        let mut storage = Storage::open_read_only(path.as_ref())?;
-        let (entries, custom_tables, _hashes, _views, _tokenizer, vector_indexes) =
-            storage.load_catalog()?;
-        let mut blocks = 0usize;
-        for e in &entries {
-            blocks += storage.read_blocks(e.first_block_page, e.num_blocks)?.len();
-            decode_zone_map(&e.zone_map_bytes)?;
-            if e.index_start_page > 0 {
-                let bytes = storage.read_index_bytes(e.index_start_page)?;
-                crate::indexes::DocumentIndex::from_bytes(&bytes)?;
-            }
-        }
-        for ct in &custom_tables {
-            storage.read_table_rows(ct.first_row_page, ct.num_rows, ct.columns.len())?;
-        }
-        for v in &vector_indexes {
-            crate::vector::HnswIndex::from_bytes(&storage.read_index_bytes(v.first_page)?)?;
-        }
-        Ok((entries.len(), blocks))
     }
 
     /// Open a `.mq-db` file in lazy mode: reads only catalog and zone maps.

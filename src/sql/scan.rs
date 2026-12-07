@@ -190,9 +190,6 @@ impl<'a> SqlEngine<'a> {
             if table_name == "vector_search" {
                 return self.vector_search_rows(func_args, &prefix);
             }
-            if table_name == "export_markdown" {
-                return self.export_markdown_rows(func_args, &prefix);
-            }
             self.check_files_allowed(&table_name)?;
             return resolve_table_function(&table_name, func_args, &prefix);
         }
