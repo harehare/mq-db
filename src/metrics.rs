@@ -155,7 +155,6 @@ impl Metrics {
 pub fn route_label(path: &str) -> &'static str {
     match path {
         "/sql" => "sql",
-        "/mq" => "mq",
         "/documents" => "documents",
         "/health" | "/health/live" | "/health/ready" => "health",
         "/version" => "version",

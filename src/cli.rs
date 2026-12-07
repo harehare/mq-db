@@ -38,11 +38,9 @@ pub(crate) enum Commands {
     /// Full-text search across all indexed blocks (shortcut for
     /// `sql "SELECT ... WHERE match(content, ...)"`)
     Find(FindArgs),
-    /// Run an mq query over the store
-    Mq(MqArgs),
     /// Run a SQL query over the store
     Sql(SqlArgs),
-    /// Interactive REPL (supports both mq and SQL)
+    /// Interactive SQL REPL
     Repl(ReplArgs),
     /// Show store statistics
     Stats(StatsArgs),
@@ -154,20 +152,6 @@ pub(crate) struct FindArgs {
 }
 
 #[derive(Args)]
-pub(crate) struct MqArgs {
-    /// mq program code (e.g. ".h1", "select(.code_lang == \"rust\")")
-    pub(crate) code: String,
-
-    /// Path to .mq-db store file
-    #[arg(short, long, default_value = "store.mq-db")]
-    pub(crate) db: PathBuf,
-
-    /// Output format
-    #[arg(long, short = 'F', default_value = "table")]
-    pub(crate) format: OutputFormat,
-}
-
-#[derive(Args)]
 pub(crate) struct SqlArgs {
     /// SQL query string
     pub(crate) query: Option<String>,
@@ -213,10 +197,6 @@ pub(crate) struct ReplArgs {
     /// Path to .mq-db store file
     #[arg(short, long, default_value = "store.mq-db")]
     pub(crate) db: PathBuf,
-
-    /// Initial query mode
-    #[arg(short, long, default_value = "sql")]
-    pub(crate) mode: ReplMode,
 
     /// Allow UPDATE/DELETE on `blocks` to write changes back to the
     /// source Markdown file (re-parsed in place). Without this flag,
@@ -312,7 +292,7 @@ pub(crate) enum KeyCommands {
         /// Name of the key, shown in the request log
         #[arg(long)]
         id: String,
-        /// What the key may do (comma-separated): read (queries and /mq), write
+        /// What the key may do (comma-separated): read (queries), write
         /// (INSERT/UPDATE/DELETE), schema (CREATE/DROP/ALTER and the like),
         /// documents (PUT/DELETE /documents), metrics (/metrics and /version)
         #[arg(long, value_enum, value_delimiter = ',', required = true)]
@@ -413,7 +393,7 @@ pub(crate) struct ServeArgs {
     #[arg(long, value_enum, default_value_t = LogFormat::Off, env = "MQ_DB_LOG_FORMAT")]
     pub(crate) log_format: LogFormat,
 
-    /// Also log (as a warning, in JSON) every /sql and /mq request that
+    /// Also log (as a warning, in JSON) every /sql request that
     /// takes at least this many milliseconds, whatever --log-format is
     #[arg(long, env = "MQ_DB_SLOW_QUERY_MS")]
     pub(crate) slow_query_ms: Option<u64>,
@@ -568,21 +548,6 @@ pub(crate) enum OutputFormat {
     Markdown,
     /// HTML table / HTML blocks (for mq)
     Html,
-}
-
-#[derive(Clone, ValueEnum, Debug)]
-pub(crate) enum ReplMode {
-    Mq,
-    Sql,
-}
-
-impl std::fmt::Display for ReplMode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ReplMode::Mq => write!(f, "mq"),
-            ReplMode::Sql => write!(f, "sql"),
-        }
-    }
 }
 
 /// Parses the command line and runs the subcommand.

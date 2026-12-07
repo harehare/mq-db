@@ -1,6 +1,6 @@
 # TUI
 
-`mq-db tui` opens a full-screen terminal UI for browsing indexed documents and running SQL/mq queries side by side, built with [ratatui](https://ratatui.rs).
+`mq-db tui` opens a full-screen terminal UI for browsing indexed documents and running SQL queries and full-text search side by side, built with [ratatui](https://ratatui.rs).
 
 ```bash
 mq-db tui --db store.mq-db
@@ -19,7 +19,7 @@ mq-db tui --db store.mq-db
  5 docs  632 blocks  3 rows
 ```
 
-The left pane lists indexed documents; selecting one shows its full block breakdown (type, `pre`/`post`, content preview) in the results pane. The top-right pane accepts a query in the current mode (`mq` or `SQL`); running it replaces the results pane with the query output.
+The left pane lists indexed documents; selecting one shows its full block breakdown (type, `pre`/`post`, content preview) in the results pane. The top-right pane accepts a query in the current mode (`SQL` or `find`); running it replaces the results pane with the query output.
 
 ## Keys
 
@@ -28,7 +28,7 @@ The left pane lists indexed documents; selecting one shows its full block breakd
 | `i` | Focus query input |
 | `Esc` | Blur input |
 | `Enter` | Run query |
-| `Tab` | Toggle mq / SQL mode |
+| `Tab` | Toggle SQL / find mode |
 | `j` / `k` (or `↓` / `↑`) | Navigate document list |
 | `d` / `u` (or PageDown / PageUp) | Scroll results down / up |
 | `g` / `G` | Jump results to top / bottom |

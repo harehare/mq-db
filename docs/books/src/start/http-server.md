@@ -48,7 +48,7 @@ The secret is shown once and not stored. Put `entry` in the file (`{"keys": [ �
 
 | Scope | Allows |
 |---|---|
-| `read` | `POST /sql` for queries that change nothing, and `POST /mq` |
+| `read` | `POST /sql` for queries that change nothing |
 | `write` | `INSERT`, `UPDATE`, `DELETE` |
 | `schema` | `CREATE`, `DROP`, `ALTER` and every other statement (anything not recognised counts as schema) |
 | `documents` | `PUT` and `DELETE /documents` |
@@ -82,7 +82,6 @@ If both `--api-key` and `--basic-auth` are set, either credential grants access.
 | `DELETE` | `/documents?path=notes/a.md` | (none) | Remove the document with that path; `404` if there is none. `--writable` only |
 | `GET` | `/metrics` | (none) | Prometheus text format; requires the API key like the query endpoints. See below |
 | `POST` | `/sql` | `{"query":"SELECT …"}` | Execute a SQL query, returns JSON rows |
-| `POST` | `/mq` | `{"code":".h1"}` | Evaluate an mq expression over the Markdown files at the documents' paths (not the stored blocks); documents whose file is gone, such as ones added with `PUT /documents`, are skipped. Returns `{"results":[…]}` |
 
 `/sql` returns values with their JSON types (numbers, strings, booleans, `null`). It rejects with `403` any statement that reads or writes files on the server: `read_markdown()`, `read_csv()`, `read_json()`, `COPY ... TO 'file'` and `ATTACH`.
 
@@ -98,7 +97,7 @@ If both `--api-key` and `--basic-auth` are set, either credential grants access.
 
 `trace_id` and `parent_span_id` come from the request's W3C `traceparent` header; they are left out when the header is missing or malformed. The SQL text, the request body and the client address are never logged. Server errors (5xx) are logged at `warn`.
 
-`--slow-query-ms <N>` (env `MQ_DB_SLOW_QUERY_MS`) additionally logs every `/sql` and `/mq` request that took at least N milliseconds, as a `warn` line with `"msg":"slow query"`, whatever `--log-format` is. Spans are not exported: the trace id is only carried into the log.
+`--slow-query-ms <N>` (env `MQ_DB_SLOW_QUERY_MS`) additionally logs every `/sql` request that took at least N milliseconds, as a `warn` line with `"msg":"slow query"`, whatever `--log-format` is. Spans are not exported: the trace id is only carried into the log.
 
 ## Metrics
 
@@ -106,7 +105,7 @@ If both `--api-key` and `--basic-auth` are set, either credential grants access.
 
 | Metric | Type | Description |
 | --- | --- | --- |
-| `mqdb_requests_total{route,status}` | counter | Requests by route (`sql`, `mq`, `documents`, `health`, `version`, `metrics`, `other`) and status, including those refused by auth or the rate limiter |
+| `mqdb_requests_total{route,status}` | counter | Requests by route (`sql`, `documents`, `health`, `version`, `metrics`, `other`) and status, including those refused by auth or the rate limiter |
 | `mqdb_request_duration_seconds{route}` | histogram | Latency by route |
 | `mqdb_inflight_requests` | gauge | Requests being handled now |
 | `mqdb_documents`, `mqdb_store_bytes` | gauge | Documents in the store and the size of the store file |
@@ -125,9 +124,4 @@ curl http://127.0.0.1:7878/health
 curl -s -X POST http://127.0.0.1:7878/sql \
   -H 'Content-Type: application/json' \
   -d '{"query":"SELECT block_type, count(*) FROM blocks GROUP BY block_type"}'
-
-# mq via HTTP
-curl -s -X POST http://127.0.0.1:7878/mq \
-  -H 'Content-Type: application/json' \
-  -d '{"code":".h1"}'
 ```

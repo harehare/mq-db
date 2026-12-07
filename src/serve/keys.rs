@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Scope {
-    /// Queries that change nothing, and `/mq`.
+    /// Queries that change nothing.
     Read,
     /// `INSERT`, `UPDATE`, `DELETE`.
     Write,

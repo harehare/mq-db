@@ -14,7 +14,7 @@
 </div>
 
 `mq-db` is an embedded database that treats Markdown documents as structured, hierarchical data.
-It parses Markdown into a flat block list with an interval index (pre/post order), so section hierarchy queries are a single integer comparison. Documents can be queried with **SQL** or **[mq](https://github.com/harehare/mq)** and persisted to a compact page-file format.
+It parses Markdown into a flat block list with an interval index (pre/post order), so section hierarchy queries are a single integer comparison. Documents can be queried with **SQL** (which can call **[mq](https://github.com/harehare/mq)** per row through `mq()`) and persisted to a compact page-file format.
 
 ![demo](./assets/demo.gif)
 
@@ -50,8 +50,7 @@ mq-db index docs/ --recursive --output store.mq-db   # incremental; --prune drop
 mq-db list --db store.mq-db                          # list indexed documents
 mq-db find "error handling" --db store.mq-db         # full-text search
 mq-db sql "SELECT block_type, count(*) FROM blocks GROUP BY block_type" --db store.mq-db
-mq-db mq 'select(.code_lang == "rust")' --db store.mq-db
-mq-db repl --db store.mq-db --mode sql               # interactive REPL
+mq-db repl --db store.mq-db                          # interactive SQL REPL
 mq-db tui --db store.mq-db                           # terminal UI
 mq-db serve --db store.mq-db                         # HTTP server on 127.0.0.1:7878
 ```

@@ -2,33 +2,24 @@
 
 use std::io::{BufRead, Write};
 
-use mq_db::{DocumentStore, MqEngine, SqlEngine};
-
-use crate::cli::*;
+use mq_db::{DocumentStore, SqlEngine};
 
 /// Whether `sql` writes to Markdown files and so needs `--write-back`.
 pub(crate) fn is_write_statement(sql: &str) -> bool {
     mq_db::sql::statement_needs_write_back(sql)
 }
 
-pub(crate) fn run_repl(
-    mut store: DocumentStore,
-    initial_mode: ReplMode,
-    write_back: bool,
-) -> anyhow::Result<()> {
+pub(crate) fn run_repl(mut store: DocumentStore, write_back: bool) -> anyhow::Result<()> {
     let stdin = std::io::stdin();
-    let mut mode = initial_mode;
     let session = DocumentStore::new_session_id();
 
     println!("mq-db  (.help for commands  .quit to exit)");
-    println!(
-        "mode: {}  (.mode mq | .mode sql){}\n",
-        mode,
-        if write_back { "  [write-back: on]" } else { "" }
-    );
+    if write_back {
+        println!("[write-back: on]\n");
+    }
 
     loop {
-        print!("{}> ", mode);
+        print!("sql> ");
         std::io::stdout().flush()?;
 
         let mut line = String::new();
@@ -46,42 +37,18 @@ pub(crate) fn run_repl(
         match input {
             ".quit" | ".exit" | "\\q" => break,
             ".help" => print_repl_help(),
-            ".mode mq" => {
-                mode = ReplMode::Mq;
-                println!("→ mq mode");
+            _ if !write_back && is_write_statement(input) => {
+                eprintln!(
+                    "error: UPDATE/DELETE would write back to the source Markdown file; restart with --write-back to allow this."
+                );
             }
-            ".mode sql" => {
-                mode = ReplMode::Sql;
-                println!("→ sql mode");
-            }
-            _ => match mode {
-                ReplMode::Sql if !write_back && is_write_statement(input) => {
-                    eprintln!(
-                        "error: UPDATE/DELETE would write back to the source Markdown file; restart with --write-back to allow this."
-                    );
-                }
-                ReplMode::Sql if write_back => match store.execute_sql_mut(input) {
-                    Ok(out) => print!("{}", out.to_table()),
-                    Err(e) => eprintln!("error: {}", e),
-                },
-                ReplMode::Sql => {
-                    match SqlEngine::with_session(&store, session).and_then(|e| e.execute(input)) {
-                        Ok(out) => print!("{}", out.to_table()),
-                        Err(e) => eprintln!("error: {}", e),
-                    }
-                }
-                ReplMode::Mq => match MqEngine::eval_store(input, &store) {
-                    Ok(results) => {
-                        if results.is_empty() {
-                            println!("(no results)");
-                        } else {
-                            for r in results {
-                                println!("{}", r);
-                            }
-                        }
-                    }
-                    Err(e) => eprintln!("error: {}", e),
-                },
+            _ if write_back => match store.execute_sql_mut(input) {
+                Ok(out) => print!("{}", out.to_table()),
+                Err(e) => eprintln!("error: {}", e),
+            },
+            _ => match SqlEngine::with_session(&store, session).and_then(|e| e.execute(input)) {
+                Ok(out) => print!("{}", out.to_table()),
+                Err(e) => eprintln!("error: {}", e),
             },
         }
     }
@@ -93,8 +60,6 @@ pub(crate) fn run_repl(
 pub(crate) fn print_repl_help() {
     println!(
         r#"
-  .mode sql    switch to SQL mode
-  .mode mq     switch to mq mode
   .quit        exit
 
   SQL examples
@@ -107,11 +72,6 @@ pub(crate) fn print_repl_help() {
     ATTACH DATABASE 'other.mq-db' AS other;
     SELECT * FROM blocks JOIN other.blocks o ON blocks.block_type = o.block_type;
     DETACH other;
-
-  mq examples
-    .h1
-    .code
-    select(.block_type == "heading")
 "#
     );
 }

@@ -15,7 +15,6 @@ pub(crate) async fn run(command: Commands) -> anyhow::Result<()> {
         Commands::Embed(a) => index::embed(a),
         Commands::List(a) => query::list(a),
         Commands::Find(a) => query::find(a),
-        Commands::Mq(a) => query::mq(a),
         Commands::Sql(a) => query::sql(a),
         Commands::Repl(a) => query::repl(a),
         Commands::Show(a) => query::show(a),

@@ -17,7 +17,7 @@ use axum::{
     response::{IntoResponse, Json, Response},
 };
 use mq_db::{
-    DocumentStore, MqEngine, SqlEngine,
+    DocumentStore, SqlEngine,
     sql::{ParsedStatement, StatementClass},
 };
 use serde::Deserialize;
@@ -36,11 +36,6 @@ pub(crate) struct ServeState {
 #[derive(Deserialize)]
 pub(crate) struct SqlRequest {
     pub(crate) query: String,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct MqRequest {
-    pub(crate) code: String,
 }
 
 pub(crate) type ApiResult = Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)>;
@@ -102,22 +97,6 @@ pub(crate) async fn serve_sql(
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?
         .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(out.to_json_value()))
-}
-
-pub(crate) async fn serve_mq(
-    State(ServeState { store, .. }): State<ServeState>,
-    Extension(access): Extension<Access>,
-    Json(req): Json<MqRequest>,
-) -> ApiResult {
-    require(&access, Scope::Read)?;
-    let results = tokio::task::spawn_blocking(move || {
-        let guard = store.read().unwrap_or_else(|p| p.into_inner());
-        MqEngine::eval_store_indexed(&req.code, &guard)
-    })
-    .await
-    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?
-    .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
-    Ok(Json(serde_json::json!({ "results": results })))
 }
 
 pub(crate) async fn serve_health(
@@ -184,7 +163,7 @@ pub(crate) async fn serve_metrics_layer(
         .extensions()
         .get::<KeyId>()
         .map(|k| k.0.to_string());
-    let slow = matches!(route, "sql" | "mq") && obs.slow.is_some_and(|t| took >= t);
+    let slow = route == "sql" && obs.slow.is_some_and(|t| took >= t);
     if obs.log_requests || slow {
         let entry = mq_db::accesslog::Entry {
             route,

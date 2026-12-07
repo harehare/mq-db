@@ -825,17 +825,6 @@ fn a_read_key_can_read_and_never_change_anything() {
     // The read key reads...
     let (code, rows) = sql(Some("read-key"), "SELECT count(*) AS n FROM notes");
     assert_eq!((code, rows[0]["n"].as_i64()), (200, Some(1)), "{rows}");
-    assert_eq!(
-        send_as(
-            a,
-            Some("read-key"),
-            "POST",
-            "/mq",
-            Some(serde_json::json!({"code": ".h1"}))
-        )
-        .0,
-        200
-    );
     assert_eq!(send_as(a, Some("read-key"), "GET", "/version", None).0, 200);
     assert_eq!(send_as(a, Some("read-key"), "GET", "/metrics", None).0, 200);
 
@@ -950,7 +939,6 @@ fn each_scope_allows_exactly_its_requests() {
         send_as(a, Some(key), method, path, body).0
     };
     let doc = serde_json::json!({"path": "n/x.md", "content": "# x"});
-    let mq = serde_json::json!({"code": ".h1"});
 
     // (key, what it does, expected status). `root` is --api-key and may do everything.
     assert_eq!(sql("root", "CREATE TABLE t (n INTEGER)").0, 200);
@@ -976,9 +964,6 @@ fn each_scope_allows_exactly_its_requests() {
         assert_eq!(sql(key, q).0, *want, "{q} with {key}");
     }
     let calls: &[(&str, &str, &str, Option<serde_json::Value>, u16)] = &[
-        (&reader, "POST", "/mq", Some(mq.clone()), 200),
-        (&writer, "POST", "/mq", Some(mq.clone()), 200),
-        (&docs, "POST", "/mq", Some(mq.clone()), 403),
         (&reader, "PUT", "/documents", Some(doc.clone()), 403),
         (&writer, "PUT", "/documents", Some(doc.clone()), 403),
         (&schemer, "PUT", "/documents", Some(doc.clone()), 403),

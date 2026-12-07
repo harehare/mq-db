@@ -136,7 +136,6 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
     let draining = health.draining.clone();
     let app = Router::new()
         .route("/sql", post(serve_sql))
-        .route("/mq", post(serve_mq))
         .route("/health", get(serve_health))
         .route(
             "/documents",

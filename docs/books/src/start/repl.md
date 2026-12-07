@@ -1,14 +1,13 @@
 # REPL
 
-The interactive REPL supports both query modes in a single session.
+The interactive REPL runs SQL queries.
 
 ```bash
-mq-db repl --db store.mq-db --mode sql
+mq-db repl --db store.mq-db
 ```
 
 ```text
 mq-db  (.help for commands  .quit to exit)
-mode: sql  (.mode mq | .mode sql)
 
 sql> SELECT content FROM blocks WHERE block_type = 'heading' LIMIT 3;
 ┌──────────────────┐
@@ -19,23 +18,15 @@ sql> SELECT content FROM blocks WHERE block_type = 'heading' LIMIT 3;
 │ Query Engine     │
 └──────────────────┘
 (3 rows)
-
-sql> .mode mq
-→ mq mode
-mq> .h2
-## Architecture
-## Query Engine
 ```
+
+To run an [mq](https://github.com/harehare/mq) program, call the `mq()` function from SQL.
 
 ## Dot commands
 
 | Command | Description |
 | --- | --- |
 | `.help` | List available commands |
-| `.mode sql` | Switch to SQL query mode |
-| `.mode mq` | Switch to mq query mode |
 | `.quit` | Exit the REPL |
-
-The initial mode can be set with `--mode sql` or `--mode mq` (default `sql`).
 
 Pass `--attach path.mq-db:alias` (repeatable) to mount other stores at startup, queryable as `alias.blocks`/`alias.documents`; see [ATTACH / DETACH](../reference/sql-ddl.md#attach--detach).

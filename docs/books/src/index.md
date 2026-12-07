@@ -2,7 +2,7 @@
 
 `mq-db` treats Markdown documents as **structured, hierarchical databases** rather than plain text.
 
-It parses Markdown into a flat block list annotated with an **interval index** (Nested Set / Pre-Post Order), which turns heading-hierarchy questions like "is this paragraph inside that section?" into a single `O(1)` integer comparison instead of a tree walk. Documents can be queried with **SQL** or **[mq](https://github.com/harehare/mq)**, and persisted to a compact custom page-file format with no SQLite dependency.
+It parses Markdown into a flat block list annotated with an **interval index** (Nested Set / Pre-Post Order), which turns heading-hierarchy questions like "is this paragraph inside that section?" into a single `O(1)` integer comparison instead of a tree walk. Documents can be queried with **SQL** (which can call **[mq](https://github.com/harehare/mq)** per row through `mq()`), and persisted to a compact custom page-file format with no SQLite dependency.
 
 > This project is under active development and the API may change.
 

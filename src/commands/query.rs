@@ -1,9 +1,9 @@
-//! `list`, `find`, `mq`, `sql`, `repl`, `show`, `tui` commands.
+//! `list`, `find`, `sql`, `repl`, `show`, `tui` commands.
 
 use std::{io::IsTerminal, path::Path};
 
 use mq_db::{
-    DocumentStore, MqEngine, QueryOutput, SqlEngine,
+    DocumentStore, QueryOutput, SqlEngine,
     block::BlockType,
     sql::{ParsedStatement, Value},
 };
@@ -206,62 +206,6 @@ pub(crate) fn find(args: FindArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) fn mq(args: MqArgs) -> anyhow::Result<()> {
-    let MqArgs { code, db, format } = args;
-    let store = load_store(&db)?;
-    let results = MqEngine::eval_store(&code, &store).map_err(|e| anyhow::anyhow!("{}", e))?;
-    if results.is_empty() {
-        println!("(no results)");
-    } else {
-        match format {
-            OutputFormat::Json => {
-                let items: Vec<String> = results
-                    .iter()
-                    .map(|s| {
-                        format!(
-                            "\"{}\"",
-                            s.replace('\\', "\\\\")
-                                .replace('"', "\\\"")
-                                .replace('\n', "\\n")
-                        )
-                    })
-                    .collect();
-                println!("[{}]", items.join(","));
-            }
-            OutputFormat::Csv => {
-                println!("content");
-                for line in &results {
-                    let cell = if line.contains(',') || line.contains('"') || line.contains('\n') {
-                        format!("\"{}\"", line.replace('"', "\"\""))
-                    } else {
-                        line.clone()
-                    };
-                    println!("{}", cell);
-                }
-            }
-            OutputFormat::Tsv => {
-                println!("content");
-                for line in &results {
-                    println!("{}", line);
-                }
-            }
-            OutputFormat::Markdown => {
-                println!("{}", mq_to_markdown(&results));
-            }
-            OutputFormat::Html => {
-                print!("{}", mq_to_html(&results));
-            }
-            OutputFormat::Table => {
-                for line in &results {
-                    println!("{}", line);
-                }
-            }
-        }
-    }
-
-    Ok(())
-}
-
 pub(crate) fn sql(args: SqlArgs) -> anyhow::Result<()> {
     let SqlArgs {
         query,
@@ -322,13 +266,12 @@ pub(crate) fn sql(args: SqlArgs) -> anyhow::Result<()> {
 pub(crate) fn repl(args: ReplArgs) -> anyhow::Result<()> {
     let ReplArgs {
         db,
-        mode,
         write_back,
         attach,
     } = args;
     let store = open_store_for_sql(&db)?;
     attach_all(&store, &attach)?;
-    run_repl(store, mode, write_back)?;
+    run_repl(store, write_back)?;
 
     Ok(())
 }
