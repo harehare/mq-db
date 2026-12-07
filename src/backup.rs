@@ -5,7 +5,7 @@
 //! (`wal/<timeline>.wal`). A base copy plus the log that continues it can be
 //! replayed to any commit made after the base was taken.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
