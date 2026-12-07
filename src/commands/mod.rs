@@ -19,6 +19,7 @@ pub(crate) async fn run(command: Commands) -> anyhow::Result<()> {
         Commands::Sql(a) => query::sql(a),
         Commands::Repl(a) => query::repl(a),
         Commands::Show(a) => query::show(a),
+        Commands::Export(a) => query::export(a),
         Commands::Tui(a) => query::tui(a),
         Commands::Stats(a) => maintenance::stats(a),
         Commands::Check(a) => maintenance::check(a),

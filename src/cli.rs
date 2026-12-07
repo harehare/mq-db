@@ -73,6 +73,8 @@ pub(crate) enum Commands {
     Embed(EmbedArgs),
     /// Show all blocks in a document
     Show(ShowArgs),
+    /// Print a document rebuilt as Markdown (inline markup is not restored)
+    Export(ExportArgs),
     /// Launch the interactive TUI
     Tui(TuiArgs),
     /// Start an HTTP server that accepts SQL and mq queries
@@ -370,6 +372,20 @@ pub(crate) struct ShowArgs {
     /// Path to .mq-db store file
     #[arg(short, long, default_value = "store.mq-db")]
     pub(crate) db: PathBuf,
+}
+
+#[derive(Args)]
+pub(crate) struct ExportArgs {
+    /// Document ID to export
+    pub(crate) doc_id: u32,
+
+    /// Path to .mq-db store file
+    #[arg(short, long, default_value = "store.mq-db")]
+    pub(crate) db: PathBuf,
+
+    /// Write to this file instead of stdout
+    #[arg(short, long)]
+    pub(crate) output: Option<PathBuf>,
 }
 
 #[derive(Args)]
