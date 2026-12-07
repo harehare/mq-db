@@ -1,0 +1,1211 @@
+//! Process-level checks of `mq-db serve`: the listening line, health/version
+//! endpoints, environment configuration and graceful shutdown.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+const BIN: &str = env!("CARGO_BIN_EXE_mq-db");
+
+struct Server {
+    child: Child,
+    addr: String,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn make_store(dir: &std::path::Path) -> std::path::PathBuf {
+    std::fs::write(dir.join("a.md"), "# hello\n\ntext\n").unwrap();
+    let db = dir.join("s.mq-db");
+    let st = Command::new(BIN)
+        .current_dir(dir)
+        .args(["index", "a.md", "--output"])
+        .arg(&db)
+        .output()
+        .unwrap();
+    assert!(
+        st.status.success(),
+        "{}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+    db
+}
+
+fn start(db: &std::path::Path, configure: impl FnOnce(&mut Command)) -> Server {
+    let mut cmd = Command::new(BIN);
+    cmd.arg("serve")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    configure(&mut cmd);
+    cmd.env("MQ_DB_DB", db);
+    let mut child = cmd.spawn().unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(&line).expect("first stdout line is JSON");
+    assert_eq!(v["event"], "listening");
+    assert_eq!(v["tls"], false);
+    Server {
+        child,
+        addr: v["addr"].as_str().unwrap().to_owned(),
+    }
+}
+
+fn get(addr: &str, path: &str, key: Option<&str>) -> (u16, String) {
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let auth = key.map(|k| format!("Api-Key: {k}\r\n")).unwrap_or_default();
+    write!(
+        s,
+        "GET {path} HTTP/1.1\r\nHost: x\r\n{auth}Connection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    let code = out[9..12].parse().unwrap();
+    (code, out.split("\r\n\r\n").nth(1).unwrap_or("").to_owned())
+}
+
+fn post_sql(addr: &str, sql: &str) -> (u16, serde_json::Value) {
+    let body = serde_json::json!({ "query": sql }).to_string();
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(
+        s,
+        "POST /sql HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+    .unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    let code = out[9..12].parse().unwrap();
+    let body = out.split("\r\n\r\n").nth(1).unwrap_or("");
+    (
+        code,
+        serde_json::from_str(body).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+fn stop(srv: &mut Server) {
+    term(&srv.child);
+    assert_eq!(srv.child.wait().unwrap().code(), Some(0));
+}
+
+fn term(child: &Child) {
+    let st = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(st.success());
+}
+
+#[test]
+fn port_zero_reports_the_real_port_and_probes_need_no_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let srv = start(&db, |c| {
+        c.args(["--port", "0"]).env("MQ_DB_API_KEY", "secret");
+    });
+    assert!(!srv.addr.ends_with(":0"), "{}", srv.addr);
+
+    assert_eq!(get(&srv.addr, "/health/live", None).0, 200);
+    let (code, body) = get(&srv.addr, "/health/ready", None);
+    assert_eq!((code, body.contains("ready")), (200, true));
+
+    // Everything else still needs the key.
+    assert_eq!(get(&srv.addr, "/version", None).0, 401);
+    assert_eq!(get(&srv.addr, "/health", None).0, 401);
+    let (code, body) = get(&srv.addr, "/version", Some("secret"));
+    assert_eq!(code, 200);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(v["documents"], 1);
+    assert!(v["store_bytes"].as_u64().unwrap() > 0);
+    assert!(v["store_format"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn every_serve_option_can_come_from_the_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    // No arguments at all besides `serve`: db, host and port come from MQ_DB_*.
+    let srv = start(&db, |c| {
+        c.env("MQ_DB_HOST", "127.0.0.1")
+            .env("MQ_DB_PORT", "0")
+            .env("MQ_DB_TIMEOUT", "5");
+    });
+    assert_eq!(get(&srv.addr, "/health/live", None).0, 200);
+}
+
+#[test]
+fn sigterm_stops_cleanly_with_status_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let mut srv = start(&db, |c| {
+        c.args(["--port", "0"]);
+    });
+    term(&srv.child);
+    let t = Instant::now();
+    let st = loop {
+        if let Some(st) = srv.child.try_wait().unwrap() {
+            break st;
+        }
+        assert!(t.elapsed() < Duration::from_secs(10), "did not stop");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(st.code(), Some(0));
+}
+
+#[test]
+fn a_running_request_finishes_before_the_process_exits() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let mut srv = start(&db, |c| {
+        c.args(["--port", "0", "--shutdown-timeout", "10"]);
+    });
+    // An open connection that has sent half a request is "in flight": the
+    // server must wait for it rather than cut it off.
+    let mut s = TcpStream::connect(&srv.addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.write_all(b"GET /health/live HTTP/1.1\r\nHost: x\r\n")
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    term(&srv.child);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        srv.child.try_wait().unwrap().is_none(),
+        "exited with a request still running"
+    );
+    s.write_all(b"Connection: close\r\n\r\n").unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+    let st = srv.child.wait().unwrap();
+    assert_eq!(st.code(), Some(0));
+}
+
+#[test]
+fn requests_that_outlast_the_grace_period_make_it_exit_with_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let mut srv = start(&db, |c| {
+        c.args(["--port", "0", "--shutdown-timeout", "1"]);
+    });
+    let mut s = TcpStream::connect(&srv.addr).unwrap();
+    s.write_all(b"GET /health/live HTTP/1.1\r\nHost: x\r\n")
+        .unwrap(); // never finished
+    std::thread::sleep(Duration::from_millis(200));
+    term(&srv.child);
+    let t = Instant::now();
+    let st = loop {
+        if let Some(st) = srv.child.try_wait().unwrap() {
+            break st;
+        }
+        assert!(t.elapsed() < Duration::from_secs(10), "did not give up");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(st.code(), Some(1));
+    assert!(
+        t.elapsed() >= Duration::from_millis(800),
+        "gave up before the grace period"
+    );
+}
+
+#[test]
+fn a_server_without_writable_refuses_every_kind_of_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let srv = start(&db, |c| {
+        c.args(["--port", "0"]);
+    });
+    for sql in [
+        "CREATE TABLE t (id INTEGER)",
+        "INSERT INTO t VALUES (1)",
+        "UPDATE t SET id = 2",
+        "DELETE FROM t",
+        "DROP TABLE t",
+        "CREATE VIEW v AS SELECT 1",
+        "DETACH x",
+    ] {
+        let (code, body) = post_sql(&srv.addr, sql);
+        assert_eq!(code, 403, "{sql}: {body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("--writable"),
+            "{sql}"
+        );
+    }
+    // Reads still work, including EXPLAIN / SHOW / DESC.
+    for sql in [
+        "SELECT count(*) AS n FROM documents",
+        "SHOW TABLES",
+        "DESC blocks",
+    ] {
+        assert_eq!(post_sql(&srv.addr, sql).0, 200, "{sql}");
+    }
+}
+
+#[test]
+fn writable_changes_survive_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let mut srv = start(&db, |c| {
+        c.args(["--port", "0", "--writable"]);
+    });
+    assert_eq!(
+        post_sql(&srv.addr, "CREATE TABLE notes (id INTEGER, body TEXT)").0,
+        200
+    );
+    assert_eq!(
+        post_sql(&srv.addr, "INSERT INTO notes VALUES (1, 'one'), (2, 'two')").0,
+        200
+    );
+    assert_eq!(post_sql(&srv.addr, "DELETE FROM notes WHERE id = 1").0, 200);
+    let (code, rows) = post_sql(&srv.addr, "SELECT body FROM notes");
+    assert_eq!((code, rows[0]["body"].as_str()), (200, Some("two")));
+    stop(&mut srv);
+
+    // A new process, read-only this time, sees exactly what was committed.
+    let srv = start(&db, |c| {
+        c.args(["--port", "0"]);
+    });
+    let (code, rows) = post_sql(&srv.addr, "SELECT id, body FROM notes");
+    assert_eq!(code, 200, "{rows}");
+    assert_eq!(rows.as_array().unwrap().len(), 1, "{rows}");
+    assert_eq!(rows[0]["body"], "two");
+}
+
+#[test]
+fn a_writable_server_holds_the_write_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let _srv = start(&db, |c| {
+        c.args(["--port", "0", "--writable"]);
+    });
+    // Another writer on the same file is refused while it runs.
+    let out = Command::new(BIN)
+        .args(["serve", "--port", "0", "--writable", "--db"])
+        .arg(&db)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("already open"));
+}
+
+fn send(
+    addr: &str,
+    method: &str,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> (u16, serde_json::Value) {
+    let body = body.map(|b| b.to_string()).unwrap_or_default();
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(
+        s,
+        "{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    let code = out[9..12].parse().unwrap();
+    let text = out.split("\r\n\r\n").nth(1).unwrap_or("");
+    (
+        code,
+        serde_json::from_str(text).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+fn put_doc(addr: &str, path: &str, content: &str) -> (u16, serde_json::Value) {
+    send(
+        addr,
+        "PUT",
+        "/documents",
+        Some(serde_json::json!({"path": path, "content": content})),
+    )
+}
+
+fn paths_in(addr: &str) -> Vec<String> {
+    let (code, rows) = post_sql(addr, "SELECT path FROM documents ORDER BY path");
+    assert_eq!(code, 200, "{rows}");
+    rows.as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["path"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn documents_can_be_added_replaced_and_removed_and_are_searchable_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let mut srv = start(&db, |c| {
+        c.args(["--port", "0", "--writable"]);
+    });
+    let (code, body) = put_doc(&srv.addr, "notes/one.md", "# Zebra crossing\n\nstripes\n");
+    assert_eq!(
+        (code, body["created"].as_bool()),
+        (200, Some(true)),
+        "{body}"
+    );
+    let id = body["document_id"].clone();
+    assert_eq!(paths_in(&srv.addr), ["a.md", "notes/one.md"]);
+
+    // Visible to blocks right away, not after a restart.
+    let (_, rows) = post_sql(
+        &srv.addr,
+        "SELECT count(*) AS n FROM blocks WHERE content LIKE '%Zebra%'",
+    );
+    assert_eq!(rows[0]["n"], 1, "{rows}");
+
+    // Same path again replaces in place: same id, new content.
+    let (code, body) = put_doc(&srv.addr, "notes/one.md", "# Giraffe\n");
+    assert_eq!(
+        (code, body["created"].as_bool(), &body["document_id"]),
+        (200, Some(false), &id)
+    );
+    let (_, rows) = post_sql(
+        &srv.addr,
+        "SELECT count(*) AS n FROM blocks WHERE content LIKE '%Zebra%'",
+    );
+    assert_eq!(rows[0]["n"], 0, "{rows}");
+    assert_eq!(paths_in(&srv.addr).len(), 2);
+
+    assert_eq!(
+        send(&srv.addr, "DELETE", "/documents?path=notes/one.md", None).0,
+        200
+    );
+    assert_eq!(
+        send(&srv.addr, "DELETE", "/documents?path=notes/one.md", None).0,
+        404
+    );
+    assert_eq!(paths_in(&srv.addr), ["a.md"]);
+
+    // Durable: add one more, restart read-only, it is there.
+    put_doc(&srv.addr, "kept.md", "# Kept\n");
+    stop(&mut srv);
+    let srv = start(&db, |c| {
+        c.args(["--port", "0"]);
+    });
+    assert_eq!(paths_in(&srv.addr), ["a.md", "kept.md"]);
+}
+
+#[test]
+fn document_writes_need_writable_and_a_plain_relative_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let ro = start(&db, |c| {
+        c.args(["--port", "0"]);
+    });
+    assert_eq!(put_doc(&ro.addr, "x.md", "# x\n").0, 403);
+    assert_eq!(
+        send(&ro.addr, "DELETE", "/documents?path=a.md", None).0,
+        403
+    );
+    drop(ro);
+
+    let rw = start(&db, |c| {
+        c.args(["--port", "0", "--writable"]);
+    });
+    for bad in [
+        "",
+        "/etc/passwd",
+        "../x.md",
+        "a/../b.md",
+        "a//b.md",
+        "./a.md",
+        "a\\b.md",
+        "a\u{0}b.md",
+    ] {
+        let (code, body) = put_doc(&rw.addr, bad, "# x\n");
+        assert_eq!(code, 400, "{bad:?}: {body}");
+    }
+    assert_eq!(paths_in(&rw.addr), ["a.md"]);
+}
+
+#[test]
+fn reads_keep_working_while_documents_are_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let srv = start(&db, |c| {
+        c.args(["--port", "0", "--writable"]);
+    });
+    let addr = srv.addr.clone();
+    let reader = std::thread::spawn(move || {
+        let mut worst = Duration::ZERO;
+        for _ in 0..200 {
+            let t = Instant::now();
+            assert_eq!(
+                post_sql(&addr, "SELECT count(*) AS n FROM documents").0,
+                200
+            );
+            worst = worst.max(t.elapsed());
+        }
+        worst
+    });
+    for i in 0..50 {
+        assert_eq!(
+            put_doc(
+                &srv.addr,
+                &format!("d/{i}.md"),
+                &format!("# Doc {i}\n\ntext {i}\n")
+            )
+            .0,
+            200
+        );
+    }
+    let worst = reader.join().unwrap();
+    assert_eq!(paths_in(&srv.addr).len(), 51);
+    eprintln!("slowest read while writing: {worst:?}");
+    assert!(worst < Duration::from_secs(2), "{worst:?}");
+}
+
+fn metrics_text(addr: &str, key: Option<&str>) -> (u16, String) {
+    get(addr, "/metrics", key)
+}
+
+fn series(text: &str, name: &str) -> f64 {
+    text.lines()
+        .find_map(|l| l.strip_prefix(name).and_then(|r| r.strip_prefix(' ')))
+        .unwrap_or_else(|| panic!("no series {name}\n{text}"))
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn metrics_count_requests_by_route_and_status_and_need_the_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let srv = start(&db, |c| {
+        c.args(["--port", "0", "--writable"])
+            .env("MQ_DB_API_KEY", "secret");
+    });
+    // Not public: the key is required.
+    assert_eq!(metrics_text(&srv.addr, None).0, 401);
+
+    let sql = |q: &str| {
+        let body = serde_json::json!({ "query": q }).to_string();
+        let mut s = TcpStream::connect(&srv.addr).unwrap();
+        write!(
+            s,
+            "POST /sql HTTP/1.1\r\nHost: x\r\nApi-Key: secret\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out[9..12].parse::<u16>().unwrap()
+    };
+    assert_eq!(sql("SELECT 1 AS n"), 200);
+    assert_eq!(sql("SELECT 1 AS n"), 200);
+    assert_eq!(sql("SELEC nonsense"), 400);
+
+    let (code, text) = metrics_text(&srv.addr, Some("secret"));
+    assert_eq!(code, 200);
+    assert_eq!(
+        series(&text, "mqdb_requests_total{route=\"sql\",status=\"200\"}"),
+        2.0
+    );
+    assert_eq!(
+        series(&text, "mqdb_requests_total{route=\"sql\",status=\"400\"}"),
+        1.0
+    );
+    // The refused scrape above was counted too, under its own route.
+    assert_eq!(
+        series(
+            &text,
+            "mqdb_requests_total{route=\"metrics\",status=\"401\"}"
+        ),
+        1.0
+    );
+    assert_eq!(
+        series(&text, "mqdb_request_duration_seconds_count{route=\"sql\"}"),
+        3.0
+    );
+    assert_eq!(series(&text, "mqdb_documents"), 1.0);
+    assert_eq!(series(&text, "mqdb_writable"), 1.0);
+    assert!(series(&text, "mqdb_store_bytes") > 0.0);
+    // Only this scrape is running.
+    assert_eq!(series(&text, "mqdb_inflight_requests"), 1.0);
+    // No SQL text or client address leaks into labels.
+    assert!(
+        !text.contains("SELECT") && !text.contains("127.0.0.1"),
+        "{text}"
+    );
+}
+
+#[test]
+fn stats_can_print_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let out = Command::new(BIN)
+        .args(["stats", "--format", "json", "--db"])
+        .arg(&db)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["documents"], 1);
+    assert!(v["blocks"].as_u64().unwrap() >= 2);
+    assert!(v["store_bytes"].as_u64().unwrap() > 0);
+    assert!(v["store_format"].as_u64().unwrap() > 0);
+    assert!(
+        v["block_types"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["type"] == "heading" || t["type"].is_string())
+    );
+    assert!(v["code_languages"].as_array().unwrap().is_empty());
+    // The default stays the human table.
+    let t = Command::new(BIN)
+        .args(["stats", "--db"])
+        .arg(&db)
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&t.stdout).contains("Documents"));
+}
+
+/// Starts a server with stderr captured and returns the lines it printed
+/// after it is stopped.
+fn run_logged(
+    db: &std::path::Path,
+    extra: &[&str],
+    drive: impl FnOnce(&str),
+) -> Vec<serde_json::Value> {
+    let mut cmd = Command::new(BIN);
+    cmd.args(["serve", "--port", "0"])
+        .args(extra)
+        .env("MQ_DB_DB", db);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    out.read_line(&mut line).unwrap();
+    let addr = serde_json::from_str::<serde_json::Value>(&line).unwrap()["addr"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    drive(&addr);
+    term(&child);
+    let o = child.wait_with_output().unwrap();
+    String::from_utf8_lossy(&o.stderr)
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
+}
+
+#[test]
+fn json_request_logs_carry_the_trace_id_and_never_the_sql() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let trace = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let lines = run_logged(&db, &["--log-format", "json"], |addr| {
+        let body = r#"{"query":"SELECT 'top-secret-literal' AS x"}"#;
+        let mut s = TcpStream::connect(addr).unwrap();
+        write!(
+            s,
+            "POST /sql HTTP/1.1\r\nHost: x\r\ntraceparent: 00-{trace}-00f067aa0ba902b7-01\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut o = String::new();
+        s.read_to_string(&mut o).unwrap();
+        assert!(o.starts_with("HTTP/1.1 200"), "{o}");
+        get(addr, "/health/live", None);
+        // A malformed header is ignored, not an error.
+        let mut s = TcpStream::connect(addr).unwrap();
+        write!(
+            s,
+            "GET /version HTTP/1.1\r\nHost: x\r\ntraceparent: nope\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut o = String::new();
+        s.read_to_string(&mut o).unwrap();
+        assert!(o.starts_with("HTTP/1.1 200"));
+    });
+    let reqs: Vec<_> = lines.iter().filter(|l| l["msg"] == "request").collect();
+    assert_eq!(reqs.len(), 3, "{lines:?}");
+    let sql = reqs.iter().find(|l| l["route"] == "sql").unwrap();
+    assert_eq!(
+        (sql["status"].as_u64(), sql["trace_id"].as_str()),
+        (Some(200), Some(trace))
+    );
+    assert_eq!(sql["parent_span_id"], "00f067aa0ba902b7");
+    assert!(sql["duration_ms"].as_f64().unwrap() >= 0.0);
+    assert!(sql["ts"].as_str().unwrap().ends_with('Z'));
+    assert!(
+        reqs.iter()
+            .filter(|l| l["route"] != "sql")
+            .all(|l| l.get("trace_id").is_none())
+    );
+    assert!(!format!("{lines:?}").contains("top-secret-literal"));
+}
+
+#[test]
+fn without_log_format_nothing_is_logged_per_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let lines = run_logged(&db, &[], |addr| {
+        assert_eq!(post_sql(addr, "SELECT 1 AS n").0, 200);
+    });
+    assert!(lines.is_empty(), "{lines:?}");
+}
+
+#[test]
+fn slow_queries_are_logged_even_without_log_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    // 0 ms: every query counts as slow; health probes are never "queries".
+    let lines = run_logged(&db, &["--slow-query-ms", "0"], |addr| {
+        assert_eq!(post_sql(addr, "SELECT 1 AS n").0, 200);
+        get(addr, "/health/live", None);
+    });
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(
+        (
+            lines[0]["msg"].as_str(),
+            lines[0]["level"].as_str(),
+            lines[0]["route"].as_str()
+        ),
+        (Some("slow query"), Some("warn"), Some("sql"))
+    );
+}
+
+#[test]
+fn a_tls_server_that_ran_longer_than_the_grace_period_still_stops_with_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = (dir.path().join("c.pem"), dir.path().join("k.pem"));
+    let made = Command::new("openssl")
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=localhost",
+            "-keyout",
+        ])
+        .arg(&key)
+        .arg("-out")
+        .arg(&cert)
+        .output();
+    let Ok(made) = made else {
+        eprintln!("skipped: openssl is not installed");
+        return;
+    };
+    assert!(made.status.success());
+    let db = make_store(dir.path());
+    let mut child = Command::new(BIN)
+        .args([
+            "serve",
+            "--port",
+            "0",
+            "--shutdown-timeout",
+            "1",
+            "--tls-cert",
+        ])
+        .arg(&cert)
+        .arg("--tls-key")
+        .arg(&key)
+        .env("MQ_DB_DB", &db)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&line).unwrap()["tls"],
+        true
+    );
+    // Longer than the grace period: the exit status must not depend on uptime.
+    std::thread::sleep(Duration::from_millis(1500));
+    term(&child);
+    let t = Instant::now();
+    let st = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        assert!(t.elapsed() < Duration::from_secs(10), "did not stop");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(st.code(), Some(0));
+}
+
+fn send_as(
+    addr: &str,
+    key: Option<&str>,
+    method: &str,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> (u16, serde_json::Value) {
+    let body = body.map(|b| b.to_string()).unwrap_or_default();
+    let auth = key
+        .map(|k| format!("Authorization: Bearer {k}\r\n"))
+        .unwrap_or_default();
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(
+        s,
+        "{method} {path} HTTP/1.1\r\nHost: x\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    let code = out[9..12].parse().unwrap();
+    let text = out.split("\r\n\r\n").nth(1).unwrap_or("");
+    (
+        code,
+        serde_json::from_str(text).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+#[test]
+fn a_read_key_can_read_and_never_change_anything() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let srv = start(&db, |c| {
+        c.args([
+            "--port",
+            "0",
+            "--writable",
+            "--api-key",
+            "full-key",
+            "--read-api-key",
+            "read-key",
+        ]);
+    });
+    let a = srv.addr.as_str();
+    let sql = |key: Option<&str>, q: &str| {
+        send_as(
+            a,
+            key,
+            "POST",
+            "/sql",
+            Some(serde_json::json!({ "query": q })),
+        )
+    };
+
+    assert_eq!(
+        sql(Some("full-key"), "CREATE TABLE notes (n INTEGER)").0,
+        200
+    );
+    assert_eq!(sql(Some("full-key"), "INSERT INTO notes VALUES (1)").0, 200);
+    assert_eq!(
+        send_as(
+            a,
+            Some("full-key"),
+            "PUT",
+            "/documents",
+            Some(serde_json::json!({"path":"x.md","content":"# x"}))
+        )
+        .0,
+        200
+    );
+
+    // The read key reads...
+    let (code, rows) = sql(Some("read-key"), "SELECT count(*) AS n FROM notes");
+    assert_eq!((code, rows[0]["n"].as_i64()), (200, Some(1)), "{rows}");
+    assert_eq!(
+        send_as(
+            a,
+            Some("read-key"),
+            "POST",
+            "/mq",
+            Some(serde_json::json!({"code": ".h1"}))
+        )
+        .0,
+        200
+    );
+    assert_eq!(send_as(a, Some("read-key"), "GET", "/version", None).0, 200);
+    assert_eq!(send_as(a, Some("read-key"), "GET", "/metrics", None).0, 200);
+
+    // ...and cannot change anything, in any way the full key can.
+    for q in [
+        "INSERT INTO notes VALUES (2)",
+        "UPDATE notes SET n = 9",
+        "DELETE FROM notes",
+        "CREATE TABLE sneaky (x INTEGER)",
+        "DROP TABLE notes",
+    ] {
+        let (code, body) = sql(Some("read-key"), q);
+        assert_eq!(code, 403, "{q}: {body}");
+        assert!(body["error"].as_str().unwrap().contains("lacks"), "{body}");
+    }
+    assert_eq!(
+        send_as(
+            a,
+            Some("read-key"),
+            "PUT",
+            "/documents",
+            Some(serde_json::json!({"path":"y.md","content":"# y"}))
+        )
+        .0,
+        403
+    );
+    assert_eq!(
+        send_as(a, Some("read-key"), "DELETE", "/documents?path=x.md", None).0,
+        403
+    );
+
+    // Nothing moved, as the full key sees it.
+    let (_, rows) = sql(Some("full-key"), "SELECT count(*) AS n FROM notes");
+    assert_eq!(rows[0]["n"].as_i64(), Some(1), "{rows}");
+    let (_, rows) = sql(Some("full-key"), "SELECT path FROM documents ORDER BY path");
+    assert_eq!(rows.as_array().unwrap().len(), 2, "{rows}"); // a.md and x.md
+
+    // Other keys, and none, are not let in; the probes still need no key.
+    assert_eq!(sql(Some("wrong"), "SELECT 1").0, 401);
+    assert_eq!(sql(Some("read-ke"), "SELECT 1").0, 401);
+    assert_eq!(sql(None, "SELECT 1").0, 401);
+    assert_eq!(send_as(a, None, "GET", "/health/ready", None).0, 200);
+}
+
+#[test]
+fn a_read_key_must_differ_from_the_api_key_and_needs_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let run = |args: &[&str]| {
+        Command::new(BIN)
+            .args(["serve", "--port", "0", "--db"])
+            .arg(&db)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let same = run(&["--api-key", "k", "--read-api-key", "k"]);
+    assert!(!same.status.success());
+    assert!(String::from_utf8_lossy(&same.stderr).contains("must differ"));
+    let alone = run(&["--read-api-key", "k"]);
+    assert!(!alone.status.success());
+    assert!(String::from_utf8_lossy(&alone.stderr).contains("--api-key"));
+}
+
+/// A new key and its keys-file entry, made by `mq-db key new`.
+fn new_key(id: &str, scopes: &str) -> (String, serde_json::Value) {
+    let out = Command::new(BIN)
+        .args(["key", "new", "--id", id, "--scopes", scopes])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    (v["secret"].as_str().unwrap().to_owned(), v["entry"].clone())
+}
+
+fn write_keys(path: &std::path::Path, entries: &[&serde_json::Value]) {
+    std::fs::write(path, serde_json::json!({ "keys": entries }).to_string()).unwrap();
+}
+
+#[test]
+fn each_scope_allows_exactly_its_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let (reader, e_reader) = new_key("reader", "read");
+    let (writer, e_writer) = new_key("writer", "read,write");
+    let (schemer, e_schemer) = new_key("schemer", "read,write,schema");
+    let (docs, e_docs) = new_key("docs", "documents");
+    let (mon, e_mon) = new_key("mon", "metrics");
+    let (blank, _) = new_key("blank", "read"); // a secret nobody registered
+    let keys = dir.path().join("keys.json");
+    write_keys(&keys, &[&e_reader, &e_writer, &e_schemer, &e_docs, &e_mon]);
+    let srv = start(&db, |c| {
+        c.args(["--port", "0", "--writable", "--api-key", "root"])
+            .arg("--keys-file")
+            .arg(&keys);
+    });
+    let a = srv.addr.as_str();
+    let sql = |key: &str, q: &str| {
+        send_as(
+            a,
+            Some(key),
+            "POST",
+            "/sql",
+            Some(serde_json::json!({ "query": q })),
+        )
+    };
+    let status = |key: &str, method: &str, path: &str, body: Option<serde_json::Value>| {
+        send_as(a, Some(key), method, path, body).0
+    };
+    let doc = serde_json::json!({"path": "n/x.md", "content": "# x"});
+    let mq = serde_json::json!({"code": ".h1"});
+
+    // (key, what it does, expected status). `root` is --api-key and may do everything.
+    assert_eq!(sql("root", "CREATE TABLE t (n INTEGER)").0, 200);
+    let table: &[(&str, &str, u16)] = &[
+        (&reader, "SELECT count(*) AS n FROM t", 200),
+        (&reader, "INSERT INTO t VALUES (1)", 403),
+        (&reader, "CREATE TABLE r (n INTEGER)", 403),
+        (&writer, "SELECT count(*) AS n FROM t", 200),
+        (&writer, "INSERT INTO t VALUES (1)", 200),
+        (&writer, "UPDATE t SET n = 2", 200),
+        (&writer, "DELETE FROM t", 200),
+        (&writer, "CREATE TABLE w (n INTEGER)", 403),
+        (&writer, "DROP TABLE t", 403),
+        (&writer, "TRUNCATE TABLE t", 403),
+        (&schemer, "CREATE TABLE s (n INTEGER)", 200),
+        (&schemer, "DROP TABLE s", 200),
+        (&docs, "SELECT 1", 403),
+        (&docs, "INSERT INTO t VALUES (1)", 403),
+        (&mon, "SELECT 1", 403),
+        (&blank, "SELECT 1", 401),
+    ];
+    for (key, q, want) in table {
+        assert_eq!(sql(key, q).0, *want, "{q} with {key}");
+    }
+    let calls: &[(&str, &str, &str, Option<serde_json::Value>, u16)] = &[
+        (&reader, "POST", "/mq", Some(mq.clone()), 200),
+        (&writer, "POST", "/mq", Some(mq.clone()), 200),
+        (&docs, "POST", "/mq", Some(mq.clone()), 403),
+        (&reader, "PUT", "/documents", Some(doc.clone()), 403),
+        (&writer, "PUT", "/documents", Some(doc.clone()), 403),
+        (&schemer, "PUT", "/documents", Some(doc.clone()), 403),
+        (&mon, "PUT", "/documents", Some(doc.clone()), 403),
+        (&docs, "PUT", "/documents", Some(doc.clone()), 200),
+        (&reader, "DELETE", "/documents?path=n/x.md", None, 403),
+        (&docs, "DELETE", "/documents?path=n/x.md", None, 200),
+        (&reader, "GET", "/metrics", None, 403),
+        (&reader, "GET", "/version", None, 403),
+        (&docs, "GET", "/metrics", None, 403),
+        (&mon, "GET", "/metrics", None, 200),
+        (&mon, "GET", "/version", None, 200),
+        (&blank, "GET", "/metrics", None, 401),
+        (&blank, "PUT", "/documents", Some(doc.clone()), 401),
+        ("root", "GET", "/metrics", None, 200),
+    ];
+    for (key, method, path, body, want) in calls {
+        assert_eq!(
+            status(key, method, path, body.clone()),
+            *want,
+            "{method} {path} with {key}"
+        );
+    }
+    // The refusals changed nothing; the writes that were allowed did.
+    let (_, rows) = sql("root", "SELECT count(*) AS n FROM t");
+    assert_eq!(rows[0]["n"].as_i64(), Some(0), "{rows}");
+    let (_, rows) = sql("root", "SELECT path FROM documents ORDER BY path");
+    assert_eq!(rows.as_array().unwrap().len(), 1, "{rows}"); // a.md; n/x.md was removed again
+    // The message says which scope was missing.
+    let (code, body) = sql(&reader, "DROP TABLE t");
+    assert_eq!(code, 403);
+    assert!(
+        body["error"].as_str().unwrap().contains("\"schema\""),
+        "{body}"
+    );
+    // The probes need no key.
+    assert_eq!(send_as(a, None, "GET", "/health/live", None).0, 200);
+}
+
+#[cfg(unix)]
+#[test]
+fn sighup_reloads_the_keys_and_a_bad_file_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let (old, e_old) = new_key("old", "read");
+    let (new, e_new) = new_key("new", "read");
+    let keys = dir.path().join("keys.json");
+    write_keys(&keys, &[&e_old]);
+    let srv = start(&db, |c| {
+        c.args(["--port", "0", "--api-key", "root"])
+            .arg("--keys-file")
+            .arg(&keys);
+    });
+    let a = srv.addr.as_str();
+    let ok = |key: &str| {
+        send_as(
+            a,
+            Some(key),
+            "POST",
+            "/sql",
+            Some(serde_json::json!({"query": "SELECT 1"})),
+        )
+        .0
+    };
+    let hup = || {
+        let st = Command::new("kill")
+            .args(["-HUP", &srv.child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(st.success());
+    };
+    let until = |key: &str, want: u16| {
+        for _ in 0..100 {
+            if ok(key) == want {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("{key} never answered {want}");
+    };
+
+    assert_eq!((ok(&old), ok(&new)), (200, 401));
+    // Add a key: both work (the old one keeps working while the new one arrives).
+    write_keys(&keys, &[&e_old, &e_new]);
+    hup();
+    until(&new, 200);
+    assert_eq!(ok(&old), 200);
+    // Remove one: it stops working. The command-line key is never affected.
+    write_keys(&keys, &[&e_new]);
+    hup();
+    until(&old, 401);
+    assert_eq!((ok(&new), ok("root")), (200, 200));
+    // A file that is wrong, empty or missing changes nothing.
+    for bad in ["{not json", r#"{"keys":[]}"#] {
+        std::fs::write(&keys, bad).unwrap();
+        hup();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!((ok(&new), ok(&old), ok("root")), (200, 401, 200), "{bad}");
+    }
+    std::fs::remove_file(&keys).unwrap();
+    hup();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!((ok(&new), ok("root")), (200, 200));
+}
+
+#[test]
+fn a_keys_file_that_would_leave_the_server_open_stops_it_starting() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let (_, entry) = new_key("a", "read");
+    let run = |text: Option<String>, extra: &[&str]| {
+        let path = dir.path().join("k.json");
+        match text {
+            Some(t) => std::fs::write(&path, t).unwrap(),
+            None => {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+        let out = Command::new(BIN)
+            .args(["serve", "--port", "0", "--db"])
+            .arg(&db)
+            .arg("--keys-file")
+            .arg(&path)
+            .args(extra)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    for (text, expect) in [
+        (None, "cannot read keys file"),
+        (Some("nonsense".into()), "invalid keys file"),
+        (Some(r#"{"keys":[]}"#.into()), "no keys"),
+        (
+            Some(serde_json::json!({"keys":[entry.clone(), entry.clone()]}).to_string()),
+            "used twice",
+        ),
+    ] {
+        let (ok, err) = run(text, &[]);
+        assert!(!ok && err.contains(expect), "{expect}: {err}");
+    }
+    // A command-line key's secret may not also be registered under another id.
+    let (secret, e) = new_key("clash", "read");
+    let (ok, err) = run(
+        Some(serde_json::json!({"keys":[e]}).to_string()),
+        &["--api-key", &secret],
+    );
+    assert!(!ok && err.contains("same secret"), "{err}");
+}
+
+#[test]
+fn the_request_log_names_the_key_and_never_its_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let (secret, entry) = new_key("gateway", "read");
+    let keys = dir.path().join("keys.json");
+    write_keys(&keys, &[&entry]);
+    let lines = run_logged(
+        &db,
+        &[
+            "--log-format",
+            "json",
+            "--keys-file",
+            keys.to_str().unwrap(),
+        ],
+        |addr| {
+            assert_eq!(
+                send_as(
+                    addr,
+                    Some(&secret),
+                    "POST",
+                    "/sql",
+                    Some(serde_json::json!({"query":"SELECT 1"}))
+                )
+                .0,
+                200
+            );
+            assert_eq!(
+                send_as(
+                    addr,
+                    Some("nope"),
+                    "POST",
+                    "/sql",
+                    Some(serde_json::json!({"query":"SELECT 1"}))
+                )
+                .0,
+                401
+            );
+        },
+    );
+    let reqs: Vec<_> = lines.iter().filter(|l| l["msg"] == "request").collect();
+    assert_eq!(reqs.len(), 2, "{lines:?}");
+    assert_eq!(reqs[0]["key_id"], "gateway");
+    assert!(
+        reqs[1].get("key_id").is_none(),
+        "an unauthenticated request has no key: {:?}",
+        reqs[1]
+    );
+    assert!(!lines.iter().any(|l| l.to_string().contains(&secret)));
+}
+
+#[test]
+fn a_slow_upload_is_cut_off_at_the_request_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let mut srv = start(&db, |c| {
+        c.args(["--port", "0", "--timeout", "1"]);
+    });
+    let body = serde_json::json!({ "query": "SELECT 1" }).to_string();
+    let (head, tail) = body.split_at(5);
+    let mut s = TcpStream::connect(&srv.addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(
+        s,
+        "POST /sql HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{head}",
+        body.len()
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(2500));
+    let _ = write!(s, "{tail}");
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    assert!(out.starts_with("HTTP/1.1 408"), "{out}");
+
+    let (code, _) = post_sql(&srv.addr, "SELECT 1");
+    assert_eq!(code, 200, "a prompt upload still succeeds");
+    stop(&mut srv);
+}

@@ -241,3 +241,54 @@ fn read_json_rows(path: &str, prefix: &str) -> Result<Vec<Row>, MqdbError> {
         .collect();
     Ok(rows)
 }
+
+impl SqlEngine<'_> {
+    /// `export_markdown([doc_id])`: one `(doc_id, path, markdown)` row per
+    /// document (or just `doc_id`), rebuilt from its blocks.
+    pub(super) fn export_markdown_rows(
+        &self,
+        args: &TableFunctionArgs,
+        prefix: &str,
+    ) -> Result<Vec<Row>, MqdbError> {
+        let only = match args.args.as_slice() {
+            [] => None,
+            [FunctionArg::Unnamed(FunctionArgExpr::Expr(e))] => {
+                Some(super::plan::expr_int_val(e).ok_or_else(|| {
+                    MqdbError::SqlExec("export_markdown(doc_id): doc_id must be an integer".into())
+                })?)
+            }
+            _ => {
+                return Err(MqdbError::SqlExec(
+                    "export_markdown([doc_id]) takes at most one integer argument".into(),
+                ));
+            }
+        };
+        let columns: std::sync::Arc<[String]> = ["doc_id", "path", "markdown"]
+            .map(String::from)
+            .to_vec()
+            .into();
+        Ok(self
+            .store
+            .documents()
+            .iter()
+            .filter(|d| only.is_none_or(|id| i64::from(d.id) == id))
+            .map(|d| {
+                let path = d
+                    .path
+                    .as_ref()
+                    .map_or(Value::Null, |p| Value::str(p.to_string_lossy().as_ref()));
+                qualify_row(
+                    Row {
+                        columns: columns.clone(),
+                        values: vec![
+                            Value::Int(i64::from(d.id)),
+                            path,
+                            Value::str(crate::export::document_to_markdown(d)),
+                        ],
+                    },
+                    prefix,
+                )
+            })
+            .collect())
+    }
+}

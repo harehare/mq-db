@@ -32,14 +32,18 @@
 //! assert_eq!(out.rows.len(), 2);
 //! ```
 
+pub mod accesslog;
+pub mod backup;
 pub mod block;
 pub mod discover;
 pub mod document;
 #[cfg(feature = "embed")]
 pub mod embed;
 pub mod error;
+pub mod export;
 pub mod index;
 pub mod indexes;
+pub mod metrics;
 pub mod mq_engine;
 pub mod search;
 pub mod sql;
@@ -47,6 +51,7 @@ pub mod storage;
 pub mod store;
 pub mod tui;
 pub mod vector;
+pub mod wal;
 
 pub use document::Document;
 pub use error::MqdbError;

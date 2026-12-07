@@ -1,0 +1,618 @@
+//! Command-line definition (clap) and the entry point that dispatches it.
+
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand, ValueEnum};
+use mq_db::indexes::TokenizerKind;
+
+use clap::Args;
+
+use crate::open::MIGRATE_POLICY;
+
+#[derive(Parser)]
+#[command(
+    name = "mq-db",
+    about = "Markdown-specialised embedded database",
+    version
+)]
+pub(crate) struct Cli {
+    /// Never offer to migrate a store written in an older file format
+    #[arg(long, global = true, conflicts_with = "yes")]
+    pub(crate) no_migrate: bool,
+
+    /// Migrate a store written in an older file format without asking (the
+    /// original is kept as <db>.v<N>.bak)
+    #[arg(long, global = true)]
+    pub(crate) yes: bool,
+
+    #[command(subcommand)]
+    pub(crate) command: Commands,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum Commands {
+    /// Index Markdown files and save to a .mq-db store file
+    Index(IndexArgs),
+    /// List all indexed documents
+    List(ListArgs),
+    /// Full-text search across all indexed blocks (shortcut for
+    /// `sql "SELECT ... WHERE match(content, ...)"`)
+    Find(FindArgs),
+    /// Run an mq query over the store
+    Mq(MqArgs),
+    /// Run a SQL query over the store
+    Sql(SqlArgs),
+    /// Interactive REPL (supports both mq and SQL)
+    Repl(ReplArgs),
+    /// Show store statistics
+    Stats(StatsArgs),
+    /// Verify a store file (format, newest commit, every reachable page, log)
+    /// without modifying it; exits with status 1 if anything is wrong
+    Check(CheckArgs),
+    /// Copy the store to a backup directory as one consistent base backup
+    /// (safe while a server has it open) and archive its write-ahead log;
+    /// prints the result as JSON
+    Backup(BackupArgs),
+    /// List the base backups and archived logs in a backup directory (JSON)
+    Backups(BackupsArgs),
+    /// Rebuild a store from a backup directory into a new file, as of the
+    /// latest archived commit or an earlier point; never touches the backups
+    Restore(RestoreArgs),
+    /// Manage the write-ahead log (<db>.wal)
+    Wal(WalArgs),
+    /// Make API keys for `serve --keys-file`
+    Key(KeyArgs),
+    /// Compact the store file, reclaiming dead space left by write-back
+    /// edits, DROP TABLE/VIEW, and re-indexing changed files
+    Vacuum(VacuumArgs),
+    /// Compute embeddings for blocks that have none yet, using an
+    /// OpenAI-compatible `/embeddings` endpoint, and store them in a table
+    /// for `cosine_similarity()` search. Re-running only embeds new or
+    /// changed blocks.
+    #[cfg(feature = "embed")]
+    Embed(EmbedArgs),
+    /// Show all blocks in a document
+    Show(ShowArgs),
+    /// Print a document rebuilt as Markdown (inline markup is not restored)
+    Export(ExportArgs),
+    /// Launch the interactive TUI
+    Tui(TuiArgs),
+    /// Start an HTTP server that accepts SQL and mq queries
+    Serve(ServeArgs),
+}
+
+#[derive(Args)]
+pub(crate) struct IndexArgs {
+    /// Markdown files or directories to index
+    #[arg(required = true)]
+    pub(crate) paths: Vec<PathBuf>,
+
+    /// Output store file (default: store.mq-db)
+    #[arg(short, long, default_value = "store.mq-db")]
+    pub(crate) output: PathBuf,
+
+    /// Recursively walk directories
+    #[arg(short, long)]
+    pub(crate) recursive: bool,
+
+    /// Do not store source line/column spans (saves ~21 bytes per block)
+    #[arg(long)]
+    pub(crate) no_spans: bool,
+
+    /// Full-text tokenizer for a new store (default: word). Ignored when
+    /// --output already exists; its original choice, from the catalog,
+    /// is used instead.
+    #[arg(long, value_enum)]
+    pub(crate) tokenizer: Option<TokenizerArg>,
+
+    /// Remove catalogued documents whose path is no longer present in
+    /// the indexed paths (only applies when --output already exists)
+    #[arg(long)]
+    pub(crate) prune: bool,
+}
+
+#[derive(Args)]
+pub(crate) struct ListArgs {
+    /// Path to .mq-db store file
+    #[arg(short, long, default_value = "store.mq-db")]
+    pub(crate) db: PathBuf,
+
+    /// Output format
+    #[arg(long, short = 'F', default_value = "table")]
+    pub(crate) format: OutputFormat,
+}
+
+#[derive(Args)]
+pub(crate) struct FindArgs {
+    /// Search terms (e.g. "error handling")
+    pub(crate) query: String,
+
+    /// Path to .mq-db store file
+    #[arg(short, long, default_value = "store.mq-db")]
+    pub(crate) db: PathBuf,
+
+    /// Maximum number of results
+    #[arg(short = 'n', long, default_value_t = 20)]
+    pub(crate) limit: usize,
+
+    /// Output format
+    #[arg(long, short = 'F', default_value = "table")]
+    pub(crate) format: OutputFormat,
+
+    /// Rank by meaning instead of keywords. The query is embedded with
+    /// the model `mq-db embed` used, so run that first.
+    #[cfg(feature = "embed")]
+    #[arg(long)]
+    pub(crate) semantic: bool,
+
+    /// Table `mq-db embed` stored the embeddings in (with --semantic)
+    #[cfg(feature = "embed")]
+    #[arg(long, default_value = "embeddings")]
+    pub(crate) table: String,
+
+    #[cfg(feature = "embed")]
+    #[command(flatten)]
+    pub(crate) api: EndpointArgs,
+}
+
+#[derive(Args)]
+pub(crate) struct MqArgs {
+    /// mq program code (e.g. ".h1", "select(.code_lang == \"rust\")")
+    pub(crate) code: String,
+
+    /// Path to .mq-db store file
+    #[arg(short, long, default_value = "store.mq-db")]
+    pub(crate) db: PathBuf,
+
+    /// Output format
+    #[arg(long, short = 'F', default_value = "table")]
+    pub(crate) format: OutputFormat,
+}
+
+#[derive(Args)]
+pub(crate) struct SqlArgs {
+    /// SQL query string
+    pub(crate) query: Option<String>,
+
+    /// Path to .mq-db store file. Defaults to ./store.mq-db when it
+    /// exists; otherwise the query runs on an empty in-memory store,
+    /// which can still read files with read_markdown()/read_csv().
+    #[arg(short, long)]
+    pub(crate) db: Option<PathBuf>,
+
+    /// Query these Markdown files directly instead of a store: a file,
+    /// a directory or a glob such as 'docs/**/*.md'. Repeatable.
+    #[arg(long, value_name = "PATH|GLOB", conflicts_with = "db")]
+    pub(crate) files: Vec<String>,
+
+    /// Read SQL from a file
+    #[arg(short, long)]
+    pub(crate) file: Option<PathBuf>,
+
+    /// Output format
+    #[arg(long, short = 'F', default_value = "table")]
+    pub(crate) format: OutputFormat,
+
+    /// Allow UPDATE/DELETE on `blocks` to write changes back to the
+    /// source Markdown file (re-parsed in place). Without this flag,
+    /// UPDATE/DELETE are rejected.
+    #[arg(long)]
+    pub(crate) write_back: bool,
+
+    /// Attach another .mq-db store, queryable as <alias>.blocks etc.
+    /// Format: PATH:ALIAS. Repeatable.
+    #[arg(
+        long,
+        value_name = "PATH:ALIAS",
+        env = "MQ_DB_ATTACH",
+        value_delimiter = ','
+    )]
+    pub(crate) attach: Vec<String>,
+}
+
+#[derive(Args)]
+pub(crate) struct ReplArgs {
+    /// Path to .mq-db store file
+    #[arg(short, long, default_value = "store.mq-db")]
+    pub(crate) db: PathBuf,
+
+    /// Initial query mode
+    #[arg(short, long, default_value = "sql")]
+    pub(crate) mode: ReplMode,
+
+    /// Allow UPDATE/DELETE on `blocks` to write changes back to the
+    /// source Markdown file (re-parsed in place). Without this flag,
+    /// UPDATE/DELETE are rejected.
+    #[arg(long)]
+    pub(crate) write_back: bool,
+
+    /// Attach another .mq-db store, queryable as <alias>.blocks etc.
+    /// Format: PATH:ALIAS. Repeatable.
+    #[arg(long, value_name = "PATH:ALIAS")]
+    pub(crate) attach: Vec<String>,
+}
+
+#[derive(Args)]
+pub(crate) struct StatsArgs {
+    /// Path to .mq-db store file
+    #[arg(short, long, default_value = "store.mq-db")]
+    pub(crate) db: PathBuf,
+
+    /// Output format
+    #[arg(long, value_enum, default_value_t = StatsFormat::Table)]
+    pub(crate) format: StatsFormat,
+}
+
+#[derive(Args)]
+pub(crate) struct CheckArgs {
+    /// Path to .mq-db store file
+    #[arg(short, long, default_value = "store.mq-db")]
+    pub(crate) db: PathBuf,
+
+    /// Output format
+    #[arg(long, value_enum, default_value_t = StatsFormat::Table)]
+    pub(crate) format: StatsFormat,
+}
+
+#[derive(Args)]
+pub(crate) struct BackupArgs {
+    /// Path to .mq-db store file
+    #[arg(short, long, default_value = "store.mq-db")]
+    pub(crate) db: PathBuf,
+
+    /// Backup directory (created if missing)
+    #[arg(long)]
+    pub(crate) to: PathBuf,
+}
+
+#[derive(Args)]
+pub(crate) struct BackupsArgs {
+    /// Backup directory
+    #[arg(long)]
+    pub(crate) from: PathBuf,
+}
+
+#[derive(Args)]
+pub(crate) struct RestoreArgs {
+    /// Backup directory
+    #[arg(long)]
+    pub(crate) from: PathBuf,
+
+    /// New store file to create (must not exist)
+    #[arg(short, long)]
+    pub(crate) output: PathBuf,
+
+    /// Restore to the last commit at or before this time (RFC 3339,
+    /// e.g. 2026-12-06T09:05:03Z)
+    #[arg(long, conflicts_with = "to_generation")]
+    pub(crate) to_time: Option<String>,
+
+    /// Restore to this commit generation (generations restart after a
+    /// vacuum; prefer --to-time when the directory holds several logs)
+    #[arg(long)]
+    pub(crate) to_generation: Option<u64>,
+}
+
+#[derive(Args)]
+pub(crate) struct WalArgs {
+    #[command(subcommand)]
+    pub(crate) command: WalCommands,
+}
+
+#[derive(Args)]
+pub(crate) struct KeyArgs {
+    #[command(subcommand)]
+    pub(crate) command: KeyCommands,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum KeyCommands {
+    /// Make a random secret and the keys-file entry for it (JSON). The secret is
+    /// shown once and not kept; put `entry` in the keys file and give the secret
+    /// to whoever will call the server.
+    New {
+        /// Name of the key, shown in the request log
+        #[arg(long)]
+        id: String,
+        /// What the key may do (comma-separated): read (queries and /mq), write
+        /// (INSERT/UPDATE/DELETE), schema (CREATE/DROP/ALTER and the like),
+        /// documents (PUT/DELETE /documents), metrics (/metrics and /version)
+        #[arg(long, value_enum, value_delimiter = ',', required = true)]
+        scopes: Vec<crate::serve::keys::Scope>,
+    },
+}
+
+#[derive(Args)]
+pub(crate) struct VacuumArgs {
+    /// Path to .mq-db store file
+    #[arg(short, long, default_value = "store.mq-db")]
+    pub(crate) db: PathBuf,
+}
+
+#[cfg(feature = "embed")]
+#[derive(Args)]
+pub(crate) struct EmbedArgs {
+    /// Path to .mq-db store file
+    #[arg(short, long, default_value = "store.mq-db")]
+    pub(crate) db: PathBuf,
+
+    #[command(flatten)]
+    pub(crate) api: EndpointArgs,
+
+    /// Embedding model name
+    #[arg(
+        long,
+        env = "MQ_DB_EMBED_MODEL",
+        default_value = "text-embedding-3-small"
+    )]
+    pub(crate) model: String,
+
+    /// Table that holds the embeddings (content_hash, embedding, model)
+    #[arg(long, default_value = "embeddings")]
+    pub(crate) table: String,
+
+    /// Texts per request
+    #[arg(long, default_value_t = 64)]
+    pub(crate) batch_size: usize,
+
+    /// Replace all stored embeddings, e.g. after changing model
+    #[arg(long)]
+    pub(crate) rebuild: bool,
+
+    /// Do not build or refresh the hnsw index on the table
+    #[arg(long)]
+    pub(crate) no_index: bool,
+}
+
+#[derive(Args)]
+pub(crate) struct ShowArgs {
+    /// Document ID to show
+    pub(crate) doc_id: u32,
+
+    /// Path to .mq-db store file
+    #[arg(short, long, default_value = "store.mq-db")]
+    pub(crate) db: PathBuf,
+}
+
+#[derive(Args)]
+pub(crate) struct ExportArgs {
+    /// Document ID to export
+    pub(crate) doc_id: u32,
+
+    /// Path to .mq-db store file
+    #[arg(short, long, default_value = "store.mq-db")]
+    pub(crate) db: PathBuf,
+
+    /// Write to this file instead of stdout
+    #[arg(short, long)]
+    pub(crate) output: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub(crate) struct TuiArgs {
+    /// Path to .mq-db store file
+    #[arg(short, long, default_value = "store.mq-db")]
+    pub(crate) db: PathBuf,
+}
+
+#[derive(Args)]
+pub(crate) struct ServeArgs {
+    /// Path to .mq-db store file
+    #[arg(short, long, default_value = "store.mq-db", env = "MQ_DB_DB")]
+    pub(crate) db: PathBuf,
+
+    /// Host to listen on
+    #[arg(long, default_value = "127.0.0.1", env = "MQ_DB_HOST")]
+    pub(crate) host: String,
+
+    /// Port to listen on (0 picks a free port; the chosen address is printed
+    /// as a JSON line on stdout)
+    #[arg(short, long, default_value_t = 7878, env = "MQ_DB_PORT")]
+    pub(crate) port: u16,
+
+    /// Request timeout in seconds
+    #[arg(long, env = "MQ_DB_TIMEOUT")]
+    pub(crate) timeout: Option<u64>,
+
+    /// Rate limit: max requests per second per IP
+    #[arg(long, env = "MQ_DB_RATE_LIMIT")]
+    pub(crate) rate_limit: Option<u32>,
+
+    /// Allow statements that change data (CREATE/DROP TABLE, INSERT, UPDATE,
+    /// DELETE on your own tables) and keep them across restarts. Without
+    /// this flag the server is read-only. Holds the store's write lock.
+    #[arg(long, env = "MQ_DB_WRITABLE")]
+    pub(crate) writable: bool,
+
+    /// Log one JSON line per request to stderr (with the caller's
+    /// `traceparent` trace id). The SQL text is never logged.
+    #[arg(long, value_enum, default_value_t = LogFormat::Off, env = "MQ_DB_LOG_FORMAT")]
+    pub(crate) log_format: LogFormat,
+
+    /// Also log (as a warning, in JSON) every /sql and /mq request that
+    /// takes at least this many milliseconds, whatever --log-format is
+    #[arg(long, env = "MQ_DB_SLOW_QUERY_MS")]
+    pub(crate) slow_query_ms: Option<u64>,
+
+    /// On SIGTERM/SIGINT stop accepting connections and wait up to this many
+    /// seconds for running requests; exit with status 1 if they do not finish
+    #[arg(long, default_value_t = 30, env = "MQ_DB_SHUTDOWN_TIMEOUT")]
+    pub(crate) shutdown_timeout: u64,
+
+    /// Required API key (via Api-Key header or Authorization: Bearer <key>)
+    #[arg(long, env = "MQ_DB_API_KEY")]
+    pub(crate) api_key: Option<String>,
+
+    /// A second API key that can only read: it may run SELECT-like queries but not change
+    /// data (SQL writes, PUT/DELETE /documents). Needs --api-key.
+    #[arg(long, env = "MQ_DB_READ_API_KEY", requires = "api_key")]
+    pub(crate) read_api_key: Option<String>,
+
+    /// JSON file of API keys, each with an id, the SHA-256 of its secret and the scopes it
+    /// grants (read, write, schema, documents, metrics). Reloaded on SIGHUP. Make entries
+    /// with `mq-db key new`.
+    #[arg(long, env = "MQ_DB_KEYS_FILE", value_name = "PATH")]
+    pub(crate) keys_file: Option<PathBuf>,
+
+    /// Required Basic auth credentials in user:password format
+    #[arg(long, env = "MQ_DB_BASIC_AUTH")]
+    pub(crate) basic_auth: Option<String>,
+
+    /// Path to TLS certificate file (PEM); requires --tls-key
+    #[arg(long, requires = "tls_key", env = "MQ_DB_TLS_CERT")]
+    pub(crate) tls_cert: Option<PathBuf>,
+
+    /// Path to TLS private key file (PEM); requires --tls-cert
+    #[arg(long, requires = "tls_cert", env = "MQ_DB_TLS_KEY")]
+    pub(crate) tls_key: Option<PathBuf>,
+
+    /// Attach another .mq-db store, queryable as <alias>.blocks etc.
+    /// Format: PATH:ALIAS. Repeatable.
+    #[arg(long, value_name = "PATH:ALIAS")]
+    pub(crate) attach: Vec<String>,
+}
+
+/// CLI-facing mirror of [`TokenizerKind`] (`clap::ValueEnum` needs a local type).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum TokenizerArg {
+    Word,
+    Bigram,
+    Trigram,
+}
+
+impl From<TokenizerArg> for TokenizerKind {
+    fn from(arg: TokenizerArg) -> Self {
+        match arg {
+            TokenizerArg::Word => TokenizerKind::Word,
+            TokenizerArg::Bigram => TokenizerKind::Bigram,
+            TokenizerArg::Trigram => TokenizerKind::Trigram,
+        }
+    }
+}
+
+/// Where to reach the OpenAI-compatible embeddings API, shared by `embed` and
+/// `find --semantic`.
+#[cfg(feature = "embed")]
+#[derive(clap::Args, Debug)]
+pub(crate) struct EndpointArgs {
+    /// Base URL of the embeddings API (`/embeddings` is appended), e.g.
+    /// http://localhost:11434/v1 for Ollama
+    #[arg(
+        long,
+        env = "MQ_DB_EMBED_ENDPOINT",
+        default_value = "https://api.openai.com/v1"
+    )]
+    pub(crate) endpoint: String,
+
+    /// Environment variable holding the API key (not needed for local
+    /// servers). The key is never taken from the command line.
+    #[arg(long, default_value = "OPENAI_API_KEY")]
+    pub(crate) api_key_env: String,
+
+    /// Ask the model for vectors of this size, if it supports that
+    #[arg(long)]
+    pub(crate) dimensions: Option<usize>,
+}
+
+#[cfg(feature = "embed")]
+impl EndpointArgs {
+    pub(crate) fn config(&self, model: String) -> mq_db::embed::EmbedConfig {
+        mq_db::embed::EmbedConfig {
+            endpoint: self.endpoint.clone(),
+            model,
+            // Empty counts as unset: local servers need no key.
+            api_key: std::env::var(&self.api_key_env)
+                .ok()
+                .filter(|k| !k.is_empty()),
+            dimensions: self.dimensions,
+            ..mq_db::embed::EmbedConfig::default()
+        }
+    }
+}
+
+#[derive(Subcommand)]
+pub(crate) enum WalCommands {
+    /// Start logging every commit to <db>.wal (allows crash redo and
+    /// point-in-time restore). Take a base backup afterwards.
+    Enable {
+        #[arg(short, long, default_value = "store.mq-db")]
+        db: PathBuf,
+    },
+    /// Show the log's timeline and whether it matches the store (JSON)
+    Status {
+        #[arg(short, long, default_value = "store.mq-db")]
+        db: PathBuf,
+    },
+    /// Copy the log's new commits into a backup directory (JSON)
+    Archive {
+        #[arg(short, long, default_value = "store.mq-db")]
+        db: PathBuf,
+        /// Backup directory
+        #[arg(long)]
+        to: PathBuf,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum, Debug)]
+pub(crate) enum LogFormat {
+    /// No per-request log (default)
+    Off,
+    /// One JSON object per line on stderr
+    Json,
+}
+
+#[derive(Clone, Copy, ValueEnum, Debug)]
+pub(crate) enum StatsFormat {
+    /// Human-readable summary (default)
+    Table,
+    /// One JSON object, for scripts and monitoring
+    Json,
+}
+
+#[derive(Clone, ValueEnum, Debug, Default)]
+pub(crate) enum OutputFormat {
+    /// Unicode box-drawing table (default)
+    #[default]
+    Table,
+    /// JSON array of objects
+    Json,
+    /// CSV with header row
+    Csv,
+    /// Tab-separated values with header row
+    Tsv,
+    /// GFM Markdown table / reconstructed Markdown (for mq)
+    Markdown,
+    /// HTML table / HTML blocks (for mq)
+    Html,
+}
+
+#[derive(Clone, ValueEnum, Debug)]
+pub(crate) enum ReplMode {
+    Mq,
+    Sql,
+}
+
+impl std::fmt::Display for ReplMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReplMode::Mq => write!(f, "mq"),
+            ReplMode::Sql => write!(f, "sql"),
+        }
+    }
+}
+
+/// Parses the command line and runs the subcommand.
+pub(crate) async fn run() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    MIGRATE_POLICY.store(
+        if cli.yes {
+            2
+        } else if cli.no_migrate {
+            1
+        } else {
+            0
+        },
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    crate::commands::run(cli.command).await
+}

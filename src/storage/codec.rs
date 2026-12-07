@@ -22,6 +22,82 @@ fn as_u32(value: usize, field: &str) -> u32 {
     u32::try_from(value).unwrap_or_else(|_| panic!("{field} exceeds u32 range"))
 }
 
+fn too_big(field: &str) -> MqdbError {
+    invalid_data(format!("{field} is too large to store"))
+}
+
+fn check_property_value(value: &PropertyValue) -> Result<(), MqdbError> {
+    match value {
+        PropertyValue::String(s) if u32::try_from(s.len()).is_err() => {
+            Err(too_big("property string"))
+        }
+        PropertyValue::Array(values) => {
+            if u16::try_from(values.len()).is_err() {
+                return Err(too_big("property array"));
+            }
+            values.iter().try_for_each(check_property_value)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Rejects a block the encoder cannot represent, so callers get an error
+/// instead of the encoder's panic.
+pub fn check_block_encodable(block: &Block) -> Result<(), MqdbError> {
+    if u32::try_from(block.content.len()).is_err() {
+        return Err(too_big("block content"));
+    }
+    if let Some(s) = &block.span
+        && [s.start_line, s.start_col, s.end_line, s.end_col]
+            .iter()
+            .any(|v| u32::try_from(*v).is_err())
+    {
+        return Err(too_big("block span"));
+    }
+    let props: Vec<_> = block.properties.iter().collect();
+    if u16::try_from(props.len()).is_err() {
+        return Err(too_big("block property count"));
+    }
+    for (key, value) in props {
+        if u8::try_from(key.len()).is_err() {
+            return Err(too_big("property key"));
+        }
+        check_property_value(value)?;
+    }
+    Ok(())
+}
+
+/// Same as [`check_block_encodable`] for a document's zone maps.
+pub fn check_zone_map_encodable(zm: &ZoneMaps) -> Result<(), MqdbError> {
+    let fits = |s: &str| u16::try_from(s.len()).is_ok();
+    let ok = [
+        zm.heading_slugs.len(),
+        zm.heading_contents.len(),
+        zm.code_languages.len(),
+        zm.frontmatter_keys.len(),
+        zm.tags.len(),
+        zm.frontmatter.len(),
+    ]
+    .iter()
+    .all(|n| u16::try_from(*n).is_ok())
+        && zm.heading_slugs.iter().all(|s| fits(s))
+        && zm.heading_contents.iter().all(|s| fits(s))
+        && zm.code_languages.iter().all(|s| fits(s))
+        && zm.frontmatter_keys.iter().all(|s| fits(s))
+        && zm.tags.iter().all(|s| fits(s))
+        && zm.title.as_deref().is_none_or(fits);
+    if !ok {
+        return Err(too_big("document metadata"));
+    }
+    for (key, value) in &zm.frontmatter {
+        if !fits(key) {
+            return Err(too_big("frontmatter key"));
+        }
+        check_property_value(value)?;
+    }
+    Ok(())
+}
+
 fn usize_from_u32(value: u32, field: &str) -> Result<usize, MqdbError> {
     usize::try_from(value).map_err(|_| invalid_data(format!("{field} exceeds usize range")))
 }
@@ -566,5 +642,26 @@ mod prop_tests {
             let decoded = decode_zone_map(&encode_zone_map(&zm)).unwrap();
             prop_assert_eq!(decoded, zm);
         }
+    }
+}
+
+#[cfg(test)]
+mod encodable_tests {
+    use super::*;
+
+    #[test]
+    fn a_property_key_longer_than_u8_is_rejected_not_a_panic() {
+        let mut block = Block {
+            id: 1,
+            document_id: 1,
+            block_type: BlockType::Paragraph,
+            content: String::new(),
+            span: None,
+            pre: 0,
+            post: 0,
+            properties: Properties::new(),
+        };
+        block.properties.set("k".repeat(300), PropertyValue::Null);
+        assert!(check_block_encodable(&block).is_err());
     }
 }
