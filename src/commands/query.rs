@@ -276,6 +276,20 @@ pub(crate) fn repl(args: ReplArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub(crate) fn export(args: ExportArgs) -> anyhow::Result<()> {
+    let ExportArgs { doc_id, db, output } = args;
+    let store = load_store(&db)?;
+    let doc = store
+        .get_document(doc_id)
+        .ok_or_else(|| anyhow::anyhow!("Document {} not found", doc_id))?;
+    let md = mq_db::export::document_to_markdown(doc);
+    match output {
+        Some(p) => std::fs::write(p, md)?,
+        None => print!("{md}"),
+    }
+    Ok(())
+}
+
 pub(crate) fn show(args: ShowArgs) -> anyhow::Result<()> {
     let ShowArgs { doc_id, db } = args;
     let store = load_store(&db)?;
