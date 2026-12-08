@@ -5,3 +5,5 @@ target
 /work
 book
 *.bak
+*.mq-db.lock
+*.mq-db.tmp.lock
