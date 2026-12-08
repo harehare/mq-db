@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 /// `known_columns` is the pre-WHERE FROM schema, so a wildcard keeps its
 /// names when WHERE filters out every row.
-fn projection_columns(
+pub(super) fn projection_columns(
     projection: &[SelectItem],
     first_row: Option<&Row>,
     known_columns: &[String],
@@ -63,7 +63,7 @@ enum ProjItem<'e> {
     Other(&'e SelectItem),
 }
 
-struct Projector<'e> {
+pub(super) struct Projector<'e> {
     wildcard_only: bool,
     // Window results computed for this SELECT live in trailing hidden columns.
     visible: usize,
@@ -71,7 +71,7 @@ struct Projector<'e> {
 }
 
 impl<'e> Projector<'e> {
-    fn new(projection: &'e [SelectItem], columns: &Arc<[String]>) -> Self {
+    pub(super) fn new(projection: &'e [SelectItem], columns: &Arc<[String]>) -> Self {
         Self {
             visible: columns
                 .iter()
@@ -93,7 +93,7 @@ impl<'e> Projector<'e> {
         }
     }
 
-    fn project(&self, row: &Row) -> Vec<Value> {
+    pub(super) fn project(&self, row: &Row) -> Vec<Value> {
         if self.wildcard_only {
             return row.values[..self.visible.min(row.values.len())].to_vec();
         }
@@ -678,7 +678,7 @@ impl<'p> Aggregator<'p> {
 /// An `ORDER BY <name>` after `GROUP BY` may refer to a `SELECT ... AS
 /// <name>` alias rather than an input column; resolve that one level so
 /// `eval_agg_expr_value` sees the aliased expression itself.
-fn resolve_order_expr_alias(expr: &Expr, projection: &[SelectItem]) -> Expr {
+pub(super) fn resolve_order_expr_alias(expr: &Expr, projection: &[SelectItem]) -> Expr {
     if let Some(e) = projection_ordinal(expr, projection) {
         return e;
     }

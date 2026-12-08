@@ -1,6 +1,8 @@
 //! `SELECT` execution: CTEs, set expressions and subqueries.
 
-use super::aggregate::{AggPlan, group_by_of, has_aggregate};
+use super::aggregate::{
+    AggPlan, Projector, group_by_of, has_aggregate, projection_columns, resolve_order_expr_alias,
+};
 use super::analysis::{
     collect_subqueries, expr_has_subquery, validate_expr_columns, validate_projection_columns,
     value_to_expr,
@@ -15,8 +17,8 @@ use super::fts::{
 use super::output::QueryOutput;
 use super::plan::{candidate_hints_for_where, from_names_unshadowed_blocks};
 use super::result_ops::{
-    apply_limit_offset, combine_set_operation, limit_expr_of, limit_offset_counts, offset_expr_of,
-    unwrap_nested,
+    TopK, apply_limit_offset, combine_set_operation, limit_expr_of, limit_offset_counts,
+    offset_expr_of, unwrap_nested,
 };
 use super::rewrite::{fold_constants, substitute_outer_refs_query};
 use super::rows::{ident_value, qualified_block_columns};
@@ -26,9 +28,9 @@ use crate::MqdbError;
 use crate::indexes::IndexHint;
 use rustc_hash::FxHashMap;
 use sqlparser::ast::{
-    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, InTarget, Query,
-    Select, SelectItem, SetExpr, SetOperator, SetQuantifier, TableFactor, TableWithJoins,
-    Value as SqlValue, Values,
+    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, InTarget, OrderByExpr,
+    OrderByKind, Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier, TableFactor,
+    TableWithJoins, Value as SqlValue, Values,
 };
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -610,6 +612,65 @@ impl<'a> SqlEngine<'a> {
         let stop_at = take
             .filter(|_| order_by.is_none() && select.distinct.is_none())
             .map(|t| t.saturating_add(skip));
+        // Without ORDER BY/DISTINCT, project each passing row straight from
+        // the scan's scratch row instead of cloning it first.
+        if order_by.is_none() && select.distinct.is_none() {
+            let projector = Projector::new(&select.projection, &columns);
+            let mut out = Vec::new();
+            let mut passed = 0usize;
+            self.scan_blocks(&columns, hint, zone_filter, &mut |row| {
+                if stop_at.is_some_and(|n| passed >= n) {
+                    return ControlFlow::Break(());
+                }
+                if passes(row) {
+                    passed += 1;
+                    if passed > skip {
+                        out.push(projector.project(row));
+                    }
+                }
+                ControlFlow::Continue(())
+            });
+            return Ok(Some(QueryOutput {
+                columns: projection_columns(&select.projection, None, &known_columns),
+                rows: out,
+            }));
+        }
+        // ORDER BY with a literal LIMIT: keep only the best rows while scanning.
+        if select.distinct.is_none()
+            && let Some(ob) = order_by
+            && let OrderByKind::Expressions(exprs) = &ob.kind
+            && let Some(keep) = take.map(|t| t.saturating_add(skip)).filter(|&k| k > 0)
+        {
+            let resolved: Vec<OrderByExpr> = exprs
+                .iter()
+                .map(|oe| OrderByExpr {
+                    expr: resolve_order_expr_alias(&oe.expr, &select.projection),
+                    ..oe.clone()
+                })
+                .collect();
+            if !known_columns.is_empty() {
+                for oe in &resolved {
+                    validate_expr_columns(&oe.expr, &known_columns)?;
+                }
+            }
+            let mut top = TopK::new(&resolved, &columns, keep);
+            self.scan_blocks(&columns, hint, zone_filter, &mut |row| {
+                if passes(row) {
+                    top.offer(row);
+                }
+                ControlFlow::Continue(())
+            });
+            return self
+                .project_and_aggregate(
+                    select,
+                    top.finish(),
+                    order_by,
+                    limit,
+                    offset,
+                    &known_columns,
+                )
+                .map(Some);
+        }
         let mut rows = Vec::new();
         self.scan_blocks(&columns, hint, zone_filter, &mut |row| {
             if stop_at.is_some_and(|n| rows.len() >= n) {
