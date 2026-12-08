@@ -17,8 +17,8 @@ use crate::{
     indexes::TokenizerKind,
     storage::{
         catalog::{
-            CatalogData, CatalogEntry, CustomTableEntry, VectorIndexEntry, ViewEntry,
-            append_catalog, read_catalog, read_catalog_at, write_catalog,
+            CatalogData, CatalogEntry, CatalogSegment, CustomTableEntry, VectorIndexEntry,
+            ViewEntry, append_catalog, read_catalog, read_catalog_segments, write_catalog,
         },
         codec::{decode_block, decode_table_rows, encode_block, encode_table_rows},
         page::{
@@ -41,6 +41,8 @@ pub struct Storage {
     path: PathBuf,
     catalog_root: u32,
     generation: u64,
+    /// Document segments of the committed catalog, reused by the next commit.
+    catalog_segments: Vec<CatalogSegment>,
 }
 
 const PAGE_TYPE_SUPERBLOCK: u32 = 7;
@@ -514,6 +516,7 @@ impl Storage {
             path: path.to_path_buf(),
             catalog_root,
             generation,
+            catalog_segments: Vec::new(),
         })
     }
     /// Create a new empty database file. Writes file header + empty catalog.
@@ -530,8 +533,16 @@ impl Storage {
                 return Err(invalid_data("superblock page allocation failed"));
             }
         }
-        let catalog_root =
-            append_catalog(&mut page_file, &[], &[], &[], &[], TokenizerKind::Word, &[])?;
+        let (catalog_root, _) = append_catalog(
+            &mut page_file,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            TokenizerKind::Word,
+            &[],
+        )?;
         page_file.sync_all()?;
         let committed_pages = page_file.num_pages;
         let commit = superblock_page(SUPERBLOCK_A, 1, catalog_root, committed_pages);
@@ -543,6 +554,7 @@ impl Storage {
             path: path.to_path_buf(),
             catalog_root,
             generation: 1,
+            catalog_segments: Vec::new(),
         })
     }
 
@@ -731,8 +743,9 @@ impl Storage {
             return self.page_file.sync_header();
         }
 
-        let catalog_root = append_catalog(
+        let (catalog_root, segments) = append_catalog(
             &mut self.page_file,
+            &self.catalog_segments,
             entries,
             custom_tables,
             content_hashes,
@@ -760,13 +773,16 @@ impl Storage {
         self.page_file.sync_all()?;
         self.catalog_root = catalog_root;
         self.generation = generation;
+        self.catalog_segments = segments;
         Ok(())
     }
 
     /// Read the catalog.
     pub fn load_catalog(&mut self) -> Result<CatalogData, MqdbError> {
         if self.generation != 0 {
-            read_catalog_at(&mut self.page_file, self.catalog_root)
+            let (data, segments) = read_catalog_segments(&mut self.page_file, self.catalog_root)?;
+            self.catalog_segments = segments;
+            Ok(data)
         } else {
             read_catalog(&mut self.page_file)
         }

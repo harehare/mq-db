@@ -148,6 +148,46 @@ impl<'a> Decoder<'a> {
     }
 }
 
+fn encode_entry(out: &mut Vec<u8>, entry: &CatalogEntry) {
+    out.extend_from_slice(&entry.document_id.to_le_bytes());
+    match &entry.path {
+        Some(path) => {
+            out.push(1);
+            out.extend_from_slice(&as_u16(path.len(), "catalog path length").to_le_bytes());
+            out.extend_from_slice(path.as_bytes());
+        }
+        None => out.push(0),
+    }
+    out.extend_from_slice(&entry.first_block_page.to_le_bytes());
+    out.extend_from_slice(&entry.num_blocks.to_le_bytes());
+    out.extend_from_slice(&as_u32(entry.zone_map_bytes.len(), "zone map length").to_le_bytes());
+    out.extend_from_slice(&entry.zone_map_bytes);
+    out.extend_from_slice(&entry.index_start_page.to_le_bytes());
+}
+
+fn decode_entry(decoder: &mut Decoder<'_>) -> Result<CatalogEntry, MqdbError> {
+    let document_id = decoder.read_u32()?;
+    let path = match decoder.read_u8()? {
+        0 => None,
+        1 => Some(decoder.read_string_u16()?),
+        value => return Err(invalid_data(format!("invalid path presence tag: {value}"))),
+    };
+    let first_block_page = decoder.read_u32()?;
+    let num_blocks = decoder.read_u32()?;
+    let zone_map_len = usize::try_from(decoder.read_u32()?)
+        .map_err(|_| invalid_data("zone map length exceeds usize range"))?;
+    let zone_map_bytes = decoder.read_exact(zone_map_len)?.to_vec();
+    let index_start_page = decoder.read_u32()?;
+    Ok(CatalogEntry {
+        document_id,
+        path,
+        first_block_page,
+        num_blocks,
+        zone_map_bytes,
+        index_start_page,
+    })
+}
+
 fn serialize_catalog(
     entries: &[CatalogEntry],
     custom_tables: &[CustomTableEntry],
@@ -158,24 +198,30 @@ fn serialize_catalog(
 ) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&as_u32(entries.len(), "catalog entry count").to_le_bytes());
-
     for entry in entries {
-        out.extend_from_slice(&entry.document_id.to_le_bytes());
-        match &entry.path {
-            Some(path) => {
-                out.push(1);
-                out.extend_from_slice(&as_u16(path.len(), "catalog path length").to_le_bytes());
-                out.extend_from_slice(path.as_bytes());
-            }
-            None => out.push(0),
-        }
-        out.extend_from_slice(&entry.first_block_page.to_le_bytes());
-        out.extend_from_slice(&entry.num_blocks.to_le_bytes());
-        out.extend_from_slice(&as_u32(entry.zone_map_bytes.len(), "zone map length").to_le_bytes());
-        out.extend_from_slice(&entry.zone_map_bytes);
-        out.extend_from_slice(&entry.index_start_page.to_le_bytes());
+        encode_entry(&mut out, entry);
     }
+    serialize_tail(
+        &mut out,
+        custom_tables,
+        content_hashes,
+        views,
+        tokenizer,
+        vector_indexes,
+    );
+    out
+}
 
+/// Everything after the document entries: tables, hashes, views, tokenizer,
+/// vector indexes.
+fn serialize_tail(
+    out: &mut Vec<u8>,
+    custom_tables: &[CustomTableEntry],
+    content_hashes: &[(u32, u64)],
+    views: &[ViewEntry],
+    tokenizer: TokenizerKind,
+    vector_indexes: &[VectorIndexEntry],
+) {
     out.extend_from_slice(&as_u32(custom_tables.len(), "custom table count").to_le_bytes());
     for ct in custom_tables {
         out.extend_from_slice(&as_u16(ct.name.len(), "table name length").to_le_bytes());
@@ -228,8 +274,6 @@ fn serialize_catalog(
             out.extend_from_slice(&vi.table_rows.to_le_bytes());
         }
     }
-
-    out
 }
 
 pub fn write_catalog(
@@ -278,27 +322,24 @@ pub fn write_catalog(
     Ok(())
 }
 
-/// Append an immutable catalog chain and return its first page id.
-///
-/// No reachable page is overwritten.  The caller must make the pages durable
-/// and then publish this returned root through its commit record.
-pub fn append_catalog(
-    pf: &mut PageFile,
-    entries: &[CatalogEntry],
-    custom_tables: &[CustomTableEntry],
-    content_hashes: &[(u32, u64)],
-    views: &[ViewEntry],
-    tokenizer: TokenizerKind,
-    vector_indexes: &[VectorIndexEntry],
-) -> Result<u32, MqdbError> {
-    let bytes = serialize_catalog(
-        entries,
-        custom_tables,
-        content_hashes,
-        views,
-        tokenizer,
-        vector_indexes,
-    );
+/// Marks a root whose document entries live in separate segments. It sits
+/// where the entry count would, so a root of the older inline layout never
+/// starts with it.
+const SEGMENTED_MARKER: u32 = u32::MAX;
+
+/// Documents per segment. A commit rewrites only segments whose bytes changed.
+const SEGMENT_ENTRIES: usize = 64;
+
+/// A committed document segment: its first page and encoded bytes (without
+/// page padding).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatalogSegment {
+    pub first_page: u32,
+    pub bytes: Vec<u8>,
+}
+
+/// Appends `bytes` as a contiguous chain and returns its first page id.
+fn append_chain(pf: &mut PageFile, bytes: &[u8]) -> Result<u32, MqdbError> {
     let chunks: Vec<&[u8]> = if bytes.is_empty() {
         vec![&[]]
     } else {
@@ -327,6 +368,86 @@ pub fn append_catalog(
     Ok(first_page)
 }
 
+/// Append an immutable catalog and return its root page id.
+///
+/// Small catalogs are one inline chain. Larger ones keep documents in
+/// fixed-size segments: a segment whose bytes equal the one `previous` holds
+/// at the same position is referenced again instead of rewritten, so a commit
+/// writes O(changed) pages plus a root. Returns the new segment list for the
+/// caller to keep once the commit is published.
+///
+/// No reachable page is overwritten. The caller must make the pages durable
+/// and then publish the returned root through its commit record.
+#[allow(clippy::too_many_arguments)]
+pub fn append_catalog(
+    pf: &mut PageFile,
+    previous: &[CatalogSegment],
+    entries: &[CatalogEntry],
+    custom_tables: &[CustomTableEntry],
+    content_hashes: &[(u32, u64)],
+    views: &[ViewEntry],
+    tokenizer: TokenizerKind,
+    vector_indexes: &[VectorIndexEntry],
+) -> Result<(u32, Vec<CatalogSegment>), MqdbError> {
+    if entries.len() <= SEGMENT_ENTRIES {
+        let bytes = serialize_catalog(
+            entries,
+            custom_tables,
+            content_hashes,
+            views,
+            tokenizer,
+            vector_indexes,
+        );
+        return Ok((append_chain(pf, &bytes)?, Vec::new()));
+    }
+
+    let mut hashes: std::collections::HashMap<u32, u64> = content_hashes.iter().copied().collect();
+    let mut segments: Vec<CatalogSegment> = Vec::new();
+    for (index, chunk) in entries.chunks(SEGMENT_ENTRIES).enumerate() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&as_u32(chunk.len(), "segment entry count").to_le_bytes());
+        let mut chunk_hashes = Vec::new();
+        for entry in chunk {
+            encode_entry(&mut bytes, entry);
+            if let Some(h) = hashes.remove(&entry.document_id) {
+                chunk_hashes.push((entry.document_id, h));
+            }
+        }
+        bytes.extend_from_slice(&as_u32(chunk_hashes.len(), "segment hash count").to_le_bytes());
+        for (id, h) in &chunk_hashes {
+            bytes.extend_from_slice(&id.to_le_bytes());
+            bytes.extend_from_slice(&h.to_le_bytes());
+        }
+        match previous.get(index) {
+            Some(prev) if prev.bytes == bytes => segments.push(prev.clone()),
+            _ => {
+                let first_page = append_chain(pf, &bytes)?;
+                segments.push(CatalogSegment { first_page, bytes });
+            }
+        }
+    }
+
+    // Hashes of ids with no entry stay in the root, in a stable order.
+    let mut orphans: Vec<(u32, u64)> = hashes.into_iter().collect();
+    orphans.sort_unstable();
+
+    let mut root = Vec::new();
+    root.extend_from_slice(&SEGMENTED_MARKER.to_le_bytes());
+    root.extend_from_slice(&as_u32(segments.len(), "catalog segment count").to_le_bytes());
+    for seg in &segments {
+        root.extend_from_slice(&seg.first_page.to_le_bytes());
+    }
+    serialize_tail(
+        &mut root,
+        custom_tables,
+        &orphans,
+        views,
+        tokenizer,
+        vector_indexes,
+    );
+    Ok((append_chain(pf, &root)?, segments))
+}
+
 /// Read a catalog chain from an explicit root.  v8 obtains that root from a
 /// checksummed superblock; legacy files still use page 1 via `read_catalog`.
 pub fn read_catalog_at(pf: &mut PageFile, start_page: u32) -> Result<CatalogData, MqdbError> {
@@ -345,7 +466,7 @@ pub fn read_catalog(pf: &mut PageFile) -> Result<CatalogData, MqdbError> {
     read_catalog_from(pf, 1)
 }
 
-fn read_catalog_from(pf: &mut PageFile, start_page: u32) -> Result<CatalogData, MqdbError> {
+fn read_chain(pf: &mut PageFile, start_page: u32) -> Result<Vec<u8>, MqdbError> {
     let mut bytes = Vec::new();
     let mut page_id = start_page;
     let mut visited = HashSet::new();
@@ -375,34 +496,57 @@ fn read_catalog_from(pf: &mut PageFile, start_page: u32) -> Result<CatalogData, 
         }
         page_id = next_page;
     }
+    Ok(bytes)
+}
 
+fn read_catalog_from(pf: &mut PageFile, start_page: u32) -> Result<CatalogData, MqdbError> {
+    read_catalog_segments(pf, start_page).map(|(data, _)| data)
+}
+
+/// Like [`read_catalog_at`], also returning the document segments the root
+/// references so the writer can reuse them.
+pub fn read_catalog_segments(
+    pf: &mut PageFile,
+    start_page: u32,
+) -> Result<(CatalogData, Vec<CatalogSegment>), MqdbError> {
+    let bytes = read_chain(pf, start_page)?;
     let mut decoder = Decoder::new(&bytes);
-    let entry_count = usize::try_from(decoder.read_u32()?)
-        .map_err(|_| invalid_data("catalog entry count exceeds usize range"))?;
-    let mut entries = Vec::with_capacity(entry_count);
+    let entry_count = decoder.read_u32()?;
+    let mut segments = Vec::new();
+    let mut entries = Vec::new();
+    let mut seg_hashes: Vec<(u32, u64)> = Vec::new();
 
-    for _ in 0..entry_count {
-        let document_id = decoder.read_u32()?;
-        let path = match decoder.read_u8()? {
-            0 => None,
-            1 => Some(decoder.read_string_u16()?),
-            value => return Err(invalid_data(format!("invalid path presence tag: {value}"))),
-        };
-        let first_block_page = decoder.read_u32()?;
-        let num_blocks = decoder.read_u32()?;
-        let zone_map_len = usize::try_from(decoder.read_u32()?)
-            .map_err(|_| invalid_data("zone map length exceeds usize range"))?;
-        let zone_map_bytes = decoder.read_exact(zone_map_len)?.to_vec();
-
-        let index_start_page = decoder.read_u32()?;
-        entries.push(CatalogEntry {
-            document_id,
-            path,
-            first_block_page,
-            num_blocks,
-            zone_map_bytes,
-            index_start_page,
-        });
+    if entry_count == SEGMENTED_MARKER {
+        let seg_count = usize::try_from(decoder.read_u32()?)
+            .map_err(|_| invalid_data("catalog segment count exceeds usize range"))?;
+        let mut pages = Vec::new();
+        for _ in 0..seg_count {
+            pages.push(decoder.read_u32()?);
+        }
+        for first_page in pages {
+            let seg_bytes = read_chain(pf, first_page)?;
+            let mut seg = Decoder::new(&seg_bytes);
+            let count = seg.read_u32()?;
+            for _ in 0..count {
+                entries.push(decode_entry(&mut seg)?);
+            }
+            let hash_count = seg.read_u32()?;
+            for _ in 0..hash_count {
+                seg_hashes.push((seg.read_u32()?, seg.read_u64()?));
+            }
+            let used = seg.pos;
+            segments.push(CatalogSegment {
+                first_page,
+                bytes: seg_bytes[..used].to_vec(),
+            });
+        }
+    } else {
+        let entry_count = usize::try_from(entry_count)
+            .map_err(|_| invalid_data("catalog entry count exceeds usize range"))?;
+        entries.reserve(entry_count.min(decoder.remaining()));
+        for _ in 0..entry_count {
+            entries.push(decode_entry(&mut decoder)?);
+        }
     }
 
     let custom_tables = if decoder.remaining() >= 4 {
@@ -444,6 +588,12 @@ fn read_catalog_from(pf: &mut PageFile, start_page: u32) -> Result<CatalogData, 
         hashes
     } else {
         vec![]
+    };
+    let content_hashes = if seg_hashes.is_empty() {
+        content_hashes
+    } else {
+        seg_hashes.extend(content_hashes);
+        seg_hashes
     };
 
     let views = if decoder.remaining() >= 4 {
@@ -488,12 +638,15 @@ fn read_catalog_from(pf: &mut PageFile, start_page: u32) -> Result<CatalogData, 
     }
 
     Ok((
-        entries,
-        custom_tables,
-        content_hashes,
-        views,
-        tokenizer,
-        vector_indexes,
+        (
+            entries,
+            custom_tables,
+            content_hashes,
+            views,
+            tokenizer,
+            vector_indexes,
+        ),
+        segments,
     ))
 }
 
@@ -726,5 +879,95 @@ mod tests {
 
             let _ = std::fs::remove_file(&path);
         }
+    }
+}
+
+#[cfg(test)]
+mod segment_tests {
+    use super::*;
+
+    fn entry(id: u32) -> CatalogEntry {
+        CatalogEntry {
+            document_id: id,
+            path: Some(format!("doc-{id}.md")),
+            first_block_page: id + 10,
+            num_blocks: 3,
+            zone_map_bytes: vec![7; 40],
+            index_start_page: 0,
+        }
+    }
+
+    fn new_file(name: &str) -> (PageFile, std::path::PathBuf) {
+        let path =
+            std::env::temp_dir().join(format!("mqdb-seg-{name}-{}.mq-db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        (PageFile::create(&path).unwrap(), path)
+    }
+
+    #[test]
+    fn unchanged_segments_are_reused_and_round_trip() {
+        let (mut pf, path) = new_file("reuse");
+        let entries: Vec<_> = (0..1000).map(entry).collect();
+        let hashes: Vec<_> = (0..1000u32).map(|i| (i, u64::from(i) * 3)).collect();
+        let t = TokenizerKind::Word;
+
+        let (root, segs) =
+            append_catalog(&mut pf, &[], &entries, &[], &hashes, &[], t, &[]).unwrap();
+        assert!(segs.len() > 1);
+        let (data, read_segs) = read_catalog_segments(&mut pf, root).unwrap();
+        assert_eq!(data.0, entries);
+        let mut got = data.2.clone();
+        got.sort_unstable();
+        assert_eq!(got, hashes);
+        assert_eq!(read_segs, segs);
+
+        // Append one document: only the last segment and the root are written.
+        let mut more = entries.clone();
+        more.push(entry(1000));
+        let before = pf.num_pages;
+        let (root2, segs2) =
+            append_catalog(&mut pf, &segs, &more, &[], &hashes, &[], t, &[]).unwrap();
+        let written = pf.num_pages - before;
+        assert!(
+            written <= 4,
+            "wrote {written} pages for one appended document"
+        );
+        assert_eq!(read_catalog_segments(&mut pf, root2).unwrap().0.0, more);
+        assert_eq!(segs2[0], segs[0]);
+
+        // Change one document in the middle: one segment is rewritten.
+        let mut edited = more.clone();
+        edited[500].num_blocks = 9;
+        let before = pf.num_pages;
+        let (root3, _) =
+            append_catalog(&mut pf, &segs2, &edited, &[], &hashes, &[], t, &[]).unwrap();
+        assert!(pf.num_pages - before <= 4);
+        assert_eq!(read_catalog_segments(&mut pf, root3).unwrap().0.0, edited);
+
+        drop(pf);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn orphan_hashes_survive_segmented_layout() {
+        let (mut pf, path) = new_file("orphan");
+        let entries: Vec<_> = (0..200).map(entry).collect();
+        let hashes = vec![(5u32, 1u64), (9999, 2)];
+        let (root, _) = append_catalog(
+            &mut pf,
+            &[],
+            &entries,
+            &[],
+            &hashes,
+            &[],
+            TokenizerKind::Word,
+            &[],
+        )
+        .unwrap();
+        let mut got = read_catalog_segments(&mut pf, root).unwrap().0.2;
+        got.sort_unstable();
+        assert_eq!(got, hashes);
+        drop(pf);
+        let _ = std::fs::remove_file(&path);
     }
 }
