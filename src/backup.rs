@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use crate::accesslog::format_timestamp;
 use crate::error::MqdbError;
 use crate::storage::Storage;
-use crate::storage::page::{FILE_VERSION, PAGE_SIZE, readable_versions};
+use crate::storage::page::{FILE_VERSION, PAGE_SIZE, SUPERBLOCK_VERSION, readable_versions};
 use crate::wal;
 
 fn err(msg: impl Into<String>) -> MqdbError {
@@ -547,7 +547,7 @@ pub fn restore(dir: &Path, target: Target, output: &Path) -> Result<RestoreRepor
                 state.generation, plan.generation
             )));
         }
-        let report = check(&tmp);
+        let report = check_with(&tmp, false);
         if !report.ok {
             return Err(err(format!(
                 "restored store failed its check: {}",
@@ -613,6 +613,12 @@ pub struct CheckReport {
 /// every page the catalog reaches (checksums, chains, decoding), indexes,
 /// and its log. Problems are collected, not thrown.
 pub fn check(path: &Path) -> CheckReport {
+    check_with(path, true)
+}
+
+/// `require_current: false` accepts older readable superblock formats (v8),
+/// as in a restored snapshot.
+fn check_with(path: &Path, require_current: bool) -> CheckReport {
     let mut r = CheckReport {
         path: path.display().to_string(),
         ok: false,
@@ -632,12 +638,15 @@ pub fn check(path: &Path) -> CheckReport {
         Some(v) if !readable_versions().contains(&v) => {
             r.problems.push(format!("store format {v} is not readable by this build"))
         }
-        Some(v) if v != FILE_VERSION => r.problems.push(format!(
+        Some(v) if require_current && v != FILE_VERSION => r.problems.push(format!(
             "store format {v} is older than the current {FILE_VERSION}; it can be read but not backed up or logged until migrated"
         )),
         Some(_) => {}
     }
-    let commit = if r.store_format == Some(FILE_VERSION) {
+    let commit = if r.store_format.is_some_and(|v| {
+        v == FILE_VERSION
+            || (!require_current && v >= SUPERBLOCK_VERSION && readable_versions().contains(&v))
+    }) {
         match Storage::peek_commit(path) {
             Ok(c) => {
                 r.generation = Some(c.generation);
@@ -748,5 +757,76 @@ mod tests {
         ] {
             assert_eq!(parse_timestamp(&at(ms)), Some(ms));
         }
+    }
+
+    use crate::DocumentStore;
+    use crate::storage::tests::patch_version;
+
+    /// Rewrites a base backup as a v8 store and fixes its sidecar to match.
+    fn demote_base_to_v8(dir: &Path, info: &BackupInfo) {
+        let base = dir.join(&info.file);
+        patch_version(&base, 8);
+        let mut j = info.clone();
+        j.sha256 = file_sha256(&base).unwrap();
+        j.store_format = 8;
+        fs::write(
+            dir.join(format!("{}.json", info.file)),
+            serde_json::to_string(&j).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn texts(path: &Path) -> Vec<String> {
+        let mut v: Vec<_> = DocumentStore::load(path)
+            .unwrap()
+            .documents()
+            .iter()
+            .filter_map(|d| d.path.as_ref().map(|p| p.display().to_string()))
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn restore_accepts_a_v8_base_without_a_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("s.mq-db");
+        let bk = dir.path().join("bk");
+        let mut s = DocumentStore::new();
+        s.upsert_document(Path::new("a.md"), "# A\n").unwrap();
+        s.save(&db).unwrap();
+        let info = take_backup(&db, &bk).unwrap();
+        demote_base_to_v8(&bk, &info);
+
+        let out = dir.path().join("r.mq-db");
+        let rep = restore(&bk, Target::Latest, &out).unwrap();
+        assert_eq!(rep.applied_commits, 0);
+        assert_eq!(DocumentStore::file_version(&out).unwrap(), 8);
+        assert_eq!(texts(&out), ["a.md"]);
+        assert!(check_with(&out, false).ok);
+        assert!(!check(&out).ok, "plain check still flags the old format");
+    }
+
+    #[test]
+    fn restore_replays_the_log_onto_a_v8_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("s.mq-db");
+        let bk = dir.path().join("bk");
+        let mut s = DocumentStore::new();
+        s.upsert_document(Path::new("a.md"), "# A\n").unwrap();
+        s.save(&db).unwrap();
+        let mut live = DocumentStore::open(&db).unwrap();
+        live.enable_wal().unwrap();
+        let info = take_backup(&db, &bk).unwrap();
+        assert!(info.timeline.is_some());
+        live.upsert_document(Path::new("b.md"), "# B\n").unwrap();
+        archive_wal(&db, &bk).unwrap();
+        demote_base_to_v8(&bk, &info);
+
+        let out = dir.path().join("r.mq-db");
+        let rep = restore(&bk, Target::Latest, &out).unwrap();
+        assert_eq!(rep.applied_commits, 1);
+        assert_eq!(DocumentStore::file_version(&out).unwrap(), 8);
+        assert_eq!(texts(&out), ["a.md", "b.md"]);
     }
 }

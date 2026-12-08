@@ -314,6 +314,84 @@ pub fn log_continues_store(wal_path: &Path, store: &Path) -> bool {
     proven
 }
 
+/// Redoes the log's last commit in `page_file` when the file is exactly one
+/// commit behind and the log provably continues it. Returns whether it did.
+fn redo_pending_commit(
+    wal_path: &Path,
+    header: crate::wal::Header,
+    last: &Option<crate::wal::Commit>,
+    db: &Option<(u64, u32, Box<[u8; crate::storage::page::PAGE_SIZE]>)>,
+    page_file: &mut PageFile,
+) -> Result<bool, MqdbError> {
+    use crate::wal;
+    let db_generation = db.as_ref().map_or(0, |(g, _, _)| *g);
+    let Some(c) = last else { return Ok(false) };
+    if c.generation != db_generation + 1 || db_generation == 0 {
+        return Ok(false);
+    }
+    // The log header records no fingerprint of the file the first commit
+    // builds on, so redo only when the log holds the commit this file is
+    // at and that commit matches the file. A foreign log is set aside.
+    let mut groups = wal::Groups::open(wal_path)?;
+    let mut redo = None;
+    // The first commit has no predecessor in the log: the header's
+    // fingerprint of its base file vouches for it.
+    let mut proven = header.base_generation == db_generation
+        && header.base_digest == file_fingerprint(page_file);
+    while let Some(g) = groups.next_group() {
+        if g.commit.generation == db_generation
+            && let Some((_, slot, image)) = db
+        {
+            proven = commit_matches_file(&g.commit, *slot, image, page_file);
+        }
+        redo = Some(g);
+    }
+    let (true, Some(g)) = (proven, redo) else {
+        return Ok(false);
+    };
+    for (id, image) in &g.pages {
+        page_file.redo_page(*id, image)?;
+    }
+    page_file.redo_page(g.commit.slot, &g.commit.superblock)?;
+    page_file.sync_all()?;
+    Ok(true)
+}
+
+/// For migration: redoes a commit a crash left only in the log of an older
+/// (read-only) format store, so the snapshot being rewritten includes it.
+/// The caller holds the write lock.
+pub(crate) fn recover_legacy_commit(path: &Path) -> Result<(), MqdbError> {
+    use crate::wal;
+    let wal_path = wal::path_for(path);
+    if !wal_path.exists() {
+        return Ok(());
+    }
+    let mut page_file = PageFile::open(path)?;
+    if page_file.version < crate::storage::page::SUPERBLOCK_VERSION {
+        return Ok(());
+    }
+    let header = wal::read_header(&wal_path)?;
+    let last = wal::repair(&wal_path)?;
+    let db = newest_superblock(&mut page_file);
+    redo_pending_commit(&wal_path, header, &last, &db, &mut page_file)?;
+    Ok(())
+}
+
+/// Moves the log aside as `<db>.wal.<timeline>.old` so it stays available
+/// for historical restore.
+pub(crate) fn rotate_wal(path: &Path) -> Result<(), MqdbError> {
+    use crate::wal;
+    let wal_path = wal::path_for(path);
+    if !wal_path.exists() {
+        return Ok(());
+    }
+    let header = wal::read_header(&wal_path)?;
+    let mut old = wal_path.clone().into_os_string();
+    old.push(format!(".{:016x}.old", header.timeline));
+    std::fs::rename(&wal_path, &old)?;
+    Ok(())
+}
+
 /// Brings the store file and its redo log (`<db>.wal`) into agreement and
 /// returns a writer for the log; `None` if the store has no log.
 ///
@@ -352,35 +430,8 @@ fn recover_wal(
         return Ok(Some(wal::Writer::open(&wal_path)?));
     }
 
-    if let Some(c) = &last
-        && c.generation == db_generation + 1
-        && db_generation > 0
-    {
-        // The log header records no fingerprint of the file the first commit
-        // builds on, so redo only when the log holds the commit this file is
-        // at and that commit matches the file. A foreign log is set aside.
-        let mut groups = wal::Groups::open(&wal_path)?;
-        let mut redo = None;
-        // The first commit has no predecessor in the log: the header's
-        // fingerprint of its base file vouches for it.
-        let mut proven = header.base_generation == db_generation
-            && header.base_digest == file_fingerprint(page_file);
-        while let Some(g) = groups.next_group() {
-            if g.commit.generation == db_generation
-                && let Some((_, slot, image)) = &db
-            {
-                proven = commit_matches_file(&g.commit, *slot, image, page_file);
-            }
-            redo = Some(g);
-        }
-        if let (true, Some(g)) = (proven, redo) {
-            for (id, image) in &g.pages {
-                page_file.redo_page(*id, image)?;
-            }
-            page_file.redo_page(g.commit.slot, &g.commit.superblock)?;
-            page_file.sync_all()?;
-            return Ok(Some(wal::Writer::open(&wal_path)?));
-        }
+    if redo_pending_commit(&wal_path, header, &last, &db, page_file)? {
+        return Ok(Some(wal::Writer::open(&wal_path)?));
     }
 
     let mut old = wal_path.clone().into_os_string();
@@ -1450,6 +1501,56 @@ pub(crate) mod tests {
         }
         drop(s);
         assert_eq!(DocumentStore::load(&path).unwrap().documents().len(), 101);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn migrating_v8_folds_in_a_commit_that_only_reached_the_log() {
+        let path = test_file_path("v8-pending-wal");
+        cleanup(&path);
+        let mut store = DocumentStore::new();
+        store.add_str("# A\n").unwrap();
+        store.save(&path).unwrap();
+        let mut live = DocumentStore::open(&path).unwrap();
+        live.enable_wal().unwrap();
+        live.upsert_document(Path::new("one.md"), "# One\n")
+            .unwrap();
+        let behind = path.with_extension("behind");
+        std::fs::copy(&path, &behind).unwrap();
+        live.upsert_document(Path::new("two.md"), "# Two\n")
+            .unwrap();
+        drop(live);
+        // Crash between the log sync and the superblock write: the file is
+        // one commit behind the log.
+        std::fs::copy(&behind, &path).unwrap();
+        std::fs::remove_file(&behind).unwrap();
+        patch_version(&path, 8);
+
+        assert_eq!(DocumentStore::migrate(&path).unwrap(), 8);
+        let paths = |p: &Path| {
+            let mut v: Vec<_> = DocumentStore::load(p)
+                .unwrap()
+                .documents()
+                .iter()
+                .filter_map(|d| d.path.as_ref().map(|x| x.display().to_string()))
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(paths(&path), ["one.md", "two.md"]);
+        let wal = crate::wal::path_for(&path);
+        assert!(!wal.exists(), "old log is rotated away");
+        let name = wal.file_name().unwrap().to_string_lossy().into_owned();
+        let kept = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.starts_with(&name) && n.ends_with(".old")
+            });
+        assert!(kept, "old log is preserved");
+        drop(DocumentStore::open(&path).unwrap());
+        assert_eq!(paths(&path), ["one.md", "two.md"]);
         cleanup(&path);
     }
 

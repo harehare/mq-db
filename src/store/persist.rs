@@ -499,8 +499,12 @@ impl DocumentStore {
         if old_version == FILE_VERSION {
             return Ok(old_version);
         }
+        // A crash can leave one v8 commit only in the log; fold it in first.
+        crate::storage::recover_legacy_commit(path)?;
         let store = Self::load(path)?;
         store.save_inner(path, true)?;
+        // The rewrite restarts generations; keep the old log for restore.
+        crate::storage::rotate_wal(path)?;
         Ok(old_version)
     }
 }
