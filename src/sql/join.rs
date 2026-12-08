@@ -20,13 +20,31 @@ pub(super) fn parse_display_value(s: &str) -> Value {
 }
 
 pub(super) fn output_to_rows(out: &QueryOutput, prefix: &str) -> Vec<Row> {
+    let columns: Arc<[String]> = out.columns.clone().into();
     out.rows
         .iter()
         .map(|r| {
             qualify_row(
                 Row {
-                    columns: out.columns.clone().into(),
+                    columns: Arc::clone(&columns),
                     values: r.clone(),
+                },
+                prefix,
+            )
+        })
+        .collect()
+}
+
+/// [`output_to_rows`] for an output nobody else holds: moves the cells.
+pub(super) fn into_rows(out: QueryOutput, prefix: &str) -> Vec<Row> {
+    let columns: Arc<[String]> = out.columns.into();
+    out.rows
+        .into_iter()
+        .map(|values| {
+            qualify_row(
+                Row {
+                    columns: Arc::clone(&columns),
+                    values,
                 },
                 prefix,
             )

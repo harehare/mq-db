@@ -4,8 +4,8 @@ use super::compiled::CompiledExpr;
 use super::engine::SqlEngine;
 use super::external::resolve_table_function;
 use super::join::{
-    combine_into, combine_rows, combined_columns, cross_join, hash_equi_join, null_extend_row,
-    null_extended_columns, output_to_rows,
+    combine_into, combine_rows, combined_columns, cross_join, hash_equi_join, into_rows,
+    null_extend_row, null_extended_columns, output_to_rows,
 };
 use super::output::QueryOutput;
 use super::parsed::StatementFacts;
@@ -186,7 +186,7 @@ impl<'a> SqlEngine<'a> {
                     }
                     out.columns = a.columns.iter().map(|c| c.name.value.clone()).collect();
                 }
-                return Ok(output_to_rows(&out, prefix));
+                return Ok(into_rows(out, prefix));
             }
             _ => return Err(MqdbError::SqlExec("unsupported FROM clause".into())),
         };
@@ -392,10 +392,7 @@ impl<'a> SqlEngine<'a> {
         sql_text: &str,
         prefix: &str,
     ) -> Result<Vec<Row>, MqdbError> {
-        Ok(output_to_rows(
-            &self.exec_view_query(name, sql_text)?,
-            prefix,
-        ))
+        Ok(into_rows(self.exec_view_query(name, sql_text)?, prefix))
     }
 }
 
