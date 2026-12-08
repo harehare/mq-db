@@ -59,22 +59,36 @@ pub(super) fn combined_columns(l: &Columns, r: &Columns) -> Columns {
 }
 
 pub(super) fn combine_rows(l: &Row, r: &Row) -> Row {
-    let mut vals = Vec::with_capacity(l.values.len() + r.values.len());
-    vals.extend(l.values.iter().cloned());
-    vals.extend(r.values.iter().cloned());
-    Row {
+    let mut row = Row {
         columns: combined_columns(&l.columns, &r.columns),
-        values: vals,
-    }
+        values: Vec::with_capacity(l.values.len() + r.values.len()),
+    };
+    combine_into(&mut row, l, r);
+    row
+}
+
+/// Overwrites `row`'s values with `l`'s then `r`'s, keeping its allocation;
+/// `row.columns` must already be the combined set.
+pub(super) fn combine_into(row: &mut Row, l: &Row, r: &Row) {
+    row.values.clear();
+    row.values.extend(l.values.iter().cloned());
+    row.values.extend(r.values.iter().cloned());
+}
+
+/// The columns of `l` NULL-extended over `right_cols`, built once per join.
+pub(super) fn null_extended_columns(l: &Row, right_cols: &[String]) -> Arc<[String]> {
+    l.columns.iter().chain(right_cols).cloned().collect()
 }
 
 /// Extends a left row with NULLs for every right-hand column, for a `LEFT
-/// JOIN` left row that found no matching partner.
-pub(super) fn null_extend_row(l: &Row, right_cols: &[String]) -> Row {
-    let mut vals = l.values.clone();
-    vals.extend(right_cols.iter().map(|_| Value::Null));
+/// JOIN` left row that found no matching partner. `columns` is
+/// [`null_extended_columns`] for the same join.
+pub(super) fn null_extend_row(l: &Row, columns: &Arc<[String]>) -> Row {
+    let mut vals = Vec::with_capacity(columns.len());
+    vals.extend(l.values.iter().cloned());
+    vals.resize(columns.len(), Value::Null);
     Row {
-        columns: l.columns.iter().chain(right_cols).cloned().collect(),
+        columns: Arc::clone(columns),
         values: vals,
     }
 }
@@ -105,10 +119,9 @@ pub(super) fn hash_equi_join(
     right_cols: &[String],
 ) -> Vec<Row> {
     let (Some(first_l), Some(first_r)) = (left.first(), right.first()) else {
-        return if outer {
-            left.iter()
-                .map(|l| null_extend_row(l, right_cols))
-                .collect()
+        return if outer && let Some(l) = left.first() {
+            let ext = null_extended_columns(l, right_cols);
+            left.iter().map(|l| null_extend_row(l, &ext)).collect()
         } else {
             Vec::new()
         };
@@ -127,6 +140,11 @@ pub(super) fn hash_equi_join(
         }
     }
 
+    let ext = null_extended_columns(first_l, right_cols);
+    let mut scratch = Row {
+        columns: combined_columns(&first_l.columns, &first_r.columns),
+        values: Vec::new(),
+    };
     let mut out = Vec::new();
     for l in &left {
         let mut matched = false;
@@ -134,15 +152,15 @@ pub(super) fn hash_equi_join(
             && let Some(candidates) = buckets.get(&key)
         {
             for &i in candidates {
-                let combined = combine_rows(l, &right[i]);
-                if predicate.is_truthy(&combined) {
+                combine_into(&mut scratch, l, &right[i]);
+                if predicate.is_truthy(&scratch) {
                     matched = true;
-                    out.push(combined);
+                    out.push(scratch.clone());
                 }
             }
         }
         if outer && !matched {
-            out.push(null_extend_row(l, right_cols));
+            out.push(null_extend_row(l, &ext));
         }
     }
     out

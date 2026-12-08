@@ -4,7 +4,8 @@ use super::compiled::CompiledExpr;
 use super::engine::SqlEngine;
 use super::external::resolve_table_function;
 use super::join::{
-    combine_rows, combined_columns, cross_join, hash_equi_join, null_extend_row, output_to_rows,
+    combine_into, combine_rows, combined_columns, cross_join, hash_equi_join, null_extend_row,
+    null_extended_columns, output_to_rows,
 };
 use super::output::QueryOutput;
 use super::parsed::StatementFacts;
@@ -104,17 +105,22 @@ impl<'a> SqlEngine<'a> {
                                 &resolved,
                                 &combined_columns(&left_cols, &right_cols),
                             );
+                            let ext = rows.first().map(|l| null_extended_columns(l, &right_cols));
+                            let mut scratch = Row {
+                                columns: combined_columns(&left_cols, &right_cols),
+                                values: Vec::new(),
+                            };
                             for l in &rows {
                                 let mut matched = false;
                                 for r in &right {
-                                    let row = combine_rows(l, r);
-                                    if predicate.is_truthy(&row) {
+                                    combine_into(&mut scratch, l, r);
+                                    if predicate.is_truthy(&scratch) {
                                         matched = true;
-                                        combined.push(row);
+                                        combined.push(scratch.clone());
                                     }
                                 }
-                                if outer && !matched {
-                                    combined.push(null_extend_row(l, &right_cols));
+                                if let Some(ext) = ext.as_ref().filter(|_| outer && !matched) {
+                                    combined.push(null_extend_row(l, ext));
                                 }
                             }
                             combined
