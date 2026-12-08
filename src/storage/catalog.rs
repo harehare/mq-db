@@ -448,6 +448,40 @@ pub fn append_catalog(
     Ok((append_chain(pf, &root)?, segments))
 }
 
+/// Fingerprint of the catalog rooted at `root`, recorded in the redo log to
+/// tie it to one store's contents.
+///
+/// An inline catalog is one digest of its root page (the rule logs written
+/// before segmentation use). A segmented root holds only segment page ids, so
+/// its fingerprint also covers the bytes of every segment it references.
+pub(crate) fn catalog_fingerprint(pf: &mut PageFile, root: u32) -> Result<u64, MqdbError> {
+    use sha2::{Digest, Sha256};
+    let first = pf.read_page(root)?;
+    let count = u32::from_le_bytes(
+        first[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + 4]
+            .try_into()
+            .expect("4 bytes"),
+    );
+    if count != SEGMENTED_MARKER {
+        return Ok(crate::wal::digest(&first));
+    }
+    let root_bytes = read_chain(pf, root)?;
+    let mut decoder = Decoder::new(&root_bytes);
+    decoder.read_u32()?;
+    let seg_count = decoder.read_u32()?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"mqdb-segmented-catalog");
+    hasher.update((root_bytes.len() as u64).to_le_bytes());
+    hasher.update(&root_bytes);
+    for _ in 0..seg_count {
+        let seg = read_chain(pf, decoder.read_u32()?)?;
+        hasher.update((seg.len() as u64).to_le_bytes());
+        hasher.update(&seg);
+    }
+    let d = hasher.finalize();
+    Ok(u64::from_le_bytes(d[..8].try_into().expect("8 bytes")))
+}
+
 /// Read a catalog chain from an explicit root.  v8 obtains that root from a
 /// checksummed superblock; legacy files still use page 1 via `read_catalog`.
 pub fn read_catalog_at(pf: &mut PageFile, start_page: u32) -> Result<CatalogData, MqdbError> {

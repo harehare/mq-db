@@ -255,7 +255,7 @@ fn newest_superblock(
     best
 }
 
-/// Fingerprint of the file's current catalog root page (0 if it has none): what
+/// Fingerprint of the file's current catalog (0 if it has none): what
 /// a log header records to say which file its first commit builds on.
 fn file_fingerprint(page_file: &mut PageFile) -> u64 {
     let Some((_, _, image)) = newest_superblock(page_file) else {
@@ -266,9 +266,7 @@ fn file_fingerprint(page_file: &mut PageFile) -> u64 {
             .try_into()
             .expect("4 bytes"),
     );
-    page_file
-        .read_page(root)
-        .map_or(0, |p| crate::wal::digest(&p))
+    crate::storage::catalog::catalog_fingerprint(page_file, root).unwrap_or(0)
 }
 
 /// Whether log commit `c` is the commit `page_file` is at: same superblock
@@ -287,9 +285,8 @@ fn commit_matches_file(
     );
     c.slot == slot
         && c.superblock[..] == image[..]
-        && page_file
-            .read_page(root)
-            .is_ok_and(|p| crate::wal::digest(&p) == c.root_digest)
+        && crate::storage::catalog::catalog_fingerprint(page_file, root)
+            .is_ok_and(|d| d == c.root_digest)
 }
 
 /// Whether the log at `wal_path` provably continues the store file at
@@ -504,7 +501,7 @@ impl Storage {
                 .max_by_key(|(generation, _)| *generation)
             {
                 (root, generation)
-            } else if page_file.version == FILE_VERSION {
+            } else if page_file.version >= page::SUPERBLOCK_VERSION {
                 return Err(invalid_data("no valid v8 superblock found"));
             } else {
                 (1, 0)
@@ -730,6 +727,11 @@ impl Storage {
         tokenizer: TokenizerKind,
         vector_indexes: &[VectorIndexEntry],
     ) -> Result<(), MqdbError> {
+        if self.page_file.version == page::SUPERBLOCK_VERSION {
+            return Err(invalid_data(
+                "store file is format v8; migrate it before writing",
+            ));
+        }
         if self.page_file.version != FILE_VERSION {
             write_catalog(
                 &mut self.page_file,
@@ -1421,6 +1423,45 @@ pub(crate) mod tests {
             "The quick brown fox jumps over the lazy dog"
         );
 
+        cleanup(&path);
+    }
+
+    #[test]
+    fn inline_v8_store_reads_then_migrates_before_segmented_writes() {
+        let path = test_file_path("v8-inline");
+        cleanup(&path);
+        let mut store = DocumentStore::new();
+        store.add_str("# A\n").unwrap();
+        store.save(&path).unwrap();
+        patch_version(&path, 8);
+
+        assert_eq!(DocumentStore::file_version(&path).unwrap(), 8);
+        assert_eq!(DocumentStore::load(&path).unwrap().documents().len(), 1);
+        assert!(
+            DocumentStore::open(&path).is_err(),
+            "v8 must not be written in place"
+        );
+
+        assert_eq!(DocumentStore::migrate(&path).unwrap(), 8);
+        let mut s = DocumentStore::open(&path).unwrap();
+        for i in 0..100 {
+            s.upsert_document(Path::new(&format!("d{i}.md")), "# D\n")
+                .unwrap();
+        }
+        drop(s);
+        assert_eq!(DocumentStore::load(&path).unwrap().documents().len(), 101);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn a_newer_format_than_this_build_knows_is_rejected() {
+        let path = test_file_path("v-future");
+        cleanup(&path);
+        let mut store = DocumentStore::new();
+        store.add_str("# A\n").unwrap();
+        store.save(&path).unwrap();
+        patch_version(&path, crate::storage::page::FILE_VERSION + 1);
+        assert!(DocumentStore::load(&path).is_err());
         cleanup(&path);
     }
 
