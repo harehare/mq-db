@@ -47,6 +47,41 @@ fn select_references_table(select: &Select, name: &str) -> bool {
     })
 }
 
+/// CTEs of `query` whose only reference anywhere is one plain table in the
+/// top-level `FROM` of a single-`SELECT` body, which runs once per `WITH`
+/// materialisation, so that read may take the rows.
+fn single_use_ctes(query: &Query) -> Vec<String> {
+    use sqlparser::ast::visit_relations;
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return Vec::new();
+    };
+    let Some(with) = &query.with else {
+        return Vec::new();
+    };
+    let mut refs: FxHashMap<String, usize> = FxHashMap::default();
+    let _ = visit_relations(query, |name| {
+        if let Some(last) = name.0.last() {
+            *refs.entry(ident_value(last).to_lowercase()).or_insert(0) += 1;
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    with.cte_tables
+        .iter()
+        .map(|c| c.alias.name.value.to_lowercase())
+        .filter(|name| {
+            refs.get(name) == Some(&1)
+                && select.from.iter().any(|twj| {
+                    std::iter::once(&twj.relation)
+                        .chain(twj.joins.iter().map(|j| &j.relation))
+                        .any(|f| {
+                            matches!(f, TableFactor::Table { args: None, .. })
+                                && table_factor_ident(f).as_deref() == Some(name)
+                        })
+                })
+        })
+        .collect()
+}
+
 /// Renames `out`'s columns to `aliases` (`WITH name(a, b) AS ...`); no-op if empty.
 fn apply_column_aliases(
     name: &str,
@@ -76,7 +111,13 @@ impl<'a> SqlEngine<'a> {
         };
 
         self.cte_scopes.borrow_mut().push(FxHashMap::default());
+        let mut keys: Vec<usize> = Vec::new();
         let result = (|| {
+            let single_use = if with.recursive {
+                Vec::new()
+            } else {
+                single_use_ctes(query)
+            };
             for cte in &with.cte_tables {
                 let name = cte.alias.name.value.to_lowercase();
                 let aliases: Vec<String> = cte
@@ -89,14 +130,24 @@ impl<'a> SqlEngine<'a> {
                 // `exec_cte_body`'s own recursive-CTE handling.
                 let mut out = self.exec_cte_body(&name, &cte.query, with.recursive, &aliases)?;
                 apply_column_aliases(&name, &mut out, &aliases)?;
+                let rc = std::rc::Rc::new(out);
+                if single_use.contains(&name) {
+                    self.cte_single_use
+                        .borrow_mut()
+                        .insert(std::rc::Rc::as_ptr(&rc) as usize, false);
+                    keys.push(std::rc::Rc::as_ptr(&rc) as usize);
+                }
                 self.cte_scopes
                     .borrow_mut()
                     .last_mut()
                     .expect("scope frame just pushed above")
-                    .insert(name, std::rc::Rc::new(out));
+                    .insert(name, rc);
             }
             self.exec_query_body(query)
         })();
+        for k in keys {
+            self.cte_single_use.borrow_mut().remove(&k);
+        }
         self.cte_scopes.borrow_mut().pop();
         result
     }
