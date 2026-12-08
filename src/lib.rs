@@ -40,6 +40,7 @@ pub mod document;
 #[cfg(feature = "embed")]
 pub mod embed;
 pub mod error;
+pub mod export;
 pub mod index;
 pub mod indexes;
 pub mod metrics;
