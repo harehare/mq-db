@@ -177,8 +177,8 @@ impl DocumentStore {
         Ok(())
     }
 
-    /// Append `new_rows` to `table_name`'s on-disk row chain and flush a
-    /// lightweight catalog update, no full row rewrite. No-op for in-memory
+    /// Persist `table_name`'s changed row segments and flush a catalog
+    /// update; unchanged segments are reused, not rewritten. No-op for in-memory
     /// stores or unknown tables.
     ///
     /// This is what makes `INSERT INTO <table>` incremental: the cost is
@@ -200,25 +200,32 @@ impl DocumentStore {
         {
             let mut ct_guard = self.custom_tables.write().unwrap();
             if let Some(state) = ct_guard.get_mut(table_name) {
-                previous = Some((state.first_row_page, state.last_row_page));
-                // A table chain's tail link used to be patched in place here.
-                // That makes an uncommitted append reachable after a crash.
-                // Until table pages gain their own immutable segment map, make
-                // the chain COW as well and publish it only with the catalog.
-                let (first, last) = storage.write_table_rows(&state.rows)?;
+                previous = Some((
+                    state.first_row_page,
+                    state.last_row_page,
+                    state.segments.clone(),
+                ));
+                // Segments are immutable once written, so nothing reachable
+                // is patched in place; only dirty/new segments and the
+                // directory are appended, and they are published with the
+                // catalog.
+                let (first, segments) =
+                    storage.write_table_segments(&state.rows, &state.segments)?;
                 state.first_row_page = first;
-                state.last_row_page = last;
+                state.last_row_page = first;
+                state.segments = segments;
             }
         }
 
         let result = self.publish_appended_catalog(storage, publish);
         if result.is_err()
-            && let Some((first, last)) = previous
+            && let Some((first, last, segments)) = previous
             && let Some(state) = self.custom_tables.write().unwrap().get_mut(table_name)
         {
             // Keep the pointers consistent with the rows the caller rolls back.
             state.first_row_page = first;
             state.last_row_page = last;
+            state.segments = segments;
         }
         result
     }
@@ -264,6 +271,7 @@ impl DocumentStore {
         if let Some(state) = guard.get_mut(table_name) {
             let new_len = state.rows.len().saturating_sub(count);
             state.rows.truncate(new_len);
+            crate::storage::RowSegment::truncate(&mut state.segments, new_len);
         }
     }
 

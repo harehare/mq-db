@@ -11,14 +11,18 @@ use rustc_hash::FxHashMap;
 ///
 /// `first_row_page`/`last_row_page` track where this table's rows live in
 /// the backing storage file (0 = not persisted yet), so a SQL `INSERT`
-/// can append just the new rows to the chain instead of rewriting `rows`
-/// in full on every call. See [`Storage::write_table_rows`].
+/// can append just the new rows instead of rewriting `rows` in full on every
+/// call. `first_row_page` is the table's segment directory; `segments` mirrors
+/// it so a commit rewrites only segments whose rows changed (see
+/// [`Storage::write_table_segments`]). Empty or not summing to `rows.len()`
+/// means "unknown": everything is rewritten.
 #[derive(Clone)]
 pub(crate) struct CustomTableState {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<String>>,
     pub first_row_page: u32,
     pub last_row_page: u32,
+    pub segments: Vec<crate::storage::RowSegment>,
     pub not_null: Vec<usize>,
     pub unique: Vec<Vec<usize>>,
 }
@@ -123,9 +127,10 @@ fn persist_unsaved_table_rows(
     let mut guard = custom_tables.write().unwrap();
     for state in guard.values_mut() {
         if state.first_row_page == 0 && !state.rows.is_empty() {
-            let (first, last) = storage.write_table_rows(&state.rows)?;
+            let (first, segments) = storage.write_table_segments(&state.rows, &state.segments)?;
             state.first_row_page = first;
-            state.last_row_page = last;
+            state.last_row_page = first;
+            state.segments = segments;
         }
     }
     Ok(guard
@@ -404,6 +409,7 @@ impl DocumentStore {
                 rows,
                 first_row_page: 0,
                 last_row_page: 0,
+                segments: vec![],
                 not_null: vec![],
                 unique: vec![],
             },
@@ -1091,6 +1097,7 @@ mod rollback_tests {
                 ],
                 first_row_page: 0,
                 last_row_page: 0,
+                segments: vec![],
                 not_null: vec![],
                 unique: vec![],
             },

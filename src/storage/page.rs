@@ -17,6 +17,8 @@ pub(crate) const PAGE_TYPE_BLOCK_DATA: u32 = 3;
 pub(crate) const PAGE_TYPE_OVERFLOW: u32 = 4;
 pub(crate) const PAGE_TYPE_INDEX: u32 = 5;
 pub(crate) const PAGE_TYPE_TABLE_DATA: u32 = 6;
+/// Head of a custom table's segment directory.
+pub(crate) const PAGE_TYPE_TABLE_DIR: u32 = 7;
 
 const FILE_MAGIC: u32 = 0x4D51_4442;
 // v7 adds the persisted tokenizer tag; a v6 reader ignores it and always

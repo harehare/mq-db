@@ -223,11 +223,11 @@ pub fn sync_embeddings(
         index_built: false,
     };
 
-    // Every INSERT rewrites the table's whole row chain, and the old chain
-    // stays in the file until `vacuum`, so inserting per API batch would grow
-    // the file quadratically. Collect rows and write them in a few large
-    // INSERTs instead: when enough has piled up, at the end, and before
-    // returning an error so a failed run keeps what it already paid for.
+    // Each INSERT still appends a tail segment and a fresh segment directory,
+    // and the old ones stay in the file until `vacuum`, so inserting per API
+    // batch wastes space. Collect rows and write them in a few large INSERTs
+    // instead: when enough has piled up, at the end, and before returning an
+    // error so a failed run keeps what it already paid for.
     let mut pending: Vec<String> = Vec::new();
     let mut pending_bytes = 0usize;
     let flush = |pending: &mut Vec<String>, pending_bytes: &mut usize| -> Result<(), MqdbError> {

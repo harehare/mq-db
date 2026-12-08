@@ -23,7 +23,8 @@ use crate::{
         codec::{decode_block, decode_table_rows, encode_block, encode_table_rows},
         page::{
             FILE_VERSION, PAGE_BODY_SIZE, PAGE_HEADER_SIZE, PAGE_TYPE_BLOCK_DATA, PAGE_TYPE_INDEX,
-            PAGE_TYPE_OVERFLOW, PAGE_TYPE_TABLE_DATA, PageFile, make_page, parse_page_header,
+            PAGE_TYPE_OVERFLOW, PAGE_TYPE_TABLE_DATA, PAGE_TYPE_TABLE_DIR, PageFile, make_page,
+            parse_page_header,
         },
     },
 };
@@ -31,6 +32,41 @@ use crate::{
 /// Usable bytes per table-row page, reserving 2 bytes for the page's real
 /// (unpadded) chunk length. See [`Storage::write_table_row_chunks`].
 const TABLE_ROW_PAGE_CAPACITY: usize = PAGE_BODY_SIZE - 2;
+
+/// One independently stored slice of a custom table's rows.
+/// `first_page == 0` marks a slice whose rows changed since it was written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RowSegment {
+    pub first_page: u32,
+    pub len: u32,
+}
+
+impl RowSegment {
+    /// Drop segments past `rows`; a cut one becomes dirty.
+    pub(crate) fn truncate(segments: &mut Vec<RowSegment>, rows: usize) {
+        let mut covered = 0usize;
+        let mut keep = 0usize;
+        for seg in segments.iter_mut() {
+            if covered >= rows {
+                break;
+            }
+            let end = covered + seg.len as usize;
+            if end > rows {
+                *seg = RowSegment {
+                    first_page: 0,
+                    len: (rows - covered) as u32,
+                };
+            }
+            covered = end.min(rows);
+            keep += 1;
+        }
+        segments.truncate(keep);
+    }
+}
+
+/// Encoded size at which a new row segment is closed.
+const SEGMENT_TARGET_BYTES: usize = 32 * 1024;
+const MAX_SEGMENT_ROWS: usize = 256;
 
 pub struct Storage {
     page_file: PageFile,
@@ -1002,13 +1038,8 @@ impl Storage {
         Ok(last_new)
     }
 
-    /// Table-row chains are built incrementally across many separate write
-    /// calls (one per `INSERT`), so, unlike block/index chains (which are
-    /// always written whole in one pass), a short trailing chunk can end up
-    /// in the *middle* of the logical chain, not just at its very end.
-    /// Padding it out to `PAGE_BODY_SIZE` would silently splice zero bytes
-    /// between two batches' real data. So each table-data/overflow page
-    /// reserves its first 2 bytes for the real length of the chunk it holds.
+    /// Each table-data/overflow page reserves its first 2 bytes for the real
+    /// length of the chunk it holds, so a short chunk never needs padding.
     fn write_table_row_chunks(
         &mut self,
         rows: &[Vec<String>],
@@ -1017,10 +1048,15 @@ impl Storage {
         if rows.is_empty() {
             return Ok((0, 0));
         }
+        self.write_len_prefixed_chain(&encode_table_rows(rows), head_page_type)
+    }
 
-        let bytes = encode_table_rows(rows);
+    fn write_len_prefixed_chain(
+        &mut self,
+        bytes: &[u8],
+        head_page_type: u32,
+    ) -> Result<(u32, u32), MqdbError> {
         let chunks: Vec<&[u8]> = bytes.chunks(TABLE_ROW_PAGE_CAPACITY).collect();
-
         let page_ids = self.reserve_page_ids(chunks.len())?;
 
         for (index, chunk) in chunks.iter().enumerate() {
@@ -1038,9 +1074,95 @@ impl Storage {
             self.page_file.append_page(&page)?;
         }
 
-        let first = *page_ids.first().expect("checked non-empty above");
-        let last = *page_ids.last().expect("checked non-empty above");
+        let first = *page_ids.first().expect("callers pass non-empty bytes");
+        let last = *page_ids.last().expect("callers pass non-empty bytes");
         Ok((first, last))
+    }
+
+    /// Persist a table's rows as segments plus a directory, writing only what
+    /// `old` does not already cover.
+    ///
+    /// `old` describes the segments of the last committed layout: a segment
+    /// with `first_page != 0` is clean and reused as is; one with
+    /// `first_page == 0` is dirty (its rows changed). Rows past the sum of
+    /// `old`'s lengths are new. Dirty runs and new rows are re-cut into fresh
+    /// segments. Returns the directory's first page (0 if `rows` is empty) and
+    /// the resulting segments.
+    pub(crate) fn write_table_segments(
+        &mut self,
+        rows: &[Vec<String>],
+        old: &[RowSegment],
+    ) -> Result<(u32, Vec<RowSegment>), MqdbError> {
+        if rows.is_empty() {
+            return Ok((0, Vec::new()));
+        }
+        let covered: usize = old.iter().map(|s| s.len as usize).sum();
+        let old = if covered > rows.len() { &[] } else { old };
+        let covered = if old.is_empty() { 0 } else { covered };
+
+        let mut out: Vec<RowSegment> = Vec::with_capacity(old.len() + 1);
+        // Start of the pending run of rows that must be (re)written.
+        let mut run_start: Option<usize> = None;
+        let mut pos = 0usize;
+        for seg in old {
+            let end = pos + seg.len as usize;
+            if seg.first_page == 0 {
+                run_start.get_or_insert(pos);
+            } else {
+                if let Some(start) = run_start.take() {
+                    self.write_segment_run(&rows[start..pos], &mut out)?;
+                }
+                out.push(*seg);
+            }
+            pos = end;
+        }
+        if covered < rows.len() {
+            // Top up a short clean tail segment instead of leaving a sliver.
+            if run_start.is_none()
+                && let Some(last) = out.last()
+                && (last.len as usize) < MAX_SEGMENT_ROWS
+            {
+                let last = out.pop().expect("checked above");
+                run_start = Some(covered - last.len as usize);
+            }
+            run_start.get_or_insert(covered);
+        }
+        if let Some(start) = run_start {
+            self.write_segment_run(&rows[start..], &mut out)?;
+        }
+
+        let mut dir = Vec::with_capacity(out.len() * 8);
+        for seg in &out {
+            dir.extend_from_slice(&seg.first_page.to_le_bytes());
+            dir.extend_from_slice(&seg.len.to_le_bytes());
+        }
+        let (dir_first, _) = self.write_len_prefixed_chain(&dir, PAGE_TYPE_TABLE_DIR)?;
+        Ok((dir_first, out))
+    }
+
+    /// Cut `rows` into segments of about `SEGMENT_TARGET_BYTES` and write each.
+    fn write_segment_run(
+        &mut self,
+        rows: &[Vec<String>],
+        out: &mut Vec<RowSegment>,
+    ) -> Result<(), MqdbError> {
+        let mut start = 0usize;
+        let mut bytes = 0usize;
+        for (i, row) in rows.iter().enumerate() {
+            bytes += row.iter().map(|c| c.len() + 4).sum::<usize>();
+            let count = i + 1 - start;
+            if bytes >= SEGMENT_TARGET_BYTES || count >= MAX_SEGMENT_ROWS || i + 1 == rows.len() {
+                let (first, _) =
+                    self.write_table_row_chunks(&rows[start..=i], PAGE_TYPE_TABLE_DATA)?;
+                out.push(RowSegment {
+                    first_page: first,
+                    len: count as u32,
+                });
+                start = i + 1;
+                bytes = 0;
+            }
+        }
+        Ok(())
     }
 
     /// Predict the page ids a run of `count` consecutive `append_page` calls
@@ -1079,10 +1201,56 @@ impl Storage {
         num_rows: u32,
         num_cols: usize,
     ) -> Result<Vec<Vec<String>>, MqdbError> {
+        Ok(self.read_table(first_page, num_rows, num_cols)?.0)
+    }
+
+    /// Like [`read_table_rows`](Self::read_table_rows), also returning the
+    /// table's segments (empty for the legacy single-chain layout).
+    pub(crate) fn read_table(
+        &mut self,
+        first_page: u32,
+        num_rows: u32,
+        num_cols: usize,
+    ) -> Result<(Vec<Vec<String>>, Vec<RowSegment>), MqdbError> {
         if first_page == 0 || num_rows == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let (head_type, _, _, _) = parse_page_header(&self.page_file.read_page(first_page)?);
+        if head_type != PAGE_TYPE_TABLE_DIR {
+            let bytes = self.read_len_prefixed_chain(first_page, PAGE_TYPE_TABLE_DATA)?;
+            return Ok((
+                decode_table_rows(&bytes, num_rows as usize, num_cols)?,
+                Vec::new(),
+            ));
         }
 
+        let dir = self.read_len_prefixed_chain(first_page, PAGE_TYPE_TABLE_DIR)?;
+        if !dir.len().is_multiple_of(8) {
+            return Err(invalid_data("table segment directory length"));
+        }
+        let mut rows = Vec::with_capacity(num_rows as usize);
+        let mut segments = Vec::with_capacity(dir.len() / 8);
+        for entry in dir.as_chunks::<8>().0 {
+            let first_page = u32::from_le_bytes(entry[..4].try_into().expect("4 bytes"));
+            let len = u32::from_le_bytes(entry[4..].try_into().expect("4 bytes"));
+            if first_page == 0 || len == 0 || rows.len() + len as usize > num_rows as usize {
+                return Err(invalid_data("table segment directory entry"));
+            }
+            let bytes = self.read_len_prefixed_chain(first_page, PAGE_TYPE_TABLE_DATA)?;
+            rows.extend(decode_table_rows(&bytes, len as usize, num_cols)?);
+            segments.push(RowSegment { first_page, len });
+        }
+        if rows.len() != num_rows as usize {
+            return Err(invalid_data("table segment row count mismatch"));
+        }
+        Ok((rows, segments))
+    }
+
+    fn read_len_prefixed_chain(
+        &mut self,
+        first_page: u32,
+        head_type: u32,
+    ) -> Result<Vec<u8>, MqdbError> {
         let mut bytes = Vec::new();
         let mut page_id = first_page;
         let mut visited = HashSet::new();
@@ -1095,11 +1263,7 @@ impl Storage {
 
             let page = self.page_file.read_page(page_id)?;
             let (page_type, _, stored_page_id, next_page) = parse_page_header(&page);
-            let expected_type = if first {
-                PAGE_TYPE_TABLE_DATA
-            } else {
-                PAGE_TYPE_OVERFLOW
-            };
+            let expected_type = if first { head_type } else { PAGE_TYPE_OVERFLOW };
             if page_type != expected_type {
                 return Err(invalid_data(format!(
                     "unexpected page type {page_type} in table row chain; expected {expected_type}"
@@ -1127,8 +1291,7 @@ impl Storage {
             page_id = next_page;
             first = false;
         }
-
-        decode_table_rows(&bytes, num_rows as usize, num_cols)
+        Ok(bytes)
     }
 }
 
@@ -2101,6 +2264,165 @@ pub(crate) mod tests {
 
         drop(storage);
         std::fs::remove_file(&alias).unwrap();
+        cleanup(&path);
+    }
+
+    fn sample_rows(n: usize) -> Vec<Vec<String>> {
+        (0..n)
+            .map(|i| vec![i.to_string(), format!("body-{i}-{}", "x".repeat(40))])
+            .collect()
+    }
+
+    #[test]
+    fn table_segments_rewrite_only_what_changed() {
+        let path = test_file_path("table-segments");
+        let mut storage = Storage::create(&path).unwrap();
+        let mut rows = sample_rows(5000);
+        let (_, segs) = storage.write_table_segments(&rows, &[]).unwrap();
+        assert!(segs.len() > 10);
+        let full = storage.num_pages();
+
+        // Append one row: only the tail segment and the directory are written.
+        rows.push(vec!["new".into(), "row".into()]);
+        let before = storage.num_pages();
+        let (dir2, segs2) = storage.write_table_segments(&rows, &segs).unwrap();
+        assert!(storage.num_pages() - before < 10, "append wrote too much");
+        assert_eq!(&segs2[..segs.len() - 1], &segs[..segs.len() - 1]);
+        let (read, read_segs) = storage.read_table(dir2, rows.len() as u32, 2).unwrap();
+        assert_eq!(read, rows);
+        assert_eq!(read_segs, segs2);
+
+        // Change a middle row: its segment becomes dirty, the rest are reused.
+        rows[2500][1] = "changed".into();
+        let mut dirty = segs2.clone();
+        let mut pos = 0;
+        let hit = dirty
+            .iter()
+            .position(|s| {
+                pos += s.len as usize;
+                pos > 2500
+            })
+            .unwrap();
+        dirty[hit].first_page = 0;
+        let before = storage.num_pages();
+        let (dir3, segs3) = storage.write_table_segments(&rows, &dirty).unwrap();
+        assert!(storage.num_pages() - before < full / 4);
+        assert_eq!(segs3.len(), segs2.len());
+        for (i, (a, b)) in segs3.iter().zip(&segs2).enumerate() {
+            assert_eq!(a == b, i != hit);
+        }
+        let (read, _) = storage.read_table(dir3, rows.len() as u32, 2).unwrap();
+        assert_eq!(read, rows);
+
+        // Inconsistent segment info falls back to a full, correct rewrite.
+        let bogus = [RowSegment {
+            first_page: 7,
+            len: 999_999,
+        }];
+        let (dir4, _) = storage.write_table_segments(&rows, &bogus).unwrap();
+        assert_eq!(
+            storage.read_table(dir4, rows.len() as u32, 2).unwrap().0,
+            rows
+        );
+
+        // The legacy single-chain layout still reads.
+        let (first, _) = storage.write_table_rows(&rows).unwrap();
+        let (read, legacy_segs) = storage.read_table(first, rows.len() as u32, 2).unwrap();
+        assert_eq!(read, rows);
+        assert!(legacy_segs.is_empty());
+
+        drop(storage);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn segment_truncate_marks_cut_segment_dirty() {
+        let mut segs = vec![
+            RowSegment {
+                first_page: 3,
+                len: 4,
+            },
+            RowSegment {
+                first_page: 9,
+                len: 4,
+            },
+            RowSegment {
+                first_page: 12,
+                len: 4,
+            },
+        ];
+        RowSegment::truncate(&mut segs, 6);
+        assert_eq!(
+            segs,
+            vec![
+                RowSegment {
+                    first_page: 3,
+                    len: 4
+                },
+                RowSegment {
+                    first_page: 0,
+                    len: 2
+                },
+            ]
+        );
+        RowSegment::truncate(&mut segs, 0);
+        assert!(segs.is_empty());
+    }
+
+    #[test]
+    fn sql_dml_on_segmented_table_round_trips() {
+        let path = test_file_path("segmented-dml");
+        cleanup(&path);
+        let mut store = DocumentStore::new();
+        store.add_str("# Hello\n").unwrap();
+        store.save(&path).unwrap();
+
+        let opened = DocumentStore::open(&path).unwrap();
+        let engine = crate::SqlEngine::new(&opened).unwrap();
+        engine.execute("CREATE TABLE t (id TEXT, v TEXT)").unwrap();
+        let values: Vec<String> = (0..3000)
+            .map(|i| format!("('{i}', '{}')", "p".repeat(30)))
+            .collect();
+        engine
+            .execute(&format!("INSERT INTO t VALUES {}", values.join(", ")))
+            .unwrap();
+        let pages_after_load = opened.storage.lock().unwrap().as_ref().unwrap().num_pages();
+
+        engine
+            .execute("UPDATE t SET v = 'u' WHERE id = '1500'")
+            .unwrap();
+        let pages_after_update = opened.storage.lock().unwrap().as_ref().unwrap().num_pages();
+        assert!(
+            pages_after_update - pages_after_load < pages_after_load / 4,
+            "UPDATE rewrote the table"
+        );
+        engine.execute("DELETE FROM t WHERE id = '10'").unwrap();
+        engine.execute("INSERT INTO t VALUES ('x', 'y')").unwrap();
+        drop(engine);
+        drop(opened);
+
+        let reopened = DocumentStore::open(&path).unwrap();
+        let engine = crate::SqlEngine::new(&reopened).unwrap();
+        let count = engine.execute("SELECT count(*) FROM t").unwrap();
+        assert_eq!(count.text_rows()[0][0], "3000");
+        let v = engine.execute("SELECT v FROM t WHERE id = '1500'").unwrap();
+        assert_eq!(v.text_rows()[0][0], "u");
+        assert!(
+            engine
+                .execute("SELECT v FROM t WHERE id = '10'")
+                .unwrap()
+                .text_rows()
+                .is_empty()
+        );
+        assert_eq!(
+            engine
+                .execute("SELECT v FROM t WHERE id = 'x'")
+                .unwrap()
+                .text_rows()[0][0],
+            "y"
+        );
+        drop(engine);
+        drop(reopened);
         cleanup(&path);
     }
 
