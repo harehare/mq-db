@@ -107,6 +107,16 @@ fn bench(c: &mut Criterion) {
             "SELECT count(*) FROM blocks b LEFT JOIN documents d ON d.id = b.document_id AND d.id % 2 = 0",
         ),
         (
+            "sql_cte_filter",
+            "WITH p AS (SELECT id, content FROM blocks WHERE block_type = 'paragraph') \
+             SELECT count(*) FROM p WHERE id % 7 = 0",
+        ),
+        (
+            "sql_derived_filter",
+            "SELECT count(*) FROM (SELECT id, content FROM blocks WHERE block_type = 'paragraph') p \
+             WHERE id % 7 = 0",
+        ),
+        (
             "sql_join_documents",
             "SELECT d.path, count(*) FROM blocks b JOIN documents d ON d.id = b.document_id \
              GROUP BY d.path LIMIT 3",
