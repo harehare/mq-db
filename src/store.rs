@@ -187,6 +187,62 @@ impl VacuumReport {
     }
 }
 
+/// When [`DocumentStore::auto_vacuum`] compacts the file on its own.
+///
+/// Copy-on-write commits leave replaced pages unreachable, so the file only
+/// grows. After a write the store vacuums once the file has reached
+/// `min_pages` and grown by `growth_percent` since it was last known compact
+/// (opened or vacuumed). Off by default, and never runs while a write-ahead
+/// log is active (vacuum would end its timeline).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoVacuum {
+    pub enabled: bool,
+    pub min_pages: u32,
+    pub growth_percent: u32,
+    /// File size (pages) when last known compact; 0 until first set.
+    baseline_pages: u32,
+}
+
+impl Default for AutoVacuum {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            // 8 MiB
+            min_pages: 1024,
+            growth_percent: 100,
+            baseline_pages: 0,
+        }
+    }
+}
+
+impl AutoVacuum {
+    pub fn new(min_pages: u32, growth_percent: u32) -> Self {
+        Self {
+            enabled: true,
+            min_pages,
+            growth_percent,
+            baseline_pages: 0,
+        }
+    }
+
+    pub fn disabled() -> Self {
+        Self::default()
+    }
+
+    /// Enabled with the default thresholds.
+    pub fn enabled() -> Self {
+        Self {
+            enabled: true,
+            ..Self::default()
+        }
+    }
+
+    fn due(&self, pages: u32) -> bool {
+        let grown = u64::from(self.baseline_pages) * u64::from(100 + self.growth_percent) / 100;
+        self.enabled && pages >= self.min_pages && u64::from(pages) >= grown
+    }
+}
+
 /// The top-level embedded document store.
 ///
 /// Holds a collection of parsed Markdown documents and provides access to
@@ -256,6 +312,7 @@ pub struct DocumentStore {
     /// Session identity for [`execute_sql_mut`](DocumentStore::execute_sql_mut);
     /// stable across calls so `BEGIN`/`ROLLBACK` see one owner.
     pub(crate) write_session: u64,
+    pub(crate) auto_vacuum: AutoVacuum,
 }
 
 static NEXT_SESSION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -277,6 +334,7 @@ impl Default for DocumentStore {
             tx_snapshot: Mutex::new(None),
             catalog_commit: Mutex::new(()),
             write_session: DocumentStore::new_session_id(),
+            auto_vacuum: AutoVacuum::default(),
         }
     }
 }
@@ -836,6 +894,56 @@ mod vacuum_tests {
         store.load_all_blocks().unwrap();
         store.load_all_indexes().unwrap();
         store
+    }
+
+    #[test]
+    fn auto_vacuum_compacts_once_file_has_grown() {
+        let dir = tempfile::tempdir().unwrap();
+        let md_path = write_md(&dir, "a.md", "# A\n\nHello\n");
+        let db_path = dir.path().join("store.mq-db");
+        let mut store = DocumentStore::new();
+        let doc_id = store.add_file(&md_path).unwrap();
+        store.save(&db_path).unwrap();
+
+        let mut opened = open_for_writes(&db_path);
+        opened.set_auto_vacuum(AutoVacuum::new(1, 50));
+        for i in 0..5 {
+            opened
+                .replace_document(doc_id, &format!("# A\n\nHi {i}\n"), Some(md_path.clone()))
+                .unwrap();
+        }
+        let before = opened.storage.lock().unwrap().as_ref().unwrap().num_pages();
+        let report = opened.auto_vacuum().unwrap().expect("should vacuum");
+        assert_eq!(report.pages_before, before);
+        assert!(report.pages_after < before);
+        // Compact now: nothing more is due.
+        assert!(opened.auto_vacuum().unwrap().is_none());
+    }
+
+    #[test]
+    fn auto_vacuum_respects_disabled_and_min_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let md_path = write_md(&dir, "a.md", "# A\n\nHello\n");
+        let db_path = dir.path().join("store.mq-db");
+        let mut store = DocumentStore::new();
+        let doc_id = store.add_file(&md_path).unwrap();
+        store.save(&db_path).unwrap();
+
+        let mut opened = open_for_writes(&db_path);
+        for i in 0..5 {
+            opened
+                .replace_document(doc_id, &format!("# A\n\nHi {i}\n"), Some(md_path.clone()))
+                .unwrap();
+        }
+        // Off by default.
+        assert!(opened.auto_vacuum().unwrap().is_none());
+        // Below min_pages.
+        opened.set_auto_vacuum(AutoVacuum::new(1_000_000, 0));
+        assert!(opened.auto_vacuum().unwrap().is_none());
+        // Never while a WAL is active.
+        opened.set_auto_vacuum(AutoVacuum::new(1, 0));
+        opened.enable_wal().unwrap();
+        assert!(opened.auto_vacuum().unwrap().is_none());
     }
 
     #[test]

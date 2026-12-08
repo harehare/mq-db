@@ -715,6 +715,10 @@ impl Storage {
         self.page_file.version
     }
 
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Total pages in the file, including the header and catalog pages.
     pub fn num_pages(&self) -> u32 {
         self.page_file.num_pages

@@ -213,10 +213,36 @@ impl DocumentStore {
             state.first_page = 0;
         }
 
+        self.auto_vacuum.baseline_pages = pages_after;
         Ok(VacuumReport {
             pages_before,
             pages_after,
         })
+    }
+
+    /// Replaces the auto-vacuum policy (see [`AutoVacuum`]).
+    pub fn set_auto_vacuum(&mut self, policy: AutoVacuum) {
+        let baseline = self.auto_vacuum.baseline_pages;
+        self.auto_vacuum = AutoVacuum {
+            baseline_pages: baseline,
+            ..policy
+        };
+    }
+
+    /// Vacuums the backing file if the policy says it has bloated. Skipped
+    /// inside a transaction and for stores without a backing file.
+    pub fn auto_vacuum(&mut self) -> Result<Option<VacuumReport>, MqdbError> {
+        if self.tx_snapshot.lock().unwrap().is_some() {
+            return Ok(None);
+        }
+        let (path, pages) = match self.storage.lock().unwrap().as_ref() {
+            Some(s) if s.wal_header().is_none() => (s.path().to_path_buf(), s.num_pages()),
+            _ => return Ok(None),
+        };
+        if !self.auto_vacuum.due(pages) {
+            return Ok(None);
+        }
+        self.vacuum(&path).map(Some)
     }
 
     /// Starts the write-ahead log (`<db>.wal`) for a store opened with
@@ -334,6 +360,10 @@ impl DocumentStore {
         let views: FxHashMap<String, String> =
             view_entries.into_iter().map(|v| (v.name, v.sql)).collect();
 
+        let auto_vacuum = AutoVacuum {
+            baseline_pages: storage.num_pages(),
+            ..AutoVacuum::default()
+        };
         Ok(Self {
             documents,
             next_doc_id: max_doc_id.map_or(0, |id| id.saturating_add(1)),
@@ -349,6 +379,7 @@ impl DocumentStore {
             tx_snapshot: Mutex::new(None),
             catalog_commit: Mutex::new(()),
             write_session: DocumentStore::new_session_id(),
+            auto_vacuum,
         })
     }
 
@@ -424,6 +455,7 @@ impl DocumentStore {
             tx_snapshot: Mutex::new(None),
             catalog_commit: Mutex::new(()),
             write_session: DocumentStore::new_session_id(),
+            auto_vacuum: AutoVacuum::default(),
         })
     }
 
@@ -475,6 +507,7 @@ impl DocumentStore {
             tx_snapshot: Mutex::new(None),
             catalog_commit: Mutex::new(()),
             write_session: DocumentStore::new_session_id(),
+            auto_vacuum: AutoVacuum::default(),
         })
     }
 

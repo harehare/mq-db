@@ -72,14 +72,18 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         tls_cert,
         tls_key,
         attach,
+        auto_vacuum,
     } = args;
     // A writable server keeps the file open (and locked) so that every
     // change is flushed to it; a read-only one reads it once.
-    let store = if writable {
+    let mut store = if writable {
         open_store(&db, true)?
     } else {
         load_store_for_queries(&db)?
     };
+    if auto_vacuum {
+        store.set_auto_vacuum(mq_db::AutoVacuum::enabled());
+    }
     attach_all(&store, &attach)?;
     let store: SharedStore = Arc::new(std::sync::RwLock::new(store));
     let state = ServeState {
