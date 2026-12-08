@@ -8,7 +8,7 @@ mq-db = "0.1"
 ```
 
 ```rust
-use mq_db::{DocumentStore, SqlEngine, MqEngine};
+use mq_db::{DocumentStore, SqlEngine};
 
 // Build in memory
 let mut store = DocumentStore::new();
@@ -21,9 +21,6 @@ let out = engine.execute(
     "SELECT content FROM blocks WHERE block_type = 'heading' ORDER BY pre"
 )?;
 print!("{}", out.to_table());
-
-// mq engine
-let results = MqEngine::eval_store(".h1", &store)?;
 
 // UPDATE/DELETE with write-back: rewrites the affected block's source file
 // (heading, paragraph, code, blockquote, math, html and list blocks, and table cells), then re-parses it in place

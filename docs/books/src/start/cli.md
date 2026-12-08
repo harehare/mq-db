@@ -83,22 +83,12 @@ Without `--db` or `--files`, `sql` uses `./store.mq-db` if it exists, and otherw
 | `--attach <PATH:ALIAS>` | Mount another `.mq-db` store as `alias.<table>` (repeatable) |
 | `--write-back` | Allow `INSERT`/`UPDATE`/`DELETE` on `blocks` to write back to the source file, see [Write-Back](../reference/write-back.md) |
 
-## `mq`
-
-Run an [mq](https://github.com/harehare/mq) query over the store.
-
-```bash
-mq-db mq ".h1" --db store.mq-db
-mq-db mq 'select(.code_lang == "rust")' --db store.mq-db
-mq-db mq ".h1" --db store.mq-db --format markdown
-```
-
 ## `repl`
 
-Interactive REPL supporting both query modes; switch with `.mode`.
+Interactive SQL REPL.
 
 ```bash
-mq-db repl --db store.mq-db --mode sql
+mq-db repl --db store.mq-db
 ```
 
 See [REPL](repl.md) for the full command list.
@@ -180,7 +170,7 @@ mq-db tui --db store.mq-db
 
 ## `serve`
 
-Start an HTTP server exposing SQL/mq query endpoints. See [HTTP Server](http-server.md).
+Start an HTTP server exposing SQL query endpoint. See [HTTP Server](http-server.md).
 
 ```bash
 mq-db serve --db store.mq-db --host 0.0.0.0 --port 8080

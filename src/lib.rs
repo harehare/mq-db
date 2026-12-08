@@ -32,6 +32,8 @@
 //! assert_eq!(out.rows.len(), 2);
 //! ```
 
+pub mod accesslog;
+pub mod backup;
 pub mod block;
 pub mod discover;
 pub mod document;
@@ -40,17 +42,17 @@ pub mod embed;
 pub mod error;
 pub mod index;
 pub mod indexes;
-pub mod mq_engine;
+pub mod metrics;
 pub mod search;
 pub mod sql;
 pub mod storage;
 pub mod store;
 pub mod tui;
 pub mod vector;
+pub mod wal;
 
 pub use document::Document;
 pub use error::MqdbError;
-pub use mq_engine::MqEngine;
 pub use sql::{QueryOutput, SqlEngine};
 pub use storage::Storage;
 pub use storage::catalog::CatalogEntry;

@@ -25,21 +25,94 @@ mq-db serve --db store.mq-db --host 0.0.0.0 \
 | `--timeout <SECS>` | Abort a request and return `408` if it runs longer than this many seconds |
 | `--rate-limit <N>` | Max requests per second per client IP; excess requests get `429` |
 | `--api-key <KEY>` | Require `Api-Key: <KEY>` or `Authorization: Bearer <KEY>` (env `MQ_DB_API_KEY`) |
+| `--read-api-key <KEY>` | A second key that can only read: it may query but never change data (SQL writes, `PUT`/`DELETE /documents` get `403`). Must differ from `--api-key` and needs it (env `MQ_DB_READ_API_KEY`) |
+| `--keys-file <PATH>` | JSON file of keys, each with its own scopes (below). Reloaded on `SIGHUP`; a file that fails the checks leaves the working keys in place (env `MQ_DB_KEYS_FILE`) |
 | `--basic-auth <USER:PASS>` | Require HTTP Basic auth (env `MQ_DB_BASIC_AUTH`) |
 | `--tls-cert` / `--tls-key` | PEM certificate/key pair to serve over HTTPS instead of plain HTTP |
-| `--attach <PATH:ALIAS>` | Mount another `.mq-db` store as `alias.<table>` at startup (repeatable) |
+| `--attach <PATH:ALIAS>` | Mount another `.mq-db` store as `alias.<table>` at startup (repeatable; env `MQ_DB_ATTACH`, comma-separated) |
+| `--writable` | Allow `CREATE`/`DROP TABLE`, `INSERT`, `UPDATE`, `DELETE` on your own tables and keep the changes across restarts (env `MQ_DB_WRITABLE`). Without it the server is read-only and refuses these with `403`. A writable server holds the store's write lock, so no other process can write the same file |
+| `--shutdown-timeout <SECS>` | On `SIGTERM`/`SIGINT`, stop accepting connections and wait this long (default 30) for running requests; exit `1` if they do not finish |
 
-If both `--api-key` and `--basic-auth` are set, either credential grants access. `--tls-cert` and `--tls-key` must be provided together.
+Every option can also be set with an environment variable: `MQ_DB_DB`, `MQ_DB_HOST`, `MQ_DB_PORT`, `MQ_DB_TIMEOUT`, `MQ_DB_RATE_LIMIT`, `MQ_DB_SHUTDOWN_TIMEOUT`, `MQ_DB_TLS_CERT`, `MQ_DB_TLS_KEY`, `MQ_DB_API_KEY`, `MQ_DB_READ_API_KEY`, `MQ_DB_KEYS_FILE`, `MQ_DB_BASIC_AUTH`.
+
+## Keys and scopes
+
+`--api-key` may do everything. For anything narrower, make keys with `mq-db key new` and list them in a keys file:
+
+```console
+$ mq-db key new --id gateway --scopes read,write
+{ "secret": "mqk_…", "entry": { "id": "gateway", "sha256": "…", "scopes": ["read", "write"] } }
+```
+
+The secret is shown once and not stored. Put `entry` in the file (`{"keys": [ … ]}`) and give the secret to the caller. The file holds only SHA-256 hashes, so reading it does not reveal a key.
+
+| Scope | Allows |
+|---|---|
+| `read` | `POST /sql` for queries that change nothing |
+| `write` | `INSERT`, `UPDATE`, `DELETE` |
+| `schema` | `CREATE`, `DROP`, `ALTER` and every other statement (anything not recognised counts as schema) |
+| `documents` | `PUT` and `DELETE /documents` |
+| `metrics` | `GET /metrics` and `/version` |
+
+Scopes do not imply each other: a key that can `write` cannot `read` unless it also has `read`. A request missing a scope gets `403` naming it. Changes still need `--writable`. `--read-api-key` is a key with `read` and `metrics`.
+
+Rotate without a restart: add the new key to the file, `kill -HUP` the server, move callers over, then remove the old entry and `SIGHUP` again. The request log (`--log-format json`) carries each request's `key_id`, never the secret.
+
+## Running under a supervisor
+
+With `--port 0` the OS picks a free port. The first line on stdout is then a JSON object with the address actually bound (human-readable messages go to stderr):
+
+```json
+{"event":"listening","addr":"127.0.0.1:41233","tls":false}
+```
+
+`SIGTERM` stops the server cleanly: it stops accepting connections, lets running requests finish, releases the store and exits `0`.
+
+If both `--api-key` and `--basic-auth` are set, either credential grants access. Keys are compared in constant time. Keys are stored and checked as plain SHA-256, which is safe only for long random values: use `mq-db key new` to make them. A `--api-key` or `--read-api-key` shorter than 16 characters prints a warning at startup. `--tls-cert` and `--tls-key` must be provided together.
 
 ## Endpoints
 
 | Method | Path | Body | Description |
 | --- | --- | --- | --- |
 | `GET` | `/health` | (none) | `{"status":"ok","documents":<n>}` |
+| `GET` | `/health/live` | (none) | `{"status":"live"}` while the process answers. No authentication |
+| `GET` | `/health/ready` | (none) | `200 {"status":"ready"}`, or `503 {"status":"draining"}` once shutdown has begun. No authentication |
+| `GET` | `/version` | (none) | `{"version","store_format","store_bytes","documents"}` |
+| `PUT` | `/documents` | `{"path":"notes/a.md","content":"# …"}` | Add a Markdown document, or replace the one with that path (same `document_id`). `--writable` only. Returns `{"path","document_id","created"}` |
+| `DELETE` | `/documents?path=notes/a.md` | (none) | Remove the document with that path; `404` if there is none. `--writable` only |
+| `GET` | `/metrics` | (none) | Prometheus text format; requires the API key like the query endpoints. See below |
 | `POST` | `/sql` | `{"query":"SELECT …"}` | Execute a SQL query, returns JSON rows |
-| `POST` | `/mq` | `{"code":".h1"}` | Evaluate an mq expression, returns `{"results":[…]}` |
 
 `/sql` returns values with their JSON types (numbers, strings, booleans, `null`). It rejects with `403` any statement that reads or writes files on the server: `read_markdown()`, `read_csv()`, `read_json()`, `COPY ... TO 'file'` and `ATTACH`.
+
+`path` is only a name inside the store: it must be relative, with no `..`, `.`, empty parts, backslashes or control characters (otherwise `400`). Nothing is written to the server's file system, and the change is durable when the request returns. Writes are one at a time; queries wait for the short write to finish.
+
+## Logs and tracing
+
+`--log-format json` (env `MQ_DB_LOG_FORMAT`) writes one JSON object per request to stderr:
+
+```json
+{"ts":"2026-12-06T09:05:03.042Z","level":"info","msg":"request","route":"sql","status":200,"duration_ms":12.345,"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","parent_span_id":"00f067aa0ba902b7"}
+```
+
+`trace_id` and `parent_span_id` come from the request's W3C `traceparent` header; they are left out when the header is missing or malformed. The SQL text, the request body and the client address are never logged. Server errors (5xx) are logged at `warn`.
+
+`--slow-query-ms <N>` (env `MQ_DB_SLOW_QUERY_MS`) additionally logs every `/sql` request that took at least N milliseconds, as a `warn` line with `"msg":"slow query"`, whatever `--log-format` is. Spans are not exported: the trace id is only carried into the log.
+
+## Metrics
+
+`GET /metrics` exposes request and store metrics. Labels are a fixed set (route and HTTP status); SQL text, paths and client addresses are never used as labels.
+
+| Metric | Type | Description |
+| --- | --- | --- |
+| `mqdb_requests_total{route,status}` | counter | Requests by route (`sql`, `documents`, `health`, `version`, `metrics`, `other`) and status, including those refused by auth or the rate limiter |
+| `mqdb_request_duration_seconds{route}` | histogram | Latency by route |
+| `mqdb_inflight_requests` | gauge | Requests being handled now |
+| `mqdb_documents`, `mqdb_store_bytes` | gauge | Documents in the store and the size of the store file |
+| `mqdb_writable` | gauge | `1` when started with `--writable` |
+| `mqdb_build_info{version,store_format}` | gauge | Always `1`; the labels carry the version |
+
+`mq-db stats --format json` prints the same store figures (and block types and code languages) as one JSON object for scripts.
 
 ## Examples
 
@@ -51,9 +124,4 @@ curl http://127.0.0.1:7878/health
 curl -s -X POST http://127.0.0.1:7878/sql \
   -H 'Content-Type: application/json' \
   -d '{"query":"SELECT block_type, count(*) FROM blocks GROUP BY block_type"}'
-
-# mq via HTTP
-curl -s -X POST http://127.0.0.1:7878/mq \
-  -H 'Content-Type: application/json' \
-  -d '{"code":".h1"}'
 ```

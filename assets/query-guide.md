@@ -128,5 +128,5 @@ Every query command supports `--format`:
 
 ```bash
 mq-db sql "SELECT * FROM blocks LIMIT 5" --db store.mq-db --format json
-mq-db mq ".h1" --db store.mq-db --format markdown
+mq-db sql "SELECT content FROM blocks WHERE block_type = 'heading'" --db store.mq-db --format markdown
 ```

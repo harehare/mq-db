@@ -41,5 +41,3 @@ GROUP BY CASE WHEN depth <= 1 THEN 'top-level' ELSE 'nested' END;
 ## Mixing mq and SQL
 
 The `mq()` scalar function lets a SQL query delegate per-row Markdown transformation to mq, which is convenient when a block's `content` is itself a Markdown snapshot (e.g. a fenced code block containing Markdown, as in the `to_text` example above).
-
-From the CLI you can also move between the two engines freely, since both `mq-db sql` and `mq-db mq` support `--format markdown`/`--format json`, so the output of one can feed a pipeline built around the other.

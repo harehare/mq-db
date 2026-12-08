@@ -7,6 +7,7 @@
   - [REPL](start/repl.md)
   - [TUI](start/tui.md)
   - [HTTP Server](start/http-server.md)
+  - [Backup and Restore](start/backup.md)
   - [Library API (Rust)](start/library.md)
 - [Cookbook](cookbook/index.md)
   - [Documentation Health Checks](cookbook/doc-quality.md)

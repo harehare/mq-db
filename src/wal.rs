@@ -1,0 +1,630 @@
+//! Write-ahead log: a physical redo log of every page written to a store file,
+//! grouped into commits. It makes two things possible: a commit that reached
+//! the log but not the file is redone after a crash, and a base backup plus
+//! the log can be replayed to any past commit (point-in-time recovery).
+//!
+//! File layout (all integers little-endian):
+//!
+//! ```text
+//! header   "MQDBWAL1" | timeline u64 | base_generation u64 | page_size u32 | crc u32
+//! record   kind u8 | len u32 | payload | crc u32      (crc covers kind, len, payload)
+//!   page   (kind 1)    page_id u32 | page image
+//!   commit (kind 2)    generation u64 | unix_millis u64 | committed_pages u32 |
+//!                      catalog_root u32 | slot u32 | root_digest u64 | superblock image
+//! ```
+//!
+//! A *group* is the page records written since the previous commit plus the
+//! commit record that ends them. Anything after the last commit record, or
+//! after the first record that fails its checksum, is an unfinished tail and
+//! is ignored (and cut off the next time the log is opened for writing).
+
+use std::fs::{File, OpenOptions};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use crate::error::MqdbError;
+use crate::storage::page::PAGE_SIZE;
+
+const MAGIC: &[u8; 8] = b"MQDBWAL2";
+const HEADER_LEN: u64 = 40;
+const KIND_PAGE: u8 = 1;
+const KIND_COMMIT: u8 = 2;
+const COMMIT_FIXED: usize = 8 + 8 + 4 + 4 + 4 + 8;
+
+/// An owned page image.
+pub type PageImage = Box<[u8; PAGE_SIZE]>;
+
+fn wal_err(msg: impl Into<String>) -> MqdbError {
+    MqdbError::Storage(format!("wal: {}", msg.into()))
+}
+
+/// `<db>.wal` next to the store file. A symlinked store resolves to its
+/// target first, so the store is reached through one log whichever path names it.
+pub fn path_for(db: &Path) -> PathBuf {
+    let resolved = std::fs::canonicalize(db).unwrap_or_else(|_| db.to_path_buf());
+    let mut s = resolved.into_os_string();
+    s.push(".wal");
+    PathBuf::from(s)
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut t = [0u32; 256];
+        for (i, slot) in t.iter_mut().enumerate() {
+            let mut c = i as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 {
+                    0xEDB8_8320 ^ (c >> 1)
+                } else {
+                    c >> 1
+                };
+            }
+            *slot = c;
+        }
+        t
+    });
+    let mut c = !0u32;
+    for b in data {
+        c = table[((c ^ u32::from(*b)) & 0xff) as usize] ^ (c >> 8);
+    }
+    !c
+}
+
+/// Identity of a log: `timeline` changes whenever the chain of commits is
+/// broken (a new store file, a vacuum), and `base_generation` is the store
+/// generation the first commit builds on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Header {
+    pub timeline: u64,
+    pub base_generation: u64,
+    /// [`digest`] of the catalog root page of the store file at
+    /// `base_generation`: it binds the log to the file its first commit builds
+    /// on, which no earlier commit in the log can vouch for.
+    pub base_digest: u64,
+}
+
+/// What a commit record says about the store after the commit.
+#[derive(Clone)]
+pub struct Commit {
+    pub generation: u64,
+    pub unix_millis: u64,
+    pub committed_pages: u32,
+    pub catalog_root: u32,
+    /// Superblock slot (page id) this commit's superblock occupies.
+    pub slot: u32,
+    /// [`digest`] of the catalog root page: it ties the log to this file's
+    /// contents, which the superblock alone (generation, page counts) does not.
+    pub root_digest: u64,
+    pub superblock: PageImage,
+}
+
+/// A short content fingerprint of a page image.
+pub fn digest(page: &[u8; PAGE_SIZE]) -> u64 {
+    use sha2::{Digest, Sha256};
+    let d = Sha256::digest(page);
+    u64::from_le_bytes(d[..8].try_into().expect("8 bytes"))
+}
+
+impl std::fmt::Debug for Commit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Commit")
+            .field("generation", &self.generation)
+            .field("unix_millis", &self.unix_millis)
+            .field("committed_pages", &self.committed_pages)
+            .finish()
+    }
+}
+
+/// The pages written for one commit, in write order, and the commit itself.
+pub struct Group {
+    pub pages: Vec<(u32, PageImage)>,
+    pub commit: Commit,
+}
+
+/// A new random-enough timeline id (time, process and a counter, hashed).
+pub fn new_timeline_id() -> u64 {
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let mut h = Sha256::new();
+    h.update(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+            .to_le_bytes(),
+    );
+    h.update(std::process::id().to_le_bytes());
+    h.update(N.fetch_add(1, Ordering::SeqCst).to_le_bytes());
+    let d = h.finalize();
+    u64::from_le_bytes(d[..8].try_into().expect("8 bytes")).max(1)
+}
+
+fn encode_header(h: &Header) -> [u8; HEADER_LEN as usize] {
+    let mut b = [0u8; HEADER_LEN as usize];
+    b[0..8].copy_from_slice(MAGIC);
+    b[8..16].copy_from_slice(&h.timeline.to_le_bytes());
+    b[16..24].copy_from_slice(&h.base_generation.to_le_bytes());
+    b[24..32].copy_from_slice(&h.base_digest.to_le_bytes());
+    b[32..36].copy_from_slice(&(PAGE_SIZE as u32).to_le_bytes());
+    let crc = crc32(&b[..36]);
+    b[36..40].copy_from_slice(&crc.to_le_bytes());
+    b
+}
+
+fn decode_header(b: &[u8]) -> Result<Header, MqdbError> {
+    if b.len() < HEADER_LEN as usize || &b[0..8] != MAGIC {
+        return Err(wal_err("not a write-ahead log"));
+    }
+    if crc32(&b[..36]) != u32::from_le_bytes(b[36..40].try_into().expect("4 bytes")) {
+        return Err(wal_err("header checksum mismatch"));
+    }
+    if u32::from_le_bytes(b[32..36].try_into().expect("4 bytes")) != PAGE_SIZE as u32 {
+        return Err(wal_err("unsupported page size"));
+    }
+    Ok(Header {
+        timeline: u64::from_le_bytes(b[8..16].try_into().expect("8 bytes")),
+        base_generation: u64::from_le_bytes(b[16..24].try_into().expect("8 bytes")),
+        base_digest: u64::from_le_bytes(b[24..32].try_into().expect("8 bytes")),
+    })
+}
+
+fn sync_dir(path: &Path) -> Result<(), MqdbError> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+/// Options for a file only the owner may read or write (`0600` on Unix).
+pub(crate) fn private_options() -> OpenOptions {
+    let mut o = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o
+}
+
+/// Creates a new log (failing if one exists) and makes it durable.
+pub fn create(path: &Path, header: Header) -> Result<(), MqdbError> {
+    let mut f = private_options().write(true).create_new(true).open(path)?;
+    f.write_all(&encode_header(&header))?;
+    f.sync_all()?;
+    sync_dir(path)
+}
+
+pub fn read_header(path: &Path) -> Result<Header, MqdbError> {
+    let mut b = [0u8; HEADER_LEN as usize];
+    File::open(path)?
+        .read_exact(&mut b)
+        .map_err(|_| wal_err("truncated header"))?;
+    decode_header(&b)
+}
+
+/// Streams the complete groups of a log, stopping at the first unfinished or
+/// damaged record.
+pub struct Groups {
+    r: BufReader<File>,
+    pub header: Header,
+    /// Byte offset just past the last complete group read so far.
+    pub committed_end: u64,
+    /// Set when reading stopped on a damaged record rather than a clean end.
+    pub damaged: bool,
+}
+
+impl Groups {
+    pub fn open(path: &Path) -> Result<Self, MqdbError> {
+        Self::from_file(File::open(path)?)
+    }
+
+    /// Like [`open`](Self::open) on a file the caller already holds, so what
+    /// was scanned and what is read afterwards are the same file even if the
+    /// path is replaced in between.
+    pub fn from_file(file: File) -> Result<Self, MqdbError> {
+        let mut r = BufReader::new(file);
+        let mut b = [0u8; HEADER_LEN as usize];
+        r.read_exact(&mut b)
+            .map_err(|_| wal_err("truncated header"))?;
+        Ok(Self {
+            r,
+            header: decode_header(&b)?,
+            committed_end: HEADER_LEN,
+            damaged: false,
+        })
+    }
+
+    /// Reads the next record: `None` at a clean end, `Err`-free `Some(None)`
+    /// is not used; damage is reported through `self.damaged`.
+    fn record(&mut self) -> Option<(u8, Vec<u8>)> {
+        let mut head = [0u8; 5];
+        match self.r.read(&mut head[..1]) {
+            Ok(0) => return None,
+            Ok(_) => {}
+            Err(_) => {
+                self.damaged = true;
+                return None;
+            }
+        }
+        if self.r.read_exact(&mut head[1..]).is_err() {
+            self.damaged = true;
+            return None;
+        }
+        let len = u32::from_le_bytes(head[1..5].try_into().expect("4 bytes")) as usize;
+        if len > PAGE_SIZE + 64 {
+            self.damaged = true;
+            return None;
+        }
+        let mut payload = vec![0u8; len + 4];
+        if self.r.read_exact(&mut payload).is_err() {
+            self.damaged = true;
+            return None;
+        }
+        let crc = u32::from_le_bytes(payload[len..].try_into().expect("4 bytes"));
+        payload.truncate(len);
+        let mut all = head.to_vec();
+        all.extend_from_slice(&payload);
+        if crc32(&all) != crc {
+            self.damaged = true;
+            return None;
+        }
+        Some((head[0], payload))
+    }
+
+    /// The next complete group, or `None` at the end of the usable log.
+    pub fn next_group(&mut self) -> Option<Group> {
+        let mut pages: Vec<(u32, PageImage)> = Vec::new();
+        let mut consumed = 0u64;
+        loop {
+            let (kind, p) = self.record()?;
+            consumed += 5 + p.len() as u64 + 4;
+            match kind {
+                KIND_PAGE if p.len() == 4 + PAGE_SIZE => {
+                    let id = u32::from_le_bytes(p[0..4].try_into().expect("4 bytes"));
+                    let mut img = Box::new([0u8; PAGE_SIZE]);
+                    img.copy_from_slice(&p[4..]);
+                    pages.push((id, img));
+                }
+                KIND_COMMIT if p.len() == COMMIT_FIXED + PAGE_SIZE => {
+                    let mut sb = Box::new([0u8; PAGE_SIZE]);
+                    sb.copy_from_slice(&p[COMMIT_FIXED..]);
+                    let commit = Commit {
+                        generation: u64::from_le_bytes(p[0..8].try_into().expect("8 bytes")),
+                        unix_millis: u64::from_le_bytes(p[8..16].try_into().expect("8 bytes")),
+                        committed_pages: u32::from_le_bytes(p[16..20].try_into().expect("4 bytes")),
+                        catalog_root: u32::from_le_bytes(p[20..24].try_into().expect("4 bytes")),
+                        slot: u32::from_le_bytes(p[24..28].try_into().expect("4 bytes")),
+                        root_digest: u64::from_le_bytes(p[28..36].try_into().expect("8 bytes")),
+                        superblock: sb,
+                    };
+                    self.committed_end += consumed;
+                    return Some(Group { pages, commit });
+                }
+                _ => {
+                    self.damaged = true;
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+/// Cuts any unfinished tail off the log so appending can resume at the last
+/// commit. Returns the last commit, if any.
+pub fn repair(path: &Path) -> Result<Option<Commit>, MqdbError> {
+    let mut g = Groups::open(path)?;
+    let mut last = None;
+    while let Some(group) = g.next_group() {
+        last = Some(group.commit);
+    }
+    let end = g.committed_end;
+    drop(g);
+    let f = OpenOptions::new().write(true).open(path)?;
+    if f.metadata()?.len() != end {
+        f.set_len(end)?;
+        f.sync_all()?;
+    }
+    Ok(last)
+}
+
+/// The last commit of a log, without modifying it.
+pub fn last_commit(path: &Path) -> Result<Option<Commit>, MqdbError> {
+    let mut g = Groups::open(path)?;
+    let mut last = None;
+    while let Some(group) = g.next_group() {
+        last = Some(group.commit);
+    }
+    Ok(last)
+}
+
+/// Appends page and commit records. Page records are buffered; a commit
+/// writes everything out and syncs, so after `commit` returns the group is
+/// durable.
+pub struct Writer {
+    file: File,
+    buf: Vec<u8>,
+    pub header: Header,
+}
+
+impl Writer {
+    /// Opens an existing, already repaired log for appending.
+    pub fn open(path: &Path) -> Result<Self, MqdbError> {
+        let header = read_header(path)?;
+        let mut file = OpenOptions::new().write(true).open(path)?;
+        file.seek(SeekFrom::End(0))?;
+        Ok(Self {
+            file,
+            buf: Vec::new(),
+            header,
+        })
+    }
+
+    fn push(&mut self, kind: u8, parts: &[&[u8]]) {
+        let len: usize = parts.iter().map(|p| p.len()).sum();
+        let start = self.buf.len();
+        self.buf.push(kind);
+        self.buf.extend_from_slice(&(len as u32).to_le_bytes());
+        for p in parts {
+            self.buf.extend_from_slice(p);
+        }
+        let crc = crc32(&self.buf[start..]);
+        self.buf.extend_from_slice(&crc.to_le_bytes());
+    }
+
+    fn drain(&mut self) -> Result<(), MqdbError> {
+        if !self.buf.is_empty() {
+            self.file.write_all(&self.buf)?;
+            self.buf.clear();
+        }
+        Ok(())
+    }
+
+    pub fn log_page(&mut self, page_id: u32, image: &[u8; PAGE_SIZE]) -> Result<(), MqdbError> {
+        self.push(KIND_PAGE, &[&page_id.to_le_bytes(), image]);
+        if self.buf.len() >= 4 << 20 {
+            self.drain()?;
+        }
+        Ok(())
+    }
+
+    /// Ends the group and makes it durable.
+    pub fn commit(&mut self, c: &Commit) -> Result<(), MqdbError> {
+        self.push(
+            KIND_COMMIT,
+            &[
+                &c.generation.to_le_bytes(),
+                &c.unix_millis.to_le_bytes(),
+                &c.committed_pages.to_le_bytes(),
+                &c.catalog_root.to_le_bytes(),
+                &c.slot.to_le_bytes(),
+                &c.root_digest.to_le_bytes(),
+                &c.superblock[..],
+            ],
+        );
+        self.drain()?;
+        self.file.sync_data()?;
+        Ok(())
+    }
+
+    /// Drops buffered page records that were never committed.
+    pub fn discard_pending(&mut self) {
+        self.buf.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page(fill: u8) -> PageImage {
+        Box::new([fill; PAGE_SIZE])
+    }
+
+    fn commit(gen_: u64, pages: u32) -> Commit {
+        Commit {
+            generation: gen_,
+            unix_millis: 1_000 * gen_,
+            committed_pages: pages,
+            catalog_root: 3,
+            slot: 1 + (gen_ % 2) as u32,
+            root_digest: gen_ * 7,
+            superblock: page(gen_ as u8),
+        }
+    }
+
+    fn tmp() -> (tempfile::TempDir, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("x.wal");
+        (d, p)
+    }
+
+    fn write_groups(path: &Path, groups: &[(Vec<(u32, u8)>, Commit)]) {
+        let mut w = Writer::open(path).unwrap();
+        for (pages, c) in groups {
+            for (id, fill) in pages {
+                w.log_page(*id, &page(*fill)).unwrap();
+            }
+            w.commit(c).unwrap();
+        }
+    }
+
+    #[test]
+    fn crc_matches_the_standard_check_value() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn groups_round_trip_in_order() {
+        let (_d, p) = tmp();
+        create(
+            &p,
+            Header {
+                timeline: 7,
+                base_generation: 4,
+                base_digest: 0,
+            },
+        )
+        .unwrap();
+        write_groups(
+            &p,
+            &[
+                (vec![(10, 1), (11, 2)], commit(5, 12)),
+                (vec![(3, 9)], commit(6, 12)),
+            ],
+        );
+        let mut g = Groups::open(&p).unwrap();
+        assert_eq!(
+            g.header,
+            Header {
+                timeline: 7,
+                base_generation: 4,
+                base_digest: 0,
+            }
+        );
+        let a = g.next_group().unwrap();
+        assert_eq!(
+            a.pages
+                .iter()
+                .map(|(i, im)| (*i, im[0]))
+                .collect::<Vec<_>>(),
+            [(10, 1), (11, 2)]
+        );
+        assert_eq!(
+            (
+                a.commit.generation,
+                a.commit.committed_pages,
+                a.commit.unix_millis
+            ),
+            (5, 12, 5000)
+        );
+        assert_eq!(a.commit.superblock[7], 5);
+        assert_eq!(a.commit.root_digest, 35);
+        let b = g.next_group().unwrap();
+        assert_eq!((b.pages.len(), b.commit.generation), (1, 6));
+        assert!(g.next_group().is_none());
+        assert!(!g.damaged);
+        assert_eq!(g.committed_end, std::fs::metadata(&p).unwrap().len());
+    }
+
+    #[test]
+    fn an_unfinished_tail_is_ignored_and_repair_cuts_it() {
+        let (_d, p) = tmp();
+        create(
+            &p,
+            Header {
+                timeline: 1,
+                base_generation: 1,
+                base_digest: 0,
+            },
+        )
+        .unwrap();
+        write_groups(&p, &[(vec![(5, 1)], commit(2, 6))]);
+        let good = std::fs::metadata(&p).unwrap().len();
+        // Page records with no commit after them: a crash mid-commit.
+        let mut w = Writer::open(&p).unwrap();
+        w.log_page(6, &page(7)).unwrap();
+        w.drain().unwrap();
+        drop(w);
+        assert!(std::fs::metadata(&p).unwrap().len() > good);
+        let mut g = Groups::open(&p).unwrap();
+        assert!(g.next_group().is_some());
+        assert!(g.next_group().is_none());
+        assert_eq!(g.committed_end, good);
+        assert_eq!(repair(&p).unwrap().unwrap().generation, 2);
+        assert_eq!(std::fs::metadata(&p).unwrap().len(), good);
+    }
+
+    #[test]
+    fn a_flipped_byte_stops_reading_at_the_damaged_group() {
+        let (_d, p) = tmp();
+        create(
+            &p,
+            Header {
+                timeline: 1,
+                base_generation: 1,
+                base_digest: 0,
+            },
+        )
+        .unwrap();
+        write_groups(
+            &p,
+            &[(vec![(5, 1)], commit(2, 6)), (vec![(6, 2)], commit(3, 7))],
+        );
+        let mut bytes = std::fs::read(&p).unwrap();
+        let n = bytes.len();
+        bytes[n - 100] ^= 0xff; // inside the last commit's superblock image
+        std::fs::write(&p, &bytes).unwrap();
+        let mut g = Groups::open(&p).unwrap();
+        assert_eq!(g.next_group().unwrap().commit.generation, 2);
+        assert!(g.next_group().is_none());
+        assert!(g.damaged);
+        assert_eq!(last_commit(&p).unwrap().unwrap().generation, 2);
+    }
+
+    #[test]
+    fn header_damage_and_foreign_files_are_rejected() {
+        let (_d, p) = tmp();
+        create(
+            &p,
+            Header {
+                timeline: 1,
+                base_generation: 1,
+                base_digest: 0,
+            },
+        )
+        .unwrap();
+        let mut b = std::fs::read(&p).unwrap();
+        b[9] ^= 1;
+        std::fs::write(&p, &b).unwrap();
+        assert!(read_header(&p).is_err());
+        std::fs::write(
+            &p,
+            b"definitely not a log, but long enough to read a header from",
+        )
+        .unwrap();
+        assert!(read_header(&p).is_err());
+        assert!(
+            create(
+                &p,
+                Header {
+                    timeline: 1,
+                    base_generation: 1,
+                    base_digest: 0,
+                }
+            )
+            .is_err(),
+            "must not overwrite"
+        );
+    }
+
+    #[test]
+    fn discarded_pending_pages_never_reach_the_log() {
+        let (_d, p) = tmp();
+        create(
+            &p,
+            Header {
+                timeline: 1,
+                base_generation: 1,
+                base_digest: 0,
+            },
+        )
+        .unwrap();
+        let mut w = Writer::open(&p).unwrap();
+        w.log_page(9, &page(1)).unwrap();
+        w.discard_pending();
+        w.log_page(10, &page(2)).unwrap();
+        w.commit(&commit(2, 11)).unwrap();
+        let g = Groups::open(&p).unwrap().next_group().unwrap();
+        assert_eq!(g.pages.len(), 1);
+        assert_eq!(g.pages[0].0, 10);
+    }
+
+    #[test]
+    fn timeline_ids_differ() {
+        assert_ne!(new_timeline_id(), new_timeline_id());
+    }
+}

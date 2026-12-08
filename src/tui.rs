@@ -17,7 +17,7 @@ use ratatui::{
 };
 
 use crate::{
-    DocumentStore, MqEngine, MqdbError, SqlEngine,
+    DocumentStore, MqdbError, SqlEngine,
     block::{Block as DocBlock, BlockType},
     document::Document,
 };
@@ -46,7 +46,6 @@ mod theme {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueryMode {
-    Mq,
     Sql,
     Find,
 }
@@ -54,7 +53,6 @@ pub enum QueryMode {
 impl QueryMode {
     fn label(self) -> &'static str {
         match self {
-            QueryMode::Mq => "mq",
             QueryMode::Sql => "SQL",
             QueryMode::Find => "find",
         }
@@ -63,8 +61,7 @@ impl QueryMode {
     fn toggle(self) -> Self {
         match self {
             QueryMode::Sql => QueryMode::Find,
-            QueryMode::Find => QueryMode::Mq,
-            QueryMode::Mq => QueryMode::Sql,
+            QueryMode::Find => QueryMode::Sql,
         }
     }
 }
@@ -263,29 +260,6 @@ impl App {
                             if hits.len() == 1 { "" } else { "es" }
                         ));
                         self.result_lines = lines;
-                    }
-                }
-                Err(e) => {
-                    self.result_lines = vec![ResultLine::styled(
-                        format!("error: {}", e),
-                        Style::default().fg(theme::ERROR),
-                    )];
-                }
-            },
-            QueryMode::Mq => match MqEngine::eval_store(&code, &self.store) {
-                Ok(lines) => {
-                    if lines.is_empty() {
-                        self.result_lines = vec![ResultLine::styled(
-                            "(no results)".to_string(),
-                            Style::default().fg(theme::INK_DIM),
-                        )];
-                    } else {
-                        self.result_lines = lines.iter().map(ResultLine::plain).collect();
-                        self.status_msg = Some(format!(
-                            "{} result{}",
-                            lines.len(),
-                            if lines.len() == 1 { "" } else { "s" }
-                        ));
                     }
                 }
                 Err(e) => {
@@ -650,7 +624,6 @@ fn ui(f: &mut Frame, app: &mut App) {
 fn render_title_bar(f: &mut Frame, app: &App, area: Rect) {
     let mode_indicator = match app.mode {
         QueryMode::Sql => "SQL",
-        QueryMode::Mq => " mq",
         QueryMode::Find => "find",
     };
     let text = format!(
@@ -894,10 +867,9 @@ mod tests {
     }
 
     #[test]
-    fn toggle_cycles_through_all_three_modes() {
+    fn toggle_cycles_through_both_modes() {
         assert_eq!(QueryMode::Sql.toggle(), QueryMode::Find);
-        assert_eq!(QueryMode::Find.toggle(), QueryMode::Mq);
-        assert_eq!(QueryMode::Mq.toggle(), QueryMode::Sql);
+        assert_eq!(QueryMode::Find.toggle(), QueryMode::Sql);
     }
 
     #[test]
