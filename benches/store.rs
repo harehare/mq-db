@@ -117,6 +117,10 @@ fn bench(c: &mut Criterion) {
              WHERE id % 7 = 0",
         ),
         (
+            "sql_group_by_many",
+            "SELECT id, count(*) FROM blocks GROUP BY id",
+        ),
+        (
             "sql_join_documents",
             "SELECT d.path, count(*) FROM blocks b JOIN documents d ON d.id = b.document_id \
              GROUP BY d.path LIMIT 3",

@@ -463,6 +463,9 @@ pub(super) struct AggPlan<'q> {
     group_by: &'q [Expr],
     order_by: Vec<(Expr, bool)>,
     specs: Vec<Function>,
+    /// Some projection item is neither an aggregate nor a `GROUP BY` key, so
+    /// it reads each group's first row (see [`eval_agg_row`]).
+    needs_first: bool,
 }
 
 impl<'q> AggPlan<'q> {
@@ -502,11 +505,20 @@ impl<'q> AggPlan<'q> {
         for (e, _) in &order_by {
             collect_having_aggregates(e, &mut specs);
         }
+        let needs_first = select.projection.iter().any(|item| {
+            let (SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }) = item
+            else {
+                return false;
+            };
+            !(matches!(e, Expr::Function(_)) && is_agg_expr(e))
+                && !group_by.iter().any(|g| expr_structurally_eq(g, e))
+        });
         Ok(Self {
             select,
             group_by,
             order_by,
             specs,
+            needs_first,
         })
     }
 
@@ -589,7 +601,7 @@ impl<'p> Aggregator<'p> {
         };
         let compiled = self.compiled.as_ref().expect("compiled above");
         let group = &mut self.groups[idx];
-        if group.first.is_none() {
+        if self.plan.needs_first && group.first.is_none() {
             group.first = Some(row.clone());
         }
         for (acc, arg) in group.accs.iter_mut().zip(&compiled.args) {
