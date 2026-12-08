@@ -5287,6 +5287,26 @@ fn read_markdown_queries_files_without_an_index() {
     assert!(out.text_rows()[0][0].ends_with("b.md"), "{:?}", out.rows);
 }
 
+#[test]
+fn read_markdown_reparses_only_when_files_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.md");
+    std::fs::write(&file, "# Alpha\n").unwrap();
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    let sql = format!(
+        "SELECT content FROM read_markdown('{}/*.md') WHERE block_type = 'heading'",
+        dir.path().display()
+    );
+    assert_eq!(engine.execute(&sql).unwrap().text_rows()[0][0], "Alpha");
+    assert_eq!(engine.execute(&sql).unwrap().text_rows()[0][0], "Alpha");
+    std::fs::write(&file, "# Beta changed\n").unwrap();
+    assert_eq!(
+        engine.execute(&sql).unwrap().text_rows()[0][0],
+        "Beta changed"
+    );
+}
+
 /// Runs `sql` on mq-db and on SQLite and compares the rows, numbers by value.
 fn assert_same_as_sqlite(sql: &str) {
     let store = DocumentStore::new();

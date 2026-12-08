@@ -53,23 +53,65 @@ pub(super) fn resolve_table_function(
     }
 }
 
+type Fingerprint = Vec<(std::path::PathBuf, Option<std::time::SystemTime>, u64)>;
+
+struct CachedStore {
+    fingerprint: Fingerprint,
+    store: Rc<DocumentStore>,
+}
+
+/// Parsed stores kept across queries; at most this many globs.
+const MARKDOWN_CACHE_CAP: usize = 8;
+
 thread_local! {
-    static MARKDOWN_STORES: std::cell::RefCell<FxHashMap<String, Rc<DocumentStore>>> =
+    static MARKDOWN_STORES: std::cell::RefCell<FxHashMap<String, CachedStore>> =
         std::cell::RefCell::new(FxHashMap::default());
+    /// Globs whose cache entry was already validated during the current query.
+    static VALIDATED: std::cell::RefCell<std::collections::HashSet<String>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
 }
 
-/// Forget the scratch stores `read_markdown()` parsed during this query.
+/// Start a new query: cached stores must be re-validated against the files.
 pub(super) fn clear_markdown_stores() {
-    MARKDOWN_STORES.with(|c| c.borrow_mut().clear());
+    VALIDATED.with(|c| c.borrow_mut().clear());
 }
 
-/// The files `pattern` names, parsed into a scratch store that lives for the
-/// current query, so the rows and the full-text statistics come from one parse.
+fn fingerprint(files: &[std::path::PathBuf]) -> Fingerprint {
+    files
+        .iter()
+        .map(|f| {
+            let meta = std::fs::metadata(f).ok();
+            (
+                f.clone(),
+                meta.as_ref().and_then(|m| m.modified().ok()),
+                meta.map_or(0, |m| m.len()),
+            )
+        })
+        .collect()
+}
+
+/// The files `pattern` names, parsed into a scratch store. The parse is reused
+/// across queries while the matched files (paths, mtimes, sizes) are unchanged,
+/// so the rows and the full-text statistics come from one parse.
 pub(super) fn markdown_store(pattern: &str) -> Result<Rc<DocumentStore>, MqdbError> {
-    if let Some(store) = MARKDOWN_STORES.with(|c| c.borrow().get(pattern).cloned()) {
+    if VALIDATED.with(|v| v.borrow().contains(pattern))
+        && let Some(store) =
+            MARKDOWN_STORES.with(|c| c.borrow().get(pattern).map(|e| e.store.clone()))
+    {
         return Ok(store);
     }
     let files = crate::discover::expand_markdown_glob(pattern)?;
+    let fp = fingerprint(&files);
+    let hit = MARKDOWN_STORES.with(|c| {
+        c.borrow()
+            .get(pattern)
+            .filter(|e| e.fingerprint == fp)
+            .map(|e| e.store.clone())
+    });
+    if let Some(store) = hit {
+        VALIDATED.with(|v| v.borrow_mut().insert(pattern.to_string()));
+        return Ok(store);
+    }
     let mut store = DocumentStore::new();
     store.set_tokenizer(crate::indexes::detect_tokenizer(&files))?;
     let report = store.reindex_paths(&files, false)?;
@@ -80,7 +122,20 @@ pub(super) fn markdown_store(pattern: &str) -> Result<Rc<DocumentStore>, MqdbErr
         )));
     }
     let store = Rc::new(store);
-    MARKDOWN_STORES.with(|c| c.borrow_mut().insert(pattern.to_string(), store.clone()));
+    MARKDOWN_STORES.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() >= MARKDOWN_CACHE_CAP && !c.contains_key(pattern) {
+            c.clear();
+        }
+        c.insert(
+            pattern.to_string(),
+            CachedStore {
+                fingerprint: fp,
+                store: store.clone(),
+            },
+        );
+    });
+    VALIDATED.with(|v| v.borrow_mut().insert(pattern.to_string()));
     Ok(store)
 }
 
