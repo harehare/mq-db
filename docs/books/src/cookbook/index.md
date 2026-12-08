@@ -8,6 +8,9 @@ Recipes for everyday questions about a folder of Markdown: what is in it, what i
 - [Links](links.md): broken links, orphan pages, the most linked pages
 - [Front matter](front-matter.md): tags, missing keys, ownership
 - [Code blocks](code-blocks.md): languages, extracting snippets, exporting
+- [Search](search.md): phrases, headings only, code, within a section, by front matter
+- [Outline and structure](structure.md): table of contents, section sizes, anchors, task lists, tables
+- [Inventory and statistics](inventory.md): counts, word counts, repeated blocks, owners, running totals
 
 ## The sample handbook
 
