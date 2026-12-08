@@ -218,14 +218,39 @@ impl<'a> SqlEngine<'a> {
 
         // A `WITH x AS (...)` shadows a real table named `x`; search
         // innermost-to-outermost so nested `WITH`s shadow outer ones.
-        for scope in self.cte_scopes.borrow().iter().rev() {
-            if let Some(out) = scope.get(&table_name) {
-                let prefix = alias.as_deref().unwrap_or(&table_name);
-                return Ok(output_to_rows(out, prefix));
-            }
+        if let Some(rows) = self.cte_rows(&table_name, alias.as_deref().unwrap_or(&table_name)) {
+            return rows;
         }
 
         self.table_rows_unqualified(&table_name, alias.as_deref(), hint, zone_filter)
+    }
+
+    /// Rows of the CTE `name` if one is in scope. A CTE its query reads only
+    /// once gives up its rows instead of copying them.
+    fn cte_rows(&self, name: &str, prefix: &str) -> Option<Result<Vec<Row>, MqdbError>> {
+        let mut scopes = self.cte_scopes.borrow_mut();
+        let rc = scopes.iter_mut().rev().find_map(|s| s.get_mut(name))?;
+        let key = std::rc::Rc::as_ptr(rc) as usize;
+        let state = self.cte_single_use.borrow().get(&key).copied();
+        match state {
+            Some(true) => {
+                return Some(Err(MqdbError::SqlExec(format!(
+                    "internal error: single-use CTE '{name}' was read twice"
+                ))));
+            }
+            Some(false) => {
+                if let Some(out) = std::rc::Rc::get_mut(rc) {
+                    self.cte_single_use.borrow_mut().insert(key, true);
+                    let taken = QueryOutput {
+                        columns: out.columns.clone(),
+                        rows: std::mem::take(&mut out.rows),
+                    };
+                    return Some(Ok(into_rows(taken, prefix)));
+                }
+            }
+            None => {}
+        }
+        Some(Ok(output_to_rows(rc, prefix)))
     }
 
     /// Streams the `blocks` rows of a scan through `sink` one at a time, in
