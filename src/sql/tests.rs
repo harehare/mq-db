@@ -5929,3 +5929,27 @@ fn correlated_exists_on_empty_tables_returns_no_rows() {
         .unwrap();
     assert!(out.text_rows().is_empty());
 }
+
+#[test]
+fn streaming_top_k_matches_full_sort_with_ties_and_offset() {
+    let mut store = DocumentStore::new();
+    for i in 0..120 {
+        store
+            .add_str(&format!("# D{i}\n\n## S{}\n\ntext {i}\n", i % 7))
+            .unwrap();
+    }
+    let engine = SqlEngine::new(&store).unwrap();
+    let full = engine
+        .execute("SELECT id, content FROM blocks ORDER BY depth DESC, block_type")
+        .unwrap();
+    for (limit, offset) in [(1, 0), (5, 0), (10, 7), (300, 0), (400, 3)] {
+        let top = engine
+            .execute(&format!(
+                "SELECT id, content FROM blocks ORDER BY depth DESC, block_type \
+                 LIMIT {limit} OFFSET {offset}"
+            ))
+            .unwrap();
+        let want: Vec<_> = full.rows.iter().skip(offset).take(limit).cloned().collect();
+        assert_eq!(top.rows, want, "limit {limit} offset {offset}");
+    }
+}
