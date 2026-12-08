@@ -276,8 +276,29 @@ pub(crate) fn repl(args: ReplArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// True if both paths exist and refer to the same file (symlinks, hard links).
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(x), Ok(y)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return x.dev() == y.dev() && x.ino() == y.ino();
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+    }
+}
+
 pub(crate) fn export(args: ExportArgs) -> anyhow::Result<()> {
     let ExportArgs { doc_id, db, output } = args;
+    if let Some(p) = &output
+        && same_file(&db, p)
+    {
+        anyhow::bail!("--output must not be the input database: {}", db.display());
+    }
     let store = load_store(&db)?;
     let doc = store
         .get_document(doc_id)

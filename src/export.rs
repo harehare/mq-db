@@ -32,6 +32,15 @@ pub fn document_to_markdown(doc: &Document) -> String {
                     )
                 {
                     let t = &blocks[i];
+                    // A cell at (0, 0) starts a new table.
+                    if t.block_type == BlockType::TableCell
+                        && prop_int(t, "row") == 0
+                        && prop_int(t, "column") == 0
+                        && !rows.is_empty()
+                    {
+                        parts.push(table(&rows));
+                        rows.clear();
+                    }
                     if t.block_type == BlockType::TableCell {
                         let row = prop_int(t, "row").max(0) as usize;
                         while rows.len() <= row {
@@ -94,6 +103,21 @@ fn table(rows: &[Vec<String>]) -> String {
     out.join("\n")
 }
 
+/// Fence length that is longer than any run of `marker` in `content`.
+fn fence_len(content: &str, marker: char, min: usize) -> usize {
+    let mut longest = 0;
+    let mut run = 0;
+    for c in content.chars() {
+        if c == marker {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    min.max(longest + 1)
+}
+
 fn block_text(b: &Block) -> String {
     match b.block_type {
         BlockType::Heading => {
@@ -108,7 +132,8 @@ fn block_text(b: &Block) -> String {
                 .and_then(|v| v.as_str())
                 .map(|m| format!(" {m}"))
                 .unwrap_or_default();
-            format!("```{lang}{meta}\n{}\n```", b.content)
+            let fence = "`".repeat(fence_len(&b.content, '`', 3));
+            format!("{fence}{lang}{meta}\n{}\n{fence}", b.content)
         }
         BlockType::Blockquote => b
             .content
@@ -119,7 +144,10 @@ fn block_text(b: &Block) -> String {
         BlockType::HorizontalRule => "---".to_string(),
         BlockType::Yaml => format!("---\n{}\n---", b.content),
         BlockType::Toml => format!("+++\n{}\n+++", b.content),
-        BlockType::Math => format!("$$\n{}\n$$", b.content),
+        BlockType::Math => {
+            let fence = "$".repeat(fence_len(&b.content, '$', 2));
+            format!("{fence}\n{}\n{fence}", b.content)
+        }
         BlockType::Definition => {
             let url = b
                 .properties
@@ -153,6 +181,32 @@ mod tests {
         let md = document_to_markdown(s.get_document(id).unwrap());
         println!("{md}");
         assert_eq!(md, src);
+    }
+
+    #[test]
+    fn adjacent_tables_stay_separate() {
+        let src = "| Name |\n| --- |\n| Alice |\n\n| Status |\n| --- |\n| Ready |\n";
+        let mut s = DocumentStore::new();
+        let id = s.add_str(src).unwrap();
+        let md = document_to_markdown(s.get_document(id).unwrap());
+        assert_eq!(md, src);
+    }
+
+    #[test]
+    fn fences_outgrow_content() {
+        let src = "````md\n```rust\nfn x() {}\n```\n````\n\nafter\n";
+        let mut s = DocumentStore::new();
+        let id = s.add_str(src).unwrap();
+        let md = document_to_markdown(s.get_document(id).unwrap());
+        assert_eq!(md, src);
+
+        let src = "$$$\n$$\nx\n$$\n$$$\n\nafter\n";
+        let id = s.add_str(src).unwrap();
+        let md = document_to_markdown(s.get_document(id).unwrap());
+        let id2 = s.add_str(&md).unwrap();
+        let again = document_to_markdown(s.get_document(id2).unwrap());
+        assert_eq!(md, again);
+        assert!(md.ends_with("after\n"));
     }
 
     #[test]
