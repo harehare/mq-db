@@ -49,8 +49,9 @@ fn select_references_table(select: &Select, name: &str) -> bool {
 
 /// CTEs of `query` whose only reference anywhere is one plain table in the
 /// top-level `FROM` of a single-`SELECT` body, which runs once per `WITH`
-/// materialisation, so that read may take the rows.
-fn single_use_ctes(query: &Query) -> Vec<String> {
+/// materialisation, so that read may take the rows. A name any saved view
+/// mentions is excluded: the view body resolves it against the same scopes.
+fn single_use_ctes(query: &Query, views: &FxHashMap<String, String>) -> Vec<String> {
     use sqlparser::ast::visit_relations;
     let SetExpr::Select(select) = query.body.as_ref() else {
         return Vec::new();
@@ -58,6 +59,7 @@ fn single_use_ctes(query: &Query) -> Vec<String> {
     let Some(with) = &query.with else {
         return Vec::new();
     };
+    let view_text: Vec<String> = views.values().map(|v| v.to_lowercase()).collect();
     let mut refs: FxHashMap<String, usize> = FxHashMap::default();
     let _ = visit_relations(query, |name| {
         if let Some(last) = name.0.last() {
@@ -70,6 +72,7 @@ fn single_use_ctes(query: &Query) -> Vec<String> {
         .map(|c| c.alias.name.value.to_lowercase())
         .filter(|name| {
             refs.get(name) == Some(&1)
+                && !view_text.iter().any(|v| v.contains(name.as_str()))
                 && select.from.iter().any(|twj| {
                     std::iter::once(&twj.relation)
                         .chain(twj.joins.iter().map(|j| &j.relation))
@@ -116,7 +119,7 @@ impl<'a> SqlEngine<'a> {
             let single_use = if with.recursive {
                 Vec::new()
             } else {
-                single_use_ctes(query)
+                single_use_ctes(query, &self.store.views.read().unwrap())
             };
             for cte in &with.cte_tables {
                 let name = cte.alias.name.value.to_lowercase();

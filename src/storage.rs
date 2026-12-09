@@ -225,7 +225,7 @@ impl DatabaseLock {
     }
 
     /// Adopt an already-held inode lock in place of whatever `self` has.
-    /// Avoids a re-acquire gap: see [`Storage::reopen_after_replace`].
+    /// Avoids a re-acquire gap: see [`Storage::adopt_replacement`].
     fn adopt_inode_lock(&mut self, inode_file: Option<File>) {
         self._inode_file = inode_file;
     }
@@ -729,39 +729,37 @@ impl Storage {
     }
 
     fn into_lock(self) -> DatabaseLock {
-        self._lock
-            .expect("reopen_after_replace requires a writable storage handle")
+        self._lock.expect("a replacement handle must be writable")
     }
 
-    /// Reopen after an atomic replacement while retaining the sidecar lock.
-    /// Used by vacuum so there is no unlocked interval around `rename`: the
-    /// stable path lock comes from `previous`, and the inode lock is
-    /// transplanted from `replacement` (held since before the rename), so
-    /// the replacement inode is never briefly unlocked.
-    pub fn reopen_after_replace(
-        path: &Path,
+    /// Makes the already-renamed `replacement` the store's handle, keeping
+    /// the sidecar lock from `previous` and the replacement's inode lock.
+    /// Infallible by design: a failure setting up the log is returned next to
+    /// the usable handle, never in place of it.
+    pub(crate) fn adopt_replacement(
         previous: Self,
-        replacement: Self,
-    ) -> Result<Self, MqdbError> {
-        // The replacement has a different page layout, so the old log cannot
-        // be continued whatever the superblocks look like: set it aside now
-        // and start a new timeline once the file is open again.
-        let had_wal = previous.page_file.wal_header().is_some();
+        mut replacement: Self,
+    ) -> (Self, Option<MqdbError>) {
+        let path = previous.path.clone();
         let old_header = previous.page_file.wal_header();
         let mut lock = previous.into_lock();
-        let mut replacement_lock = replacement.into_lock();
-        lock.adopt_inode_lock(replacement_lock.take_inode_lock());
-        if had_wal && let Some(h) = old_header {
-            let wal_path = crate::wal::path_for(path);
+        let inode = replacement._lock.as_mut().and_then(|l| l.take_inode_lock());
+        lock.adopt_inode_lock(inode);
+        replacement._lock = Some(lock);
+        replacement.path = path.clone();
+        let mut error = None;
+        // The old log cannot be continued over a new page layout: set it
+        // aside and start a new timeline.
+        if let Some(h) = old_header {
+            let wal_path = crate::wal::path_for(&path);
             let mut old = wal_path.clone().into_os_string();
             old.push(format!(".{:016x}.old", h.timeline));
-            std::fs::rename(&wal_path, &old)?;
+            error = std::fs::rename(&wal_path, &old)
+                .map_err(MqdbError::from)
+                .and_then(|()| replacement.enable_wal().map(|_| ()))
+                .err();
         }
-        let mut reopened = Self::open_with_lock(path, Some(lock))?;
-        if had_wal {
-            reopened.enable_wal()?;
-        }
-        Ok(reopened)
+        (replacement, error)
     }
 
     /// After a migration rewrote the store: reopens it under the migration's
