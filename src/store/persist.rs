@@ -1,6 +1,44 @@
 use super::vector_indexes::states_from_entries;
 use super::*;
 
+/// A fully written replacement file, already renamed into place.
+struct Replacement {
+    storage: Storage,
+    documents: FxHashMap<DocumentId, (u32, u32)>,
+    tables: Vec<(String, u32, Vec<crate::storage::RowSegment>)>,
+    vectors: Vec<(String, u32)>,
+    /// The directory sync after the rename failed.
+    sync_error: Option<MqdbError>,
+}
+
+/// Creates `tmp` with `existing`'s permissions and group (when it exists) before any
+/// data goes in, so a replaced store never becomes more readable.
+fn create_like(tmp: &Path, existing: &Path) -> std::io::Result<()> {
+    let Ok(meta) = std::fs::metadata(existing) else {
+        return Ok(());
+    };
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        opts.mode(meta.permissions().mode() & 0o7777);
+    }
+    opts.open(tmp)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // A setgid directory gives `tmp` its own group; restore the original.
+        // If that is not allowed, drop group/other access instead.
+        if std::os::unix::fs::chown(tmp, None, Some(meta.gid())).is_err() {
+            let mode = meta.permissions().mode() & 0o700;
+            return std::fs::set_permissions(tmp, std::fs::Permissions::from_mode(mode));
+        }
+    }
+    // After chown: it can clear setuid/setgid bits.
+    std::fs::set_permissions(tmp, meta.permissions())
+}
+
 impl DocumentStore {
     /// Persist all in-memory documents to a `.mq-db` file, including secondary
     /// indexes. Writes atomically: writes to `path.tmp` then renames to `path`.
@@ -28,6 +66,21 @@ impl DocumentStore {
     /// holding its inode lock, so [`vacuum`](Self::vacuum) can carry that
     /// lock into the reopened storage without a re-acquire gap.
     fn save_inner(&self, path: &Path, write_lock_held: bool) -> Result<Storage, MqdbError> {
+        let replacement = self.build_and_publish(path, write_lock_held)?;
+        match replacement.sync_error {
+            Some(err) => Err(err),
+            None => Ok(replacement.storage),
+        }
+    }
+
+    /// Builds the replacement and renames it over `path`. A failed directory
+    /// sync after the rename is returned inside the result, not as an error:
+    /// the path already names the replacement, so the caller needs its handle.
+    fn build_and_publish(
+        &self,
+        path: &Path,
+        write_lock_held: bool,
+    ) -> Result<Replacement, MqdbError> {
         // `save` publishes via rename, so lock a stable sidecar for the
         // whole build-and-publish window.  An already-open store holds that
         // same lock for its lifetime; do not attempt to lock it twice.
@@ -49,7 +102,8 @@ impl DocumentStore {
             std::fs::remove_file(&tmp_path)?;
         }
 
-        let write_result = (|| -> Result<Storage, MqdbError> {
+        let write_result = (|| -> Result<Replacement, MqdbError> {
+            create_like(&tmp_path, path)?;
             let mut storage = Storage::create(&tmp_path)?;
             let mut entries = Vec::with_capacity(self.documents.len());
 
@@ -83,9 +137,11 @@ impl DocumentStore {
             // *different*, already-open backing file.
             let ct_guard = self.custom_tables.read().unwrap();
             let mut custom = Vec::with_capacity(ct_guard.len());
+            let mut tables = Vec::with_capacity(ct_guard.len());
             for (name, state) in ct_guard.iter() {
-                let (first_row_page, _) = storage.write_table_segments(&state.rows, &[])?;
+                let (first_row_page, segments) = storage.write_table_segments(&state.rows, &[])?;
                 let last_row_page = first_row_page;
+                tables.push((name.clone(), first_row_page, segments));
                 custom.push(CustomTableEntry {
                     name: name.clone(),
                     columns: state.columns.clone(),
@@ -99,6 +155,7 @@ impl DocumentStore {
             // Same reasoning for vector indexes: load each (it may still be
             // in the old file) and write it into this one.
             let mut vector_entries = Vec::new();
+            let mut vectors = Vec::new();
             let states: Vec<(String, VectorIndexState)> = self
                 .vector_indexes
                 .read()
@@ -110,11 +167,13 @@ impl DocumentStore {
                 let Some(index) = self.get_vector_index(&name)? else {
                     continue;
                 };
+                let first_page = storage.write_index(&index.to_bytes())?;
+                vectors.push((name.clone(), first_page));
                 vector_entries.push(crate::storage::catalog::VectorIndexEntry {
                     name,
                     table: state.table,
                     column: state.column,
-                    first_page: storage.write_index(&index.to_bytes())?,
+                    first_page,
                     table_rows: state.table_rows,
                 });
             }
@@ -128,23 +187,42 @@ impl DocumentStore {
                 self.tokenizer,
                 &vector_entries,
             )?;
-            Ok(storage)
+            // Everything fallible about the new file happens before the
+            // rename, so a bad replacement is never published.
+            let (written, ..) = storage.load_catalog()?;
+            let documents = written
+                .into_iter()
+                .map(|e| (e.document_id, (e.first_block_page, e.index_start_page)))
+                .collect();
+            Ok(Replacement {
+                storage,
+                documents,
+                tables,
+                vectors,
+                sync_error: None,
+            })
         })();
 
-        let temp_storage = match write_result {
-            Ok(storage) => storage,
+        let mut replacement = match write_result {
+            Ok(r) => r,
             Err(err) => {
                 let _ = std::fs::remove_file(&tmp_path);
                 return Err(err);
             }
         };
 
-        std::fs::rename(&tmp_path, path)?;
+        if let Err(err) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
         // A rename is only power-loss durable after the containing directory
         // is synced as well.
-        std::fs::File::open(containing_dir(path))?.sync_all()?;
+        replacement.sync_error = std::fs::File::open(containing_dir(path))
+            .and_then(|d| d.sync_all())
+            .err()
+            .map(Into::into);
         drop(save_lock);
-        Ok(temp_storage)
+        Ok(replacement)
     }
 
     /// Rewrites the backing `.mq-db` file at `path` from scratch (same
@@ -173,50 +251,91 @@ impl DocumentStore {
             storage.num_pages()
         };
 
-        let replacement = self.save_inner(path, false)?;
+        // Replace the file the path resolves to, so a symlinked store stays a
+        // symlink to the one database.
+        let target = std::fs::canonicalize(path)?;
+        let replacement = self.build_and_publish(&target, false)?;
+        let Replacement {
+            storage,
+            documents,
+            tables,
+            vectors,
+            sync_error,
+        } = replacement;
 
+        // The path now names the replacement: carry its open handle over
+        // instead of reopening, so storage is never left without a backing file.
         let previous = self
             .storage
             .lock()
             .unwrap()
             .take()
             .expect("vacuum checked that storage was open");
-        let mut reopened = Storage::reopen_after_replace(path, previous, replacement)?;
-        let pages_after = reopened.num_pages();
-        // The rewritten file lays documents out afresh: point every document
-        // at its new block and index pages, or the next catalog flush would
-        // publish the old file's page numbers.
-        let (entries, ..) = reopened.load_catalog()?;
-        let moved: FxHashMap<_, _> = entries
-            .into_iter()
-            .map(|e| (e.document_id, (e.first_block_page, e.index_start_page)))
-            .collect();
+        let (adopted, adopt_error) = Storage::adopt_replacement(previous, storage);
+        let pages_after = adopted.num_pages();
+        *self.storage.lock().unwrap() = Some(adopted);
+
         for doc in &mut self.documents {
-            if let Some((blocks, index)) = moved.get(&doc.id) {
+            if let Some((blocks, index)) = documents.get(&doc.id) {
                 doc.first_block_page = *blocks;
                 doc.index_start_page = *index;
             }
         }
-        *self.storage.lock().unwrap() = Some(reopened);
-
-        // The replacement file wrote each table's rows to new pages, but the
-        // in-memory page numbers still describe the old file. Forget them so
-        // the next catalog flush rewrites the rows instead of publishing
-        // pointers into pages that no longer hold them.
-        for state in self.custom_tables.write().unwrap().values_mut() {
-            state.first_row_page = 0;
-            state.last_row_page = 0;
-            state.segments.clear();
+        // Point each table and vector index at its pages in the new file.
+        {
+            let mut ct = self.custom_tables.write().unwrap();
+            for (name, first, segments) in tables {
+                if let Some(state) = ct.get_mut(&name) {
+                    state.first_row_page = first;
+                    state.last_row_page = first;
+                    state.segments = segments;
+                }
+            }
         }
-        // Same for vector indexes; `save_inner` loaded them all into memory.
-        for state in self.vector_indexes.write().unwrap().values_mut() {
-            state.first_page = 0;
+        {
+            let mut vi = self.vector_indexes.write().unwrap();
+            for (name, first_page) in vectors {
+                if let Some(state) = vi.get_mut(&name) {
+                    state.first_page = first_page;
+                }
+            }
         }
 
+        self.auto_vacuum.baseline_pages = pages_after;
+        // The in-memory state is consistent whatever happened above; report
+        // what could not be completed.
+        if let Some(err) = adopt_error.or(sync_error) {
+            return Err(err);
+        }
         Ok(VacuumReport {
             pages_before,
             pages_after,
         })
+    }
+
+    /// Replaces the auto-vacuum policy (see [`AutoVacuum`]).
+    pub fn set_auto_vacuum(&mut self, policy: AutoVacuum) {
+        let baseline = self.auto_vacuum.baseline_pages;
+        self.auto_vacuum = AutoVacuum {
+            baseline_pages: baseline,
+            ..policy
+        };
+    }
+
+    /// Vacuums the backing file if the policy says it has bloated. Skipped
+    /// inside a transaction and for stores without a backing file.
+    pub fn auto_vacuum(&mut self) -> Result<Option<VacuumReport>, MqdbError> {
+        if self.tx_snapshot.lock().unwrap().is_some() {
+            return Ok(None);
+        }
+        let (path, pages) = match self.storage.lock().unwrap().as_ref() {
+            Some(s) if s.wal_header().is_none() => (s.path().to_path_buf(), s.num_pages()),
+            _ => return Ok(None),
+        };
+        if !self.auto_vacuum.due(pages) {
+            return Ok(None);
+        }
+        self.vacuum(&path).map(Some)
     }
 
     /// Starts the write-ahead log (`<db>.wal`) for a store opened with
@@ -334,6 +453,10 @@ impl DocumentStore {
         let views: FxHashMap<String, String> =
             view_entries.into_iter().map(|v| (v.name, v.sql)).collect();
 
+        let auto_vacuum = AutoVacuum {
+            baseline_pages: storage.num_pages(),
+            ..AutoVacuum::default()
+        };
         Ok(Self {
             documents,
             next_doc_id: max_doc_id.map_or(0, |id| id.saturating_add(1)),
@@ -349,6 +472,7 @@ impl DocumentStore {
             tx_snapshot: Mutex::new(None),
             catalog_commit: Mutex::new(()),
             write_session: DocumentStore::new_session_id(),
+            auto_vacuum,
         })
     }
 
@@ -424,6 +548,7 @@ impl DocumentStore {
             tx_snapshot: Mutex::new(None),
             catalog_commit: Mutex::new(()),
             write_session: DocumentStore::new_session_id(),
+            auto_vacuum: AutoVacuum::default(),
         })
     }
 
@@ -475,6 +600,7 @@ impl DocumentStore {
             tx_snapshot: Mutex::new(None),
             catalog_commit: Mutex::new(()),
             write_session: DocumentStore::new_session_id(),
+            auto_vacuum: AutoVacuum::default(),
         })
     }
 

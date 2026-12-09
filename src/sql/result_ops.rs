@@ -62,6 +62,90 @@ pub(super) fn apply_order_by_exprs(
     *rows = order.into_iter().filter_map(|i| taken[i].take()).collect();
 }
 
+/// Streaming `ORDER BY ... LIMIT k`: keeps the `k` best rows (ties by arrival
+/// order, like a stable sort) and clones a row only if it can still make it.
+pub(super) struct TopK<'e> {
+    compiled: Vec<CompiledExpr<'e>>,
+    desc: Vec<bool>,
+    k: usize,
+    seq: usize,
+    buf: Vec<(Vec<Value>, usize, Row)>,
+    worst: Option<Vec<Value>>,
+}
+
+impl<'e> TopK<'e> {
+    pub(super) fn new(exprs: &'e [OrderByExpr], columns: &Arc<[String]>, k: usize) -> Self {
+        Self {
+            compiled: exprs
+                .iter()
+                .map(|ob| CompiledExpr::new(&ob.expr, columns))
+                .collect(),
+            desc: exprs
+                .iter()
+                .map(|ob| ob.options.sort == Some(OrderBySort::Desc))
+                .collect(),
+            k,
+            seq: 0,
+            buf: Vec::new(),
+            worst: None,
+        }
+    }
+
+    fn cmp_keys(&self, a: &[Value], b: &[Value]) -> std::cmp::Ordering {
+        for (i, &d) in self.desc.iter().enumerate() {
+            let ord = a[i].sort_cmp(&b[i]);
+            let ord = if d { ord.reverse() } else { ord };
+            if ord.is_ne() {
+                return ord;
+            }
+        }
+        std::cmp::Ordering::Equal
+    }
+
+    pub(super) fn offer(&mut self, row: &Row) {
+        let keys: Vec<Value> = self.compiled.iter().map(|c| c.eval(row)).collect();
+        self.seq += 1;
+        // Later arrivals lose ties, so equal-to-worst is out too.
+        if let Some(w) = &self.worst
+            && self.cmp_keys(&keys, w).is_ge()
+        {
+            return;
+        }
+        self.buf.push((keys, self.seq, row.clone()));
+        if self.buf.len() >= (2 * self.k).max(64) {
+            self.compact();
+        }
+    }
+
+    fn order(
+        &self,
+        a: &(Vec<Value>, usize, Row),
+        b: &(Vec<Value>, usize, Row),
+    ) -> std::cmp::Ordering {
+        self.cmp_keys(&a.0, &b.0).then(a.1.cmp(&b.1))
+    }
+
+    fn compact(&mut self) {
+        let mut buf = std::mem::take(&mut self.buf);
+        if buf.len() > self.k {
+            buf.select_nth_unstable_by(self.k - 1, |a, b| self.order(a, b));
+            buf.truncate(self.k);
+            self.worst = buf
+                .iter()
+                .max_by(|a, b| self.order(a, b))
+                .map(|e| e.0.clone());
+        }
+        self.buf = buf;
+    }
+
+    pub(super) fn finish(mut self) -> Vec<Row> {
+        self.compact();
+        let mut buf = std::mem::take(&mut self.buf);
+        buf.sort_unstable_by(|a, b| self.order(a, b));
+        buf.into_iter().map(|e| e.2).collect()
+    }
+}
+
 fn multiset_counts(rows: &[Vec<Value>]) -> FxHashMap<Vec<ValueKey>, usize> {
     let mut counts = FxHashMap::default();
     for r in rows {

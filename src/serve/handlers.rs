@@ -82,8 +82,13 @@ pub(crate) async fn serve_sql(
             let guard = store.read().unwrap_or_else(|p| p.into_inner());
             SqlEngine::new(&guard).and_then(|engine| engine.deny_files().execute_parsed(&parsed))
         } else {
-            let guard = store.write().unwrap_or_else(|p| p.into_inner());
-            SqlEngine::new(&guard).and_then(|engine| engine.deny_files().execute_parsed(&parsed))
+            let mut guard = store.write().unwrap_or_else(|p| p.into_inner());
+            let out = SqlEngine::new(&guard)
+                .and_then(|engine| engine.deny_files().execute_parsed(&parsed));
+            if out.is_ok() {
+                let _ = guard.auto_vacuum();
+            }
+            out
         }
     });
     // Only a read may be abandoned at the deadline; a change is awaited.
@@ -294,7 +299,11 @@ pub(crate) async fn serve_put_document(
     let store = state.store;
     let (id, created) = tokio::task::spawn_blocking(move || {
         let mut guard = store.write().unwrap_or_else(|p| p.into_inner());
-        guard.upsert_document(&path, &req.content)
+        let out = guard.upsert_document(&path, &req.content);
+        if out.is_ok() {
+            let _ = guard.auto_vacuum();
+        }
+        out
     })
     .await
     .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?
@@ -315,7 +324,11 @@ pub(crate) async fn serve_delete_document(
     let store = state.store;
     let removed = tokio::task::spawn_blocking(move || {
         let mut guard = store.write().unwrap_or_else(|p| p.into_inner());
-        guard.remove_document(&path)
+        let out = guard.remove_document(&path);
+        if out.is_ok() {
+            let _ = guard.auto_vacuum();
+        }
+        out
     })
     .await
     .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?

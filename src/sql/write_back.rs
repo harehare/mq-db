@@ -972,6 +972,19 @@ impl DocumentStore {
         &mut self,
         parsed: &ParsedStatement,
     ) -> Result<QueryOutput, MqdbError> {
+        let out = self.execute_parsed_mut_inner(parsed)?;
+        // The statement is already committed; a failed compaction must not
+        // turn it into an error.
+        if let Err(e) = self.auto_vacuum() {
+            eprintln!("mq-db: auto-vacuum failed: {e}");
+        }
+        Ok(out)
+    }
+
+    fn execute_parsed_mut_inner(
+        &mut self,
+        parsed: &ParsedStatement,
+    ) -> Result<QueryOutput, MqdbError> {
         let Kind::Sql(stmt, _) = &parsed.kind else {
             return SqlEngine::with_session(self, self.write_session)?.execute_parsed(parsed);
         };

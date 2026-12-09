@@ -91,6 +91,32 @@ fn bench(c: &mut Criterion) {
              WHERE document_id IN (SELECT document_id FROM blocks WHERE content = 'Section 3 parser')",
         ),
         (
+            "sql_scan_filter_project",
+            "SELECT content FROM blocks WHERE block_type = 'paragraph'",
+        ),
+        (
+            "sql_order_limit",
+            "SELECT content FROM blocks WHERE block_type = 'paragraph' ORDER BY pre DESC LIMIT 10",
+        ),
+        (
+            "sql_join_nonequi",
+            "SELECT count(*) FROM documents a JOIN documents b ON a.id < b.id AND b.id < 60 AND a.id < 400",
+        ),
+        (
+            "sql_left_join_equi",
+            "SELECT count(*) FROM blocks b LEFT JOIN documents d ON d.id = b.document_id AND d.id % 2 = 0",
+        ),
+        (
+            "sql_cte_filter",
+            "WITH p AS (SELECT id, content FROM blocks WHERE block_type = 'paragraph') \
+             SELECT count(*) FROM p WHERE id % 7 = 0",
+        ),
+        (
+            "sql_derived_filter",
+            "SELECT count(*) FROM (SELECT id, content FROM blocks WHERE block_type = 'paragraph') p \
+             WHERE id % 7 = 0",
+        ),
+        (
             "sql_join_documents",
             "SELECT d.path, count(*) FROM blocks b JOIN documents d ON d.id = b.document_id \
              GROUP BY d.path LIMIT 3",

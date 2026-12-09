@@ -267,10 +267,14 @@ pub(crate) fn repl(args: ReplArgs) -> anyhow::Result<()> {
     let ReplArgs {
         db,
         write_back,
+        auto_vacuum,
         attach,
     } = args;
-    let store = open_store_for_sql(&db)?;
+    let mut store = open_store_for_sql(&db)?;
     attach_all(&store, &attach)?;
+    if auto_vacuum {
+        store.set_auto_vacuum(mq_db::AutoVacuum::enabled());
+    }
     run_repl(store, write_back)?;
 
     Ok(())

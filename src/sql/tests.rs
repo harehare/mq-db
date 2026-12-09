@@ -5929,3 +5929,74 @@ fn correlated_exists_on_empty_tables_returns_no_rows() {
         .unwrap();
     assert!(out.text_rows().is_empty());
 }
+
+#[test]
+fn streaming_top_k_matches_full_sort_with_ties_and_offset() {
+    let mut store = DocumentStore::new();
+    for i in 0..120 {
+        store
+            .add_str(&format!("# D{i}\n\n## S{}\n\ntext {i}\n", i % 7))
+            .unwrap();
+    }
+    let engine = SqlEngine::new(&store).unwrap();
+    let full = engine
+        .execute("SELECT id, content FROM blocks ORDER BY depth DESC, block_type")
+        .unwrap();
+    for (limit, offset) in [(1, 0), (5, 0), (10, 7), (300, 0), (400, 3)] {
+        let top = engine
+            .execute(&format!(
+                "SELECT id, content FROM blocks ORDER BY depth DESC, block_type \
+                 LIMIT {limit} OFFSET {offset}"
+            ))
+            .unwrap();
+        let want: Vec<_> = full.rows.iter().skip(offset).take(limit).cloned().collect();
+        assert_eq!(top.rows, want, "limit {limit} offset {offset}");
+    }
+}
+
+#[test]
+fn ctes_give_the_same_rows_whether_read_once_or_shared() {
+    let mut store = DocumentStore::new();
+    for i in 0..5 {
+        store.add_str(&format!("# D{i}\n\ntext {i}\n")).unwrap();
+    }
+    let engine = SqlEngine::new(&store).unwrap();
+    let once = engine
+        .execute("WITH p AS (SELECT id, content FROM blocks) SELECT id, content FROM p ORDER BY id")
+        .unwrap();
+    let twice = engine
+        .execute(
+            "WITH p AS (SELECT id, content FROM blocks) \
+             SELECT a.id, a.content FROM p a JOIN p b ON a.id = b.id ORDER BY a.id",
+        )
+        .unwrap();
+    let direct = engine
+        .execute("SELECT id, content FROM blocks ORDER BY id")
+        .unwrap();
+    assert_eq!(once.rows, direct.rows);
+    assert_eq!(twice.rows, direct.rows);
+    // Referenced from a subquery as well as FROM: must not be consumed.
+    let mixed = engine
+        .execute(
+            "WITH p AS (SELECT id FROM blocks) \
+             SELECT count(*) FROM p WHERE id IN (SELECT id FROM p)",
+        )
+        .unwrap();
+    assert_eq!(mixed.rows, vec![vec![Value::Int(direct.rows.len() as i64)]]);
+}
+
+#[test]
+fn single_use_cte_shadowing_a_name_a_view_reads_stays_reusable() {
+    let store = make_store();
+    let engine = SqlEngine::new(&store).unwrap();
+    engine
+        .execute("CREATE VIEW block_ids AS SELECT 1 AS id FROM blocks")
+        .unwrap();
+    let out = engine
+        .execute(
+            "WITH blocks AS (SELECT 1 AS id) \
+             SELECT b.id FROM blocks b JOIN block_ids v ON b.id = v.id",
+        )
+        .unwrap();
+    assert_eq!(out.text_rows(), vec![vec!["1".to_string()]]);
+}

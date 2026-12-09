@@ -51,6 +51,9 @@ pub(crate) fn run_repl(mut store: DocumentStore, write_back: bool) -> anyhow::Re
                 Err(e) => eprintln!("error: {}", e),
             },
         }
+        if let Err(e) = store.auto_vacuum() {
+            eprintln!("mq-db: auto-vacuum failed: {e}");
+        }
     }
 
     println!("bye");

@@ -26,6 +26,9 @@ pub struct SqlEngine<'a> {
     /// `exec_query` call. Looked up innermost-first so a nested subquery's
     /// own `WITH` shadows an outer CTE of the same name.
     pub(super) cte_scopes: std::cell::RefCell<Vec<FxHashMap<String, std::rc::Rc<QueryOutput>>>>,
+    /// CTEs (keyed by `Rc` address) read exactly once by their query, so the
+    /// read can move the rows out; `true` once moved.
+    pub(super) cte_single_use: std::cell::RefCell<FxHashMap<usize, bool>>,
     pub(super) view_stack: std::cell::RefCell<Vec<String>>,
     /// Identifies this engine as a transaction owner; `ThreadId` can't, since
     /// engines may share a thread or a session may move between threads.
@@ -61,6 +64,7 @@ impl<'a> SqlEngine<'a> {
             store,
             indexes,
             cte_scopes: std::cell::RefCell::new(Vec::new()),
+            cte_single_use: std::cell::RefCell::new(FxHashMap::default()),
             view_stack: std::cell::RefCell::new(Vec::new()),
             session_id,
             deny_files: false,
