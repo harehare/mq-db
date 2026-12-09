@@ -498,6 +498,17 @@ pub struct CommitState {
 }
 
 impl Storage {
+    /// Makes every later catalog publish fail.
+    #[cfg(test)]
+    pub(crate) fn force_publish_failure_for_test(&mut self) {
+        self.page_file.version = page::SUPERBLOCK_VERSION;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn restore_publish_for_test(&mut self) {
+        self.page_file.version = FILE_VERSION;
+    }
+
     /// Reads which commit a store file is at without taking the write lock,
     /// so it can be used on a file another process is writing.
     pub fn peek_commit(path: &Path) -> Result<CommitState, MqdbError> {
