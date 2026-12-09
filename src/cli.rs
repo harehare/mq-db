@@ -25,6 +25,12 @@ pub(crate) struct Cli {
     #[arg(long, global = true)]
     pub(crate) yes: bool,
 
+    /// When migrating a v8 store, also replay a write-ahead log that only its
+    /// header ties to the store (a commit a crash left unapplied). Implies
+    /// migrating without asking; use only if the log belongs to this store.
+    #[arg(long, global = true, conflicts_with = "no_migrate")]
+    pub(crate) replay_legacy_wal: bool,
+
     #[command(subcommand)]
     pub(crate) command: Commands,
 }
@@ -570,7 +576,7 @@ pub(crate) enum OutputFormat {
 pub(crate) async fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
     MIGRATE_POLICY.store(
-        if cli.yes {
+        if cli.yes || cli.replay_legacy_wal {
             2
         } else if cli.no_migrate {
             1
@@ -579,5 +585,7 @@ pub(crate) async fn run() -> anyhow::Result<()> {
         },
         std::sync::atomic::Ordering::SeqCst,
     );
+    crate::open::REPLAY_LEGACY_WAL
+        .store(cli.replay_legacy_wal, std::sync::atomic::Ordering::SeqCst);
     crate::commands::run(cli.command).await
 }
