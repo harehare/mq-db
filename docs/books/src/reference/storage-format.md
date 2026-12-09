@@ -164,9 +164,13 @@ A document's secondary index (zone maps aside) is serialized separately from its
 
 ## Table Data Pages
 
-Custom-table rows (from `CREATE TABLE` / `INSERT INTO`) live in their own page chain, referenced by the catalog's `first_row_page` and `last_row_page`.
+Custom-table rows (from `CREATE TABLE` / `INSERT INTO`) are split into segments of about 32 KiB (at most 256 rows), each in its own page chain. The catalog's `first_row_page` points at the table's segment directory; `last_row_page` is unused for such tables and repeats `first_row_page`.
 
-- The first page is `page_type = 6` (`TableData`); continuation pages are `page_type = 4` (`Overflow`).
+- The directory chain starts with a `page_type = 7` (`TableDir`) page, continued by `Overflow` pages, and holds one `(first_page u32 LE, rows u32 LE)` pair per segment, in row order.
+- A commit writes only the segments whose rows changed (the tail one for `INSERT`, the touched ones for `UPDATE`/`DELETE`) plus a new directory; the rest are referenced as they are.
+- Older files, where `first_row_page` is a `TableData` page holding the whole table as one chain, are still read; the first write to such a table converts it.
+
+- Each segment (or, in old files, the whole table) starts with a `page_type = 6` (`TableData`) page; continuation pages are `page_type = 4` (`Overflow`).
 - Unlike block and index chains, table chains grow incrementally, one `INSERT` at a time, so a chunk does not always fill a full page body. Each table-data/overflow page therefore reserves its first 2 bytes for a `u16 LE` chunk length, followed by that many bytes of row data.
 - Row data is a flat stream of `u32 LE`-length-prefixed UTF-8 cells. Decoding needs the table's row and column counts (from the catalog) since rows are not self-delimiting.
 

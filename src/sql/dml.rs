@@ -6,6 +6,7 @@ use super::output::QueryOutput;
 use super::rows::{ident_value, qualify_row, require_unqualified};
 use super::value::{Row, Value};
 use crate::MqdbError;
+use crate::storage::RowSegment;
 use crate::store::CustomTableState;
 use sqlparser::ast::{
     Assignment, AssignmentTarget, Delete, Expr, FromTable, TableFactor, TableWithJoins, Update,
@@ -119,17 +120,22 @@ impl SqlEngine<'_> {
         // Serialize mutate+flush+rollback against other catalog writers.
         let _catalog_guard = self.store.catalog_commit.lock().unwrap();
 
-        let (columns, old_rows) = {
+        let (columns, old_rows, old_segments) = {
             let guard = self.store.custom_tables.read().unwrap();
             let state = guard
                 .get(table)
                 .ok_or_else(|| MqdbError::SqlExec(format!("unknown table: {table}")))?;
-            (state.columns.clone(), state.rows.clone())
+            (
+                state.columns.clone(),
+                state.rows.clone(),
+                state.segments.clone(),
+            )
         };
 
         let mut matched = 0;
         let mut new_rows = Vec::with_capacity(old_rows.len());
-        for cells in &old_rows {
+        let mut fates = vec![Fate::Same; old_rows.len()];
+        for (i, cells) in old_rows.iter().enumerate() {
             let row = row_of(&columns, cells, prefix);
             let hit = match selection {
                 None => true,
@@ -144,13 +150,19 @@ impl SqlEngine<'_> {
             }
             matched += 1;
             let mut updated = cells.clone();
-            if edit(&row, &mut updated) {
+            if !edit(&row, &mut updated) {
+                fates[i] = Fate::Deleted;
+            } else {
+                if updated != *cells {
+                    fates[i] = Fate::Changed;
+                }
                 new_rows.push(updated);
             }
         }
         if matched == 0 {
             return Ok(0);
         }
+        let new_segments = surviving_segments(&old_segments, &fates);
 
         let previous = {
             let mut guard = self.store.custom_tables.write().unwrap();
@@ -162,8 +174,10 @@ impl SqlEngine<'_> {
                 state.rows.clone(),
                 state.first_row_page,
                 state.last_row_page,
+                state.segments.clone(),
             );
             state.rows = new_rows;
+            state.segments = new_segments;
             // Dropped under the write lock so a search never pairs a
             // surviving index with the changed rows.
             self.store.drop_vector_indexes_for_table(table);
@@ -175,13 +189,54 @@ impl SqlEngine<'_> {
         {
             let mut guard = self.store.custom_tables.write().unwrap();
             if let Some(state) = guard.get_mut(table) {
-                (state.rows, state.first_row_page, state.last_row_page) = previous;
+                (
+                    state.rows,
+                    state.first_row_page,
+                    state.last_row_page,
+                    state.segments,
+                ) = previous;
             }
             return Err(err);
         }
         self.store.note_catalog_mutation(self.session_id);
         Ok(matched)
     }
+}
+
+/// What a statement did to one old row.
+#[derive(Clone, Copy, PartialEq)]
+enum Fate {
+    Same,
+    Changed,
+    Deleted,
+}
+
+/// Segment layout after a statement: segments whose rows are all `Same` stay
+/// clean (their pages are reused); the others become dirty with their
+/// surviving row count. Returns no segments (rewrite everything) if `old`
+/// does not describe exactly the table's previous rows.
+fn surviving_segments(old: &[RowSegment], fates: &[Fate]) -> Vec<RowSegment> {
+    if old.iter().map(|s| s.len as usize).sum::<usize>() != fates.len() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(old.len());
+    let mut pos = 0usize;
+    for seg in old {
+        let rows = &fates[pos..pos + seg.len as usize];
+        pos += seg.len as usize;
+        if rows.iter().all(|f| *f == Fate::Same) {
+            out.push(*seg);
+            continue;
+        }
+        let survivors = rows.iter().filter(|f| **f != Fate::Deleted).count();
+        if survivors > 0 {
+            out.push(RowSegment {
+                first_page: 0,
+                len: survivors as u32,
+            });
+        }
+    }
+    out
 }
 
 fn resolve_assignments(

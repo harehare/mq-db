@@ -84,7 +84,8 @@ impl DocumentStore {
             let ct_guard = self.custom_tables.read().unwrap();
             let mut custom = Vec::with_capacity(ct_guard.len());
             for (name, state) in ct_guard.iter() {
-                let (first_row_page, last_row_page) = storage.write_table_rows(&state.rows)?;
+                let (first_row_page, _) = storage.write_table_segments(&state.rows, &[])?;
+                let last_row_page = first_row_page;
                 custom.push(CustomTableEntry {
                     name: name.clone(),
                     columns: state.columns.clone(),
@@ -205,6 +206,7 @@ impl DocumentStore {
         for state in self.custom_tables.write().unwrap().values_mut() {
             state.first_row_page = 0;
             state.last_row_page = 0;
+            state.segments.clear();
         }
         // Same for vector indexes; `save_inner` loaded them all into memory.
         for state in self.vector_indexes.write().unwrap().values_mut() {
@@ -314,7 +316,8 @@ impl DocumentStore {
 
         let mut custom_tables = FxHashMap::default();
         for ct in custom_table_entries {
-            let rows = storage.read_table_rows(ct.first_row_page, ct.num_rows, ct.columns.len())?;
+            let (rows, segments) =
+                storage.read_table(ct.first_row_page, ct.num_rows, ct.columns.len())?;
             custom_tables.insert(
                 ct.name,
                 CustomTableState {
@@ -322,6 +325,7 @@ impl DocumentStore {
                     rows,
                     first_row_page: ct.first_row_page,
                     last_row_page: ct.last_row_page,
+                    segments,
                     not_null: vec![],
                     unique: vec![],
                 },
@@ -380,7 +384,8 @@ impl DocumentStore {
 
         let mut custom_tables = FxHashMap::default();
         for ct in custom_table_entries {
-            let rows = storage.read_table_rows(ct.first_row_page, ct.num_rows, ct.columns.len())?;
+            let (rows, segments) =
+                storage.read_table(ct.first_row_page, ct.num_rows, ct.columns.len())?;
             custom_tables.insert(
                 ct.name,
                 CustomTableState {
@@ -388,6 +393,7 @@ impl DocumentStore {
                     rows,
                     first_row_page: ct.first_row_page,
                     last_row_page: ct.last_row_page,
+                    segments,
                     not_null: vec![],
                     unique: vec![],
                 },
