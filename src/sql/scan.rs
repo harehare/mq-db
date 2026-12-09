@@ -4,7 +4,8 @@ use super::compiled::CompiledExpr;
 use super::engine::SqlEngine;
 use super::external::resolve_table_function;
 use super::join::{
-    combine_rows, combined_columns, cross_join, hash_equi_join, null_extend_row, output_to_rows,
+    combine_into, combine_rows, combined_columns, cross_join, hash_equi_join, into_rows,
+    null_extend_row, null_extended_columns, output_to_rows,
 };
 use super::output::QueryOutput;
 use super::parsed::StatementFacts;
@@ -104,17 +105,22 @@ impl<'a> SqlEngine<'a> {
                                 &resolved,
                                 &combined_columns(&left_cols, &right_cols),
                             );
+                            let ext = rows.first().map(|l| null_extended_columns(l, &right_cols));
+                            let mut scratch = Row {
+                                columns: combined_columns(&left_cols, &right_cols),
+                                values: Vec::new(),
+                            };
                             for l in &rows {
                                 let mut matched = false;
                                 for r in &right {
-                                    let row = combine_rows(l, r);
-                                    if predicate.is_truthy(&row) {
+                                    combine_into(&mut scratch, l, r);
+                                    if predicate.is_truthy(&scratch) {
                                         matched = true;
-                                        combined.push(row);
+                                        combined.push(scratch.clone());
                                     }
                                 }
-                                if outer && !matched {
-                                    combined.push(null_extend_row(l, &right_cols));
+                                if let Some(ext) = ext.as_ref().filter(|_| outer && !matched) {
+                                    combined.push(null_extend_row(l, ext));
                                 }
                             }
                             combined
@@ -180,7 +186,7 @@ impl<'a> SqlEngine<'a> {
                     }
                     out.columns = a.columns.iter().map(|c| c.name.value.clone()).collect();
                 }
-                return Ok(output_to_rows(&out, prefix));
+                return Ok(into_rows(out, prefix));
             }
             _ => return Err(MqdbError::SqlExec("unsupported FROM clause".into())),
         };
@@ -212,14 +218,39 @@ impl<'a> SqlEngine<'a> {
 
         // A `WITH x AS (...)` shadows a real table named `x`; search
         // innermost-to-outermost so nested `WITH`s shadow outer ones.
-        for scope in self.cte_scopes.borrow().iter().rev() {
-            if let Some(out) = scope.get(&table_name) {
-                let prefix = alias.as_deref().unwrap_or(&table_name);
-                return Ok(output_to_rows(out, prefix));
-            }
+        if let Some(rows) = self.cte_rows(&table_name, alias.as_deref().unwrap_or(&table_name)) {
+            return rows;
         }
 
         self.table_rows_unqualified(&table_name, alias.as_deref(), hint, zone_filter)
+    }
+
+    /// Rows of the CTE `name` if one is in scope. A CTE its query reads only
+    /// once gives up its rows instead of copying them.
+    fn cte_rows(&self, name: &str, prefix: &str) -> Option<Result<Vec<Row>, MqdbError>> {
+        let mut scopes = self.cte_scopes.borrow_mut();
+        let rc = scopes.iter_mut().rev().find_map(|s| s.get_mut(name))?;
+        let key = std::rc::Rc::as_ptr(rc) as usize;
+        let state = self.cte_single_use.borrow().get(&key).copied();
+        match state {
+            Some(true) => {
+                return Some(Err(MqdbError::SqlExec(format!(
+                    "internal error: single-use CTE '{name}' was read twice"
+                ))));
+            }
+            Some(false) => {
+                if let Some(out) = std::rc::Rc::get_mut(rc) {
+                    self.cte_single_use.borrow_mut().insert(key, true);
+                    let taken = QueryOutput {
+                        columns: out.columns.clone(),
+                        rows: std::mem::take(&mut out.rows),
+                    };
+                    return Some(Ok(into_rows(taken, prefix)));
+                }
+            }
+            None => {}
+        }
+        Some(Ok(output_to_rows(rc, prefix)))
     }
 
     /// Streams the `blocks` rows of a scan through `sink` one at a time, in
@@ -386,10 +417,7 @@ impl<'a> SqlEngine<'a> {
         sql_text: &str,
         prefix: &str,
     ) -> Result<Vec<Row>, MqdbError> {
-        Ok(output_to_rows(
-            &self.exec_view_query(name, sql_text)?,
-            prefix,
-        ))
+        Ok(into_rows(self.exec_view_query(name, sql_text)?, prefix))
     }
 }
 

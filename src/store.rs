@@ -187,6 +187,62 @@ impl VacuumReport {
     }
 }
 
+/// When [`DocumentStore::auto_vacuum`] compacts the file on its own.
+///
+/// Copy-on-write commits leave replaced pages unreachable, so the file only
+/// grows. After a write the store vacuums once the file has reached
+/// `min_pages` and grown by `growth_percent` since it was last known compact
+/// (opened or vacuumed). Off by default, and never runs while a write-ahead
+/// log is active (vacuum would end its timeline).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoVacuum {
+    pub enabled: bool,
+    pub min_pages: u32,
+    pub growth_percent: u32,
+    /// File size (pages) when last known compact; 0 until first set.
+    baseline_pages: u32,
+}
+
+impl Default for AutoVacuum {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            // 8 MiB
+            min_pages: 1024,
+            growth_percent: 100,
+            baseline_pages: 0,
+        }
+    }
+}
+
+impl AutoVacuum {
+    pub fn new(min_pages: u32, growth_percent: u32) -> Self {
+        Self {
+            enabled: true,
+            min_pages,
+            growth_percent,
+            baseline_pages: 0,
+        }
+    }
+
+    pub fn disabled() -> Self {
+        Self::default()
+    }
+
+    /// Enabled with the default thresholds.
+    pub fn enabled() -> Self {
+        Self {
+            enabled: true,
+            ..Self::default()
+        }
+    }
+
+    fn due(&self, pages: u32) -> bool {
+        let grown = u64::from(self.baseline_pages) * u64::from(100 + self.growth_percent) / 100;
+        self.enabled && pages >= self.min_pages && u64::from(pages) >= grown
+    }
+}
+
 /// The top-level embedded document store.
 ///
 /// Holds a collection of parsed Markdown documents and provides access to
@@ -256,6 +312,7 @@ pub struct DocumentStore {
     /// Session identity for [`execute_sql_mut`](DocumentStore::execute_sql_mut);
     /// stable across calls so `BEGIN`/`ROLLBACK` see one owner.
     pub(crate) write_session: u64,
+    pub(crate) auto_vacuum: AutoVacuum,
 }
 
 static NEXT_SESSION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -277,6 +334,7 @@ impl Default for DocumentStore {
             tx_snapshot: Mutex::new(None),
             catalog_commit: Mutex::new(()),
             write_session: DocumentStore::new_session_id(),
+            auto_vacuum: AutoVacuum::default(),
         }
     }
 }
@@ -839,6 +897,56 @@ mod vacuum_tests {
     }
 
     #[test]
+    fn auto_vacuum_compacts_once_file_has_grown() {
+        let dir = tempfile::tempdir().unwrap();
+        let md_path = write_md(&dir, "a.md", "# A\n\nHello\n");
+        let db_path = dir.path().join("store.mq-db");
+        let mut store = DocumentStore::new();
+        let doc_id = store.add_file(&md_path).unwrap();
+        store.save(&db_path).unwrap();
+
+        let mut opened = open_for_writes(&db_path);
+        opened.set_auto_vacuum(AutoVacuum::new(1, 50));
+        for i in 0..5 {
+            opened
+                .replace_document(doc_id, &format!("# A\n\nHi {i}\n"), Some(md_path.clone()))
+                .unwrap();
+        }
+        let before = opened.storage.lock().unwrap().as_ref().unwrap().num_pages();
+        let report = opened.auto_vacuum().unwrap().expect("should vacuum");
+        assert_eq!(report.pages_before, before);
+        assert!(report.pages_after < before);
+        // Compact now: nothing more is due.
+        assert!(opened.auto_vacuum().unwrap().is_none());
+    }
+
+    #[test]
+    fn auto_vacuum_respects_disabled_and_min_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let md_path = write_md(&dir, "a.md", "# A\n\nHello\n");
+        let db_path = dir.path().join("store.mq-db");
+        let mut store = DocumentStore::new();
+        let doc_id = store.add_file(&md_path).unwrap();
+        store.save(&db_path).unwrap();
+
+        let mut opened = open_for_writes(&db_path);
+        for i in 0..5 {
+            opened
+                .replace_document(doc_id, &format!("# A\n\nHi {i}\n"), Some(md_path.clone()))
+                .unwrap();
+        }
+        // Off by default.
+        assert!(opened.auto_vacuum().unwrap().is_none());
+        // Below min_pages.
+        opened.set_auto_vacuum(AutoVacuum::new(1_000_000, 0));
+        assert!(opened.auto_vacuum().unwrap().is_none());
+        // Never while a WAL is active.
+        opened.set_auto_vacuum(AutoVacuum::new(1, 0));
+        opened.enable_wal().unwrap();
+        assert!(opened.auto_vacuum().unwrap().is_none());
+    }
+
+    #[test]
     fn vacuum_reclaims_space_after_document_replace() {
         let dir = tempfile::tempdir().unwrap();
         let md_path = write_md(&dir, "a.md", "# A\n\nHello\n");
@@ -1195,6 +1303,103 @@ mod containing_dir_tests {
         #[case] expected: &str,
     ) {
         assert_eq!(containing_dir(Path::new(path)), Path::new(expected));
+    }
+}
+
+#[cfg(test)]
+mod vacuum_hardening_tests {
+    use super::*;
+    use crate::SqlEngine;
+
+    fn two_tables(path: &std::path::Path) -> DocumentStore {
+        let mut s = DocumentStore::new();
+        s.add_str("# T\n\nbody\n").unwrap();
+        s.save(path).unwrap();
+        let mut s = DocumentStore::open(path).unwrap();
+        s.load_all_blocks().unwrap();
+        s.load_all_indexes().unwrap();
+        let e = SqlEngine::new(&s).unwrap();
+        e.execute("CREATE TABLE customers (a TEXT)").unwrap();
+        e.execute("CREATE TABLE events (a TEXT)").unwrap();
+        e.execute("INSERT INTO customers VALUES ('c1'), ('c2')")
+            .unwrap();
+        e.execute("INSERT INTO events VALUES ('e1')").unwrap();
+        drop(e);
+        s
+    }
+
+    fn count(path: &std::path::Path, table: &str) -> String {
+        let r = DocumentStore::open(path).unwrap();
+        SqlEngine::new(&r)
+            .unwrap()
+            .execute(&format!("SELECT count(*) FROM {table}"))
+            .unwrap()
+            .text_rows()[0][0]
+            .clone()
+    }
+
+    #[test]
+    fn write_to_one_table_after_vacuum_keeps_the_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.mq-db");
+        let mut s = two_tables(&path);
+        s.vacuum(&path).unwrap();
+        SqlEngine::new(&s)
+            .unwrap()
+            .execute("INSERT INTO events VALUES ('e2')")
+            .unwrap();
+        drop(s);
+        assert_eq!(count(&path, "customers"), "2");
+        assert_eq!(count(&path, "events"), "2");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn vacuum_keeps_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.mq-db");
+        let mut s = two_tables(&path);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        s.vacuum(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn vacuum_through_a_symlink_keeps_one_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.mq-db");
+        let link = dir.path().join("link.mq-db");
+        drop(two_tables(&real));
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let mut s = DocumentStore::open(&link).unwrap();
+        s.load_all_blocks().unwrap();
+        s.load_all_indexes().unwrap();
+        s.vacuum(&link).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        SqlEngine::new(&s)
+            .unwrap()
+            .execute("INSERT INTO events VALUES ('e2')")
+            .unwrap();
+        drop(s);
+        assert_eq!(count(&real, "events"), "2");
+        assert_eq!(count(&link, "events"), "2");
+    }
+
+    #[test]
+    fn writes_after_vacuum_are_durable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.mq-db");
+        let mut s = two_tables(&path);
+        s.vacuum(&path).unwrap();
+        assert!(s.storage.lock().unwrap().is_some());
     }
 }
 

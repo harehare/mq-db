@@ -212,6 +212,12 @@ pub(crate) struct ReplArgs {
     #[arg(long)]
     pub(crate) write_back: bool,
 
+    /// Compact the store file automatically once it has doubled in size
+    /// (and is over 8 MiB) after a write. Skipped when a write-ahead log
+    /// is enabled.
+    #[arg(long, env = "MQ_DB_AUTO_VACUUM")]
+    pub(crate) auto_vacuum: bool,
+
     /// Attach another .mq-db store, queryable as <alias>.blocks etc.
     /// Format: PATH:ALIAS. Repeatable.
     #[arg(long, value_name = "PATH:ALIAS")]
@@ -383,6 +389,12 @@ pub(crate) struct TuiArgs {
 
 #[derive(Args)]
 pub(crate) struct ServeArgs {
+    /// Compact the store file automatically once it has doubled in size
+    /// (and is over 8 MiB) after a write. Skipped when a write-ahead log
+    /// is enabled.
+    #[arg(long, env = "MQ_DB_AUTO_VACUUM")]
+    pub(crate) auto_vacuum: bool,
+
     /// Path to .mq-db store file
     #[arg(short, long, default_value = "store.mq-db", env = "MQ_DB_DB")]
     pub(crate) db: PathBuf,
