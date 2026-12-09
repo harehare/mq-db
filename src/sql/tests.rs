@@ -5984,3 +5984,19 @@ fn ctes_give_the_same_rows_whether_read_once_or_shared() {
         .unwrap();
     assert_eq!(mixed.rows, vec![vec![Value::Int(direct.rows.len() as i64)]]);
 }
+
+#[test]
+fn single_use_cte_shadowing_a_name_a_view_reads_stays_reusable() {
+    let store = make_store();
+    let engine = SqlEngine::new(&store).unwrap();
+    engine
+        .execute("CREATE VIEW block_ids AS SELECT 1 AS id FROM blocks")
+        .unwrap();
+    let out = engine
+        .execute(
+            "WITH blocks AS (SELECT 1 AS id) \
+             SELECT b.id FROM blocks b JOIN block_ids v ON b.id = v.id",
+        )
+        .unwrap();
+    assert_eq!(out.text_rows(), vec![vec!["1".to_string()]]);
+}
