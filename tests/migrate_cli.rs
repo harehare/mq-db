@@ -69,6 +69,32 @@ fn yes_alone_does_not_replay_an_unproven_v8_log() {
 }
 
 #[test]
+fn no_migrate_conflicts_with_migrating_flags_on_either_side_of_the_subcommand() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("store.mq-db");
+    unproven_log_store(&db);
+    let wal = mq_db::wal::path_for(&db);
+    let log = std::fs::read(&wal).unwrap();
+
+    let cases: [&[&str]; 6] = [
+        &["--no-migrate", "--replay-legacy-wal", "list"],
+        &["--no-migrate", "list", "--replay-legacy-wal"],
+        &["--replay-legacy-wal", "list", "--no-migrate"],
+        &["--no-migrate", "--yes", "list"],
+        &["--no-migrate", "list", "--yes"],
+        &["--yes", "list", "--no-migrate"],
+    ];
+    for args in cases {
+        let out = bin().args(args).arg("-d").arg(&db).output().unwrap();
+        assert!(!out.status.success(), "{args:?} was accepted");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("--no-migrate"), "{args:?}: {err}");
+        assert_eq!(DocumentStore::file_version(&db).unwrap(), 8, "{args:?}");
+        assert_eq!(std::fs::read(&wal).unwrap(), log, "{args:?}");
+    }
+}
+
+#[test]
 fn replay_flag_migrates_and_applies_the_pending_commit() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("store.mq-db");

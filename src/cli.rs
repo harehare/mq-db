@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use mq_db::indexes::TokenizerKind;
 
 use clap::Args;
@@ -575,6 +575,21 @@ pub(crate) enum OutputFormat {
 /// Parses the command line and runs the subcommand.
 pub(crate) async fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    // clap checks conflicts before merging global flags, so flags on opposite
+    // sides of the subcommand slip past `conflicts_with`.
+    if cli.no_migrate && (cli.yes || cli.replay_legacy_wal) {
+        let other = if cli.replay_legacy_wal {
+            "--replay-legacy-wal"
+        } else {
+            "--yes"
+        };
+        Cli::command()
+            .error(
+                clap::error::ErrorKind::ArgumentConflict,
+                format!("the argument '--no-migrate' cannot be used with '{other}'"),
+            )
+            .exit();
+    }
     MIGRATE_POLICY.store(
         if cli.yes || cli.replay_legacy_wal {
             2
