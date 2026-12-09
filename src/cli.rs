@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use mq_db::indexes::TokenizerKind;
 
 use clap::Args;
@@ -24,6 +24,12 @@ pub(crate) struct Cli {
     /// original is kept as <db>.v<N>.bak)
     #[arg(long, global = true)]
     pub(crate) yes: bool,
+
+    /// When migrating a v8 store, also replay a write-ahead log that only its
+    /// header ties to the store (a commit a crash left unapplied). Implies
+    /// migrating without asking; use only if the log belongs to this store.
+    #[arg(long, global = true, conflicts_with = "no_migrate")]
+    pub(crate) replay_legacy_wal: bool,
 
     #[command(subcommand)]
     pub(crate) command: Commands,
@@ -569,8 +575,23 @@ pub(crate) enum OutputFormat {
 /// Parses the command line and runs the subcommand.
 pub(crate) async fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    // clap checks conflicts before merging global flags, so flags on opposite
+    // sides of the subcommand slip past `conflicts_with`.
+    if cli.no_migrate && (cli.yes || cli.replay_legacy_wal) {
+        let other = if cli.replay_legacy_wal {
+            "--replay-legacy-wal"
+        } else {
+            "--yes"
+        };
+        Cli::command()
+            .error(
+                clap::error::ErrorKind::ArgumentConflict,
+                format!("the argument '--no-migrate' cannot be used with '{other}'"),
+            )
+            .exit();
+    }
     MIGRATE_POLICY.store(
-        if cli.yes {
+        if cli.yes || cli.replay_legacy_wal {
             2
         } else if cli.no_migrate {
             1
@@ -579,5 +600,7 @@ pub(crate) async fn run() -> anyhow::Result<()> {
         },
         std::sync::atomic::Ordering::SeqCst,
     );
+    crate::open::REPLAY_LEGACY_WAL
+        .store(cli.replay_legacy_wal, std::sync::atomic::Ordering::SeqCst);
     crate::commands::run(cli.command).await
 }

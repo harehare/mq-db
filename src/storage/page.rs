@@ -24,8 +24,14 @@ const FILE_MAGIC: u32 = 0x4D51_4442;
 // v8 replaces the mutable catalog head with a copy-on-write catalog rooted
 // from one of two alternating superblocks.  This is deliberately a format
 // bump: a v7 reader would otherwise mistake a superblock for catalog data.
-pub const FILE_VERSION: u32 = 8;
-const LEGACY_VERSIONS: &[u32] = &[4, 5, 6, 7];
+// v9 adds segmented catalogs (a root that references document segments). A v8
+// reader would take the segment marker for an inline entry count, so segmented
+// roots are only written under v9; v8 stores stay readable and are rewritten
+// by migration before any write.
+pub const FILE_VERSION: u32 = 9;
+const LEGACY_VERSIONS: &[u32] = &[4, 5, 6, 7, 8];
+/// First version whose commit record is a superblock rather than page 0/1.
+pub(crate) const SUPERBLOCK_VERSION: u32 = 8;
 const CATALOG_START_PAGE: u32 = 1;
 
 /// File-format versions this build can open (the current one and the older
@@ -181,7 +187,7 @@ impl PageFile {
         // that a lock-free `open_read_only` would otherwise wrongly reject,
         // even though the committed superblock never references it. Legacy
         // formats' catalog protocol does depend on that boundary.
-        if version != FILE_VERSION && file_len % PAGE_SIZE as u64 != 0 {
+        if version < SUPERBLOCK_VERSION && file_len % PAGE_SIZE as u64 != 0 {
             return Err(invalid_data(
                 "database file size is not aligned to page size",
             ));
@@ -284,8 +290,8 @@ impl PageFile {
     /// Persists `num_pages` if it changed since the last write. Must run
     /// before the file is reopened from disk (see `Storage::flush_catalog`).
     pub fn sync_header(&mut self) -> Result<(), MqdbError> {
-        if self.version == FILE_VERSION {
-            // The v8 commit record is a superblock, not page 0.  Still make
+        if self.version >= SUPERBLOCK_VERSION {
+            // The v8+ commit record is a superblock, not page 0.  Still make
             // the data durable for callers that use PageFile directly.
             self.file.sync_all()?;
             return Ok(());
@@ -331,7 +337,7 @@ impl PageFile {
         if self.wal.is_none() {
             return Ok(());
         }
-        let root_digest = crate::wal::digest(&self.read_page(catalog_root)?);
+        let root_digest = crate::storage::catalog::catalog_fingerprint(self, catalog_root)?;
         let Some(wal) = &mut self.wal else {
             return Ok(());
         };

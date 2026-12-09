@@ -93,7 +93,7 @@ pub struct Commit {
     pub catalog_root: u32,
     /// Superblock slot (page id) this commit's superblock occupies.
     pub slot: u32,
-    /// [`digest`] of the catalog root page: it ties the log to this file's
+    /// Catalog fingerprint (see `catalog_fingerprint`): it ties the log to this file's
     /// contents, which the superblock alone (generation, page counts) does not.
     pub root_digest: u64,
     pub superblock: PageImage,

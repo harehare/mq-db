@@ -17,8 +17,8 @@ use crate::{
     indexes::TokenizerKind,
     storage::{
         catalog::{
-            CatalogData, CatalogEntry, CustomTableEntry, VectorIndexEntry, ViewEntry,
-            append_catalog, read_catalog, read_catalog_at, write_catalog,
+            CatalogData, CatalogEntry, CatalogSegment, CustomTableEntry, VectorIndexEntry,
+            ViewEntry, append_catalog, read_catalog, read_catalog_segments, write_catalog,
         },
         codec::{decode_block, decode_table_rows, encode_block, encode_table_rows},
         page::{
@@ -41,6 +41,8 @@ pub struct Storage {
     path: PathBuf,
     catalog_root: u32,
     generation: u64,
+    /// Document segments of the committed catalog, reused by the next commit.
+    catalog_segments: Vec<CatalogSegment>,
 }
 
 const PAGE_TYPE_SUPERBLOCK: u32 = 7;
@@ -253,7 +255,7 @@ fn newest_superblock(
     best
 }
 
-/// Fingerprint of the file's current catalog root page (0 if it has none): what
+/// Fingerprint of the file's current catalog (0 if it has none): what
 /// a log header records to say which file its first commit builds on.
 fn file_fingerprint(page_file: &mut PageFile) -> u64 {
     let Some((_, _, image)) = newest_superblock(page_file) else {
@@ -264,9 +266,7 @@ fn file_fingerprint(page_file: &mut PageFile) -> u64 {
             .try_into()
             .expect("4 bytes"),
     );
-    page_file
-        .read_page(root)
-        .map_or(0, |p| crate::wal::digest(&p))
+    crate::storage::catalog::catalog_fingerprint(page_file, root).unwrap_or(0)
 }
 
 /// Whether log commit `c` is the commit `page_file` is at: same superblock
@@ -285,9 +285,8 @@ fn commit_matches_file(
     );
     c.slot == slot
         && c.superblock[..] == image[..]
-        && page_file
-            .read_page(root)
-            .is_ok_and(|p| crate::wal::digest(&p) == c.root_digest)
+        && crate::storage::catalog::catalog_fingerprint(page_file, root)
+            .is_ok_and(|d| d == c.root_digest)
 }
 
 /// Whether the log at `wal_path` provably continues the store file at
@@ -313,6 +312,122 @@ pub fn log_continues_store(wal_path: &Path, store: &Path) -> bool {
         }
     }
     proven
+}
+
+/// Outcome of [`redo_pending_commit`].
+#[derive(Debug, PartialEq, Eq)]
+enum Redo {
+    /// The log does not continue this file.
+    No,
+    Done,
+    /// Only the header's base fingerprint ties the log to the file. For a v8
+    /// log that digest ignores table rows, so a same-shaped replacement file
+    /// is indistinguishable from an interrupted commit; nothing was applied.
+    Ambiguous,
+}
+
+/// Redoes the log's last commit in `page_file` when the file is exactly one
+/// commit behind and the log provably continues it. With `allow_weak`, a log
+/// vouched for only by its header fingerprint is replayed too; without it
+/// that case is reported as [`Redo::Ambiguous`] and left untouched.
+fn redo_pending_commit(
+    wal_path: &Path,
+    header: crate::wal::Header,
+    last: &Option<crate::wal::Commit>,
+    db: &Option<(u64, u32, Box<[u8; crate::storage::page::PAGE_SIZE]>)>,
+    page_file: &mut PageFile,
+    allow_weak: bool,
+) -> Result<Redo, MqdbError> {
+    use crate::wal;
+    let db_generation = db.as_ref().map_or(0, |(g, _, _)| *g);
+    let Some(c) = last else { return Ok(Redo::No) };
+    if c.generation != db_generation + 1 || db_generation == 0 {
+        return Ok(Redo::No);
+    }
+    // The log header records no fingerprint of the file the first commit
+    // builds on, so redo only when the log holds the commit this file is
+    // at and that commit matches the file. A foreign log is set aside.
+    let mut groups = wal::Groups::open(wal_path)?;
+    let mut redo = None;
+    // The first commit has no predecessor in the log: the header's
+    // fingerprint of its base file vouches for it.
+    let mut proven = header.base_generation == db_generation
+        && header.base_digest == file_fingerprint(page_file);
+    let mut weak = proven;
+    while let Some(g) = groups.next_group() {
+        if g.commit.generation == db_generation
+            && let Some((_, slot, image)) = db
+        {
+            proven = commit_matches_file(&g.commit, *slot, image, page_file);
+            weak = false;
+        }
+        redo = Some(g);
+    }
+    let (true, Some(g)) = (proven, redo) else {
+        return Ok(Redo::No);
+    };
+    if weak && !allow_weak {
+        return Ok(Redo::Ambiguous);
+    }
+    for (id, image) in &g.pages {
+        page_file.redo_page(*id, image)?;
+    }
+    page_file.redo_page(g.commit.slot, &g.commit.superblock)?;
+    page_file.sync_all()?;
+    Ok(Redo::Done)
+}
+
+/// For migration: redoes a commit a crash left only in the log of an older
+/// (read-only) format store, so the snapshot being rewritten includes it.
+/// The caller holds the write lock.
+///
+/// A v8 log's header digest does not cover table rows, so a log tied to the
+/// file by that digest alone may belong to a replaced file. Unless
+/// `replay_unproven` is set, such a log is left untouched and the migration
+/// is refused.
+pub(crate) fn recover_legacy_commit(path: &Path, replay_unproven: bool) -> Result<(), MqdbError> {
+    use crate::wal;
+    let wal_path = wal::path_for(path);
+    if !wal_path.exists() {
+        return Ok(());
+    }
+    let mut page_file = PageFile::open(path)?;
+    if page_file.version < crate::storage::page::SUPERBLOCK_VERSION {
+        return Ok(());
+    }
+    let header = wal::read_header(&wal_path)?;
+    let last = wal::repair(&wal_path)?;
+    let db = newest_superblock(&mut page_file);
+    if redo_pending_commit(
+        &wal_path,
+        header,
+        &last,
+        &db,
+        &mut page_file,
+        replay_unproven,
+    )? == Redo::Ambiguous
+    {
+        return Err(invalid_data(format!(
+            "the write-ahead log {} cannot be matched to this v8 store: it may hold a commit a crash left unapplied, or belong to a file that replaced the store. The log was left untouched; migrate with log replay confirmed to apply it, or move the log aside to discard it",
+            wal_path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Moves the log aside as `<db>.wal.<timeline>.old` so it stays available
+/// for historical restore.
+pub(crate) fn rotate_wal(path: &Path) -> Result<(), MqdbError> {
+    use crate::wal;
+    let wal_path = wal::path_for(path);
+    if !wal_path.exists() {
+        return Ok(());
+    }
+    let header = wal::read_header(&wal_path)?;
+    let mut old = wal_path.clone().into_os_string();
+    old.push(format!(".{:016x}.old", header.timeline));
+    std::fs::rename(&wal_path, &old)?;
+    Ok(())
 }
 
 /// Brings the store file and its redo log (`<db>.wal`) into agreement and
@@ -353,35 +468,8 @@ fn recover_wal(
         return Ok(Some(wal::Writer::open(&wal_path)?));
     }
 
-    if let Some(c) = &last
-        && c.generation == db_generation + 1
-        && db_generation > 0
-    {
-        // The log header records no fingerprint of the file the first commit
-        // builds on, so redo only when the log holds the commit this file is
-        // at and that commit matches the file. A foreign log is set aside.
-        let mut groups = wal::Groups::open(&wal_path)?;
-        let mut redo = None;
-        // The first commit has no predecessor in the log: the header's
-        // fingerprint of its base file vouches for it.
-        let mut proven = header.base_generation == db_generation
-            && header.base_digest == file_fingerprint(page_file);
-        while let Some(g) = groups.next_group() {
-            if g.commit.generation == db_generation
-                && let Some((_, slot, image)) = &db
-            {
-                proven = commit_matches_file(&g.commit, *slot, image, page_file);
-            }
-            redo = Some(g);
-        }
-        if let (true, Some(g)) = (proven, redo) {
-            for (id, image) in &g.pages {
-                page_file.redo_page(*id, image)?;
-            }
-            page_file.redo_page(g.commit.slot, &g.commit.superblock)?;
-            page_file.sync_all()?;
-            return Ok(Some(wal::Writer::open(&wal_path)?));
-        }
+    if redo_pending_commit(&wal_path, header, &last, &db, page_file, true)? == Redo::Done {
+        return Ok(Some(wal::Writer::open(&wal_path)?));
     }
 
     let mut old = wal_path.clone().into_os_string();
@@ -410,6 +498,17 @@ pub struct CommitState {
 }
 
 impl Storage {
+    /// Makes every later catalog publish fail.
+    #[cfg(test)]
+    pub(crate) fn force_publish_failure_for_test(&mut self) {
+        self.page_file.version = page::SUPERBLOCK_VERSION;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn restore_publish_for_test(&mut self) {
+        self.page_file.version = FILE_VERSION;
+    }
+
     /// Reads which commit a store file is at without taking the write lock,
     /// so it can be used on a file another process is writing.
     pub fn peek_commit(path: &Path) -> Result<CommitState, MqdbError> {
@@ -502,7 +601,7 @@ impl Storage {
                 .max_by_key(|(generation, _)| *generation)
             {
                 (root, generation)
-            } else if page_file.version == FILE_VERSION {
+            } else if page_file.version >= page::SUPERBLOCK_VERSION {
                 return Err(invalid_data("no valid v8 superblock found"));
             } else {
                 (1, 0)
@@ -514,6 +613,7 @@ impl Storage {
             path: path.to_path_buf(),
             catalog_root,
             generation,
+            catalog_segments: Vec::new(),
         })
     }
     /// Create a new empty database file. Writes file header + empty catalog.
@@ -530,8 +630,16 @@ impl Storage {
                 return Err(invalid_data("superblock page allocation failed"));
             }
         }
-        let catalog_root =
-            append_catalog(&mut page_file, &[], &[], &[], &[], TokenizerKind::Word, &[])?;
+        let (catalog_root, _) = append_catalog(
+            &mut page_file,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            TokenizerKind::Word,
+            &[],
+        )?;
         page_file.sync_all()?;
         let committed_pages = page_file.num_pages;
         let commit = superblock_page(SUPERBLOCK_A, 1, catalog_root, committed_pages);
@@ -543,6 +651,7 @@ impl Storage {
             path: path.to_path_buf(),
             catalog_root,
             generation: 1,
+            catalog_segments: Vec::new(),
         })
     }
 
@@ -613,6 +722,20 @@ impl Storage {
             reopened.enable_wal()?;
         }
         Ok(reopened)
+    }
+
+    /// After a migration rewrote the store: reopens it under the migration's
+    /// lock (the replacement's inode lock is carried over) and starts a new
+    /// log timeline bound to the replacement.
+    pub(crate) fn restart_wal_after_migrate(
+        path: &Path,
+        mut lock: DatabaseLock,
+        mut replacement: Self,
+    ) -> Result<(), MqdbError> {
+        lock.adopt_inode_lock(replacement._lock.as_mut().and_then(|l| l.take_inode_lock()));
+        let mut reopened = Self::open_with_lock(path, Some(lock))?;
+        reopened.enable_wal()?;
+        Ok(())
     }
 
     /// Write one document's blocks to the page file. Returns the first_block_page.
@@ -718,6 +841,11 @@ impl Storage {
         tokenizer: TokenizerKind,
         vector_indexes: &[VectorIndexEntry],
     ) -> Result<(), MqdbError> {
+        if self.page_file.version == page::SUPERBLOCK_VERSION {
+            return Err(invalid_data(
+                "store file is format v8; migrate it before writing",
+            ));
+        }
         if self.page_file.version != FILE_VERSION {
             write_catalog(
                 &mut self.page_file,
@@ -731,8 +859,9 @@ impl Storage {
             return self.page_file.sync_header();
         }
 
-        let catalog_root = append_catalog(
+        let (catalog_root, segments) = append_catalog(
             &mut self.page_file,
+            &self.catalog_segments,
             entries,
             custom_tables,
             content_hashes,
@@ -760,13 +889,16 @@ impl Storage {
         self.page_file.sync_all()?;
         self.catalog_root = catalog_root;
         self.generation = generation;
+        self.catalog_segments = segments;
         Ok(())
     }
 
     /// Read the catalog.
     pub fn load_catalog(&mut self) -> Result<CatalogData, MqdbError> {
         if self.generation != 0 {
-            read_catalog_at(&mut self.page_file, self.catalog_root)
+            let (data, segments) = read_catalog_segments(&mut self.page_file, self.catalog_root)?;
+            self.catalog_segments = segments;
+            Ok(data)
         } else {
             read_catalog(&mut self.page_file)
         }
@@ -1405,6 +1537,192 @@ pub(crate) mod tests {
             "The quick brown fox jumps over the lazy dog"
         );
 
+        cleanup(&path);
+    }
+
+    #[test]
+    fn inline_v8_store_reads_then_migrates_before_segmented_writes() {
+        let path = test_file_path("v8-inline");
+        cleanup(&path);
+        let mut store = DocumentStore::new();
+        store.add_str("# A\n").unwrap();
+        store.save(&path).unwrap();
+        patch_version(&path, 8);
+
+        assert_eq!(DocumentStore::file_version(&path).unwrap(), 8);
+        assert_eq!(DocumentStore::load(&path).unwrap().documents().len(), 1);
+        assert!(
+            DocumentStore::open(&path).is_err(),
+            "v8 must not be written in place"
+        );
+
+        assert_eq!(DocumentStore::migrate(&path).unwrap(), 8);
+        let mut s = DocumentStore::open(&path).unwrap();
+        for i in 0..100 {
+            s.upsert_document(Path::new(&format!("d{i}.md")), "# D\n")
+                .unwrap();
+        }
+        drop(s);
+        assert_eq!(DocumentStore::load(&path).unwrap().documents().len(), 101);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn migrating_v8_folds_in_a_commit_that_only_reached_the_log() {
+        let path = test_file_path("v8-pending-wal");
+        cleanup(&path);
+        let mut store = DocumentStore::new();
+        store.add_str("# A\n").unwrap();
+        store.save(&path).unwrap();
+        let mut live = DocumentStore::open(&path).unwrap();
+        live.enable_wal().unwrap();
+        live.upsert_document(Path::new("one.md"), "# One\n")
+            .unwrap();
+        let behind = path.with_extension("behind");
+        std::fs::copy(&path, &behind).unwrap();
+        live.upsert_document(Path::new("two.md"), "# Two\n")
+            .unwrap();
+        drop(live);
+        // Crash between the log sync and the superblock write: the file is
+        // one commit behind the log.
+        std::fs::copy(&behind, &path).unwrap();
+        std::fs::remove_file(&behind).unwrap();
+        patch_version(&path, 8);
+
+        assert_eq!(DocumentStore::migrate(&path).unwrap(), 8);
+        let paths = |p: &Path| {
+            let mut v: Vec<_> = DocumentStore::load(p)
+                .unwrap()
+                .documents()
+                .iter()
+                .filter_map(|d| d.path.as_ref().map(|x| x.display().to_string()))
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(paths(&path), ["one.md", "two.md"]);
+        let wal = crate::wal::path_for(&path);
+        assert!(wal.exists(), "a new log timeline replaces the old one");
+        let name = wal.file_name().unwrap().to_string_lossy().into_owned();
+        let kept = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.starts_with(&name) && n.ends_with(".old")
+            });
+        assert!(kept, "old log is preserved");
+        drop(DocumentStore::open(&path).unwrap());
+        assert_eq!(paths(&path), ["one.md", "two.md"]);
+        cleanup(&path);
+    }
+
+    fn old_logs(path: &Path) -> Vec<String> {
+        let name = crate::wal::path_for(path)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(&name) && n.ends_with(".old"))
+            .collect()
+    }
+
+    fn note_body(path: &Path) -> String {
+        let mut s = DocumentStore::load(path).unwrap();
+        s.load_all_blocks().unwrap();
+        s.load_all_indexes().unwrap();
+        let e = crate::SqlEngine::new(&s).unwrap();
+        e.execute("SELECT body FROM notes").unwrap().text_rows()[0][0].clone()
+    }
+
+    #[test]
+    fn migrating_a_logged_v8_store_keeps_logging_on_a_new_timeline() {
+        let path = test_file_path("v8-keeps-wal");
+        cleanup(&path);
+        let mut store = DocumentStore::new();
+        store.upsert_document(Path::new("a.md"), "# A\n").unwrap();
+        store.save(&path).unwrap();
+        let live = DocumentStore::open(&path).unwrap();
+        let old = live.enable_wal().unwrap();
+        drop(live);
+        patch_version(&path, 8);
+
+        assert_eq!(DocumentStore::migrate(&path).unwrap(), 8);
+        assert_eq!(old_logs(&path).len(), 1, "old timeline is archived");
+        let wal = crate::wal::path_for(&path);
+        let header = crate::wal::read_header(&wal).expect("migrated store keeps a log");
+        assert_ne!(header.timeline, old.timeline);
+
+        let mut s = DocumentStore::open(&path).unwrap();
+        s.upsert_document(Path::new("b.md"), "# B\n").unwrap();
+        let g = s.generation().unwrap();
+        drop(s);
+        let mut groups = crate::wal::Groups::open(&wal).unwrap();
+        assert_eq!(groups.next_group().unwrap().commit.generation, g);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn migrating_an_unlogged_v8_store_stays_unlogged() {
+        let path = test_file_path("v8-no-wal");
+        cleanup(&path);
+        let mut store = DocumentStore::new();
+        store.upsert_document(Path::new("a.md"), "# A\n").unwrap();
+        store.save(&path).unwrap();
+        patch_version(&path, 8);
+        DocumentStore::migrate(&path).unwrap();
+        assert!(!crate::wal::path_for(&path).exists());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn migrating_v8_refuses_a_log_that_only_matches_by_catalog_shape() {
+        let path = test_file_path("v8-stale-wal");
+        cleanup(&path);
+        let build = |text: &str| {
+            let mut s = DocumentStore::new();
+            s.register_table("notes", vec!["body".into()], vec![vec![text.to_string()]]);
+            s
+        };
+        build("red").save(&path).unwrap();
+        let live = DocumentStore::open(&path).unwrap();
+        live.enable_wal().unwrap();
+        {
+            let e = crate::SqlEngine::new(&live).unwrap();
+            e.execute("UPDATE notes SET body = 'tan'").unwrap();
+        }
+        drop(live);
+        // Replaced by a same-shaped store; the log stays behind.
+        build("sky").save(&path).unwrap();
+        patch_version(&path, 8);
+        let wal = crate::wal::path_for(&path);
+        let log_before = std::fs::read(&wal).unwrap();
+
+        let err = DocumentStore::migrate(&path).unwrap_err().to_string();
+        assert!(err.contains("write-ahead log"), "{err}");
+        assert_eq!(DocumentStore::file_version(&path).unwrap(), 8);
+        assert_eq!(std::fs::read(&wal).unwrap(), log_before, "log preserved");
+        assert_eq!(note_body(&path), "sky");
+
+        // Explicit confirmation replays it.
+        DocumentStore::migrate_replaying_legacy_log(&path).unwrap();
+        assert_eq!(note_body(&path), "tan");
+        cleanup(&path);
+    }
+
+    #[test]
+    fn a_newer_format_than_this_build_knows_is_rejected() {
+        let path = test_file_path("v-future");
+        cleanup(&path);
+        let mut store = DocumentStore::new();
+        store.add_str("# A\n").unwrap();
+        store.save(&path).unwrap();
+        patch_version(&path, crate::storage::page::FILE_VERSION + 1);
+        assert!(DocumentStore::load(&path).is_err());
         cleanup(&path);
     }
 

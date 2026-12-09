@@ -196,9 +196,11 @@ impl DocumentStore {
             None => return Ok(()),
         };
 
+        let mut previous = None;
         {
             let mut ct_guard = self.custom_tables.write().unwrap();
             if let Some(state) = ct_guard.get_mut(table_name) {
+                previous = Some((state.first_row_page, state.last_row_page));
                 // A table chain's tail link used to be patched in place here.
                 // That makes an uncommitted append reachable after a crash.
                 // Until table pages gain their own immutable segment map, make
@@ -209,6 +211,23 @@ impl DocumentStore {
             }
         }
 
+        let result = self.publish_appended_catalog(storage, publish);
+        if result.is_err()
+            && let Some((first, last)) = previous
+            && let Some(state) = self.custom_tables.write().unwrap().get_mut(table_name)
+        {
+            // Keep the pointers consistent with the rows the caller rolls back.
+            state.first_row_page = first;
+            state.last_row_page = last;
+        }
+        result
+    }
+
+    fn publish_appended_catalog(
+        &self,
+        storage: &mut Storage,
+        publish: bool,
+    ) -> Result<(), MqdbError> {
         let entries = self.catalog_entries();
         let ct_guard = self.custom_tables.read().unwrap();
         let custom: Vec<CustomTableEntry> = ct_guard

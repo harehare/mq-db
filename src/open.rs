@@ -10,6 +10,10 @@ use mq_db::{DatabaseAlias, DocumentStore};
 /// What `maybe_migrate` does: 0 asks on a terminal, 1 never migrates, 2 always does.
 pub(crate) static MIGRATE_POLICY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+/// Set by `--replay-legacy-wal`: migrate with `migrate_replaying_legacy_log`.
+pub(crate) static REPLAY_LEGACY_WAL: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// If `db` was written by an older but still-readable `mq-db` file format,
 /// offers to migrate it in place before any command opens it.
 ///
@@ -56,7 +60,13 @@ pub(crate) fn maybe_migrate(db: &Path) -> anyhow::Result<()> {
     }
     std::fs::copy(db, &backup)?;
 
-    match DocumentStore::migrate(db) {
+    let replay = REPLAY_LEGACY_WAL.load(std::sync::atomic::Ordering::SeqCst);
+    let migrated = if replay {
+        DocumentStore::migrate_replaying_legacy_log(db)
+    } else {
+        DocumentStore::migrate(db)
+    };
+    match migrated {
         Ok(_) => {
             eprintln!(
                 "Migrated '{}' to v{}. Backup kept at '{}'.",
@@ -68,6 +78,11 @@ pub(crate) fn maybe_migrate(db: &Path) -> anyhow::Result<()> {
         }
         Err(e) => {
             let _ = std::fs::remove_file(&backup);
+            if !replay && mq_db::wal::path_for(db).exists() {
+                anyhow::bail!(
+                    "Migration failed: {e}\nIf the log belongs to this store, rerun with --replay-legacy-wal to apply it (--yes alone does not)."
+                );
+            }
             anyhow::bail!("Migration failed: {e}");
         }
     }

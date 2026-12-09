@@ -197,3 +197,53 @@ fn a_different_file_at_the_same_generation_is_not_mistaken_for_the_logged_one() 
     );
     assert_eq!(Some(now.base_generation), s.generation());
 }
+
+/// A store of `n` same-length short documents named `<prefix>NNN.md`.
+fn many(path: &Path, prefix: &str, n: usize) {
+    let mut s = DocumentStore::new();
+    for i in 0..n {
+        s.upsert_document(Path::new(&format!("{prefix}{i:03}.md")), "# T\n")
+            .unwrap();
+    }
+    s.save(path).unwrap();
+}
+
+/// Two segmented stores with identical root pages but different catalogs; the
+/// log of the first must never be applied to the second, whether the log is
+/// in step with the replacement or one commit ahead of it.
+fn replaced_by_same_shape_store(in_step: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("a.mq-db");
+    let other = dir.path().join("b.mq-db");
+    many(&db, "a", 128);
+    many(&other, "b", 128);
+
+    let mut s = DocumentStore::open(&db).unwrap();
+    let first = s.enable_wal().unwrap();
+    s.upsert_document(Path::new("x000.md"), "# T\n").unwrap();
+    drop(s);
+
+    if in_step {
+        let mut o = DocumentStore::open(&other).unwrap();
+        o.upsert_document(Path::new("y000.md"), "# T\n").unwrap();
+    }
+    std::fs::copy(&other, &db).unwrap();
+
+    let s = DocumentStore::open(&db).unwrap();
+    let now = wal::read_header(&wal::path_for(&db)).unwrap();
+    assert_ne!(now.timeline, first.timeline, "foreign log was continued");
+    drop(s);
+    let got = paths(&db);
+    assert!(!got.iter().any(|p| p == "x000.md"), "foreign commit leaked");
+    assert!(got.iter().all(|p| p != "a000.md"));
+}
+
+#[test]
+fn a_same_shape_segmented_replacement_is_not_mistaken_for_the_logged_store() {
+    replaced_by_same_shape_store(false);
+}
+
+#[test]
+fn a_same_shape_segmented_replacement_in_step_with_the_log_is_not_continued() {
+    replaced_by_same_shape_store(true);
+}
