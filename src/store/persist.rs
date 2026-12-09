@@ -491,20 +491,35 @@ impl DocumentStore {
     /// Callers that want a backup of the pre-migration file should copy it
     /// before calling this.
     pub fn migrate(path: impl AsRef<Path>) -> Result<u32, MqdbError> {
-        let path = path.as_ref();
+        Self::migrate_inner(path.as_ref(), false)
+    }
+
+    /// Like [`Self::migrate`], but also replays a v8 log that only its
+    /// header fingerprint ties to the store. Use it once the caller has
+    /// confirmed the log belongs to this store.
+    pub fn migrate_replaying_legacy_log(path: impl AsRef<Path>) -> Result<u32, MqdbError> {
+        Self::migrate_inner(path.as_ref(), true)
+    }
+
+    fn migrate_inner(path: &Path, replay_unproven: bool) -> Result<u32, MqdbError> {
         // Keep the writer lock from reading the old snapshot through the
         // final rename, otherwise another writer could be silently replaced.
-        let _migration_lock = Storage::acquire_write_lock(path)?;
+        let migration_lock = Storage::acquire_write_lock(path)?;
         let old_version = Storage::open_read_only(path)?.file_version();
         if old_version == FILE_VERSION {
             return Ok(old_version);
         }
+        let had_wal = crate::wal::path_for(path).exists();
         // A crash can leave one v8 commit only in the log; fold it in first.
-        crate::storage::recover_legacy_commit(path)?;
+        crate::storage::recover_legacy_commit(path, replay_unproven)?;
         let store = Self::load(path)?;
-        store.save_inner(path, true)?;
-        // The rewrite restarts generations; keep the old log for restore.
+        let replacement = store.save_inner(path, true)?;
+        // The rewrite restarts generations; keep the old log for restore and
+        // keep logging if it was on.
         crate::storage::rotate_wal(path)?;
+        if had_wal {
+            Storage::restart_wal_after_migrate(path, migration_lock, replacement)?;
+        }
         Ok(old_version)
     }
 }
