@@ -1047,6 +1047,7 @@ mod rollback_tests {
             let g = store.custom_tables.read().unwrap();
             (g["t"].first_row_page, g["t"].last_row_page)
         };
+        let segments_before = store.custom_tables.read().unwrap()["t"].segments.clone();
 
         store
             .storage
@@ -1076,11 +1077,15 @@ mod rollback_tests {
         {
             let g = store.custom_tables.read().unwrap();
             assert_eq!((g["t"].first_row_page, g["t"].last_row_page), before);
+            assert_eq!(g["t"].segments, segments_before);
         }
         store.flush_catalog_to_storage().unwrap();
         drop(store);
         let reopened = DocumentStore::open(&db_path).unwrap();
-        assert_eq!(reopened.custom_tables.read().unwrap()["t"].rows.len(), 2);
+        assert_eq!(
+            reopened.custom_tables.read().unwrap()["t"].rows,
+            vec![vec!["a".to_string()], vec!["b".to_string()]]
+        );
     }
 
     #[test]
