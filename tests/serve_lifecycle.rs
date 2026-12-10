@@ -1234,3 +1234,87 @@ fn a_timed_out_query_stops_and_frees_its_slot() {
     assert_eq!(code, 200, "the only slot is free again: {body}");
     stop(&mut srv);
 }
+
+#[test]
+fn a_disconnect_cancels_the_read_and_frees_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let md = dir.path().join("big.md");
+    std::fs::write(&md, "paragraph\n\n".repeat(30_000)).unwrap();
+    let db = dir.path().join("big.mq-db");
+    let status = Command::new(env!("CARGO_BIN_EXE_mq-db"))
+        .args([
+            "index",
+            md.to_str().unwrap(),
+            "--output",
+            db.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let mut srv = start(&db, |c| {
+        c.args(["--port", "0", "--writable"]);
+    });
+
+    // 30,000 x 30,000 comparisons: far longer than the wait below.
+    let slow = "SELECT id FROM blocks WHERE EXISTS \
+        (SELECT 1 FROM blocks b WHERE b.content = blocks.content || 'x')";
+    let body = serde_json::json!({ "query": slow }).to_string();
+    let mut s = TcpStream::connect(&srv.addr).unwrap();
+    write!(
+        s,
+        "POST /sql HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    drop(s);
+
+    // A write needs the lock the read holds; `post_sql` gives up after a timeout.
+    let (code, out) = post_sql(&srv.addr, "CREATE TABLE t (a TEXT)");
+    assert_eq!(code, 200, "{out}");
+    stop(&mut srv);
+}
+
+#[test]
+fn sql_streams_ndjson_when_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let mut srv = start(&db, |c| {
+        c.args(["--port", "0"]);
+    });
+    let post = |accept: &str, sql: &str| {
+        let body = serde_json::json!({ "query": sql }).to_string();
+        let mut s = TcpStream::connect(&srv.addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        write!(
+            s,
+            "POST /sql HTTP/1.1\r\nHost: x\r\nAccept: {accept}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    };
+
+    // 600 rows, so the body spans several chunks.
+    let many = "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 600) \
+        SELECT n FROM t";
+    let out = post("application/x-ndjson", many);
+    assert!(out.contains("content-type: application/x-ndjson"), "{out}");
+    assert!(out.contains("transfer-encoding: chunked"), "{out}");
+    let rows: Vec<&str> = out.lines().filter(|l| l.starts_with('{')).collect();
+    assert_eq!(rows.len(), 600);
+    assert_eq!(rows[599], r#"{"n":600}"#);
+
+    for accept in ["application/json", "*/*", "application/x-ndjson;q=0"] {
+        let out = post(accept, "SELECT 1 AS n");
+        assert!(out.contains("content-type: application/json"), "{out}");
+        assert!(out.ends_with(r#"[{"n":1}]"#), "{out}");
+    }
+
+    let out = post("application/x-ndjson", "SELECT * FROM missing");
+    assert!(out.starts_with("HTTP/1.1 400"), "{out}");
+    assert!(out.contains("content-type: application/json"), "{out}");
+    stop(&mut srv);
+}

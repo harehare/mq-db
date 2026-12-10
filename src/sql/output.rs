@@ -13,6 +13,30 @@ fn json_value(v: &Value) -> String {
     }
 }
 
+/// One row as a JSON object, keeping value types.
+fn json_object(columns: &[String], row: &[Value]) -> serde_json::Value {
+    let to_json = |v: &Value| match v {
+        Value::Str(s) => serde_json::Value::String(s.to_string()),
+        Value::Int(n) => serde_json::Value::from(*n),
+        Value::Float(f) => serde_json::Number::from_f64(*f)
+            .map_or_else(|| serde_json::Value::String(f.to_string()), Into::into),
+        Value::Bool(b) => serde_json::Value::Bool(*b),
+        Value::Null => serde_json::Value::Null,
+    };
+    serde_json::Value::Object(
+        columns
+            .iter()
+            .zip(row)
+            .map(|(c, v)| (c.clone(), to_json(v)))
+            .collect(),
+    )
+}
+
+fn push_ndjson_line(out: &mut String, columns: &[String], row: &[Value]) {
+    out.push_str(&json_object(columns, row).to_string());
+    out.push('\n');
+}
+
 /// `s` as a JSON string literal, escaping quotes, backslashes and control characters.
 pub(super) fn json_string(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
@@ -67,26 +91,10 @@ impl QueryOutput {
 
     /// Render as a `serde_json` array of objects, one per row, keeping value types.
     pub fn to_json_value(&self) -> serde_json::Value {
-        let to_json = |v: &Value| match v {
-            Value::Str(s) => serde_json::Value::String(s.to_string()),
-            Value::Int(n) => serde_json::Value::from(*n),
-            Value::Float(f) => serde_json::Number::from_f64(*f)
-                .map_or_else(|| serde_json::Value::String(f.to_string()), Into::into),
-            Value::Bool(b) => serde_json::Value::Bool(*b),
-            Value::Null => serde_json::Value::Null,
-        };
         serde_json::Value::Array(
             self.rows
                 .iter()
-                .map(|row| {
-                    serde_json::Value::Object(
-                        self.columns
-                            .iter()
-                            .zip(row)
-                            .map(|(c, v)| (c.clone(), to_json(v)))
-                            .collect(),
-                    )
-                })
+                .map(|row| json_object(&self.columns, row))
                 .collect(),
         )
     }
@@ -115,13 +123,24 @@ impl QueryOutput {
     /// Render as newline-delimited JSON, one object per line.
     pub fn to_ndjson(&self) -> String {
         let mut out = String::new();
-        if let serde_json::Value::Array(rows) = self.to_json_value() {
-            for row in rows {
-                out.push_str(&row.to_string());
-                out.push('\n');
-            }
+        for row in &self.rows {
+            push_ndjson_line(&mut out, &self.columns, row);
         }
         out
+    }
+
+    /// [`to_ndjson`](Self::to_ndjson) in pieces of `rows_per_chunk` rows,
+    /// freeing the rows as they are rendered.
+    pub fn into_ndjson_chunks(self, rows_per_chunk: usize) -> impl Iterator<Item = String> + Send {
+        let columns = self.columns;
+        let mut rows = self.rows.into_iter();
+        std::iter::from_fn(move || {
+            let mut out = String::new();
+            for row in rows.by_ref().take(rows_per_chunk.max(1)) {
+                push_ndjson_line(&mut out, &columns, &row);
+            }
+            (!out.is_empty()).then_some(out)
+        })
     }
 
     /// Render as RFC 4180 CSV with a header row.

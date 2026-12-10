@@ -2,6 +2,7 @@
 
 use mq_db::QueryLimits;
 use std::{
+    convert::Infallible,
     path::PathBuf,
     sync::{
         Arc,
@@ -13,11 +14,13 @@ use tokio::sync::Semaphore;
 
 use axum::{
     Extension,
+    body::Body,
     extract::{Request, State},
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Json, Response},
 };
+use futures_util::stream;
 use mq_db::{
     DocumentStore, SqlEngine,
     sql::{ParsedStatement, StatementClass},
@@ -43,14 +46,44 @@ pub(crate) struct SqlRequest {
     pub(crate) query: String,
 }
 
+/// Cancels the running read once the request is gone.
+#[derive(Default)]
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 pub(crate) type ApiResult = Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)>;
+
+const NDJSON: &str = "application/x-ndjson";
+const NDJSON_ROWS_PER_CHUNK: usize = 256;
+
+/// Whether `Accept` names NDJSON with a non-zero quality.
+fn accepts_ndjson(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|item| {
+            let mut parts = item.split(';').map(str::trim);
+            parts.next().is_some_and(|t| t.eq_ignore_ascii_case(NDJSON))
+                && !parts
+                    .filter_map(|p| p.strip_prefix("q="))
+                    .any(|q| q.parse() == Ok(0.0_f32))
+        })
+}
 
 pub(crate) async fn serve_sql(
     State(state): State<ServeState>,
     Extension(access): Extension<Access>,
     Extension(RequestTimeout(timeout)): Extension<RequestTimeout>,
+    headers: HeaderMap,
     Json(req): Json<SqlRequest>,
-) -> ApiResult {
+) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
     let parsed = ParsedStatement::parse(&req.query).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     let class = parsed.class();
     require(
@@ -97,6 +130,9 @@ pub(crate) async fn serve_sql(
         deadline,
         max_intermediate_rows: state.max_intermediate_rows,
     };
+    // Dropped with this future: on client disconnect or at the deadline.
+    let cancel = CancelOnDrop::default();
+    let flag = Arc::clone(&cancel.0);
     let task = tokio::task::spawn_blocking(move || {
         // Held until the work ends, not just until the client is answered.
         let _permit = permit;
@@ -104,8 +140,12 @@ pub(crate) async fn serve_sql(
         // another change (a stale column offset, a replaced table).
         if class == StatementClass::Read {
             let guard = store.read().unwrap_or_else(|p| p.into_inner());
-            SqlEngine::new(&guard)
-                .and_then(|e| e.deny_files().with_limits(limits).execute_parsed(&parsed))
+            SqlEngine::new(&guard).and_then(|e| {
+                e.deny_files()
+                    .with_limits(limits)
+                    .cancel_on(flag)
+                    .execute_parsed(&parsed)
+            })
         } else {
             let mut guard = store.write().unwrap_or_else(|p| p.into_inner());
             let out = SqlEngine::new(&guard)
@@ -129,7 +169,18 @@ pub(crate) async fn serve_sql(
             Some(d) if Instant::now() >= d => timed_out(),
             _ => err(StatusCode::BAD_REQUEST, e),
         })?;
-    Ok(Json(out.to_json_value()))
+    if !accepts_ndjson(&headers) {
+        return Ok(Json(out.to_json_value()).into_response());
+    }
+    // The query is done and the lock released, so a slow client blocks nobody.
+    let chunks = out
+        .into_ndjson_chunks(NDJSON_ROWS_PER_CHUNK)
+        .map(Ok::<_, Infallible>);
+    Ok((
+        [(header::CONTENT_TYPE, NDJSON)],
+        Body::from_stream(stream::iter(chunks)),
+    )
+        .into_response())
 }
 
 pub(crate) async fn serve_health(

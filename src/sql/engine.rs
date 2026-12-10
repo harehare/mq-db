@@ -1,9 +1,10 @@
 //! `SqlEngine` and statement dispatch.
 
+use super::cancel::{CancelScope, cancelled};
 use super::fts::{BM25_CACHE, QUERY_HAS_BM25, QUERY_TOKENIZER};
 use super::limits::{LimitScope, QueryLimits};
 use super::output::QueryOutput;
-use super::parsed::{Kind, ParsedStatement};
+use super::parsed::{Kind, ParsedStatement, StatementClass};
 use super::plan::expr_str_val;
 use super::rows::{ColumnNeeds, QUERY_NEEDS, ok_result};
 use crate::document::Document;
@@ -12,6 +13,8 @@ use crate::store::DatabaseAlias;
 use crate::{DocumentStore, MqdbError};
 use rustc_hash::FxHashMap;
 use sqlparser::ast::{ObjectType, Statement};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 /// Custom SQL execution engine backed by a [`DocumentStore`] reference.
 ///
@@ -36,6 +39,7 @@ pub struct SqlEngine<'a> {
     pub(super) session_id: u64,
     deny_files: bool,
     limits: Option<QueryLimits>,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl<'a> SqlEngine<'a> {
@@ -71,6 +75,7 @@ impl<'a> SqlEngine<'a> {
             session_id,
             deny_files: false,
             limits: None,
+            cancel: None,
         })
     }
 
@@ -89,6 +94,14 @@ impl<'a> SqlEngine<'a> {
     #[must_use]
     pub fn with_limits(mut self, limits: QueryLimits) -> Self {
         self.limits = Some(limits);
+        self
+    }
+
+    /// Makes read statements fail soon after `flag` becomes true. Statements
+    /// that change data ignore it, so a change is never half applied.
+    #[must_use]
+    pub fn cancel_on(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.cancel = Some(flag);
         self
     }
 
@@ -117,6 +130,19 @@ impl<'a> SqlEngine<'a> {
 
     /// [`execute`](Self::execute) for an already parsed statement.
     pub fn execute_parsed(&self, parsed: &ParsedStatement) -> Result<QueryOutput, MqdbError> {
+        let _cancel_scope = self
+            .cancel
+            .as_ref()
+            .filter(|_| parsed.class() == StatementClass::Read)
+            .map(|f| CancelScope::enter(Arc::clone(f)));
+        let result = self.execute_scoped(parsed);
+        if cancelled() {
+            return Err(MqdbError::SqlExec("query cancelled".into()));
+        }
+        result
+    }
+
+    fn execute_scoped(&self, parsed: &ParsedStatement) -> Result<QueryOutput, MqdbError> {
         // A nested engine (e.g. `read_markdown()`'s scratch store) must not
         // leave its tokenizer behind for the rest of the outer query.
         struct TokenizerRestore(TokenizerKind);
