@@ -15,6 +15,7 @@ use axum::{
     middleware::{self},
     routing::{get, post},
 };
+use mq_db::DocumentStore;
 
 use crate::{cli::*, open::*};
 
@@ -38,21 +39,44 @@ pub(crate) fn announce(addr: SocketAddr, tls: bool) {
     );
 }
 
-/// Resolves on SIGTERM or SIGINT (Ctrl-C on Windows).
-pub(crate) async fn shutdown_signal() {
+/// Resolves on SIGTERM or SIGINT (Ctrl-C on Windows). The SIGTERM handler is
+/// installed on call, not on first poll.
+pub(crate) fn shutdown_signal() -> impl Future<Output = ()> + Send + 'static {
     #[cfg(unix)]
-    {
+    let mut term = {
         use tokio::signal::unix::{SignalKind, signal};
-        let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+        signal(SignalKind::terminate()).expect("install SIGTERM handler")
+    };
+    async move {
+        #[cfg(unix)]
         tokio::select! {
             _ = term.recv() => {}
             _ = tokio::signal::ctrl_c() => {}
         }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
+}
+
+/// Fills `store` and marks the server ready. Returns only if loading fails.
+async fn start_up(
+    load: tokio::task::JoinHandle<anyhow::Result<DocumentStore>>,
+    store: SharedStore,
+    ready: Arc<AtomicBool>,
+    addr: SocketAddr,
+    tls: bool,
+) -> anyhow::Error {
+    let loaded = match load.await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return e,
+        Err(e) => return e.into(),
+    };
+    *store.write().unwrap_or_else(|p| p.into_inner()) = loaded;
+    ready.store(true, Ordering::SeqCst);
+    announce(addr, tls);
+    std::future::pending().await
 }
 
 pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
@@ -77,18 +101,9 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         attach,
         auto_vacuum,
     } = args;
-    // A writable server keeps the file open (and locked) so that every
-    // change is flushed to it; a read-only one reads it once.
-    let mut store = if writable {
-        open_store(&db, true)?
-    } else {
-        load_store_for_queries(&db)?
-    };
-    if auto_vacuum {
-        store.set_auto_vacuum(mq_db::AutoVacuum::enabled());
-    }
-    attach_all(&store, &attach)?;
-    let store: SharedStore = Arc::new(std::sync::RwLock::new(store));
+    // Empty until `start_up` fills it; requests are refused until then.
+    let store: SharedStore = Arc::new(std::sync::RwLock::new(DocumentStore::new()));
+    let ready = Arc::new(AtomicBool::new(false));
     let state = ServeState {
         store: store.clone(),
         writable,
@@ -134,6 +149,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         basic_auth,
         rate_limiter: rate_limit.map(RateLimiter::new),
         timeout: timeout.map(Duration::from_secs),
+        ready: ready.clone(),
     });
 
     let metrics = Arc::new(mq_db::metrics::Metrics::new());
@@ -143,6 +159,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         store: store.clone(),
         db: db.clone(),
         draining: Arc::new(AtomicBool::new(false)),
+        ready: ready.clone(),
     };
     let draining = health.draining.clone();
     let app = Router::new()
@@ -157,6 +174,8 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
             Router::new()
                 .route("/health/live", get(serve_live))
                 .route("/health/ready", get(serve_ready))
+                .route("/healthz", get(serve_live))
+                .route("/readyz", get(serve_ready))
                 .route("/version", get(serve_version))
                 .route("/metrics", get(serve_metrics))
                 .with_state(health),
@@ -181,6 +200,25 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
 
     let grace = Duration::from_secs(shutdown_timeout);
     let tls = tls_cert.is_some();
+    let signal = shutdown_signal();
+    // A writable server keeps the file open (and locked) so that every
+    // change is flushed to it; a read-only one reads it once.
+    let load = move || -> anyhow::Result<DocumentStore> {
+        #[cfg(debug_assertions)]
+        if let Ok(ms) = std::env::var("MQ_DB_TEST_LOAD_DELAY_MS") {
+            std::thread::sleep(Duration::from_millis(ms.parse()?));
+        }
+        let mut store = if writable {
+            open_store(&db, true)?
+        } else {
+            load_store_for_queries(&db)?
+        };
+        if auto_vacuum {
+            store.set_auto_vacuum(mq_db::AutoVacuum::enabled());
+        }
+        attach_all(&store, &attach)?;
+        Ok(store)
+    };
     let outcome = if let (Some(cert), Some(key)) = (tls_cert, tls_key) {
         let tls_config = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key)
             .await
@@ -188,7 +226,14 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         let listener = std::net::TcpListener::bind(addr)
             .map_err(|e| anyhow::anyhow!("Cannot bind {}: {}", addr, e))?;
         listener.set_nonblocking(true)?;
-        announce(listener.local_addr()?, true);
+        let local = listener.local_addr()?;
+        let startup = start_up(
+            tokio::task::spawn_blocking(load),
+            store,
+            ready.clone(),
+            local,
+            tls,
+        );
         let handle = axum_server::Handle::new();
         let h = handle.clone();
         // When shutdown began, so that "did the grace period run out"
@@ -196,30 +241,39 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         let signalled_at = Arc::new(Mutex::new(None::<Instant>));
         let marker = signalled_at.clone();
         tokio::spawn(async move {
-            shutdown_signal().await;
+            signal.await;
             *marker.lock().unwrap() = Some(Instant::now());
             draining.store(true, Ordering::SeqCst);
             h.graceful_shutdown(Some(grace));
         });
-        let r = axum_server::from_tcp_rustls(listener, tls_config)?
+        let serve = axum_server::from_tcp_rustls(listener, tls_config)?
             .handle(handle)
-            .serve(app.into_make_service_with_connect_info::<SocketAddr>())
-            .await
-            .map_err(|e| anyhow::anyhow!("{}", e));
+            .serve(app.into_make_service_with_connect_info::<SocketAddr>());
+        let r = tokio::select! {
+            r = serve => r.map_err(|e| anyhow::anyhow!("{}", e)),
+            e = startup => Err(e),
+        };
         let at = *signalled_at.lock().unwrap();
         r.map(|_| at.is_some_and(|t| t.elapsed() >= grace))
     } else {
         let listener = tokio::net::TcpListener::bind(&addr)
             .await
             .map_err(|e| anyhow::anyhow!("Cannot bind {}: {}", addr, e))?;
-        announce(listener.local_addr()?, tls);
+        let local = listener.local_addr()?;
+        let startup = start_up(
+            tokio::task::spawn_blocking(load),
+            store,
+            ready.clone(),
+            local,
+            tls,
+        );
         let (signalled_tx, signalled_rx) = tokio::sync::oneshot::channel::<()>();
         let serve = axum::serve(
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),
         )
         .with_graceful_shutdown(async move {
-            shutdown_signal().await;
+            signal.await;
             draining.store(true, Ordering::SeqCst);
             let _ = signalled_tx.send(());
         });
@@ -231,6 +285,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
                 let _ = signalled_rx.await;
                 tokio::time::sleep(grace).await;
             } => Ok(true),
+            e = startup => Err(e),
         }
     };
     if outcome? {
@@ -239,6 +294,11 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
             shutdown_timeout
         );
         std::process::exit(1);
+    }
+    // Stopped while still loading: do not wait for the load. An interrupted
+    // recovery is redone on the next start.
+    if !ready.load(Ordering::SeqCst) {
+        std::process::exit(0);
     }
 
     Ok(())

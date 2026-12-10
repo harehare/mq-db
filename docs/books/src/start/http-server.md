@@ -70,6 +70,8 @@ With `--port 0` the OS picks a free port. The first line on stdout is then a JSO
 
 `SIGTERM` stops the server cleanly: it stops accepting connections, lets running requests finish, releases the store and exits `0`.
 
+The port is bound before the store is loaded, so liveness answers during a long recovery while every other request gets `503`. The listening line is printed once the server is ready.
+
 If both `--api-key` and `--basic-auth` are set, either credential grants access. Keys are compared in constant time. Keys are stored and checked as plain SHA-256, which is safe only for long random values: use `mq-db key new` to make them. A `--api-key` or `--read-api-key` shorter than 16 characters prints a warning at startup. `--tls-cert` and `--tls-key` must be provided together.
 
 ## Endpoints
@@ -78,7 +80,8 @@ If both `--api-key` and `--basic-auth` are set, either credential grants access.
 | --- | --- | --- | --- |
 | `GET` | `/health` | (none) | `{"status":"ok","documents":<n>}` |
 | `GET` | `/health/live` | (none) | `{"status":"live"}` while the process answers. No authentication |
-| `GET` | `/health/ready` | (none) | `200 {"status":"ready"}`, or `503 {"status":"draining"}` once shutdown has begun. No authentication |
+| `GET` | `/health/ready` | (none) | `200 {"status":"ready"}`, or `503` with `"starting"` while the store loads (including recovery) and `"draining"` once shutdown has begun. No authentication |
+| `GET` | `/healthz`, `/readyz` | (none) | Aliases of `/health/live` and `/health/ready` |
 | `GET` | `/version` | (none) | `{"version","store_format","store_bytes","documents"}` |
 | `PUT` | `/documents` | `{"path":"notes/a.md","content":"# …"}` | Add a Markdown document, or replace the one with that path (same `document_id`). `--writable` only. Returns `{"path","document_id","created"}` |
 | `DELETE` | `/documents?path=notes/a.md` | (none) | Remove the document with that path; `404` if there is none. `--writable` only |

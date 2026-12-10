@@ -156,7 +156,7 @@ pub fn route_label(path: &str) -> &'static str {
     match path {
         "/sql" => "sql",
         "/documents" => "documents",
-        "/health" | "/health/live" | "/health/ready" => "health",
+        "/health" | "/health/live" | "/health/ready" | "/healthz" | "/readyz" => "health",
         "/version" => "version",
         "/metrics" => "metrics",
         _ => "other",
