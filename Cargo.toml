@@ -64,3 +64,6 @@ default = ["std", "use_mimalloc", "embed"]
 use_mimalloc = ["dep:mimalloc"]
 embed = ["dep:ureq"]
 std = []
+
+[lints.clippy]
+mod_module_files = "deny"
