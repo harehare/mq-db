@@ -6051,12 +6051,32 @@ fn test_sql_limit_pushdown_matches_unlimited(#[case] sql: &str) {
 #[case("SELECT 'c' AS x UNION ALL SELECT 'a' UNION ALL SELECT 'b' ORDER BY x LIMIT 2 OFFSET 1", &["b", "c"])]
 #[case("VALUES ('b'), ('a') ORDER BY column1", &["a", "b"])]
 #[case("SELECT 'k' AS x, 'b' AS x UNION ALL SELECT 'k', 'a' ORDER BY 2", &["k", "k"])]
+#[case("SELECT 1 AS x, 20 AS \"X\" UNION ALL SELECT 2, 10 ORDER BY 2", &["2", "1"])]
+#[case("SELECT 1 AS \"#1\", 20 AS \"#1\" UNION ALL SELECT 2, 10 ORDER BY 2", &["2", "1"])]
+#[case("SELECT NULL AS v UNION ALL SELECT 1 ORDER BY v NULLS LAST LIMIT 1", &["1"])]
+#[case("SELECT 1 AS v UNION ALL SELECT NULL ORDER BY v DESC NULLS FIRST LIMIT 1", &["NULL"])]
 fn test_sql_set_operation_order_by(#[case] sql: &str, #[case] first: &[&str]) {
     let store = make_store();
     let engine = SqlEngine::new(&store).unwrap();
     let out = engine.execute(sql).unwrap();
     let got: Vec<String> = out.rows.iter().map(|r| r[0].display()).collect();
     assert_eq!(got, first);
+}
+
+#[rstest]
+#[case("SELECT * FROM (VALUES (NULL), (2), (1)) s ORDER BY column1 NULLS LAST", &["1", "2", "NULL"])]
+#[case("SELECT * FROM (VALUES (NULL), (2), (1)) s ORDER BY column1 NULLS LAST LIMIT 2", &["1", "2"])]
+#[case("SELECT column1 FROM (VALUES (NULL), (2), (1)) s ORDER BY column1 DESC NULLS FIRST LIMIT 2", &["NULL", "2"])]
+#[case("SELECT column1 FROM (VALUES (NULL), (2), (1)) s GROUP BY column1 ORDER BY column1 NULLS LAST", &["1", "2", "NULL"])]
+#[case("WITH RECURSIVE r(n) AS (SELECT 1 FROM (VALUES (1), (2)) s UNION SELECT n + 1 FROM r WHERE n < 3 LIMIT 2) SELECT * FROM r", &["1", "2"])]
+#[case("WITH RECURSIVE r(n) AS (SELECT 1 AS seed UNION ALL SELECT n + 1 FROM r WHERE n < 3 ORDER BY seed DESC) SELECT n FROM r", &["3", "2", "1"])]
+#[case("WITH RECURSIVE r(n) AS (SELECT 1 AS seed UNION ALL SELECT n + 1 FROM r WHERE n < 3 ORDER BY abs(n) DESC) SELECT n FROM r", &["3", "2", "1"])]
+fn test_sql_order_by_nulls_and_recursive_binding(#[case] sql: &str, #[case] want: &[&str]) {
+    let store = make_store();
+    let engine = SqlEngine::new(&store).unwrap();
+    let out = engine.execute(sql).unwrap();
+    let got: Vec<String> = out.rows.iter().map(|r| r[0].display()).collect();
+    assert_eq!(got, want);
 }
 
 #[test]
