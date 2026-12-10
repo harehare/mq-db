@@ -1318,3 +1318,87 @@ fn sql_streams_ndjson_when_accepted() {
     assert!(out.contains("content-type: application/json"), "{out}");
     stop(&mut srv);
 }
+
+#[test]
+fn healthz_and_readyz_need_no_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let srv = start(&db, |c| {
+        c.args(["--port", "0"]).env("MQ_DB_API_KEY", "secret");
+    });
+    assert_eq!(get(&srv.addr, "/healthz", None).0, 200);
+    assert_eq!(get(&srv.addr, "/readyz", None).0, 200);
+}
+
+/// A server whose store takes `delay_ms` to load. The port is fixed because
+/// the listening line only appears once it is ready.
+#[cfg(debug_assertions)]
+fn start_loading(db: &std::path::Path, delay_ms: u64) -> Server {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let child = Command::new(BIN)
+        .args(["serve", "--port", &port.to_string()])
+        .env("MQ_DB_DB", db)
+        .env("MQ_DB_TEST_LOAD_DELAY_MS", delay_ms.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let srv = Server {
+        child,
+        addr: format!("127.0.0.1:{port}"),
+    };
+    let t = Instant::now();
+    while TcpStream::connect(&srv.addr).is_err() {
+        assert!(t.elapsed() < Duration::from_secs(10), "never listened");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    srv
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn while_the_store_loads_it_is_live_but_not_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let srv = start_loading(&db, 2000);
+    assert_eq!(get(&srv.addr, "/healthz", None).0, 200);
+    let (code, body) = get(&srv.addr, "/readyz", None);
+    assert_eq!((code, body.contains("starting")), (503, true), "{body}");
+    assert_eq!(get(&srv.addr, "/health", None).0, 503);
+    assert_eq!(post_sql(&srv.addr, "SELECT 1").0, 503);
+
+    let t = Instant::now();
+    while get(&srv.addr, "/readyz", None).0 != 200 {
+        assert!(t.elapsed() < Duration::from_secs(10), "never ready");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(post_sql(&srv.addr, "SELECT 1").0, 200);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn sigterm_while_loading_stops_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let mut srv = start_loading(&db, 60_000);
+    let t = Instant::now();
+    stop(&mut srv);
+    assert!(t.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn a_store_that_cannot_be_loaded_stops_the_server_with_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = Command::new(BIN)
+        .args(["serve", "--port", "0"])
+        .env("MQ_DB_DB", dir.path().join("missing.mq-db"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty(), "announced without a store");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Store file not found"));
+}
