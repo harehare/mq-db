@@ -7,9 +7,12 @@ use super::plan::expr_str_val;
 use super::rows::BLOCK_COLUMNS;
 use super::rows::{ident_value, qualify_row};
 use super::value::{Row, Value};
+use crate::store::read_files_parallel;
 use crate::{DocumentStore, MqdbError};
 use rustc_hash::FxHashMap;
+use sha2::{Digest, Sha256};
 use sqlparser::ast::{FunctionArg, FunctionArgExpr, TableFactor, TableFunctionArgs};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 /// The glob of a `read_markdown('…')` relation, else `None`.
@@ -53,35 +56,113 @@ pub(super) fn resolve_table_function(
     }
 }
 
+/// Each matched file with the SHA-256 of its contents.
+type Fingerprint = Vec<(PathBuf, [u8; 32])>;
+
+struct CachedStore {
+    fingerprint: Fingerprint,
+    store: Rc<DocumentStore>,
+}
+
+/// Parsed stores kept across queries; at most this many globs.
+const MARKDOWN_CACHE_CAP: usize = 8;
+
 thread_local! {
-    static MARKDOWN_STORES: std::cell::RefCell<FxHashMap<String, Rc<DocumentStore>>> =
+    static MARKDOWN_STORES: std::cell::RefCell<FxHashMap<String, CachedStore>> =
         std::cell::RefCell::new(FxHashMap::default());
+    /// Globs whose cache entry was already validated during the current query.
+    static VALIDATED: std::cell::RefCell<std::collections::HashSet<String>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+    static QUERY_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Forget the scratch stores `read_markdown()` parsed during this query.
-pub(super) fn clear_markdown_stores() {
-    MARKDOWN_STORES.with(|c| c.borrow_mut().clear());
+/// Held while a query runs. When the outermost one ends, cached stores must be
+/// re-validated; nested queries (e.g. over a scratch store) keep them.
+pub(super) struct MarkdownQueryScope(());
+
+impl MarkdownQueryScope {
+    pub(super) fn enter() -> Self {
+        QUERY_DEPTH.with(|d| d.set(d.get() + 1));
+        Self(())
+    }
 }
 
-/// The files `pattern` names, parsed into a scratch store that lives for the
-/// current query, so the rows and the full-text statistics come from one parse.
+impl Drop for MarkdownQueryScope {
+    fn drop(&mut self) {
+        let depth = QUERY_DEPTH.with(|d| {
+            d.set(d.get() - 1);
+            d.get()
+        });
+        if depth == 0 {
+            VALIDATED.with(|c| c.borrow_mut().clear());
+        }
+    }
+}
+
+/// The files `pattern` names, parsed into a scratch store. The parse is reused
+/// across queries while the matched paths and contents are unchanged. Every
+/// query reads the files, so one that can no longer be read is never served.
 pub(super) fn markdown_store(pattern: &str) -> Result<Rc<DocumentStore>, MqdbError> {
-    if let Some(store) = MARKDOWN_STORES.with(|c| c.borrow().get(pattern).cloned()) {
+    if VALIDATED.with(|v| v.borrow().contains(pattern))
+        && let Some(store) =
+            MARKDOWN_STORES.with(|c| c.borrow().get(pattern).map(|e| e.store.clone()))
+    {
         return Ok(store);
     }
+    // Taken out so that a failure below doesn't keep the old contents around.
+    let cached = MARKDOWN_STORES.with(|c| c.borrow_mut().remove(pattern));
     let files = crate::discover::expand_markdown_glob(pattern)?;
-    let mut store = DocumentStore::new();
-    store.set_tokenizer(crate::indexes::detect_tokenizer(&files))?;
-    let report = store.reindex_paths(&files, false)?;
-    if let Some((path, err)) = report.failed.first() {
-        return Err(MqdbError::SqlExec(format!(
-            "read_markdown('{pattern}'): {}: {err}",
-            path.display()
-        )));
+    let mut contents = Vec::with_capacity(files.len());
+    let mut fingerprint = Fingerprint::with_capacity(files.len());
+    for (path, content) in files.iter().zip(read_files_parallel(&files)) {
+        let content = content.map_err(|e| file_error(pattern, path, e))?;
+        fingerprint.push((path.clone(), Sha256::digest(content.as_bytes()).into()));
+        contents.push(content);
     }
-    let store = Rc::new(store);
-    MARKDOWN_STORES.with(|c| c.borrow_mut().insert(pattern.to_string(), store.clone()));
+
+    let store = match cached.filter(|e| e.fingerprint == fingerprint) {
+        Some(entry) => entry.store,
+        None => Rc::new(parse_store(pattern, &files, &contents)?),
+    };
+    MARKDOWN_STORES.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() >= MARKDOWN_CACHE_CAP {
+            c.clear();
+        }
+        c.insert(
+            pattern.to_string(),
+            CachedStore {
+                fingerprint,
+                store: store.clone(),
+            },
+        );
+    });
+    VALIDATED.with(|v| v.borrow_mut().insert(pattern.to_string()));
     Ok(store)
+}
+
+/// A scratch store of `contents`, never reopening `files`: they may have changed
+/// since they were hashed.
+fn parse_store(
+    pattern: &str,
+    files: &[PathBuf],
+    contents: &[String],
+) -> Result<DocumentStore, MqdbError> {
+    let mut store = DocumentStore::new();
+    store.set_tokenizer(crate::indexes::detect_tokenizer_in(contents))?;
+    for (path, content) in files.iter().zip(contents) {
+        store
+            .add_str_with_path(content, Some(path.clone()))
+            .map_err(|e| file_error(pattern, path, e))?;
+    }
+    Ok(store)
+}
+
+fn file_error(pattern: &str, path: &Path, err: MqdbError) -> MqdbError {
+    MqdbError::SqlExec(format!(
+        "read_markdown('{pattern}'): {}: {err}",
+        path.display()
+    ))
 }
 
 /// `blocks` rows of the files `pattern` names, each with the source file's `path`.
@@ -290,5 +371,21 @@ impl SqlEngine<'_> {
                 )
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::indexes::TokenizerKind;
+
+    #[test]
+    fn tokenizer_comes_from_captured_contents_not_the_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ja.md");
+        // As if an in-place save truncated the file after it was read.
+        std::fs::write(&path, "").unwrap();
+        let store = parse_store("*.md", &[path], &["日本語".to_string()]).unwrap();
+        assert_eq!(store.tokenizer(), TokenizerKind::Bigram);
     }
 }

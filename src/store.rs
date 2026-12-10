@@ -379,7 +379,7 @@ fn diff_written_paths(before: &[Document], after: &[Document]) -> Vec<String> {
 
 /// Reads every file in `files`, in order, using a small worker-thread pool:
 /// indexing many small files is I/O-latency bound, not CPU bound.
-fn read_files_parallel(files: &[PathBuf]) -> Vec<Result<String, MqdbError>> {
+pub(crate) fn read_files_parallel(files: &[PathBuf]) -> Vec<Result<String, MqdbError>> {
     let worker_count = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
