@@ -17,8 +17,8 @@ use super::fts::{
 use super::output::QueryOutput;
 use super::plan::{candidate_hints_for_where, from_names_unshadowed_blocks};
 use super::result_ops::{
-    TopK, apply_limit_offset, combine_set_operation, limit_expr_of, limit_offset_counts,
-    offset_expr_of, unwrap_nested,
+    TopK, apply_limit_offset, apply_order_by_exprs, combine_set_operation, limit_expr_of,
+    limit_offset_counts, offset_expr_of, unwrap_nested,
 };
 use super::rewrite::{fold_constants, substitute_outer_refs_query};
 use super::rows::{ident_value, qualified_block_columns};
@@ -105,6 +105,58 @@ fn apply_column_aliases(
     Ok(())
 }
 
+/// `ORDER BY` over a set operation's output, which only its column names and
+/// positions can refer to.
+fn order_set_output(
+    mut out: QueryOutput,
+    order_by: &sqlparser::ast::OrderBy,
+    keep: Option<usize>,
+) -> Result<QueryOutput, MqdbError> {
+    let OrderByKind::Expressions(exprs) = &order_by.kind else {
+        return Ok(out);
+    };
+    // Repeated names get a positional one, so an ordinal can still reach them.
+    let mut names: Vec<String> = Vec::with_capacity(out.columns.len());
+    for (i, name) in out.columns.iter().enumerate() {
+        let repeated = names.contains(name);
+        names.push(if repeated {
+            format!("#{i}")
+        } else {
+            name.clone()
+        });
+    }
+    let mut resolved = Vec::with_capacity(exprs.len());
+    for oe in exprs {
+        let ordinal = match &oe.expr {
+            Expr::Value(v) => match &v.value {
+                SqlValue::Number(n, _) => n.parse::<usize>().ok(),
+                _ => None,
+            },
+            _ => None,
+        };
+        let expr = match ordinal.and_then(|n| names.get(n.checked_sub(1)?)) {
+            Some(name) => Expr::Identifier(Ident::new(name.clone())),
+            None => {
+                validate_expr_columns(&oe.expr, &names)?;
+                oe.expr.clone()
+            }
+        };
+        resolved.push(OrderByExpr { expr, ..oe.clone() });
+    }
+    let columns: Arc<[String]> = names.into();
+    let mut rows: Vec<Row> = out
+        .rows
+        .into_iter()
+        .map(|values| Row {
+            columns: Arc::clone(&columns),
+            values,
+        })
+        .collect();
+    apply_order_by_exprs(&mut rows, &resolved, keep);
+    out.rows = rows.into_iter().map(|r| r.values).collect();
+    Ok(out)
+}
+
 impl<'a> SqlEngine<'a> {
     /// Materialises any `WITH` clause's CTEs into a new scope frame, then
     /// delegates to [`Self::exec_query_body`].
@@ -185,7 +237,7 @@ impl<'a> SqlEngine<'a> {
                 )));
             }
             let all = matches!(set_quantifier, SetQuantifier::All);
-            return self.exec_recursive_cte(name, anchor, term, all, aliases);
+            return self.exec_recursive_cte(name, query, anchor, term, all, aliases);
         }
         self.exec_query(query)
     }
@@ -197,9 +249,13 @@ impl<'a> SqlEngine<'a> {
     /// produces no new rows. `all` selects `UNION ALL` (no dedup) vs. `UNION`
     /// (dedup against everything produced so far, which is also what drives
     /// termination for a query that would otherwise cycle).
+    ///
+    /// `query`'s `ORDER BY` sorts the finished result. Without one, its
+    /// `LIMIT` also ends the recursion once enough rows exist.
     fn exec_recursive_cte(
         &self,
         name: &str,
+        query: &Query,
         anchor: &Select,
         recursive: &Select,
         all: bool,
@@ -216,8 +272,14 @@ impl<'a> SqlEngine<'a> {
             result_rows.iter().map(|r| row_key(r)).collect()
         };
 
+        let limit_expr = limit_expr_of(query);
+        let offset_expr = offset_expr_of(query);
+        let (skip, take) = limit_offset_counts(limit_expr.as_ref(), offset_expr.as_ref());
+        let keep = take.map(|t| t.saturating_add(skip));
+        let stop_at = keep.filter(|_| query.order_by.is_none());
+
         let mut iterations = 0usize;
-        while !working.is_empty() {
+        while !working.is_empty() && stop_at.is_none_or(|n| result_rows.len() < n) {
             iterations += 1;
             if iterations > MAX_RECURSIVE_CTE_ITERATIONS {
                 return Err(MqdbError::SqlExec(format!(
@@ -256,10 +318,15 @@ impl<'a> SqlEngine<'a> {
             result_rows.extend(working.iter().cloned());
         }
 
-        Ok(QueryOutput {
+        let mut out = QueryOutput {
             columns,
             rows: result_rows,
-        })
+        };
+        if let Some(order_by) = &query.order_by {
+            out = order_set_output(out, order_by, keep)?;
+        }
+        out.rows = apply_limit_offset(out.rows, limit_expr.as_ref(), offset_expr.as_ref());
+        Ok(out)
     }
 
     fn exec_query_body(&self, query: &Query) -> Result<QueryOutput, MqdbError> {
@@ -276,6 +343,13 @@ impl<'a> SqlEngine<'a> {
         let out = self.exec_set_expr(&query.body)?;
         let limit_expr = limit_expr_of(query);
         let offset_expr = offset_expr_of(query);
+        let out = match &query.order_by {
+            Some(order_by) => {
+                let (skip, take) = limit_offset_counts(limit_expr.as_ref(), offset_expr.as_ref());
+                order_set_output(out, order_by, take.map(|t| t.saturating_add(skip)))?
+            }
+            None => out,
+        };
         Ok(QueryOutput {
             columns: out.columns,
             rows: apply_limit_offset(out.rows, limit_expr.as_ref(), offset_expr.as_ref()),

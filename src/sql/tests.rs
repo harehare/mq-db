@@ -6000,3 +6000,46 @@ fn single_use_cte_shadowing_a_name_a_view_reads_stays_reusable() {
         .unwrap();
     assert_eq!(out.text_rows(), vec![vec!["1".to_string()]]);
 }
+
+#[rstest]
+#[case("SELECT 'b' AS x UNION ALL SELECT 'a' ORDER BY x", &["a", "b"])]
+#[case("SELECT 'a' AS x UNION SELECT 'b' ORDER BY 1 DESC", &["b", "a"])]
+#[case("SELECT 'c' AS x UNION ALL SELECT 'a' UNION ALL SELECT 'b' ORDER BY x LIMIT 2 OFFSET 1", &["b", "c"])]
+#[case("VALUES ('b'), ('a') ORDER BY column1", &["a", "b"])]
+#[case("SELECT 'k' AS x, 'b' AS x UNION ALL SELECT 'k', 'a' ORDER BY 2", &["k", "k"])]
+fn test_sql_set_operation_order_by(#[case] sql: &str, #[case] first: &[&str]) {
+    let store = make_store();
+    let engine = SqlEngine::new(&store).unwrap();
+    let out = engine.execute(sql).unwrap();
+    let got: Vec<String> = out.rows.iter().map(|r| r[0].display()).collect();
+    assert_eq!(got, first);
+}
+
+#[test]
+fn test_sql_set_operation_order_by_unknown_column_errors() {
+    let store = make_store();
+    let engine = SqlEngine::new(&store).unwrap();
+    assert!(
+        engine
+            .execute("SELECT 'a' AS x UNION SELECT 'b' ORDER BY nope")
+            .is_err()
+    );
+}
+
+#[rstest]
+#[case("SELECT n + 1 FROM r WHERE n < 4 ORDER BY n DESC", &["4", "3", "2", "1"])]
+#[case("SELECT n + 1 FROM r WHERE n < 4 ORDER BY 1 DESC LIMIT 2", &["4", "3"])]
+#[case("SELECT n + 1 FROM r LIMIT 3", &["1", "2", "3"])]
+#[case("SELECT n + 1 FROM r LIMIT 2 OFFSET 3", &["4", "5"])]
+#[case("SELECT n + 1 FROM r LIMIT 0", &[])]
+fn test_sql_recursive_cte_order_by_and_limit(#[case] term: &str, #[case] want: &[&str]) {
+    let store = make_store();
+    let engine = SqlEngine::new(&store).unwrap();
+    let out = engine
+        .execute(&format!(
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL {term}) SELECT * FROM r"
+        ))
+        .unwrap();
+    let got: Vec<String> = out.rows.iter().map(|r| r[0].display()).collect();
+    assert_eq!(got, want);
+}
