@@ -4,6 +4,7 @@ use super::analysis::{validate_expr_columns, value_to_expr};
 use super::compiled::CompiledExpr;
 use super::engine::SqlEngine;
 use super::expr::eval_expr;
+use super::limits;
 use super::output::QueryOutput;
 use super::result_ops::{
     SortDir, apply_limit_offset, apply_order_by_exprs, expr_structurally_eq, limit_offset_counts,
@@ -819,6 +820,9 @@ impl<'a> SqlEngine<'a> {
         let plan = AggPlan::new(select, group_by_exprs, order_by)?;
         let mut agg = plan.aggregator();
         for row in &rows {
+            if limits::stop() {
+                limits::check()?;
+            }
             agg.push(row);
         }
         agg.finish(limit, offset)

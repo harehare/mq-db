@@ -1,9 +1,11 @@
 //! Row-level join helpers.
 
 use super::compiled::CompiledExpr;
+use super::limits;
 use super::output::QueryOutput;
 use super::rows::qualify_row;
 use super::value::{JoinKey, Row, Value, value_join_key};
+use crate::MqdbError;
 use rustc_hash::FxHashMap;
 use sqlparser::ast::Expr;
 use std::cell::RefCell;
@@ -112,14 +114,21 @@ pub(super) fn null_extend_row(l: &Row, columns: &Arc<[String]>) -> Row {
     }
 }
 
-pub(super) fn cross_join(left: Vec<Row>, right: Vec<Row>) -> Vec<Row> {
-    let mut out = Vec::with_capacity(left.len() * right.len());
+pub(super) fn cross_join(left: Vec<Row>, right: Vec<Row>) -> Result<Vec<Row>, MqdbError> {
+    let len = left.len().saturating_mul(right.len());
+    limits::check_rows(len)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|_| MqdbError::SqlExec(format!("not enough memory to join {len} rows")))?;
     for l in &left {
         for r in &right {
+            if limits::stop() {
+                limits::check()?;
+            }
             out.push(combine_rows(l, r));
         }
     }
-    out
+    Ok(out)
 }
 
 /// The hashed right side of an equi-join, probed one left row at a time.
@@ -184,6 +193,10 @@ impl<'e> HashProbe<'e> {
             && let Some(candidates) = self.buckets.get(&key)
         {
             for &i in candidates {
+                // The caller reports this through `limits::check`.
+                if limits::stop() {
+                    return ControlFlow::Break(());
+                }
                 combine_into(&mut self.scratch, l, &self.right[i]);
                 if self.predicate.is_truthy(&self.scratch) {
                     matched = true;
@@ -208,16 +221,16 @@ pub(super) fn hash_equi_join(
     full_predicate: &Expr,
     outer: bool,
     right_cols: &[String],
-) -> Vec<Row> {
+) -> Result<Vec<Row>, MqdbError> {
     let Some(first_l) = left.first() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     if right.is_empty() {
         if !outer {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let ext = null_extended_columns(first_l, right_cols);
-        return left.iter().map(|l| null_extend_row(l, &ext)).collect();
+        return Ok(left.iter().map(|l| null_extend_row(l, &ext)).collect());
     }
     let mut probe = HashProbe::new(
         &first_l.columns,
@@ -229,10 +242,20 @@ pub(super) fn hash_equi_join(
     );
     let mut out = Vec::new();
     for l in &left {
+        let mut capped = Ok(());
         let _ = probe.probe(l, &mut |row| {
             out.push(row.clone());
-            ControlFlow::Continue(())
+            capped = limits::check_rows(out.len());
+            if capped.is_ok() {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            }
         });
+        capped?;
+        if limits::stop() {
+            limits::check()?;
+        }
     }
-    out
+    Ok(out)
 }

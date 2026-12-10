@@ -54,7 +54,7 @@ pub mod wal;
 
 pub use document::Document;
 pub use error::MqdbError;
-pub use sql::{QueryOutput, SqlEngine};
+pub use sql::{QueryLimits, QueryOutput, SqlEngine};
 pub use storage::Storage;
 pub use storage::catalog::CatalogEntry;
 pub use store::{AutoVacuum, DatabaseAlias, DocumentStore, ReindexReport, StoreStats};

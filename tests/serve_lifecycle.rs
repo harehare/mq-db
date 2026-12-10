@@ -1194,3 +1194,43 @@ fn a_slow_upload_is_cut_off_at_the_request_timeout() {
     assert_eq!(code, 200, "a prompt upload still succeeds");
     stop(&mut srv);
 }
+
+#[test]
+fn a_join_over_the_row_cap_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let mut srv = start(&db, |c| {
+        c.args(["--port", "0", "--max-intermediate-rows", "100"]);
+    });
+    let cte = "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM t WHERE n < 20)";
+    let (code, body) = post_sql(&srv.addr, &format!("{cte} SELECT count(*) FROM t a, t b"));
+    assert_eq!(code, 400, "{body}");
+    assert!(body.to_string().contains("intermediate rows"), "{body}");
+    let (code, body) = post_sql(&srv.addr, &format!("{cte} SELECT count(*) FROM t"));
+    assert_eq!(code, 200, "{body}");
+    stop(&mut srv);
+}
+
+#[test]
+fn a_timed_out_query_stops_and_frees_its_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let mut srv = start(&db, |c| {
+        c.args([
+            "--port",
+            "0",
+            "--timeout",
+            "1",
+            "--max-concurrent-queries",
+            "1",
+        ]);
+    });
+    // Many seconds of work if left running.
+    let slow = "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM t WHERE n < 9000) \
+                SELECT count(*) FROM t a WHERE EXISTS (SELECT 1 FROM t b WHERE a.n + b.n < 0)";
+    let (code, body) = post_sql(&srv.addr, slow);
+    assert_eq!(code, 408, "{body}");
+    let (code, body) = post_sql(&srv.addr, "SELECT 1");
+    assert_eq!(code, 200, "the only slot is free again: {body}");
+    stop(&mut srv);
+}

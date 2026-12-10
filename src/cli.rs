@@ -412,6 +412,16 @@ pub(crate) struct ServeArgs {
     #[arg(long, env = "MQ_DB_TIMEOUT")]
     pub(crate) timeout: Option<u64>,
 
+    /// Most `/sql` statements to run at once; the rest wait their turn
+    /// [default: unlimited]
+    #[arg(long, env = "MQ_DB_MAX_CONCURRENT_QUERIES")]
+    pub(crate) max_concurrent_queries: Option<std::num::NonZeroU16>,
+
+    /// Most rows a join, UNNEST or recursive CTE may produce in `/sql`
+    /// [default: unlimited]
+    #[arg(long, env = "MQ_DB_MAX_INTERMEDIATE_ROWS")]
+    pub(crate) max_intermediate_rows: Option<std::num::NonZeroUsize>,
+
     /// Rate limit: max requests per second per IP
     #[arg(long, env = "MQ_DB_RATE_LIMIT")]
     pub(crate) rate_limit: Option<u32>,

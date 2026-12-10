@@ -1,5 +1,6 @@
 //! The HTTP handlers of `mq-db serve`.
 
+use mq_db::QueryLimits;
 use std::{
     path::PathBuf,
     sync::{
@@ -8,6 +9,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use tokio::sync::Semaphore;
 
 use axum::{
     Extension,
@@ -31,6 +33,9 @@ pub(crate) type SharedStore = Arc<std::sync::RwLock<DocumentStore>>;
 pub(crate) struct ServeState {
     pub(crate) store: SharedStore,
     pub(crate) writable: bool,
+    /// Bounds how many `/sql` statements run at once; the rest wait.
+    pub(crate) sql_slots: Arc<Semaphore>,
+    pub(crate) max_intermediate_rows: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -75,32 +80,55 @@ pub(crate) async fn serve_sql(
             "reading or writing files (read_csv/read_json/read_markdown/COPY) is disabled over HTTP",
         ));
     }
+    let deadline = timeout.map(|d| Instant::now() + d);
+    let timed_out = || err(StatusCode::REQUEST_TIMEOUT, "Request timed out");
+    // Nothing has started while waiting, so a change may give up here too.
+    let slot = state.sql_slots.acquire_owned();
+    let permit = match deadline {
+        Some(d) => tokio::time::timeout_at(d.into(), slot)
+            .await
+            .map_err(|_| timed_out())?,
+        None => slot.await,
+    }
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    // Only a read may be abandoned at the deadline; a change is awaited.
+    let deadline = deadline.filter(|_| class == StatementClass::Read);
+    let limits = QueryLimits {
+        deadline,
+        max_intermediate_rows: state.max_intermediate_rows,
+    };
     let task = tokio::task::spawn_blocking(move || {
+        // Held until the work ends, not just until the client is answered.
+        let _permit = permit;
         // A change takes the exclusive guard so it cannot interleave with
         // another change (a stale column offset, a replaced table).
         if class == StatementClass::Read {
             let guard = store.read().unwrap_or_else(|p| p.into_inner());
-            SqlEngine::new(&guard).and_then(|engine| engine.deny_files().execute_parsed(&parsed))
+            SqlEngine::new(&guard)
+                .and_then(|e| e.deny_files().with_limits(limits).execute_parsed(&parsed))
         } else {
             let mut guard = store.write().unwrap_or_else(|p| p.into_inner());
             let out = SqlEngine::new(&guard)
-                .and_then(|engine| engine.deny_files().execute_parsed(&parsed));
+                .and_then(|e| e.deny_files().with_limits(limits).execute_parsed(&parsed));
             if out.is_ok() {
                 let _ = guard.auto_vacuum();
             }
             out
         }
     });
-    // Only a read may be abandoned at the deadline; a change is awaited.
-    let joined = match timeout.filter(|_| class == StatementClass::Read) {
-        Some(d) => tokio::time::timeout(d, task)
+    let joined = match deadline {
+        Some(d) => tokio::time::timeout_at(d.into(), task)
             .await
-            .map_err(|_| err(StatusCode::REQUEST_TIMEOUT, "Request timed out"))?,
+            .map_err(|_| timed_out())?,
         None => task.await,
     };
     let out = joined
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?
-        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+        .map_err(|e| match deadline {
+            // The engine may notice the deadline before the timer does.
+            Some(d) if Instant::now() >= d => timed_out(),
+            _ => err(StatusCode::BAD_REQUEST, e),
+        })?;
     Ok(Json(out.to_json_value()))
 }
 
