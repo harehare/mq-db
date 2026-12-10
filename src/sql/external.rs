@@ -112,33 +112,17 @@ pub(super) fn markdown_store(pattern: &str) -> Result<Rc<DocumentStore>, MqdbErr
     // Taken out so that a failure below doesn't keep the old contents around.
     let cached = MARKDOWN_STORES.with(|c| c.borrow_mut().remove(pattern));
     let files = crate::discover::expand_markdown_glob(pattern)?;
-    let read_error = |path: &Path, err: MqdbError| {
-        MqdbError::SqlExec(format!(
-            "read_markdown('{pattern}'): {}: {err}",
-            path.display()
-        ))
-    };
     let mut contents = Vec::with_capacity(files.len());
     let mut fingerprint = Fingerprint::with_capacity(files.len());
     for (path, content) in files.iter().zip(read_files_parallel(&files)) {
-        let content = content.map_err(|e| read_error(path, e))?;
+        let content = content.map_err(|e| file_error(pattern, path, e))?;
         fingerprint.push((path.clone(), Sha256::digest(content.as_bytes()).into()));
         contents.push(content);
     }
 
     let store = match cached.filter(|e| e.fingerprint == fingerprint) {
         Some(entry) => entry.store,
-        None => {
-            let mut store = DocumentStore::new();
-            store.set_tokenizer(crate::indexes::detect_tokenizer(&files))?;
-            // Parse the bytes that were hashed, not a second read.
-            for (path, content) in files.iter().zip(&contents) {
-                store
-                    .add_str_with_path(content, Some(path.clone()))
-                    .map_err(|e| read_error(path, e))?;
-            }
-            Rc::new(store)
-        }
+        None => Rc::new(parse_store(pattern, &files, &contents)?),
     };
     MARKDOWN_STORES.with(|c| {
         let mut c = c.borrow_mut();
@@ -155,6 +139,30 @@ pub(super) fn markdown_store(pattern: &str) -> Result<Rc<DocumentStore>, MqdbErr
     });
     VALIDATED.with(|v| v.borrow_mut().insert(pattern.to_string()));
     Ok(store)
+}
+
+/// A scratch store of `contents`, never reopening `files`: they may have changed
+/// since they were hashed.
+fn parse_store(
+    pattern: &str,
+    files: &[PathBuf],
+    contents: &[String],
+) -> Result<DocumentStore, MqdbError> {
+    let mut store = DocumentStore::new();
+    store.set_tokenizer(crate::indexes::detect_tokenizer_in(contents))?;
+    for (path, content) in files.iter().zip(contents) {
+        store
+            .add_str_with_path(content, Some(path.clone()))
+            .map_err(|e| file_error(pattern, path, e))?;
+    }
+    Ok(store)
+}
+
+fn file_error(pattern: &str, path: &Path, err: MqdbError) -> MqdbError {
+    MqdbError::SqlExec(format!(
+        "read_markdown('{pattern}'): {}: {err}",
+        path.display()
+    ))
 }
 
 /// `blocks` rows of the files `pattern` names, each with the source file's `path`.
@@ -363,5 +371,21 @@ impl SqlEngine<'_> {
                 )
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::indexes::TokenizerKind;
+
+    #[test]
+    fn tokenizer_comes_from_captured_contents_not_the_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ja.md");
+        // As if an in-place save truncated the file after it was read.
+        std::fs::write(&path, "").unwrap();
+        let store = parse_store("*.md", &[path], &["日本語".to_string()]).unwrap();
+        assert_eq!(store.tokenizer(), TokenizerKind::Bigram);
     }
 }
