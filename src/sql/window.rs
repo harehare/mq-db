@@ -7,13 +7,14 @@
 
 use super::compiled::CompiledExpr;
 use super::expr::function_name;
+use super::result_ops::SortDir;
 use super::value::{Row, Value, ValueKey, row_key};
 use crate::MqdbError;
 use rustc_hash::FxHashMap;
 use sqlparser::ast::{
     Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, NamedWindowExpr,
-    OrderBy, OrderByExpr, OrderBySort, Select, SelectItem, WindowFrame, WindowFrameBound,
-    WindowFrameUnits, WindowSpec, WindowType, visit_expressions, visit_expressions_mut,
+    OrderBy, OrderByExpr, Select, SelectItem, WindowFrame, WindowFrameBound, WindowFrameUnits,
+    WindowSpec, WindowType, visit_expressions, visit_expressions_mut,
 };
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -257,29 +258,7 @@ fn partitions(spec: &WindowSpec, rows: &[Row], columns: &Arc<[String]>) -> Vec<P
             let cmp = |a: &usize, b: &usize| {
                 for (k, (_, o)) in order_exprs.iter().enumerate() {
                     let (x, y) = (&keys[a][k], &keys[b][k]);
-                    let desc = o.options.sort == Some(OrderBySort::Desc);
-                    // NULL is the lowest value, as in this engine's ORDER BY.
-                    let nulls_first = o.options.nulls_first.unwrap_or(!desc);
-                    let ord = match (x.is_null(), y.is_null()) {
-                        (true, false) => {
-                            if nulls_first {
-                                std::cmp::Ordering::Less
-                            } else {
-                                std::cmp::Ordering::Greater
-                            }
-                        }
-                        (false, true) => {
-                            if nulls_first {
-                                std::cmp::Ordering::Greater
-                            } else {
-                                std::cmp::Ordering::Less
-                            }
-                        }
-                        _ => {
-                            let o = x.sort_cmp(y);
-                            if desc { o.reverse() } else { o }
-                        }
-                    };
+                    let ord = SortDir::new(o).cmp(x, y);
                     if ord.is_ne() {
                         return ord;
                     }

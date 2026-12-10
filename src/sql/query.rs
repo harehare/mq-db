@@ -18,8 +18,8 @@ use super::join::HashProbe;
 use super::output::QueryOutput;
 use super::plan::{candidate_hints_for_where, find_equi_join_exprs, from_names_unshadowed_blocks};
 use super::result_ops::{
-    TopK, apply_limit_offset, apply_order_by_exprs, combine_set_operation, limit_expr_of,
-    limit_offset_counts, offset_expr_of, unwrap_nested,
+    SortDir, TopK, apply_limit_offset, combine_set_operation, limit_expr_of, limit_offset_counts,
+    offset_expr_of, reorder, sorted_order, unwrap_nested,
 };
 use super::rewrite::{fold_constants, substitute_outer_refs_query};
 use super::rows::{ident_value, qualified_block_columns};
@@ -199,54 +199,68 @@ fn with_limit(query: &Query, cap: i64) -> Option<Query> {
 }
 
 /// `ORDER BY` over a set operation's output, which only its column names and
-/// positions can refer to.
+/// positions can refer to. A name is looked up in `names`, then in the
+/// output's own columns (they differ for a CTE with a column list).
 fn order_set_output(
     mut out: QueryOutput,
+    names: &[String],
     order_by: &sqlparser::ast::OrderBy,
     keep: Option<usize>,
 ) -> Result<QueryOutput, MqdbError> {
+    enum Key<'e> {
+        Position(usize),
+        Named(CompiledExpr<'e>, Arc<[String]>),
+    }
     let OrderByKind::Expressions(exprs) = &order_by.kind else {
         return Ok(out);
     };
-    // Repeated names get a positional one, so an ordinal can still reach them.
-    let mut names: Vec<String> = Vec::with_capacity(out.columns.len());
-    for (i, name) in out.columns.iter().enumerate() {
-        let repeated = names.contains(name);
-        names.push(if repeated {
-            format!("#{i}")
-        } else {
-            name.clone()
-        });
-    }
-    let mut resolved = Vec::with_capacity(exprs.len());
+    let names: Arc<[String]> = names.into();
+    let columns: Arc<[String]> = out.columns.clone().into();
+    let mut keys = Vec::with_capacity(exprs.len());
     for oe in exprs {
-        let ordinal = match &oe.expr {
+        let position = match &oe.expr {
             Expr::Value(v) => match &v.value {
                 SqlValue::Number(n, _) => n.parse::<usize>().ok(),
                 _ => None,
             },
             _ => None,
-        };
-        let expr = match ordinal.and_then(|n| names.get(n.checked_sub(1)?)) {
-            Some(name) => Expr::Identifier(Ident::new(name.clone())),
+        }
+        .and_then(|n| n.checked_sub(1))
+        .filter(|&i| i < columns.len());
+        keys.push(match position {
+            Some(i) => Key::Position(i),
             None => {
-                validate_expr_columns(&oe.expr, &names)?;
-                oe.expr.clone()
+                let scope = match validate_expr_columns(&oe.expr, &names) {
+                    Ok(()) => &names,
+                    Err(e) => validate_expr_columns(&oe.expr, &columns)
+                        .map(|()| &columns)
+                        .map_err(|_| e)?,
+                };
+                Key::Named(CompiledExpr::new(&oe.expr, scope), Arc::clone(scope))
             }
-        };
-        resolved.push(OrderByExpr { expr, ..oe.clone() });
+        });
     }
-    let columns: Arc<[String]> = names.into();
-    let mut rows: Vec<Row> = out
-        .rows
-        .into_iter()
-        .map(|values| Row {
-            columns: Arc::clone(&columns),
-            values,
-        })
-        .collect();
-    apply_order_by_exprs(&mut rows, &resolved, keep);
-    out.rows = rows.into_iter().map(|r| r.values).collect();
+    let mut values = Vec::with_capacity(out.rows.len() * keys.len());
+    let mut row = Row {
+        columns: Arc::clone(&names),
+        values: Vec::new(),
+    };
+    for r in &mut out.rows {
+        row.values = std::mem::take(r);
+        for key in &keys {
+            values.push(match key {
+                Key::Position(i) => row.values.get(*i).cloned().unwrap_or(Value::Null),
+                Key::Named(expr, scope) => {
+                    row.columns = Arc::clone(scope);
+                    expr.eval(&row)
+                }
+            });
+        }
+        *r = std::mem::take(&mut row.values);
+    }
+    let dirs: Vec<SortDir> = exprs.iter().map(SortDir::new).collect();
+    let order = sorted_order(&values, &dirs, out.rows.len(), keep);
+    reorder(&mut out.rows, order);
     Ok(out)
 }
 
@@ -407,15 +421,13 @@ impl<'a> SqlEngine<'a> {
         aliases: &[String],
     ) -> Result<QueryOutput, MqdbError> {
         let mut anchor_out = self.exec_select(anchor, &None, None, None)?;
+        let anchor_names = anchor_out.columns.clone();
         apply_column_aliases(name, &mut anchor_out, aliases)?;
         let columns = anchor_out.columns.clone();
-        let mut result_rows = anchor_out.rows.clone();
+        let mut seen: rustc_hash::FxHashSet<Vec<ValueKey>> = Default::default();
         let mut working = anchor_out.rows;
-        let mut seen: rustc_hash::FxHashSet<Vec<ValueKey>> = if all {
-            Default::default()
-        } else {
-            result_rows.iter().map(|r| row_key(r)).collect()
-        };
+        working.retain(|row| all || seen.insert(row_key(row)));
+        let mut result_rows = working.clone();
 
         let limit_expr = limit_expr_of(query);
         let offset_expr = offset_expr_of(query);
@@ -468,7 +480,7 @@ impl<'a> SqlEngine<'a> {
             rows: result_rows,
         };
         if let Some(order_by) = &query.order_by {
-            out = order_set_output(out, order_by, keep)?;
+            out = order_set_output(out, &anchor_names, order_by, keep)?;
         }
         out.rows = apply_limit_offset(out.rows, limit_expr.as_ref(), offset_expr.as_ref());
         Ok(out)
@@ -494,7 +506,8 @@ impl<'a> SqlEngine<'a> {
         let out = match &query.order_by {
             Some(order_by) => {
                 let (skip, take) = limit_offset_counts(limit_expr.as_ref(), offset_expr.as_ref());
-                order_set_output(out, order_by, take.map(|t| t.saturating_add(skip)))?
+                let names = out.columns.clone();
+                order_set_output(out, &names, order_by, take.map(|t| t.saturating_add(skip)))?
             }
             None => out,
         };
