@@ -4,8 +4,8 @@ use super::aggregate::{
     AggPlan, Projector, group_by_of, has_aggregate, projection_columns, resolve_order_expr_alias,
 };
 use super::analysis::{
-    collect_subqueries, expr_has_subquery, validate_expr_columns, validate_projection_columns,
-    value_to_expr,
+    collect_column_names, collect_subqueries, expr_has_subquery, validate_expr_columns,
+    validate_projection_columns, value_to_expr,
 };
 use super::compiled::CompiledExpr;
 use super::engine::SqlEngine;
@@ -14,23 +14,25 @@ use super::external::table_factor_ident;
 use super::fts::{
     Bm25CorpusScope, QUERY_HAS_BM25, TableBm25Scope, TableTokenizersScope, TokenizerScope,
 };
+use super::join::HashProbe;
 use super::output::QueryOutput;
-use super::plan::{candidate_hints_for_where, from_names_unshadowed_blocks};
+use super::plan::{candidate_hints_for_where, find_equi_join_exprs, from_names_unshadowed_blocks};
 use super::result_ops::{
-    TopK, apply_limit_offset, combine_set_operation, limit_expr_of, limit_offset_counts,
-    offset_expr_of, unwrap_nested,
+    SortDir, TopK, apply_limit_offset, combine_set_operation, limit_expr_of, limit_offset_counts,
+    offset_expr_of, reorder, sorted_order, unwrap_nested,
 };
 use super::rewrite::{fold_constants, substitute_outer_refs_query};
 use super::rows::{ident_value, qualified_block_columns};
-use super::value::{Row, Value, ValueKey, row_key};
+use super::value::{Row, Value, ValueKey, resolve_column, row_key};
 use super::window;
 use crate::MqdbError;
 use crate::indexes::IndexHint;
 use rustc_hash::FxHashMap;
 use sqlparser::ast::{
-    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, InTarget, OrderByExpr,
-    OrderByKind, Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier, TableFactor,
-    TableWithJoins, Value as SqlValue, Values,
+    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, InTarget,
+    JoinConstraint, JoinOperator, LimitClause, OrderByExpr, OrderByKind, Query, Select, SelectItem,
+    SetExpr, SetOperator, SetQuantifier, TableFactor, TableWithJoins, Value as SqlValue, Values,
+    visit_expressions_mut,
 };
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -52,7 +54,6 @@ fn select_references_table(select: &Select, name: &str) -> bool {
 /// materialisation, so that read may take the rows. A name any saved view
 /// mentions is excluded: the view body resolves it against the same scopes.
 fn single_use_ctes(query: &Query, views: &FxHashMap<String, String>) -> Vec<String> {
-    use sqlparser::ast::visit_relations;
     let SetExpr::Select(select) = query.body.as_ref() else {
         return Vec::new();
     };
@@ -60,13 +61,7 @@ fn single_use_ctes(query: &Query, views: &FxHashMap<String, String>) -> Vec<Stri
         return Vec::new();
     };
     let view_text: Vec<String> = views.values().map(|v| v.to_lowercase()).collect();
-    let mut refs: FxHashMap<String, usize> = FxHashMap::default();
-    let _ = visit_relations(query, |name| {
-        if let Some(last) = name.0.last() {
-            *refs.entry(ident_value(last).to_lowercase()).or_insert(0) += 1;
-        }
-        ControlFlow::<()>::Continue(())
-    });
+    let refs = relation_refs(query);
     with.cte_tables
         .iter()
         .map(|c| c.alias.name.value.to_lowercase())
@@ -83,6 +78,202 @@ fn single_use_ctes(query: &Query, views: &FxHashMap<String, String>) -> Vec<Stri
                 })
         })
         .collect()
+}
+
+/// Feeds `row` through each join in turn, ending at `emit`.
+fn probe_chain(
+    probes: &mut [HashProbe],
+    row: &Row,
+    emit: &mut dyn FnMut(&Row) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    match probes.split_first_mut() {
+        Some((first, rest)) => first.probe(row, &mut |joined| probe_chain(rest, joined, emit)),
+        None => emit(row),
+    }
+}
+
+/// How often each table name is referenced anywhere in `query`.
+fn relation_refs(query: &Query) -> FxHashMap<String, usize> {
+    let mut refs: FxHashMap<String, usize> = FxHashMap::default();
+    let _ = sqlparser::ast::visit_relations(query, |name| {
+        if let Some(last) = name.0.last() {
+            *refs.entry(ident_value(last).to_lowercase()).or_insert(0) += 1;
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    refs
+}
+
+/// For a non-recursive `WITH` whose body needs only the first `n` rows of a
+/// CTE read nowhere else, that CTE's query limited to `n`; likewise down a
+/// chain of such CTEs. Keyed by position in the `WITH` list.
+fn capped_ctes(query: &Query, views: &FxHashMap<String, String>) -> FxHashMap<usize, Query> {
+    let mut capped = FxHashMap::default();
+    let Some(with) = query.with.as_ref().filter(|w| !w.recursive) else {
+        return capped;
+    };
+    let SetExpr::Select(body) = query.body.as_ref() else {
+        return capped;
+    };
+    let (limit, offset) = (limit_expr_of(query), offset_expr_of(query));
+    let Some(cap) = row_cap(body, &query.order_by, limit.as_ref(), offset.as_ref()) else {
+        return capped;
+    };
+    let refs = relation_refs(query);
+    let mut target = sole_table(body);
+    for (i, cte) in with.cte_tables.iter().enumerate().rev() {
+        let name = cte.alias.name.value.to_lowercase();
+        if target.as_ref() != Some(&name) {
+            continue;
+        }
+        if refs.get(&name) != Some(&1) || views.values().any(|v| v.to_lowercase().contains(&name)) {
+            break;
+        }
+        let Some(limited) = with_limit(&cte.query, cap) else {
+            break;
+        };
+        capped.insert(i, limited);
+        target = match cte.query.body.as_ref() {
+            SetExpr::Select(select)
+                if cte.query.with.is_none()
+                    && row_cap(select, &cte.query.order_by, Some(&int_expr(cap)), None)
+                        .is_some() =>
+            {
+                sole_table(select)
+            }
+            _ => None,
+        };
+    }
+    capped
+}
+
+/// The lowercased name of the one plain table in `select`'s `FROM`.
+fn sole_table(select: &Select) -> Option<String> {
+    match select.from.as_slice() {
+        [twj] if matches!(twj.relation, TableFactor::Table { args: None, .. }) => {
+            table_factor_ident(&twj.relation)
+        }
+        _ => None,
+    }
+}
+
+fn int_expr(n: i64) -> Expr {
+    value_to_expr(&Value::Int(n))
+}
+
+/// The `LIMIT` + `OFFSET` count for a `SELECT` that turns each row of its one
+/// `FROM` item into one output row, so only that many input rows are needed.
+fn row_cap(
+    select: &Select,
+    order_by: &Option<sqlparser::ast::OrderBy>,
+    limit: Option<&Expr>,
+    offset: Option<&Expr>,
+) -> Option<i64> {
+    let (skip, take) = limit_offset_counts(limit, offset);
+    // At least one row, so the outer query still sees the column names.
+    let cap = i64::try_from(take?.saturating_add(skip).max(1)).ok()?;
+    let [twj] = select.from.as_slice() else {
+        return None;
+    };
+    let row_for_row = twj.joins.is_empty()
+        && select.selection.is_none()
+        && select.distinct.is_none()
+        && order_by.is_none()
+        && group_by_of(select).is_empty()
+        && !has_aggregate(&select.projection)
+        && !window::has_window_or_qualify(select, order_by);
+    row_for_row.then_some(cap)
+}
+
+/// A copy of `query` limited to `cap` rows, unless it already has a limit.
+fn with_limit(query: &Query, cap: i64) -> Option<Query> {
+    if query.limit_clause.is_some() || query.fetch.is_some() {
+        return None;
+    }
+    let mut query = query.clone();
+    query.limit_clause = Some(LimitClause::LimitOffset {
+        limit: Some(int_expr(cap)),
+        offset: None,
+        limit_by: Vec::new(),
+    });
+    Some(query)
+}
+
+/// `ORDER BY` over a set operation's output, which only its column names and
+/// positions can refer to. Each name is looked up in `names`, then in the
+/// output's own columns (they differ for a CTE with a column list).
+fn order_set_output(
+    mut out: QueryOutput,
+    names: &[String],
+    order_by: &sqlparser::ast::OrderBy,
+    keep: Option<usize>,
+) -> Result<QueryOutput, MqdbError> {
+    let OrderByKind::Expressions(exprs) = &order_by.kind else {
+        return Ok(out);
+    };
+    // One unique name per output position, which keys are rewritten to use.
+    let slots: Arc<[String]> = (0..out.columns.len()).map(|i| format!("\0{i}")).collect();
+    let bound = exprs
+        .iter()
+        .map(|oe| bind_to_slots(&oe.expr, names, &out.columns, &slots))
+        .collect::<Result<Vec<_>, _>>()?;
+    let keys: Vec<CompiledExpr> = bound.iter().map(|e| CompiledExpr::new(e, &slots)).collect();
+    let mut values = Vec::with_capacity(out.rows.len() * keys.len());
+    let mut row = Row {
+        columns: Arc::clone(&slots),
+        values: Vec::new(),
+    };
+    for r in &mut out.rows {
+        row.values = std::mem::take(r);
+        values.extend(keys.iter().map(|key| key.eval(&row)));
+        *r = std::mem::take(&mut row.values);
+    }
+    let dirs: Vec<SortDir> = exprs.iter().map(SortDir::new).collect();
+    let order = sorted_order(&values, &dirs, out.rows.len(), keep);
+    reorder(&mut out.rows, order);
+    Ok(out)
+}
+
+/// Rewrites a sort key's positions and column names to `slots`.
+fn bind_to_slots(
+    expr: &Expr,
+    names: &[String],
+    columns: &[String],
+    slots: &[String],
+) -> Result<Expr, MqdbError> {
+    let slot = |i: usize| Expr::Identifier(Ident::new(slots[i].as_str()));
+    if let Expr::Value(v) = expr
+        && let SqlValue::Number(n, _) = &v.value
+        && let Some(i) = n.parse::<usize>().ok().and_then(|n| n.checked_sub(1))
+        && i < slots.len()
+    {
+        return Ok(slot(i));
+    }
+    let find = |name: &str| resolve_column(names, name).or_else(|| resolve_column(columns, name));
+    let mut referenced = Vec::new();
+    collect_column_names(expr, &mut referenced);
+    if let Some(name) = referenced.iter().find(|name| find(name).is_none()) {
+        return Err(MqdbError::SqlExec(format!("unknown column: {name}")));
+    }
+    let mut bound = expr.clone();
+    let _ = visit_expressions_mut(&mut bound, |e| {
+        let found = match e {
+            Expr::Identifier(i) => find(&i.value),
+            Expr::CompoundIdentifier(parts) => find(
+                &parts
+                    .iter()
+                    .map(|i| i.value.as_str())
+                    .collect::<Vec<_>>()
+                    .join("."),
+            ),
+            _ => None,
+        };
+        if let Some(i) = found {
+            *e = slot(i);
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    Ok(bound)
 }
 
 /// Renames `out`'s columns to `aliases` (`WITH name(a, b) AS ...`); no-op if empty.
@@ -105,6 +296,36 @@ fn apply_column_aliases(
     Ok(())
 }
 
+/// The `LIMIT` + `OFFSET` row count to push into a set operation's branches.
+fn set_row_cap(query: &Query) -> Option<Expr> {
+    if query.order_by.is_some() {
+        return None;
+    }
+    let (skip, take) = limit_offset_counts(
+        limit_expr_of(query).as_ref(),
+        offset_expr_of(query).as_ref(),
+    );
+    let cap = i64::try_from(take?.saturating_add(skip)).ok()?;
+    Some(value_to_expr(&Value::Int(cap)))
+}
+
+/// For `SELECT ... FROM (subquery) LIMIT n`, a copy of the `FROM` item whose
+/// subquery stops after the rows needed.
+fn capped_derived_from(
+    select: &Select,
+    order_by: &Option<sqlparser::ast::OrderBy>,
+    limit: Option<&Expr>,
+    offset: Option<&Expr>,
+) -> Option<TableWithJoins> {
+    let cap = row_cap(select, order_by, limit, offset)?;
+    let mut twj = select.from[0].clone();
+    let TableFactor::Derived { subquery, .. } = &mut twj.relation else {
+        return None;
+    };
+    **subquery = with_limit(subquery, cap)?;
+    Some(twj)
+}
+
 impl<'a> SqlEngine<'a> {
     /// Materialises any `WITH` clause's CTEs into a new scope frame, then
     /// delegates to [`Self::exec_query_body`].
@@ -121,7 +342,8 @@ impl<'a> SqlEngine<'a> {
             } else {
                 single_use_ctes(query, &self.store.views.read().unwrap())
             };
-            for cte in &with.cte_tables {
+            let capped = capped_ctes(query, &self.store.views.read().unwrap());
+            for (i, cte) in with.cte_tables.iter().enumerate() {
                 let name = cte.alias.name.value.to_lowercase();
                 let aliases: Vec<String> = cte
                     .alias
@@ -131,7 +353,8 @@ impl<'a> SqlEngine<'a> {
                     .collect();
                 // `name` isn't in scope yet, so no self-reference outside
                 // `exec_cte_body`'s own recursive-CTE handling.
-                let mut out = self.exec_cte_body(&name, &cte.query, with.recursive, &aliases)?;
+                let body = capped.get(&i).unwrap_or(&cte.query);
+                let mut out = self.exec_cte_body(&name, body, with.recursive, &aliases)?;
                 apply_column_aliases(&name, &mut out, &aliases)?;
                 let rc = std::rc::Rc::new(out);
                 if single_use.contains(&name) {
@@ -185,7 +408,7 @@ impl<'a> SqlEngine<'a> {
                 )));
             }
             let all = matches!(set_quantifier, SetQuantifier::All);
-            return self.exec_recursive_cte(name, anchor, term, all, aliases);
+            return self.exec_recursive_cte(name, query, anchor, term, all, aliases);
         }
         self.exec_query(query)
     }
@@ -197,27 +420,35 @@ impl<'a> SqlEngine<'a> {
     /// produces no new rows. `all` selects `UNION ALL` (no dedup) vs. `UNION`
     /// (dedup against everything produced so far, which is also what drives
     /// termination for a query that would otherwise cycle).
+    ///
+    /// `query`'s `ORDER BY` sorts the finished result. Without one, its
+    /// `LIMIT` also ends the recursion once enough rows exist.
     fn exec_recursive_cte(
         &self,
         name: &str,
+        query: &Query,
         anchor: &Select,
         recursive: &Select,
         all: bool,
         aliases: &[String],
     ) -> Result<QueryOutput, MqdbError> {
         let mut anchor_out = self.exec_select(anchor, &None, None, None)?;
+        let anchor_names = anchor_out.columns.clone();
         apply_column_aliases(name, &mut anchor_out, aliases)?;
         let columns = anchor_out.columns.clone();
-        let mut result_rows = anchor_out.rows.clone();
+        let mut seen: rustc_hash::FxHashSet<Vec<ValueKey>> = Default::default();
         let mut working = anchor_out.rows;
-        let mut seen: rustc_hash::FxHashSet<Vec<ValueKey>> = if all {
-            Default::default()
-        } else {
-            result_rows.iter().map(|r| row_key(r)).collect()
-        };
+        working.retain(|row| all || seen.insert(row_key(row)));
+        let mut result_rows = working.clone();
+
+        let limit_expr = limit_expr_of(query);
+        let offset_expr = offset_expr_of(query);
+        let (skip, take) = limit_offset_counts(limit_expr.as_ref(), offset_expr.as_ref());
+        let keep = take.map(|t| t.saturating_add(skip));
+        let stop_at = keep.filter(|_| query.order_by.is_none());
 
         let mut iterations = 0usize;
-        while !working.is_empty() {
+        while !working.is_empty() && stop_at.is_none_or(|n| result_rows.len() < n) {
             iterations += 1;
             if iterations > MAX_RECURSIVE_CTE_ITERATIONS {
                 return Err(MqdbError::SqlExec(format!(
@@ -256,10 +487,15 @@ impl<'a> SqlEngine<'a> {
             result_rows.extend(working.iter().cloned());
         }
 
-        Ok(QueryOutput {
+        let mut out = QueryOutput {
             columns,
             rows: result_rows,
-        })
+        };
+        if let Some(order_by) = &query.order_by {
+            out = order_set_output(out, &anchor_names, order_by, keep)?;
+        }
+        out.rows = apply_limit_offset(out.rows, limit_expr.as_ref(), offset_expr.as_ref());
+        Ok(out)
     }
 
     fn exec_query_body(&self, query: &Query) -> Result<QueryOutput, MqdbError> {
@@ -273,13 +509,44 @@ impl<'a> SqlEngine<'a> {
                 offset_expr.as_ref(),
             );
         }
-        let out = self.exec_set_expr(&query.body)?;
+        let out = match set_row_cap(query) {
+            Some(cap) => self.exec_set_expr_capped(&query.body, &cap)?,
+            None => self.exec_set_expr(&query.body)?,
+        };
         let limit_expr = limit_expr_of(query);
         let offset_expr = offset_expr_of(query);
+        let out = match &query.order_by {
+            Some(order_by) => {
+                let (skip, take) = limit_offset_counts(limit_expr.as_ref(), offset_expr.as_ref());
+                let names = out.columns.clone();
+                order_set_output(out, &names, order_by, take.map(|t| t.saturating_add(skip)))?
+            }
+            None => out,
+        };
         Ok(QueryOutput {
             columns: out.columns,
             rows: apply_limit_offset(out.rows, limit_expr.as_ref(), offset_expr.as_ref()),
         })
+    }
+
+    /// Like [`Self::exec_set_expr`], but each `UNION ALL` branch stops after
+    /// `cap` rows. Both branches still run, so their errors are reported.
+    fn exec_set_expr_capped(&self, body: &SetExpr, cap: &Expr) -> Result<QueryOutput, MqdbError> {
+        match body {
+            SetExpr::Select(select) => self.exec_select(select, &None, Some(cap), None),
+            SetExpr::SetOperation {
+                left,
+                op: op @ SetOperator::Union,
+                set_quantifier: quantifier @ SetQuantifier::All,
+                right,
+            } => combine_set_operation(
+                self.exec_set_expr_capped(left, cap)?,
+                self.exec_set_expr_capped(right, cap)?,
+                op,
+                quantifier,
+            ),
+            other => self.exec_set_expr(other),
+        }
     }
 
     fn exec_set_expr(&self, body: &SetExpr) -> Result<QueryOutput, MqdbError> {
@@ -389,7 +656,16 @@ impl<'a> SqlEngine<'a> {
         {
             return Ok(out);
         }
-        let mut rows = self.materialise_from_with_hint(&select.from, &hint, zone_filter)?;
+        if !windowed
+            && let Some(out) = self.select_limited_streaming(select, order_by, limit, offset)?
+        {
+            return Ok(out);
+        }
+        let capped_from = capped_derived_from(select, order_by, limit, offset);
+        let from = capped_from
+            .as_ref()
+            .map_or(&select.from[..], std::slice::from_ref);
+        let mut rows = self.materialise_from_with_hint(from, &hint, zone_filter)?;
 
         // Best-effort "does this column exist" check, against the schema of
         // whatever FROM actually materialised (joins included). Skipped when
@@ -663,20 +939,31 @@ impl<'a> SqlEngine<'a> {
         }
 
         let (skip, take) = limit_offset_counts(limit, offset);
-        let stop_at = take
-            .filter(|_| order_by.is_none() && select.distinct.is_none())
-            .map(|t| t.saturating_add(skip));
-        // Without ORDER BY/DISTINCT, project each passing row straight from
-        // the scan's scratch row instead of cloning it first.
-        if order_by.is_none() && select.distinct.is_none() {
+        // Without ORDER BY, project each passing row straight from the scan's
+        // scratch row and stop once enough (distinct) rows are out.
+        if order_by.is_none() {
+            let stop_at = take.map(|t| t.saturating_add(skip));
+            let distinct = select.distinct.is_some();
             let projector = Projector::new(&select.projection, &columns);
+            let mut seen = rustc_hash::FxHashSet::default();
             let mut out = Vec::new();
             let mut passed = 0usize;
             self.scan_blocks(&columns, hint, zone_filter, &mut |row| {
                 if stop_at.is_some_and(|n| passed >= n) {
                     return ControlFlow::Break(());
                 }
-                if passes(row) {
+                if !passes(row) {
+                    return ControlFlow::Continue(());
+                }
+                if distinct {
+                    let cells = projector.project(row);
+                    if seen.insert(row_key(&cells)) {
+                        passed += 1;
+                        if passed > skip {
+                            out.push(cells);
+                        }
+                    }
+                } else {
                     passed += 1;
                     if passed > skip {
                         out.push(projector.project(row));
@@ -727,9 +1014,6 @@ impl<'a> SqlEngine<'a> {
         }
         let mut rows = Vec::new();
         self.scan_blocks(&columns, hint, zone_filter, &mut |row| {
-            if stop_at.is_some_and(|n| rows.len() >= n) {
-                return ControlFlow::Break(());
-            }
             if passes(row) {
                 rows.push(row.clone());
             }
@@ -737,6 +1021,170 @@ impl<'a> SqlEngine<'a> {
         });
         self.project_and_aggregate(select, rows, order_by, limit, offset, &known_columns)
             .map(Some)
+    }
+
+    /// `LIMIT` without `ORDER BY` or aggregation over `blocks`, `links`,
+    /// `documents` or a custom table, with any equi-joins: rows of the first
+    /// table are joined and filtered one at a time until enough are out.
+    /// `None` leaves the query to the materialising path.
+    fn select_limited_streaming(
+        &self,
+        select: &Select,
+        order_by: &Option<sqlparser::ast::OrderBy>,
+        limit: Option<&Expr>,
+        offset: Option<&Expr>,
+    ) -> Result<Option<QueryOutput>, MqdbError> {
+        let (skip, take) = limit_offset_counts(limit, offset);
+        let Some(stop_at) = take.map(|t| t.saturating_add(skip)).filter(|&n| n > 0) else {
+            return Ok(None);
+        };
+        let [twj] = select.from.as_slice() else {
+            return Ok(None);
+        };
+        let TableFactor::Table {
+            name,
+            alias,
+            args: None,
+            ..
+        } = &twj.relation
+        else {
+            return Ok(None);
+        };
+        let [ident] = name.0.as_slice() else {
+            return Ok(None);
+        };
+        let table = ident_value(ident).to_lowercase();
+        let shadowed = self
+            .cte_scopes
+            .borrow()
+            .iter()
+            .any(|scope| scope.contains_key(&table));
+        if shadowed
+            || order_by.is_some()
+            || !group_by_of(select).is_empty()
+            || has_aggregate(&select.projection)
+            || select.selection.as_ref().is_some_and(expr_has_subquery)
+        {
+            return Ok(None);
+        }
+
+        let mut joins = Vec::with_capacity(twj.joins.len());
+        for join in &twj.joins {
+            let (on, outer) = match &join.join_operator {
+                JoinOperator::Inner(JoinConstraint::On(on))
+                | JoinOperator::Join(JoinConstraint::On(on)) => (on, false),
+                JoinOperator::Left(JoinConstraint::On(on))
+                | JoinOperator::LeftOuter(JoinConstraint::On(on)) => (on, true),
+                _ => return Ok(None),
+            };
+            if !matches!(join.relation, TableFactor::Table { .. }) {
+                return Ok(None);
+            }
+            let on = fold_constants(&self.resolve_subqueries(on, None)?);
+            joins.push((&join.relation, on, outer));
+        }
+
+        // Each join's keys are found against the columns joined so far.
+        let alias = alias.as_ref().map(|a| a.name.value.as_str());
+        let mut left_cols: Option<Arc<[String]>> = None;
+        self.scan_table(&table, alias, &IndexHint::FullScan, None, &mut |row| {
+            left_cols = Some(Arc::clone(&row.columns));
+            ControlFlow::Break(())
+        });
+        let Some(mut columns) = left_cols else {
+            return Ok(None);
+        };
+        let mut probes = Vec::with_capacity(joins.len());
+        for (relation, on, outer) in &joins {
+            // A CTE's rows can only be taken once, so leave them to the fallback.
+            if table_factor_ident(relation).is_some_and(|n| {
+                self.cte_scopes
+                    .borrow()
+                    .iter()
+                    .any(|scope| scope.contains_key(&n))
+            }) {
+                return Ok(None);
+            }
+            let right = self.materialise_from_with_hint(
+                &[TableWithJoins {
+                    relation: (*relation).clone(),
+                    joins: Vec::new(),
+                }],
+                &IndexHint::FullScan,
+                None,
+            )?;
+            let Some(first) = right.first() else {
+                return Ok(None);
+            };
+            let Some((left_key, right_key)) = find_equi_join_exprs(on, &columns, &first.columns)
+            else {
+                return Ok(None);
+            };
+            let probe = HashProbe::new(&columns, right, left_key, right_key, on, *outer);
+            columns = Arc::clone(probe.columns());
+            probes.push(probe);
+        }
+
+        let filter = match &select.selection {
+            Some(we) => Some(fold_constants(&self.resolve_subqueries(we, None)?)),
+            None => None,
+        };
+        let predicate = filter.as_ref().map(|e| CompiledExpr::new(e, &columns));
+        let projector = Projector::new(&select.projection, &columns);
+        let distinct = select.distinct.is_some();
+        let mut seen = rustc_hash::FxHashSet::default();
+        let mut out = Vec::new();
+        let mut passed = 0usize;
+        let mut joined_any = false;
+        let mut invalid = None;
+        let mut emit = |row: &Row| {
+            if !joined_any {
+                joined_any = true;
+                let checked = select
+                    .selection
+                    .as_ref()
+                    .map_or(Ok(()), |we| validate_expr_columns(we, &columns))
+                    .and_then(|()| validate_projection_columns(&select.projection, &columns));
+                if let Err(e) = checked {
+                    invalid = Some(e);
+                    return ControlFlow::Break(());
+                }
+            }
+            if predicate.as_ref().is_some_and(|p| !p.is_truthy(row)) {
+                return ControlFlow::Continue(());
+            }
+            let cells = if distinct {
+                let cells = projector.project(row);
+                if !seen.insert(row_key(&cells)) {
+                    return ControlFlow::Continue(());
+                }
+                Some(cells)
+            } else {
+                None
+            };
+            passed += 1;
+            if passed > skip {
+                out.push(cells.unwrap_or_else(|| projector.project(row)));
+            }
+            if passed >= stop_at {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        };
+        self.scan_table(&table, alias, &IndexHint::FullScan, None, &mut |row| {
+            probe_chain(&mut probes, row, &mut emit)
+        });
+        if let Some(e) = invalid {
+            return Err(e);
+        }
+        if !joined_any {
+            return Ok(None);
+        }
+        Ok(Some(QueryOutput {
+            columns: projection_columns(&select.projection, None, &columns),
+            rows: out,
+        }))
     }
 
     /// Whether `expr` must be resolved per row: some subquery references the
