@@ -5,6 +5,7 @@ use super::analysis::collect_column_names;
 use super::compiled::CompiledExpr;
 use super::datetime::eval_extract;
 use super::fts::{Bm25CorpusScope, QUERY_TABLE_BM25, QUERY_TABLE_TOKENIZERS, TokenizerScope};
+use super::limits;
 use super::pattern::{compile_regex, like_match_str};
 use super::rows::{eval_sql_value, ident_value};
 use super::scalar::{eval_scalar_function, json_arrow};
@@ -21,7 +22,7 @@ pub(super) fn retain_matching(rows: &mut Vec<Row>, pred: &Expr) {
         return;
     };
     let pred = CompiledExpr::new(pred, &Arc::clone(&first.columns));
-    rows.retain(|row| pred.is_truthy(row));
+    rows.retain(|row| !limits::stop() && pred.is_truthy(row));
 }
 
 pub(super) fn eval_expr(expr: &Expr, row: &Row) -> Value {

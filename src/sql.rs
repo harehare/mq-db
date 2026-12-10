@@ -69,6 +69,7 @@ mod external;
 mod fts;
 mod inline_edit;
 mod join;
+mod limits;
 mod output;
 mod parsed;
 mod pattern;
@@ -91,6 +92,7 @@ mod write_back;
 
 pub use analysis::statement_needs_blocks;
 pub use engine::SqlEngine;
+pub use limits::QueryLimits;
 pub use output::{QueryOutput, html_escape};
 pub use parsed::{ParsedStatement, StatementClass};
 pub use value::Value;

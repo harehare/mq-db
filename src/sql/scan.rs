@@ -7,6 +7,7 @@ use super::join::{
     combine_into, combine_rows, combined_columns, cross_join, hash_equi_join, into_rows,
     null_extend_row, null_extended_columns, output_to_rows,
 };
+use super::limits;
 use super::output::QueryOutput;
 use super::parsed::StatementFacts;
 use super::plan::{find_equi_join_exprs, zone_map_skip};
@@ -98,7 +99,7 @@ impl<'a> SqlEngine<'a> {
                             &resolved,
                             outer,
                             &right_cols,
-                        ),
+                        )?,
                         None => {
                             let mut combined = Vec::new();
                             let predicate = CompiledExpr::new(
@@ -113,14 +114,19 @@ impl<'a> SqlEngine<'a> {
                             for l in &rows {
                                 let mut matched = false;
                                 for r in &right {
+                                    if limits::stop() {
+                                        limits::check()?;
+                                    }
                                     combine_into(&mut scratch, l, r);
                                     if predicate.is_truthy(&scratch) {
                                         matched = true;
                                         combined.push(scratch.clone());
+                                        limits::check_rows(combined.len())?;
                                     }
                                 }
                                 if let Some(ext) = ext.as_ref().filter(|_| outer && !matched) {
                                     combined.push(null_extend_row(l, ext));
+                                    limits::check_rows(combined.len())?;
                                 }
                             }
                             combined
@@ -128,7 +134,7 @@ impl<'a> SqlEngine<'a> {
                     };
                 }
                 _ => {
-                    rows = cross_join(rows, right);
+                    rows = cross_join(rows, right)?;
                 }
             }
         }
@@ -140,7 +146,7 @@ impl<'a> SqlEngine<'a> {
                     unnest_lateral(rows, factor, false, None)?
                 } else {
                     let right = self.table_rows_with_hint(factor, &IndexHint::FullScan, None)?;
-                    cross_join(rows, right)
+                    cross_join(rows, right)?
                 };
             }
         }
@@ -283,6 +289,9 @@ impl<'a> SqlEngine<'a> {
                 let Some(block) = doc.blocks.get(local_i as usize) else {
                     return ControlFlow::Continue(());
                 };
+                if limits::stop() {
+                    return ControlFlow::Break(());
+                }
                 builder.fill(
                     &mut row,
                     doc.id,
@@ -492,6 +501,7 @@ fn unnest_lateral(
         on.map(|e| CompiledExpr::new(e, &combined_columns(&left_columns, &element_columns)));
     let mut out = Vec::new();
     for row in &rows {
+        limits::check()?;
         let before = out.len();
         let arrays = compiled
             .iter()
@@ -515,6 +525,7 @@ fn unnest_lateral(
             );
             if predicate.as_ref().is_none_or(|p| p.is_truthy(&combined)) {
                 out.push(combined);
+                limits::check_rows(out.len())?;
             }
         }
         if outer && out.len() == before {
