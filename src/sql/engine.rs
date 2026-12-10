@@ -127,12 +127,12 @@ impl<'a> SqlEngine<'a> {
             fn drop(&mut self) {
                 QUERY_HAS_BM25.with(|c| c.set(self.0));
                 BM25_CACHE.with(|c| c.borrow_mut().clear());
-                super::external::clear_markdown_stores();
             }
         }
         let prev_has_bm25 = QUERY_HAS_BM25.with(std::cell::Cell::get);
         QUERY_HAS_BM25.with(|c| c.set(facts.uses_bm25));
         let _bm25_guard = Bm25QueryScope(prev_has_bm25);
+        let _markdown_scope = super::external::MarkdownQueryScope::enter();
 
         struct ColumnNeedsScope(ColumnNeeds);
         impl Drop for ColumnNeedsScope {

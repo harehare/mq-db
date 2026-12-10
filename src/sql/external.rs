@@ -7,9 +7,12 @@ use super::plan::expr_str_val;
 use super::rows::BLOCK_COLUMNS;
 use super::rows::{ident_value, qualify_row};
 use super::value::{Row, Value};
+use crate::store::read_files_parallel;
 use crate::{DocumentStore, MqdbError};
 use rustc_hash::FxHashMap;
+use sha2::{Digest, Sha256};
 use sqlparser::ast::{FunctionArg, FunctionArgExpr, TableFactor, TableFunctionArgs};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 /// The glob of a `read_markdown('…')` relation, else `None`.
@@ -53,7 +56,8 @@ pub(super) fn resolve_table_function(
     }
 }
 
-type Fingerprint = Vec<(std::path::PathBuf, Option<std::time::SystemTime>, u64)>;
+/// Each matched file with the SHA-256 of its contents.
+type Fingerprint = Vec<(PathBuf, [u8; 32])>;
 
 struct CachedStore {
     fingerprint: Fingerprint,
@@ -69,30 +73,35 @@ thread_local! {
     /// Globs whose cache entry was already validated during the current query.
     static VALIDATED: std::cell::RefCell<std::collections::HashSet<String>> =
         std::cell::RefCell::new(std::collections::HashSet::new());
+    static QUERY_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Start a new query: cached stores must be re-validated against the files.
-pub(super) fn clear_markdown_stores() {
-    VALIDATED.with(|c| c.borrow_mut().clear());
+/// Held while a query runs. When the outermost one ends, cached stores must be
+/// re-validated; nested queries (e.g. over a scratch store) keep them.
+pub(super) struct MarkdownQueryScope(());
+
+impl MarkdownQueryScope {
+    pub(super) fn enter() -> Self {
+        QUERY_DEPTH.with(|d| d.set(d.get() + 1));
+        Self(())
+    }
 }
 
-fn fingerprint(files: &[std::path::PathBuf]) -> Fingerprint {
-    files
-        .iter()
-        .map(|f| {
-            let meta = std::fs::metadata(f).ok();
-            (
-                f.clone(),
-                meta.as_ref().and_then(|m| m.modified().ok()),
-                meta.map_or(0, |m| m.len()),
-            )
-        })
-        .collect()
+impl Drop for MarkdownQueryScope {
+    fn drop(&mut self) {
+        let depth = QUERY_DEPTH.with(|d| {
+            d.set(d.get() - 1);
+            d.get()
+        });
+        if depth == 0 {
+            VALIDATED.with(|c| c.borrow_mut().clear());
+        }
+    }
 }
 
 /// The files `pattern` names, parsed into a scratch store. The parse is reused
-/// across queries while the matched files (paths, mtimes, sizes) are unchanged,
-/// so the rows and the full-text statistics come from one parse.
+/// across queries while the matched paths and contents are unchanged. Every
+/// query reads the files, so one that can no longer be read is never served.
 pub(super) fn markdown_store(pattern: &str) -> Result<Rc<DocumentStore>, MqdbError> {
     if VALIDATED.with(|v| v.borrow().contains(pattern))
         && let Some(store) =
@@ -100,37 +109,46 @@ pub(super) fn markdown_store(pattern: &str) -> Result<Rc<DocumentStore>, MqdbErr
     {
         return Ok(store);
     }
+    // Taken out so that a failure below doesn't keep the old contents around.
+    let cached = MARKDOWN_STORES.with(|c| c.borrow_mut().remove(pattern));
     let files = crate::discover::expand_markdown_glob(pattern)?;
-    let fp = fingerprint(&files);
-    let hit = MARKDOWN_STORES.with(|c| {
-        c.borrow()
-            .get(pattern)
-            .filter(|e| e.fingerprint == fp)
-            .map(|e| e.store.clone())
-    });
-    if let Some(store) = hit {
-        VALIDATED.with(|v| v.borrow_mut().insert(pattern.to_string()));
-        return Ok(store);
-    }
-    let mut store = DocumentStore::new();
-    store.set_tokenizer(crate::indexes::detect_tokenizer(&files))?;
-    let report = store.reindex_paths(&files, false)?;
-    if let Some((path, err)) = report.failed.first() {
-        return Err(MqdbError::SqlExec(format!(
+    let read_error = |path: &Path, err: MqdbError| {
+        MqdbError::SqlExec(format!(
             "read_markdown('{pattern}'): {}: {err}",
             path.display()
-        )));
+        ))
+    };
+    let mut contents = Vec::with_capacity(files.len());
+    let mut fingerprint = Fingerprint::with_capacity(files.len());
+    for (path, content) in files.iter().zip(read_files_parallel(&files)) {
+        let content = content.map_err(|e| read_error(path, e))?;
+        fingerprint.push((path.clone(), Sha256::digest(content.as_bytes()).into()));
+        contents.push(content);
     }
-    let store = Rc::new(store);
+
+    let store = match cached.filter(|e| e.fingerprint == fingerprint) {
+        Some(entry) => entry.store,
+        None => {
+            let mut store = DocumentStore::new();
+            store.set_tokenizer(crate::indexes::detect_tokenizer(&files))?;
+            // Parse the bytes that were hashed, not a second read.
+            for (path, content) in files.iter().zip(&contents) {
+                store
+                    .add_str_with_path(content, Some(path.clone()))
+                    .map_err(|e| read_error(path, e))?;
+            }
+            Rc::new(store)
+        }
+    };
     MARKDOWN_STORES.with(|c| {
         let mut c = c.borrow_mut();
-        if c.len() >= MARKDOWN_CACHE_CAP && !c.contains_key(pattern) {
+        if c.len() >= MARKDOWN_CACHE_CAP {
             c.clear();
         }
         c.insert(
             pattern.to_string(),
             CachedStore {
-                fingerprint: fp,
+                fingerprint,
                 store: store.clone(),
             },
         );
