@@ -6001,6 +6001,50 @@ fn single_use_cte_shadowing_a_name_a_view_reads_stays_reusable() {
     assert_eq!(out.text_rows(), vec![vec!["1".to_string()]]);
 }
 
+/// A pushed-down `LIMIT`/`OFFSET` must return the same rows as slicing the
+/// unlimited result.
+#[rstest]
+#[case("SELECT DISTINCT block_type FROM blocks")]
+#[case("SELECT DISTINCT * FROM blocks")]
+#[case("SELECT content FROM blocks UNION ALL SELECT block_type FROM blocks")]
+#[case(
+    "SELECT content FROM blocks UNION ALL SELECT content FROM blocks UNION ALL SELECT 'x' AS content"
+)]
+#[case("SELECT content FROM blocks UNION SELECT content FROM blocks")]
+#[case("SELECT * FROM (SELECT content FROM blocks) s")]
+#[case("SELECT content FROM (SELECT content FROM blocks ORDER BY content) s")]
+#[case("SELECT content FROM (SELECT content FROM blocks LIMIT 3) s")]
+#[case("SELECT count(*) FROM (SELECT content FROM blocks) s")]
+#[case("WITH p AS (SELECT content FROM blocks) SELECT * FROM p")]
+#[case("WITH a AS (SELECT content FROM blocks), b AS (SELECT * FROM a) SELECT content FROM b")]
+#[case("WITH a AS (SELECT content FROM blocks ORDER BY content) SELECT * FROM a")]
+#[case("SELECT * FROM documents")]
+#[case("SELECT * FROM links")]
+#[case("SELECT block_type FROM blocks b JOIN documents d ON d.id = b.document_id")]
+#[case(
+    "SELECT b.content, d.id FROM blocks b JOIN documents d ON d.id = b.document_id WHERE b.pre > 0"
+)]
+#[case("SELECT DISTINCT d.id FROM blocks b JOIN documents d ON d.id = b.document_id")]
+#[case(
+    "SELECT d.id, b.content FROM documents d LEFT JOIN blocks b ON b.document_id = d.id AND b.pre > 100"
+)]
+#[case(
+    "SELECT * FROM documents d JOIN blocks b ON b.document_id = d.id JOIN documents e ON e.id = d.id"
+)]
+fn test_sql_limit_pushdown_matches_unlimited(#[case] sql: &str) {
+    let store = make_multi_doc_store();
+    let engine = SqlEngine::new(&store).unwrap();
+    let all = engine.execute(sql).unwrap();
+    for (limit, offset) in [(0, 0), (1, 0), (2, 1), (4, 3), (100, 0), (1, 100)] {
+        let out = engine
+            .execute(&format!("{sql} LIMIT {limit} OFFSET {offset}"))
+            .unwrap();
+        let want: Vec<_> = all.rows.iter().skip(offset).take(limit).cloned().collect();
+        assert_eq!(out.rows, want, "LIMIT {limit} OFFSET {offset}");
+        assert_eq!(out.columns, all.columns);
+    }
+}
+
 #[rstest]
 #[case("SELECT 'b' AS x UNION ALL SELECT 'a' ORDER BY x", &["a", "b"])]
 #[case("SELECT 'a' AS x UNION SELECT 'b' ORDER BY 1 DESC", &["b", "a"])]
