@@ -22,7 +22,7 @@ mq-db serve --db store.mq-db --host 0.0.0.0 \
 
 | Option | Description |
 | --- | --- |
-| `--timeout <SECS>` | Return `408` if a request runs longer than this many seconds, and stop the query if it only reads. A change that has started is always awaited (env `MQ_DB_TIMEOUT`) |
+| `--timeout <SECS>` | Return `408` if a request runs longer than this many seconds, and stop the query if it only reads. A read is also cancelled when the client disconnects. A change that has started is always awaited (env `MQ_DB_TIMEOUT`) |
 | `--max-concurrent-queries <N>` | Run at most this many `/sql` statements at once (default: unlimited). Others wait; the wait counts toward `--timeout` (env `MQ_DB_MAX_CONCURRENT_QUERIES`) |
 | `--max-intermediate-rows <N>` | Fail a statement with `400` if a join, `UNNEST` or recursive CTE would produce more rows than this (default: unlimited; env `MQ_DB_MAX_INTERMEDIATE_ROWS`) |
 | `--rate-limit <N>` | Max requests per second per client IP; excess requests get `429` |

@@ -57,6 +57,7 @@
 
 mod aggregate;
 mod analysis;
+mod cancel;
 mod compiled;
 mod copy;
 mod datetime;

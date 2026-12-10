@@ -43,6 +43,16 @@ pub(crate) struct SqlRequest {
     pub(crate) query: String,
 }
 
+/// Cancels the running read once the request is gone.
+#[derive(Default)]
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 pub(crate) type ApiResult = Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)>;
 
 pub(crate) async fn serve_sql(
@@ -97,6 +107,9 @@ pub(crate) async fn serve_sql(
         deadline,
         max_intermediate_rows: state.max_intermediate_rows,
     };
+    // Dropped with this future: on client disconnect or at the deadline.
+    let cancel = CancelOnDrop::default();
+    let flag = Arc::clone(&cancel.0);
     let task = tokio::task::spawn_blocking(move || {
         // Held until the work ends, not just until the client is answered.
         let _permit = permit;
@@ -104,8 +117,12 @@ pub(crate) async fn serve_sql(
         // another change (a stale column offset, a replaced table).
         if class == StatementClass::Read {
             let guard = store.read().unwrap_or_else(|p| p.into_inner());
-            SqlEngine::new(&guard)
-                .and_then(|e| e.deny_files().with_limits(limits).execute_parsed(&parsed))
+            SqlEngine::new(&guard).and_then(|e| {
+                e.deny_files()
+                    .with_limits(limits)
+                    .cancel_on(flag)
+                    .execute_parsed(&parsed)
+            })
         } else {
             let mut guard = store.write().unwrap_or_else(|p| p.into_inner());
             let out = SqlEngine::new(&guard)
