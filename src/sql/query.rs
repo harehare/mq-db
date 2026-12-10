@@ -15,6 +15,7 @@ use super::fts::{
     Bm25CorpusScope, QUERY_HAS_BM25, TableBm25Scope, TableTokenizersScope, TokenizerScope,
 };
 use super::join::HashProbe;
+use super::limits;
 use super::output::QueryOutput;
 use super::plan::{candidate_hints_for_where, find_equi_join_exprs, from_names_unshadowed_blocks};
 use super::result_ops::{
@@ -450,6 +451,7 @@ impl<'a> SqlEngine<'a> {
         let mut iterations = 0usize;
         while !working.is_empty() && stop_at.is_none_or(|n| result_rows.len() < n) {
             iterations += 1;
+            limits::check()?;
             if iterations > MAX_RECURSIVE_CTE_ITERATIONS {
                 return Err(MqdbError::SqlExec(format!(
                     "recursive CTE '{name}' exceeded {MAX_RECURSIVE_CTE_ITERATIONS} iterations \
@@ -484,6 +486,7 @@ impl<'a> SqlEngine<'a> {
                 .into_iter()
                 .filter(|row| all || seen.insert(row_key(row)))
                 .collect();
+            limits::check_rows(result_rows.len() + working.len())?;
             result_rows.extend(working.iter().cloned());
         }
 
@@ -499,6 +502,13 @@ impl<'a> SqlEngine<'a> {
     }
 
     fn exec_query_body(&self, query: &Query) -> Result<QueryOutput, MqdbError> {
+        limits::check()?;
+        let out = self.eval_query_body(query)?;
+        limits::check()?;
+        Ok(out)
+    }
+
+    fn eval_query_body(&self, query: &Query) -> Result<QueryOutput, MqdbError> {
         if let SetExpr::Select(select) = query.body.as_ref() {
             let limit_expr = limit_expr_of(query);
             let offset_expr = offset_expr_of(query);
@@ -666,6 +676,7 @@ impl<'a> SqlEngine<'a> {
             .as_ref()
             .map_or(&select.from[..], std::slice::from_ref);
         let mut rows = self.materialise_from_with_hint(from, &hint, zone_filter)?;
+        limits::check()?;
 
         // Best-effort "does this column exist" check, against the schema of
         // whatever FROM actually materialised (joins included). Skipped when
@@ -725,7 +736,7 @@ impl<'a> SqlEngine<'a> {
                 // once up front.
                 let mut err = None;
                 rows.retain(|row| {
-                    if err.is_some() {
+                    if err.is_some() || limits::stop() {
                         return false;
                     }
                     match self.resolve_subqueries(where_expr, Some(row)) {
@@ -1137,6 +1148,8 @@ impl<'a> SqlEngine<'a> {
         let mut passed = 0usize;
         let mut joined_any = false;
         let mut invalid = None;
+        let mut capped = Ok(());
+        let joined = !probes.is_empty();
         let mut emit = |row: &Row| {
             if !joined_any {
                 joined_any = true;
@@ -1165,19 +1178,27 @@ impl<'a> SqlEngine<'a> {
             passed += 1;
             if passed > skip {
                 out.push(cells.unwrap_or_else(|| projector.project(row)));
+                if joined {
+                    capped = limits::check_rows(out.len());
+                }
             }
-            if passed >= stop_at {
+            if passed >= stop_at || capped.is_err() {
                 ControlFlow::Break(())
             } else {
                 ControlFlow::Continue(())
             }
         };
         self.scan_table(&table, alias, &IndexHint::FullScan, None, &mut |row| {
+            if limits::stop() {
+                return ControlFlow::Break(());
+            }
             probe_chain(&mut probes, row, &mut emit)
         });
         if let Some(e) = invalid {
             return Err(e);
         }
+        capped?;
+        limits::check()?;
         if !joined_any {
             return Ok(None);
         }

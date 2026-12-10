@@ -8,6 +8,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use tokio::sync::Semaphore;
 
 use axum::{
     Router,
@@ -60,6 +61,8 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         host,
         port,
         timeout,
+        max_concurrent_queries,
+        max_intermediate_rows,
         rate_limit,
         shutdown_timeout,
         writable,
@@ -89,6 +92,10 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
     let state = ServeState {
         store: store.clone(),
         writable,
+        sql_slots: Arc::new(Semaphore::new(
+            max_concurrent_queries.map_or(Semaphore::MAX_PERMITS, |n| n.get().into()),
+        )),
+        max_intermediate_rows: max_intermediate_rows.map(Into::into),
     };
     let addr: SocketAddr = format!("{}:{}", host, port)
         .parse()

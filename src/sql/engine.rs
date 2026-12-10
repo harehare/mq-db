@@ -1,6 +1,7 @@
 //! `SqlEngine` and statement dispatch.
 
 use super::fts::{BM25_CACHE, QUERY_HAS_BM25, QUERY_TOKENIZER};
+use super::limits::{LimitScope, QueryLimits};
 use super::output::QueryOutput;
 use super::parsed::{Kind, ParsedStatement};
 use super::plan::expr_str_val;
@@ -34,6 +35,7 @@ pub struct SqlEngine<'a> {
     /// engines may share a thread or a session may move between threads.
     pub(super) session_id: u64,
     deny_files: bool,
+    limits: Option<QueryLimits>,
 }
 
 impl<'a> SqlEngine<'a> {
@@ -68,6 +70,7 @@ impl<'a> SqlEngine<'a> {
             view_stack: std::cell::RefCell::new(Vec::new()),
             session_id,
             deny_files: false,
+            limits: None,
         })
     }
 
@@ -79,6 +82,13 @@ impl<'a> SqlEngine<'a> {
     #[must_use]
     pub fn deny_files(mut self) -> Self {
         self.deny_files = true;
+        self
+    }
+
+    /// Bound the time and intermediate rows of each statement.
+    #[must_use]
+    pub fn with_limits(mut self, limits: QueryLimits) -> Self {
+        self.limits = Some(limits);
         self
     }
 
@@ -115,6 +125,7 @@ impl<'a> SqlEngine<'a> {
                 QUERY_TOKENIZER.with(|c| c.set(self.0));
             }
         }
+        let _limit_scope = self.limits.map(LimitScope::enter);
         let _tokenizer_guard = TokenizerRestore(QUERY_TOKENIZER.with(std::cell::Cell::get));
         QUERY_TOKENIZER.with(|c| c.set(self.store.tokenizer()));
         let (stmt, facts) = match &parsed.kind {
