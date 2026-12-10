@@ -2,6 +2,7 @@
 
 use mq_db::QueryLimits;
 use std::{
+    convert::Infallible,
     path::PathBuf,
     sync::{
         Arc,
@@ -13,11 +14,13 @@ use tokio::sync::Semaphore;
 
 use axum::{
     Extension,
+    body::Body,
     extract::{Request, State},
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Json, Response},
 };
+use futures_util::stream;
 use mq_db::{
     DocumentStore, SqlEngine,
     sql::{ParsedStatement, StatementClass},
@@ -55,12 +58,32 @@ impl Drop for CancelOnDrop {
 
 pub(crate) type ApiResult = Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)>;
 
+const NDJSON: &str = "application/x-ndjson";
+const NDJSON_ROWS_PER_CHUNK: usize = 256;
+
+/// Whether `Accept` names NDJSON with a non-zero quality.
+fn accepts_ndjson(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|item| {
+            let mut parts = item.split(';').map(str::trim);
+            parts.next().is_some_and(|t| t.eq_ignore_ascii_case(NDJSON))
+                && !parts
+                    .filter_map(|p| p.strip_prefix("q="))
+                    .any(|q| q.parse() == Ok(0.0_f32))
+        })
+}
+
 pub(crate) async fn serve_sql(
     State(state): State<ServeState>,
     Extension(access): Extension<Access>,
     Extension(RequestTimeout(timeout)): Extension<RequestTimeout>,
+    headers: HeaderMap,
     Json(req): Json<SqlRequest>,
-) -> ApiResult {
+) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
     let parsed = ParsedStatement::parse(&req.query).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     let class = parsed.class();
     require(
@@ -146,7 +169,18 @@ pub(crate) async fn serve_sql(
             Some(d) if Instant::now() >= d => timed_out(),
             _ => err(StatusCode::BAD_REQUEST, e),
         })?;
-    Ok(Json(out.to_json_value()))
+    if !accepts_ndjson(&headers) {
+        return Ok(Json(out.to_json_value()).into_response());
+    }
+    // The query is done and the lock released, so a slow client blocks nobody.
+    let chunks = out
+        .into_ndjson_chunks(NDJSON_ROWS_PER_CHUNK)
+        .map(Ok::<_, Infallible>);
+    Ok((
+        [(header::CONTENT_TYPE, NDJSON)],
+        Body::from_stream(stream::iter(chunks)),
+    )
+        .into_response())
 }
 
 pub(crate) async fn serve_health(

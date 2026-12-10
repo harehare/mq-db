@@ -89,6 +89,18 @@ If both `--api-key` and `--basic-auth` are set, either credential grants access.
 
 `path` is only a name inside the store: it must be relative, with no `..`, `.`, empty parts, backslashes or control characters (otherwise `400`). Nothing is written to the server's file system, and the change is durable when the request returns. Writes are one at a time; queries wait for the short write to finish.
 
+### Large results
+
+`POST /sql` returns a JSON array. With `Accept: application/x-ndjson` it returns one JSON object per line, sent in chunks:
+
+```bash
+curl -s http://127.0.0.1:7878/sql \
+  -H 'Content-Type: application/json' -H 'Accept: application/x-ndjson' \
+  -d '{"query":"SELECT id, content FROM blocks"}'
+```
+
+The query finishes before the first line is sent, so errors keep their status code and `{"error": …}` body, and every row is still held in memory while it is sent. `--timeout` covers the query, not the transfer.
+
 ## Logs and tracing
 
 `--log-format json` (env `MQ_DB_LOG_FORMAT`) writes one JSON object per request to stderr:
