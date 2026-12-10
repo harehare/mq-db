@@ -4,8 +4,8 @@ use super::aggregate::{
     AggPlan, Projector, group_by_of, has_aggregate, projection_columns, resolve_order_expr_alias,
 };
 use super::analysis::{
-    collect_subqueries, expr_has_subquery, validate_expr_columns, validate_projection_columns,
-    value_to_expr,
+    collect_column_names, collect_subqueries, expr_has_subquery, validate_expr_columns,
+    validate_projection_columns, value_to_expr,
 };
 use super::compiled::CompiledExpr;
 use super::engine::SqlEngine;
@@ -23,7 +23,7 @@ use super::result_ops::{
 };
 use super::rewrite::{fold_constants, substitute_outer_refs_query};
 use super::rows::{ident_value, qualified_block_columns};
-use super::value::{Row, Value, ValueKey, row_key};
+use super::value::{Row, Value, ValueKey, resolve_column, row_key};
 use super::window;
 use crate::MqdbError;
 use crate::indexes::IndexHint;
@@ -32,6 +32,7 @@ use sqlparser::ast::{
     Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, InTarget,
     JoinConstraint, JoinOperator, LimitClause, OrderByExpr, OrderByKind, Query, Select, SelectItem,
     SetExpr, SetOperator, SetQuantifier, TableFactor, TableWithJoins, Value as SqlValue, Values,
+    visit_expressions_mut,
 };
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -199,7 +200,7 @@ fn with_limit(query: &Query, cap: i64) -> Option<Query> {
 }
 
 /// `ORDER BY` over a set operation's output, which only its column names and
-/// positions can refer to. A name is looked up in `names`, then in the
+/// positions can refer to. Each name is looked up in `names`, then in the
 /// output's own columns (they differ for a CTE with a column list).
 fn order_set_output(
     mut out: QueryOutput,
@@ -207,61 +208,72 @@ fn order_set_output(
     order_by: &sqlparser::ast::OrderBy,
     keep: Option<usize>,
 ) -> Result<QueryOutput, MqdbError> {
-    enum Key<'e> {
-        Position(usize),
-        Named(CompiledExpr<'e>, Arc<[String]>),
-    }
     let OrderByKind::Expressions(exprs) = &order_by.kind else {
         return Ok(out);
     };
-    let names: Arc<[String]> = names.into();
-    let columns: Arc<[String]> = out.columns.clone().into();
-    let mut keys = Vec::with_capacity(exprs.len());
-    for oe in exprs {
-        let position = match &oe.expr {
-            Expr::Value(v) => match &v.value {
-                SqlValue::Number(n, _) => n.parse::<usize>().ok(),
-                _ => None,
-            },
-            _ => None,
-        }
-        .and_then(|n| n.checked_sub(1))
-        .filter(|&i| i < columns.len());
-        keys.push(match position {
-            Some(i) => Key::Position(i),
-            None => {
-                let scope = match validate_expr_columns(&oe.expr, &names) {
-                    Ok(()) => &names,
-                    Err(e) => validate_expr_columns(&oe.expr, &columns)
-                        .map(|()| &columns)
-                        .map_err(|_| e)?,
-                };
-                Key::Named(CompiledExpr::new(&oe.expr, scope), Arc::clone(scope))
-            }
-        });
-    }
+    // One unique name per output position, which keys are rewritten to use.
+    let slots: Arc<[String]> = (0..out.columns.len()).map(|i| format!("\0{i}")).collect();
+    let bound = exprs
+        .iter()
+        .map(|oe| bind_to_slots(&oe.expr, names, &out.columns, &slots))
+        .collect::<Result<Vec<_>, _>>()?;
+    let keys: Vec<CompiledExpr> = bound.iter().map(|e| CompiledExpr::new(e, &slots)).collect();
     let mut values = Vec::with_capacity(out.rows.len() * keys.len());
     let mut row = Row {
-        columns: Arc::clone(&names),
+        columns: Arc::clone(&slots),
         values: Vec::new(),
     };
     for r in &mut out.rows {
         row.values = std::mem::take(r);
-        for key in &keys {
-            values.push(match key {
-                Key::Position(i) => row.values.get(*i).cloned().unwrap_or(Value::Null),
-                Key::Named(expr, scope) => {
-                    row.columns = Arc::clone(scope);
-                    expr.eval(&row)
-                }
-            });
-        }
+        values.extend(keys.iter().map(|key| key.eval(&row)));
         *r = std::mem::take(&mut row.values);
     }
     let dirs: Vec<SortDir> = exprs.iter().map(SortDir::new).collect();
     let order = sorted_order(&values, &dirs, out.rows.len(), keep);
     reorder(&mut out.rows, order);
     Ok(out)
+}
+
+/// Rewrites a sort key's positions and column names to `slots`.
+fn bind_to_slots(
+    expr: &Expr,
+    names: &[String],
+    columns: &[String],
+    slots: &[String],
+) -> Result<Expr, MqdbError> {
+    let slot = |i: usize| Expr::Identifier(Ident::new(slots[i].as_str()));
+    if let Expr::Value(v) = expr
+        && let SqlValue::Number(n, _) = &v.value
+        && let Some(i) = n.parse::<usize>().ok().and_then(|n| n.checked_sub(1))
+        && i < slots.len()
+    {
+        return Ok(slot(i));
+    }
+    let find = |name: &str| resolve_column(names, name).or_else(|| resolve_column(columns, name));
+    let mut referenced = Vec::new();
+    collect_column_names(expr, &mut referenced);
+    if let Some(name) = referenced.iter().find(|name| find(name).is_none()) {
+        return Err(MqdbError::SqlExec(format!("unknown column: {name}")));
+    }
+    let mut bound = expr.clone();
+    let _ = visit_expressions_mut(&mut bound, |e| {
+        let found = match e {
+            Expr::Identifier(i) => find(&i.value),
+            Expr::CompoundIdentifier(parts) => find(
+                &parts
+                    .iter()
+                    .map(|i| i.value.as_str())
+                    .collect::<Vec<_>>()
+                    .join("."),
+            ),
+            _ => None,
+        };
+        if let Some(i) = found {
+            *e = slot(i);
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    Ok(bound)
 }
 
 /// Renames `out`'s columns to `aliases` (`WITH name(a, b) AS ...`); no-op if empty.

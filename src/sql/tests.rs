@@ -6071,6 +6071,10 @@ fn test_sql_set_operation_order_by(#[case] sql: &str, #[case] first: &[&str]) {
 #[case("WITH RECURSIVE r(n) AS (SELECT 1 FROM (VALUES (1), (2)) s UNION SELECT n + 1 FROM r WHERE n < 3 LIMIT 2) SELECT * FROM r", &["1", "2"])]
 #[case("WITH RECURSIVE r(n) AS (SELECT 1 AS seed UNION ALL SELECT n + 1 FROM r WHERE n < 3 ORDER BY seed DESC) SELECT n FROM r", &["3", "2", "1"])]
 #[case("WITH RECURSIVE r(n) AS (SELECT 1 AS seed UNION ALL SELECT n + 1 FROM r WHERE n < 3 ORDER BY abs(n) DESC) SELECT n FROM r", &["3", "2", "1"])]
+// Anchor-only and CTE-only names in one key.
+#[case("WITH RECURSIVE r(n, bias) AS (SELECT 1 AS seed, 10 AS base UNION ALL SELECT n + 1, bias FROM r WHERE n < 3 ORDER BY seed + bias DESC LIMIT 1) SELECT n FROM r", &["3"])]
+// `b` is position 2 in the anchor and 1 in the CTE: the anchor wins even beside `c`.
+#[case("WITH RECURSIVE r(b, c) AS (SELECT 1 AS a, 10 AS b UNION ALL SELECT b + 1, c - 1 FROM r WHERE b < 3 ORDER BY b + c) SELECT b FROM r", &["3", "2", "1"])]
 fn test_sql_order_by_nulls_and_recursive_binding(#[case] sql: &str, #[case] want: &[&str]) {
     let store = make_store();
     let engine = SqlEngine::new(&store).unwrap();
