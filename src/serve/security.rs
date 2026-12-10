@@ -1,9 +1,10 @@
 //! API key / basic auth, rate limiting and the request timeout.
 
 use std::{
-    collections::HashMap,
-    net::SocketAddr,
-    sync::{Arc, Mutex, RwLock},
+    collections::{HashMap, VecDeque},
+    hash::{BuildHasher, RandomState},
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, Mutex, MutexGuard, RwLock},
     time::{Duration, Instant},
 };
 
@@ -19,6 +20,9 @@ use super::keys::{Access, KeySet};
 
 /// Largest request body received under the deadline (axum's default Json limit).
 const BODY_LIMIT: usize = 2 * 1024 * 1024;
+
+const RATE_WINDOW: Duration = Duration::from_secs(1);
+const RATE_SHARDS: usize = 16;
 
 pub(crate) struct ServeSecurity {
     /// The keys accepted now; replaced as a whole when the keys file is reloaded.
@@ -42,40 +46,60 @@ pub(crate) struct RequestTimeout(pub(crate) Option<Duration>);
 #[derive(Clone, Debug)]
 pub(crate) struct KeyId(pub(crate) Arc<str>);
 
-/// Fixed-window per-IP rate limiter (1-second windows).
+/// Sliding-window per-IP rate limiter: no 1-second span admits more than the limit.
 pub(crate) struct RateLimiter {
-    pub(crate) windows: Mutex<HashMap<String, (u32, Instant)>>,
-    pub(crate) limit_per_second: u32,
+    shards: [Mutex<RateShard>; RATE_SHARDS],
+    hasher: RandomState,
+    limit_per_second: u32,
+}
+
+#[derive(Default)]
+struct RateShard {
+    /// Times of the requests admitted within the window, oldest first.
+    clients: HashMap<IpAddr, VecDeque<Instant>>,
+    swept: Option<Instant>,
+}
+
+impl RateShard {
+    fn allow(&mut self, ip: IpAddr, now: Instant, limit: u32) -> bool {
+        let live = |t: &Instant| now.duration_since(*t) < RATE_WINDOW;
+
+        // Drop idle clients once per window so the table does not grow without bound.
+        if self.swept.is_none_or(|t| !live(&t)) {
+            self.clients.retain(|_, hits| hits.back().is_some_and(live));
+            self.swept = Some(now);
+        }
+
+        let hits = self.clients.entry(ip).or_default();
+        while hits.front().is_some_and(|t| !live(t)) {
+            hits.pop_front();
+        }
+        let allowed = hits.len() < limit as usize;
+        if allowed {
+            hits.push_back(now);
+        }
+        allowed
+    }
 }
 
 impl RateLimiter {
     pub(crate) fn new(limit_per_second: u32) -> Self {
         Self {
-            windows: Mutex::new(HashMap::new()),
+            shards: Default::default(),
+            hasher: RandomState::new(),
             limit_per_second,
         }
     }
 
-    pub(crate) fn allow(&self, ip: &str) -> bool {
-        let mut map = self.windows.lock().unwrap();
-        let now = Instant::now();
+    pub(crate) fn allow(&self, ip: IpAddr) -> bool {
+        let mut shard = self.shard(ip);
+        // Read the clock under the lock so each log stays in time order.
+        shard.allow(ip, Instant::now(), self.limit_per_second)
+    }
 
-        // Prune stale entries when the table grows large to prevent unbounded memory use.
-        if map.len() > 10_000 {
-            map.retain(|_, (_, ts)| now.duration_since(*ts) < Duration::from_secs(2));
-        }
-
-        let entry = map.entry(ip.to_string()).or_insert((0, now));
-
-        if now.duration_since(entry.1) >= Duration::from_secs(1) {
-            *entry = (1, now);
-            true
-        } else if entry.0 < self.limit_per_second {
-            entry.0 += 1;
-            true
-        } else {
-            false
-        }
+    fn shard(&self, ip: IpAddr) -> MutexGuard<'_, RateShard> {
+        let index = self.hasher.hash_one(ip) as usize % RATE_SHARDS;
+        self.shards[index].lock().unwrap_or_else(|p| p.into_inner())
     }
 }
 
@@ -86,7 +110,7 @@ pub(crate) async fn serve_security(
     next: Next,
 ) -> Response {
     if let Some(limiter) = &security.rate_limiter
-        && !limiter.allow(&addr.ip().to_string())
+        && !limiter.allow(addr.ip())
     {
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -319,11 +343,16 @@ mod serve_security_tests {
         assert!(!check_auth(&sec, &neither));
     }
 
+    fn ip(addr: &str) -> IpAddr {
+        addr.parse().unwrap()
+    }
+
     #[rstest]
     #[case(5, 5, 0)]
     #[case(5, 10, 5)]
     #[case(1, 3, 2)]
     #[case(10, 3, 0)]
+    #[case(0, 3, 3)]
     fn rate_limiter_same_window(
         #[case] limit: u32,
         #[case] requests: u32,
@@ -331,36 +360,47 @@ mod serve_security_tests {
     ) {
         let limiter = RateLimiter::new(limit);
         let rejections = (0..requests)
-            .filter(|_| !limiter.allow("127.0.0.1"))
+            .filter(|_| !limiter.allow(ip("127.0.0.1")))
             .count() as u32;
         assert_eq!(rejections, expected_rejections);
     }
 
-    #[test]
-    fn rate_limiter_different_ips_are_independent() {
+    #[rstest]
+    #[case("1.2.3.4", "5.6.7.8")]
+    #[case("::1", "2001:db8::1")]
+    fn rate_limiter_different_ips_are_independent(#[case] first: &str, #[case] second: &str) {
         let limiter = RateLimiter::new(2);
-        assert!(limiter.allow("1.2.3.4"));
-        assert!(limiter.allow("1.2.3.4"));
-        assert!(!limiter.allow("1.2.3.4"));
+        for addr in [first, second] {
+            assert!(limiter.allow(ip(addr)));
+            assert!(limiter.allow(ip(addr)));
+            assert!(!limiter.allow(ip(addr)));
+        }
+    }
 
-        assert!(limiter.allow("5.6.7.8"));
-        assert!(limiter.allow("5.6.7.8"));
-        assert!(!limiter.allow("5.6.7.8"));
+    #[rstest]
+    #[case::burst_across_boundary(&[(900, true), (950, true), (1000, false), (1100, false)])]
+    #[case::frees_one_slot_at_a_time(&[(0, true), (500, true), (999, false), (1000, true), (1001, false), (1500, true)])]
+    #[case::rejections_do_not_count(&[(0, true), (0, true), (500, false), (900, false), (1000, true), (1000, true)])]
+    fn rate_limiter_sliding_window(#[case] requests: &[(u64, bool)]) {
+        let mut shard = RateShard::default();
+        let start = Instant::now();
+        for &(millis, expected) in requests {
+            let now = start + Duration::from_millis(millis);
+            assert_eq!(
+                shard.allow(ip("127.0.0.1"), now, 2),
+                expected,
+                "at {millis}ms"
+            );
+        }
     }
 
     #[test]
-    fn rate_limiter_window_resets_after_one_second() {
-        let limiter = RateLimiter::new(1);
-        assert!(limiter.allow("127.0.0.1"));
-        assert!(!limiter.allow("127.0.0.1"));
-
-        {
-            let mut map = limiter.windows.lock().unwrap();
-            if let Some(entry) = map.get_mut("127.0.0.1") {
-                entry.1 = Instant::now() - Duration::from_secs(2);
-            }
-        }
-        assert!(limiter.allow("127.0.0.1"));
+    fn rate_limiter_drops_idle_clients() {
+        let mut shard = RateShard::default();
+        let start = Instant::now();
+        shard.allow(ip("1.2.3.4"), start, 1);
+        shard.allow(ip("5.6.7.8"), start + RATE_WINDOW, 1);
+        assert_eq!(shard.clients.len(), 1);
     }
 
     #[test]
