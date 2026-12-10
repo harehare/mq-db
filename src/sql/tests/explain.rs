@@ -1,0 +1,181 @@
+use super::*;
+
+// EXPLAIN / EXPLAIN ANALYZE
+
+fn explain_detail(out: &QueryOutput, step: &str) -> String {
+    out.text_rows()
+        .into_iter()
+        .find(|r| r[0] == step)
+        .unwrap_or_else(|| panic!("no EXPLAIN row for step '{step}' in {:?}", out.text_rows()))[1]
+        .clone()
+}
+
+#[test]
+fn explain_reports_bitmap_index_for_block_type_eq() {
+    let store = make_store();
+    let engine = SqlEngine::new(&store).unwrap();
+    let out = engine
+        .execute("EXPLAIN SELECT content FROM blocks WHERE block_type = 'heading'")
+        .unwrap();
+    assert_eq!(out.columns, vec!["step", "detail"]);
+    assert!(explain_detail(&out, "query:where").contains("BitmapIndex"));
+    assert!(explain_detail(&out, "query:zone-map").contains("not eligible"));
+}
+
+#[test]
+fn explain_reports_zone_map_skip_eligibility() {
+    let store = make_store();
+    let engine = SqlEngine::new(&store).unwrap();
+    let out = engine
+        .execute("EXPLAIN SELECT content FROM blocks WHERE lang = 'rust'")
+        .unwrap();
+    assert!(explain_detail(&out, "query:zone-map").contains("eligible via lang"));
+}
+
+#[test]
+fn explain_reports_full_scan_when_no_hint_applies() {
+    let store = make_store();
+    let engine = SqlEngine::new(&store).unwrap();
+    let out = engine
+        .execute("EXPLAIN SELECT content FROM blocks WHERE content LIKE '%foo%'")
+        .unwrap();
+    assert!(explain_detail(&out, "query:where").contains("full scan"));
+}
+
+#[test]
+fn explain_reports_multiple_candidates_with_costs() {
+    let mut store = DocumentStore::new();
+    store
+        .add_str("# Doc\n\nP1\n\nP2\n\nP3\n\nP4\n\n```rust\nfn main(){}\n```\n")
+        .unwrap();
+    let engine = SqlEngine::new(&store).unwrap();
+    let out = engine
+        .execute("EXPLAIN SELECT * FROM blocks WHERE block_type = 'paragraph' AND lang = 'rust'")
+        .unwrap();
+    let detail = explain_detail(&out, "query:where");
+    assert!(detail.contains("est."));
+    assert!(detail.contains("also considered"));
+    assert!(detail.contains("HashIndex(lang = 'rust') used"));
+}
+
+#[test]
+fn explain_reports_no_where_row_when_no_where_clause() {
+    let store = make_store();
+    let engine = SqlEngine::new(&store).unwrap();
+    let out = engine
+        .execute("EXPLAIN SELECT content FROM blocks")
+        .unwrap();
+    assert!(explain_detail(&out, "query:where").contains("full scan"));
+}
+
+#[test]
+fn explain_reports_hash_join_for_equi_join() {
+    let store = make_store();
+    let engine = SqlEngine::new(&store).unwrap();
+    let out = engine
+        .execute(
+            "EXPLAIN SELECT h.content FROM blocks h
+             JOIN blocks n ON n.document_id = h.document_id",
+        )
+        .unwrap();
+    assert!(explain_detail(&out, "query:join[0]").contains("hash join"));
+}
+
+#[test]
+fn explain_reports_nested_loop_for_non_equi_join() {
+    let store = make_store();
+    let engine = SqlEngine::new(&store).unwrap();
+    let out = engine
+        .execute(
+            "EXPLAIN SELECT h.content FROM blocks h
+             JOIN blocks n ON n.pre = h.pre + 1",
+        )
+        .unwrap();
+    assert!(explain_detail(&out, "query:join[0]").contains("nested loop"));
+}
+
+#[test]
+fn explain_reports_group_by_order_by_and_limit() {
+    let store = make_store();
+    let engine = SqlEngine::new(&store).unwrap();
+    let out = engine
+        .execute(
+            "EXPLAIN SELECT block_type, count(*) FROM blocks
+             GROUP BY block_type ORDER BY block_type LIMIT 5",
+        )
+        .unwrap();
+    assert!(explain_detail(&out, "query:group-by").contains("1 key"));
+    assert!(explain_detail(&out, "query:order-by").contains("ASC"));
+    assert_eq!(explain_detail(&out, "query:limit"), "5");
+}
+
+#[test]
+fn explain_describes_cte_separately_from_outer_query() {
+    let store = make_store();
+    let engine = SqlEngine::new(&store).unwrap();
+    let out = engine
+        .execute(
+            "EXPLAIN WITH headings AS (SELECT content FROM blocks WHERE block_type = 'heading')
+             SELECT content FROM headings",
+        )
+        .unwrap();
+    assert!(explain_detail(&out, "cte:headings:where").contains("BitmapIndex"));
+    assert!(explain_detail(&out, "query:from").contains("headings (cte)"));
+}
+
+#[test]
+fn explain_analyze_runs_query_and_reports_row_count() {
+    let store = make_store();
+    let engine = SqlEngine::new(&store).unwrap();
+    let out = engine
+        .execute("EXPLAIN ANALYZE SELECT content FROM blocks WHERE block_type = 'heading'")
+        .unwrap();
+    assert_eq!(explain_detail(&out, "actual:rows"), "3 row(s) returned");
+    assert!(explain_detail(&out, "actual:elapsed").contains("ms"));
+    assert!(
+        out.text_rows()
+            .iter()
+            .any(|r| r[1].contains("document(s) skipped by zone map"))
+    );
+}
+
+#[test]
+fn explain_analyze_skips_doc_stats_for_joins() {
+    let store = make_store();
+    let engine = SqlEngine::new(&store).unwrap();
+    let out = engine
+        .execute(
+            "EXPLAIN ANALYZE SELECT h.content FROM blocks h
+             JOIN blocks n ON n.document_id = h.document_id",
+        )
+        .unwrap();
+    assert!(
+        !out.text_rows()
+            .iter()
+            .any(|r| r[1].contains("document(s) skipped by zone map"))
+    );
+    assert!(explain_detail(&out, "actual:rows").contains("row(s) returned"));
+}
+
+#[test]
+fn explain_rejects_non_select_statement() {
+    let store = make_store();
+    let engine = SqlEngine::new(&store).unwrap();
+    let err = engine
+        .execute("EXPLAIN CREATE TABLE notes (name TEXT)")
+        .unwrap_err();
+    assert!(err.to_string().contains("SELECT"));
+}
+
+#[test]
+fn explain_under_write_back_delegates_correctly() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_md(&dir, "doc.md", "# Title\n\nBody\n");
+    let mut store = DocumentStore::new();
+    store.add_file(&path).unwrap();
+
+    let out = store
+        .execute_sql_mut("EXPLAIN SELECT content FROM blocks WHERE block_type = 'heading'")
+        .unwrap();
+    assert!(explain_detail(&out, "query:where").contains("BitmapIndex"));
+}
