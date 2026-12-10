@@ -5287,6 +5287,70 @@ fn read_markdown_queries_files_without_an_index() {
     assert!(out.text_rows()[0][0].ends_with("b.md"), "{:?}", out.rows);
 }
 
+#[test]
+fn read_markdown_reparses_only_when_files_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.md");
+    std::fs::write(&file, "# Alpha\n").unwrap();
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    let sql = format!(
+        "SELECT content FROM read_markdown('{}/*.md') WHERE block_type = 'heading'",
+        dir.path().display()
+    );
+    assert_eq!(engine.execute(&sql).unwrap().text_rows()[0][0], "Alpha");
+    assert_eq!(engine.execute(&sql).unwrap().text_rows()[0][0], "Alpha");
+    std::fs::write(&file, "# Beta changed\n").unwrap();
+    assert_eq!(
+        engine.execute(&sql).unwrap().text_rows()[0][0],
+        "Beta changed"
+    );
+}
+
+#[test]
+fn read_markdown_detects_same_size_edit_with_unchanged_mtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.md");
+    std::fs::write(&file, "# Alpha\n").unwrap();
+    let mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    let sql = format!(
+        "SELECT content FROM read_markdown('{}/*.md')",
+        dir.path().display()
+    );
+    assert_eq!(engine.execute(&sql).unwrap().text_rows()[0][0], "Alpha");
+
+    std::fs::write(&file, "# Bravo\n").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+
+    assert_eq!(engine.execute(&sql).unwrap().text_rows()[0][0], "Bravo");
+}
+
+#[cfg(unix)]
+#[test]
+fn read_markdown_does_not_serve_cache_after_read_access_is_revoked() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.md");
+    std::fs::write(&file, "# Alpha\n").unwrap();
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    let sql = format!("SELECT content FROM read_markdown('{}')", file.display());
+    engine.execute(&sql).unwrap();
+
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Root reads regardless of the mode.
+    if std::fs::File::open(&file).is_err() {
+        assert!(engine.execute(&sql).is_err());
+    }
+}
+
 /// Runs `sql` on mq-db and on SQLite and compares the rows, numbers by value.
 fn assert_same_as_sqlite(sql: &str) {
     let store = DocumentStore::new();
