@@ -22,7 +22,9 @@ mq-db serve --db store.mq-db --host 0.0.0.0 \
 
 | Option | Description |
 | --- | --- |
-| `--timeout <SECS>` | Abort a request and return `408` if it runs longer than this many seconds |
+| `--timeout <SECS>` | Return `408` if a request runs longer than this many seconds, and stop the query if it only reads. A change that has started is always awaited (env `MQ_DB_TIMEOUT`) |
+| `--max-concurrent-queries <N>` | Run at most this many `/sql` statements at once (default: unlimited). Others wait; the wait counts toward `--timeout` (env `MQ_DB_MAX_CONCURRENT_QUERIES`) |
+| `--max-intermediate-rows <N>` | Fail a statement with `400` if a join, `UNNEST` or recursive CTE would produce more rows than this (default: unlimited; env `MQ_DB_MAX_INTERMEDIATE_ROWS`) |
 | `--rate-limit <N>` | Max requests per second per client IP; excess requests get `429` |
 | `--api-key <KEY>` | Require `Api-Key: <KEY>` or `Authorization: Bearer <KEY>` (env `MQ_DB_API_KEY`) |
 | `--read-api-key <KEY>` | A second key that can only read: it may query but never change data (SQL writes, `PUT`/`DELETE /documents` get `403`). Must differ from `--api-key` and needs it (env `MQ_DB_READ_API_KEY`) |
@@ -33,7 +35,7 @@ mq-db serve --db store.mq-db --host 0.0.0.0 \
 | `--writable` | Allow `CREATE`/`DROP TABLE`, `INSERT`, `UPDATE`, `DELETE` on your own tables and keep the changes across restarts (env `MQ_DB_WRITABLE`). Without it the server is read-only and refuses these with `403`. A writable server holds the store's write lock, so no other process can write the same file |
 | `--shutdown-timeout <SECS>` | On `SIGTERM`/`SIGINT`, stop accepting connections and wait this long (default 30) for running requests; exit `1` if they do not finish |
 
-Every option can also be set with an environment variable: `MQ_DB_DB`, `MQ_DB_HOST`, `MQ_DB_PORT`, `MQ_DB_TIMEOUT`, `MQ_DB_RATE_LIMIT`, `MQ_DB_SHUTDOWN_TIMEOUT`, `MQ_DB_TLS_CERT`, `MQ_DB_TLS_KEY`, `MQ_DB_API_KEY`, `MQ_DB_READ_API_KEY`, `MQ_DB_KEYS_FILE`, `MQ_DB_BASIC_AUTH`.
+Every option can also be set with an environment variable: `MQ_DB_DB`, `MQ_DB_HOST`, `MQ_DB_PORT`, `MQ_DB_TIMEOUT`, `MQ_DB_MAX_CONCURRENT_QUERIES`, `MQ_DB_MAX_INTERMEDIATE_ROWS`, `MQ_DB_RATE_LIMIT`, `MQ_DB_SHUTDOWN_TIMEOUT`, `MQ_DB_TLS_CERT`, `MQ_DB_TLS_KEY`, `MQ_DB_API_KEY`, `MQ_DB_READ_API_KEY`, `MQ_DB_KEYS_FILE`, `MQ_DB_BASIC_AUTH`.
 
 ## Keys and scopes
 

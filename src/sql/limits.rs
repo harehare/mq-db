@@ -1,0 +1,75 @@
+//! Deadline and intermediate-row cap for one statement.
+
+use crate::MqdbError;
+use std::cell::Cell;
+use std::time::Instant;
+
+/// Bounds on the work a statement may do; the default is unbounded.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct QueryLimits {
+    /// Evaluation stops with an error once this has passed.
+    pub deadline: Option<Instant>,
+    /// Most rows a join, `UNNEST` or recursive CTE may produce.
+    pub max_intermediate_rows: Option<usize>,
+}
+
+/// How many `stop()` calls share one clock read.
+const CLOCK_INTERVAL: u32 = 256;
+
+thread_local! {
+    static LIMITS: Cell<QueryLimits> = Cell::new(QueryLimits::default());
+    static TICKS: Cell<u32> = const { Cell::new(0) };
+    // Sticky, so a loop that stopped early can never pass off its partial result.
+    static EXPIRED: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(super) struct LimitScope(QueryLimits, bool);
+
+impl LimitScope {
+    pub(super) fn enter(limits: QueryLimits) -> Self {
+        let scope = Self(LIMITS.replace(limits), EXPIRED.replace(false));
+        TICKS.set(0);
+        scope
+    }
+}
+
+impl Drop for LimitScope {
+    fn drop(&mut self) {
+        LIMITS.set(self.0);
+        EXPIRED.set(self.1);
+    }
+}
+
+fn expired_now() -> bool {
+    let expired = EXPIRED.get() || LIMITS.get().deadline.is_some_and(|d| Instant::now() >= d);
+    EXPIRED.set(expired);
+    expired
+}
+
+/// For row loops: whether to give up. The caller must then reach [`check`].
+pub(super) fn stop() -> bool {
+    let ticks = TICKS.get().wrapping_add(1);
+    TICKS.set(ticks);
+    if ticks.is_multiple_of(CLOCK_INTERVAL) {
+        expired_now()
+    } else {
+        EXPIRED.get()
+    }
+}
+
+pub(super) fn check() -> Result<(), MqdbError> {
+    if expired_now() {
+        return Err(MqdbError::SqlExec("query exceeded its time limit".into()));
+    }
+    Ok(())
+}
+
+/// Errors if a join or CTE would hold `rows` rows.
+pub(super) fn check_rows(rows: usize) -> Result<(), MqdbError> {
+    match LIMITS.get().max_intermediate_rows {
+        Some(max) if rows > max => Err(MqdbError::SqlExec(format!(
+            "query exceeded the limit of {max} intermediate rows; narrow the join or CTE"
+        ))),
+        _ => Ok(()),
+    }
+}
