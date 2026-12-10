@@ -1,5 +1,6 @@
-//! Deadline and intermediate-row cap for one statement.
+//! Deadline, cancellation and intermediate-row cap for one statement.
 
+use super::cancel::cancelled;
 use crate::MqdbError;
 use std::cell::Cell;
 use std::time::Instant;
@@ -50,6 +51,9 @@ fn expired_now() -> bool {
 pub(super) fn stop() -> bool {
     let ticks = TICKS.get().wrapping_add(1);
     TICKS.set(ticks);
+    if cancelled() {
+        return true;
+    }
     if ticks.is_multiple_of(CLOCK_INTERVAL) {
         expired_now()
     } else {
@@ -58,6 +62,9 @@ pub(super) fn stop() -> bool {
 }
 
 pub(super) fn check() -> Result<(), MqdbError> {
+    if cancelled() {
+        return Err(MqdbError::SqlExec("query cancelled".into()));
+    }
     if expired_now() {
         return Err(MqdbError::SqlExec("query exceeded its time limit".into()));
     }

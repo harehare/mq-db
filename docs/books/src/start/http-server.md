@@ -22,7 +22,7 @@ mq-db serve --db store.mq-db --host 0.0.0.0 \
 
 | Option | Description |
 | --- | --- |
-| `--timeout <SECS>` | Return `408` if a request runs longer than this many seconds, and stop the query if it only reads. A change that has started is always awaited (env `MQ_DB_TIMEOUT`) |
+| `--timeout <SECS>` | Return `408` if a request runs longer than this many seconds, and stop the query if it only reads. A read is also cancelled when the client disconnects. A change that has started is always awaited (env `MQ_DB_TIMEOUT`) |
 | `--max-concurrent-queries <N>` | Run at most this many `/sql` statements at once (default: unlimited). Others wait; the wait counts toward `--timeout` (env `MQ_DB_MAX_CONCURRENT_QUERIES`) |
 | `--max-intermediate-rows <N>` | Fail a statement with `400` if a join, `UNNEST` or recursive CTE would produce more rows than this (default: unlimited; env `MQ_DB_MAX_INTERMEDIATE_ROWS`) |
 | `--rate-limit <N>` | Max requests per second per client IP; excess requests get `429` |
@@ -88,6 +88,18 @@ If both `--api-key` and `--basic-auth` are set, either credential grants access.
 `/sql` returns values with their JSON types (numbers, strings, booleans, `null`). It rejects with `403` any statement that reads or writes files on the server: `read_markdown()`, `read_csv()`, `read_json()`, `COPY ... TO 'file'` and `ATTACH`.
 
 `path` is only a name inside the store: it must be relative, with no `..`, `.`, empty parts, backslashes or control characters (otherwise `400`). Nothing is written to the server's file system, and the change is durable when the request returns. Writes are one at a time; queries wait for the short write to finish.
+
+### Large results
+
+`POST /sql` returns a JSON array. With `Accept: application/x-ndjson` it returns one JSON object per line, sent in chunks:
+
+```bash
+curl -s http://127.0.0.1:7878/sql \
+  -H 'Content-Type: application/json' -H 'Accept: application/x-ndjson' \
+  -d '{"query":"SELECT id, content FROM blocks"}'
+```
+
+The query finishes before the first line is sent, so errors keep their status code and `{"error": …}` body, and every row is still held in memory while it is sent. `--timeout` covers the query, not the transfer.
 
 ## Logs and tracing
 
