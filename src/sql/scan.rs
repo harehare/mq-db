@@ -313,69 +313,81 @@ impl<'a> SqlEngine<'a> {
         hint: &IndexHint,
         zone_filter: Option<&Expr>,
     ) -> Result<Vec<Row>, MqdbError> {
+        let mut rows = Vec::new();
+        let found = self.scan_table(table_name, alias, hint, zone_filter, &mut |row| {
+            rows.push(row.clone());
+            ControlFlow::Continue(())
+        });
+        if found {
+            return Ok(rows);
+        }
+        if let Some(sql_text) = self.store.views.read().unwrap().get(table_name).cloned() {
+            let prefix = alias.unwrap_or(table_name).to_string();
+            return self.resolve_view(table_name, &sql_text, &prefix);
+        }
+        Err(MqdbError::SqlExec(format!("unknown table: {table_name}")))
+    }
+
+    /// Streams a built-in or custom table's rows through `sink`, which breaking
+    /// stops the scan. `false` if there is no such table (views included).
+    pub(super) fn scan_table(
+        &self,
+        table_name: &str,
+        alias: Option<&str>,
+        hint: &IndexHint,
+        zone_filter: Option<&Expr>,
+        sink: &mut dyn FnMut(&Row) -> ControlFlow<()>,
+    ) -> bool {
+        let prefix = alias.unwrap_or(table_name);
         match table_name {
             "blocks" => {
-                let mut rows = Vec::new();
-                let columns = qualified_block_columns(alias.unwrap_or("blocks"));
-                self.scan_blocks(&columns, hint, zone_filter, &mut |row| {
-                    rows.push(row.clone());
-                    ControlFlow::Continue(())
-                });
-                Ok(rows)
+                let columns = qualified_block_columns(prefix);
+                self.scan_blocks(&columns, hint, zone_filter, sink);
             }
             "links" => {
-                let prefix = alias.unwrap_or("links");
-                let mut rows = Vec::new();
                 let mut global_idx: u32 = 0;
                 for doc in self.store.documents() {
                     for (i, block) in doc.blocks.iter().enumerate() {
                         for row in link_rows(doc.id, block, global_idx + i as u32) {
-                            rows.push(qualify_row(row, prefix));
+                            if sink(&qualify_row(row, prefix)).is_break() {
+                                return true;
+                            }
                         }
                     }
                     global_idx += doc.blocks.len() as u32;
                 }
-                Ok(rows)
             }
             "documents" => {
-                let prefix = alias.unwrap_or("documents");
-                Ok(self
-                    .store
-                    .documents()
-                    .iter()
-                    .map(|doc| qualify_row(doc_to_row(doc), prefix))
-                    .collect())
+                for doc in self.store.documents().iter() {
+                    if sink(&qualify_row(doc_to_row(doc), prefix)).is_break() {
+                        break;
+                    }
+                }
             }
             other => {
-                if let Some(sql_text) = self.store.views.read().unwrap().get(other).cloned() {
-                    let prefix = alias.unwrap_or(other).to_string();
-                    return self.resolve_view(other, &sql_text, &prefix);
+                // A view of the same name wins over a custom table.
+                if self.store.views.read().unwrap().contains_key(other) {
+                    return false;
                 }
                 let guard = self.store.custom_tables.read().unwrap();
-                if let Some(state) = guard.get(other) {
-                    let prefix = alias.unwrap_or(other);
-                    let rows = state
-                        .rows
-                        .iter()
-                        .map(|row_vals| {
-                            qualify_row(
-                                Row {
-                                    columns: state.columns.clone().into(),
-                                    values: row_vals
-                                        .iter()
-                                        .map(|v| Value::str(v.clone()))
-                                        .collect(),
-                                },
-                                prefix,
-                            )
-                        })
-                        .collect();
-                    return Ok(rows);
+                let Some(state) = guard.get(other) else {
+                    return false;
+                };
+                for row_vals in &state.rows {
+                    let row = qualify_row(
+                        Row {
+                            columns: state.columns.clone().into(),
+                            values: row_vals.iter().map(|v| Value::str(v.clone())).collect(),
+                        },
+                        prefix,
+                    );
+                    if sink(&row).is_break() {
+                        break;
+                    }
                 }
-                drop(guard);
-                Err(MqdbError::SqlExec(format!("unknown table: {other}")))
             }
         }
+        true
     }
 
     pub(super) fn exec_view_query(
