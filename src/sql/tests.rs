@@ -6064,3 +6064,114 @@ fn single_use_cte_shadowing_a_name_a_view_reads_stays_reusable() {
         .unwrap();
     assert_eq!(out.text_rows(), vec![vec!["1".to_string()]]);
 }
+
+/// A pushed-down `LIMIT`/`OFFSET` must return the same rows as slicing the
+/// unlimited result.
+#[rstest]
+#[case("SELECT DISTINCT block_type FROM blocks")]
+#[case("SELECT DISTINCT * FROM blocks")]
+#[case("SELECT content FROM blocks UNION ALL SELECT block_type FROM blocks")]
+#[case(
+    "SELECT content FROM blocks UNION ALL SELECT content FROM blocks UNION ALL SELECT 'x' AS content"
+)]
+#[case("SELECT content FROM blocks UNION SELECT content FROM blocks")]
+#[case("SELECT * FROM (SELECT content FROM blocks) s")]
+#[case("SELECT content FROM (SELECT content FROM blocks ORDER BY content) s")]
+#[case("SELECT content FROM (SELECT content FROM blocks LIMIT 3) s")]
+#[case("SELECT count(*) FROM (SELECT content FROM blocks) s")]
+#[case("WITH p AS (SELECT content FROM blocks) SELECT * FROM p")]
+#[case("WITH a AS (SELECT content FROM blocks), b AS (SELECT * FROM a) SELECT content FROM b")]
+#[case("WITH a AS (SELECT content FROM blocks ORDER BY content) SELECT * FROM a")]
+#[case("SELECT * FROM documents")]
+#[case("SELECT * FROM links")]
+#[case("SELECT block_type FROM blocks b JOIN documents d ON d.id = b.document_id")]
+#[case(
+    "SELECT b.content, d.id FROM blocks b JOIN documents d ON d.id = b.document_id WHERE b.pre > 0"
+)]
+#[case("SELECT DISTINCT d.id FROM blocks b JOIN documents d ON d.id = b.document_id")]
+#[case(
+    "SELECT d.id, b.content FROM documents d LEFT JOIN blocks b ON b.document_id = d.id AND b.pre > 100"
+)]
+#[case(
+    "SELECT * FROM documents d JOIN blocks b ON b.document_id = d.id JOIN documents e ON e.id = d.id"
+)]
+fn test_sql_limit_pushdown_matches_unlimited(#[case] sql: &str) {
+    let store = make_multi_doc_store();
+    let engine = SqlEngine::new(&store).unwrap();
+    let all = engine.execute(sql).unwrap();
+    for (limit, offset) in [(0, 0), (1, 0), (2, 1), (4, 3), (100, 0), (1, 100)] {
+        let out = engine
+            .execute(&format!("{sql} LIMIT {limit} OFFSET {offset}"))
+            .unwrap();
+        let want: Vec<_> = all.rows.iter().skip(offset).take(limit).cloned().collect();
+        assert_eq!(out.rows, want, "LIMIT {limit} OFFSET {offset}");
+        assert_eq!(out.columns, all.columns);
+    }
+}
+
+#[rstest]
+#[case("SELECT 'b' AS x UNION ALL SELECT 'a' ORDER BY x", &["a", "b"])]
+#[case("SELECT 'a' AS x UNION SELECT 'b' ORDER BY 1 DESC", &["b", "a"])]
+#[case("SELECT 'c' AS x UNION ALL SELECT 'a' UNION ALL SELECT 'b' ORDER BY x LIMIT 2 OFFSET 1", &["b", "c"])]
+#[case("VALUES ('b'), ('a') ORDER BY column1", &["a", "b"])]
+#[case("SELECT 'k' AS x, 'b' AS x UNION ALL SELECT 'k', 'a' ORDER BY 2", &["k", "k"])]
+#[case("SELECT 1 AS x, 20 AS \"X\" UNION ALL SELECT 2, 10 ORDER BY 2", &["2", "1"])]
+#[case("SELECT 1 AS \"#1\", 20 AS \"#1\" UNION ALL SELECT 2, 10 ORDER BY 2", &["2", "1"])]
+#[case("SELECT NULL AS v UNION ALL SELECT 1 ORDER BY v NULLS LAST LIMIT 1", &["1"])]
+#[case("SELECT 1 AS v UNION ALL SELECT NULL ORDER BY v DESC NULLS FIRST LIMIT 1", &["NULL"])]
+fn test_sql_set_operation_order_by(#[case] sql: &str, #[case] first: &[&str]) {
+    let store = make_store();
+    let engine = SqlEngine::new(&store).unwrap();
+    let out = engine.execute(sql).unwrap();
+    let got: Vec<String> = out.rows.iter().map(|r| r[0].display()).collect();
+    assert_eq!(got, first);
+}
+
+#[rstest]
+#[case("SELECT * FROM (VALUES (NULL), (2), (1)) s ORDER BY column1 NULLS LAST", &["1", "2", "NULL"])]
+#[case("SELECT * FROM (VALUES (NULL), (2), (1)) s ORDER BY column1 NULLS LAST LIMIT 2", &["1", "2"])]
+#[case("SELECT column1 FROM (VALUES (NULL), (2), (1)) s ORDER BY column1 DESC NULLS FIRST LIMIT 2", &["NULL", "2"])]
+#[case("SELECT column1 FROM (VALUES (NULL), (2), (1)) s GROUP BY column1 ORDER BY column1 NULLS LAST", &["1", "2", "NULL"])]
+#[case("WITH RECURSIVE r(n) AS (SELECT 1 FROM (VALUES (1), (2)) s UNION SELECT n + 1 FROM r WHERE n < 3 LIMIT 2) SELECT * FROM r", &["1", "2"])]
+#[case("WITH RECURSIVE r(n) AS (SELECT 1 AS seed UNION ALL SELECT n + 1 FROM r WHERE n < 3 ORDER BY seed DESC) SELECT n FROM r", &["3", "2", "1"])]
+#[case("WITH RECURSIVE r(n) AS (SELECT 1 AS seed UNION ALL SELECT n + 1 FROM r WHERE n < 3 ORDER BY abs(n) DESC) SELECT n FROM r", &["3", "2", "1"])]
+// Anchor-only and CTE-only names in one key.
+#[case("WITH RECURSIVE r(n, bias) AS (SELECT 1 AS seed, 10 AS base UNION ALL SELECT n + 1, bias FROM r WHERE n < 3 ORDER BY seed + bias DESC LIMIT 1) SELECT n FROM r", &["3"])]
+// `b` is position 2 in the anchor and 1 in the CTE: the anchor wins even beside `c`.
+#[case("WITH RECURSIVE r(b, c) AS (SELECT 1 AS a, 10 AS b UNION ALL SELECT b + 1, c - 1 FROM r WHERE b < 3 ORDER BY b + c) SELECT b FROM r", &["3", "2", "1"])]
+fn test_sql_order_by_nulls_and_recursive_binding(#[case] sql: &str, #[case] want: &[&str]) {
+    let store = make_store();
+    let engine = SqlEngine::new(&store).unwrap();
+    let out = engine.execute(sql).unwrap();
+    let got: Vec<String> = out.rows.iter().map(|r| r[0].display()).collect();
+    assert_eq!(got, want);
+}
+
+#[test]
+fn test_sql_set_operation_order_by_unknown_column_errors() {
+    let store = make_store();
+    let engine = SqlEngine::new(&store).unwrap();
+    assert!(
+        engine
+            .execute("SELECT 'a' AS x UNION SELECT 'b' ORDER BY nope")
+            .is_err()
+    );
+}
+
+#[rstest]
+#[case("SELECT n + 1 FROM r WHERE n < 4 ORDER BY n DESC", &["4", "3", "2", "1"])]
+#[case("SELECT n + 1 FROM r WHERE n < 4 ORDER BY 1 DESC LIMIT 2", &["4", "3"])]
+#[case("SELECT n + 1 FROM r LIMIT 3", &["1", "2", "3"])]
+#[case("SELECT n + 1 FROM r LIMIT 2 OFFSET 3", &["4", "5"])]
+#[case("SELECT n + 1 FROM r LIMIT 0", &[])]
+fn test_sql_recursive_cte_order_by_and_limit(#[case] term: &str, #[case] want: &[&str]) {
+    let store = make_store();
+    let engine = SqlEngine::new(&store).unwrap();
+    let out = engine
+        .execute(&format!(
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL {term}) SELECT * FROM r"
+        ))
+        .unwrap();
+    let got: Vec<String> = out.rows.iter().map(|r| r[0].display()).collect();
+    assert_eq!(got, want);
+}

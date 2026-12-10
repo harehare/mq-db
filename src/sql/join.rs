@@ -7,6 +7,7 @@ use super::value::{JoinKey, Row, Value, value_join_key};
 use rustc_hash::FxHashMap;
 use sqlparser::ast::Expr;
 use std::cell::RefCell;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 pub(super) fn parse_display_value(s: &str) -> Value {
@@ -121,12 +122,84 @@ pub(super) fn cross_join(left: Vec<Row>, right: Vec<Row>) -> Vec<Row> {
     out
 }
 
-/// Equi-join fast path: hashes `right` by `right_key_expr` and probes it with
-/// `left_key_expr` per left row instead of the full `left * right` cross
-/// product. `full_predicate` is still checked per candidate pair, so results
-/// match `cross_join` + `.retain(full_predicate)` exactly. When `outer` is
-/// set (a `LEFT JOIN`), a left row with no matching (or no truthy-predicate)
-/// right row is still emitted once, NULL-extended over `right_cols`.
+/// The hashed right side of an equi-join, probed one left row at a time.
+/// `full_predicate` is checked per candidate pair, so results match
+/// `cross_join` + `.retain(full_predicate)` exactly. When `outer` is set (a
+/// `LEFT JOIN`), a left row with no match is emitted once, NULL-extended.
+pub(super) struct HashProbe<'e> {
+    left_key: CompiledExpr<'e>,
+    predicate: CompiledExpr<'e>,
+    right: Vec<Row>,
+    buckets: FxHashMap<JoinKey, Vec<usize>>,
+    ext: Arc<[String]>,
+    scratch: Row,
+    outer: bool,
+}
+
+impl<'e> HashProbe<'e> {
+    /// `right` must not be empty.
+    pub(super) fn new(
+        left_cols: &Arc<[String]>,
+        right: Vec<Row>,
+        left_key_expr: &'e Expr,
+        right_key_expr: &'e Expr,
+        full_predicate: &'e Expr,
+        outer: bool,
+    ) -> Self {
+        let right_cols = Arc::clone(&right[0].columns);
+        let right_key = CompiledExpr::new(right_key_expr, &right_cols);
+        let mut buckets: FxHashMap<JoinKey, Vec<usize>> = FxHashMap::default();
+        for (i, r) in right.iter().enumerate() {
+            if let Some(key) = value_join_key(&right_key.eval(r)) {
+                buckets.entry(key).or_default().push(i);
+            }
+        }
+        let columns = combined_columns(left_cols, &right_cols);
+        Self {
+            left_key: CompiledExpr::new(left_key_expr, left_cols),
+            predicate: CompiledExpr::new(full_predicate, &columns),
+            ext: left_cols.iter().chain(right_cols.iter()).cloned().collect(),
+            right,
+            buckets,
+            scratch: Row {
+                columns,
+                values: Vec::new(),
+            },
+            outer,
+        }
+    }
+
+    /// The columns of every row [`Self::probe`] emits.
+    pub(super) fn columns(&self) -> &Arc<[String]> {
+        &self.scratch.columns
+    }
+
+    pub(super) fn probe(
+        &mut self,
+        l: &Row,
+        emit: &mut dyn FnMut(&Row) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        let mut matched = false;
+        if let Some(key) = value_join_key(&self.left_key.eval(l))
+            && let Some(candidates) = self.buckets.get(&key)
+        {
+            for &i in candidates {
+                combine_into(&mut self.scratch, l, &self.right[i]);
+                if self.predicate.is_truthy(&self.scratch) {
+                    matched = true;
+                    emit(&self.scratch)?;
+                }
+            }
+        }
+        if self.outer && !matched {
+            emit(&null_extend_row(l, &self.ext))?;
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Equi-join fast path: hashes `right` and probes it per left row instead of
+/// building the full `left * right` cross product.
 pub(super) fn hash_equi_join(
     left: Vec<Row>,
     right: Vec<Row>,
@@ -136,50 +209,30 @@ pub(super) fn hash_equi_join(
     outer: bool,
     right_cols: &[String],
 ) -> Vec<Row> {
-    let (Some(first_l), Some(first_r)) = (left.first(), right.first()) else {
-        return if outer && let Some(l) = left.first() {
-            let ext = null_extended_columns(l, right_cols);
-            left.iter().map(|l| null_extend_row(l, &ext)).collect()
-        } else {
-            Vec::new()
-        };
+    let Some(first_l) = left.first() else {
+        return Vec::new();
     };
-    let left_key = CompiledExpr::new(left_key_expr, &first_l.columns);
-    let right_key = CompiledExpr::new(right_key_expr, &first_r.columns);
-    let predicate = CompiledExpr::new(
-        full_predicate,
-        &combined_columns(&first_l.columns, &first_r.columns),
-    );
-
-    let mut buckets: FxHashMap<JoinKey, Vec<usize>> = FxHashMap::default();
-    for (i, r) in right.iter().enumerate() {
-        if let Some(key) = value_join_key(&right_key.eval(r)) {
-            buckets.entry(key).or_default().push(i);
+    if right.is_empty() {
+        if !outer {
+            return Vec::new();
         }
+        let ext = null_extended_columns(first_l, right_cols);
+        return left.iter().map(|l| null_extend_row(l, &ext)).collect();
     }
-
-    let ext = null_extended_columns(first_l, right_cols);
-    let mut scratch = Row {
-        columns: combined_columns(&first_l.columns, &first_r.columns),
-        values: Vec::new(),
-    };
+    let mut probe = HashProbe::new(
+        &first_l.columns,
+        right,
+        left_key_expr,
+        right_key_expr,
+        full_predicate,
+        outer,
+    );
     let mut out = Vec::new();
     for l in &left {
-        let mut matched = false;
-        if let Some(key) = value_join_key(&left_key.eval(l))
-            && let Some(candidates) = buckets.get(&key)
-        {
-            for &i in candidates {
-                combine_into(&mut scratch, l, &right[i]);
-                if predicate.is_truthy(&scratch) {
-                    matched = true;
-                    out.push(scratch.clone());
-                }
-            }
-        }
-        if outer && !matched {
-            out.push(null_extend_row(l, &ext));
-        }
+        let _ = probe.probe(l, &mut |row| {
+            out.push(row.clone());
+            ControlFlow::Continue(())
+        });
     }
     out
 }

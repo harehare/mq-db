@@ -6,7 +6,7 @@ use super::engine::SqlEngine;
 use super::expr::eval_expr;
 use super::output::QueryOutput;
 use super::result_ops::{
-    apply_limit_offset, apply_order_by_exprs, expr_structurally_eq, limit_offset_counts,
+    SortDir, apply_limit_offset, apply_order_by_exprs, expr_structurally_eq, limit_offset_counts,
 };
 use super::rows::{eval_sql_value, ident_value};
 use super::value::{Row, Value, ValueKey, row_key, value_key};
@@ -15,7 +15,7 @@ use crate::MqdbError;
 use rustc_hash::FxHashMap;
 use sqlparser::ast::{
     DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
-    GroupByExpr, OrderByExpr, OrderByKind, OrderBySort, Select, SelectItem,
+    GroupByExpr, OrderByExpr, OrderByKind, Select, SelectItem,
 };
 use std::sync::Arc;
 
@@ -461,7 +461,7 @@ fn eval_agg_expr_value(
 pub(super) struct AggPlan<'q> {
     select: &'q Select,
     group_by: &'q [Expr],
-    order_by: Vec<(Expr, bool)>,
+    order_by: Vec<(Expr, SortDir)>,
     specs: Vec<Function>,
     /// Some projection item is neither an aggregate nor a `GROUP BY` key, so
     /// it reads each group's first row (see [`eval_agg_row`]).
@@ -475,13 +475,13 @@ impl<'q> AggPlan<'q> {
         order_by: &Option<sqlparser::ast::OrderBy>,
     ) -> Result<Self, MqdbError> {
         validate_agg_projection(&select.projection, group_by)?;
-        let order_by: Vec<(Expr, bool)> = match order_by.as_ref().map(|ob| &ob.kind) {
+        let order_by: Vec<(Expr, SortDir)> = match order_by.as_ref().map(|ob| &ob.kind) {
             Some(OrderByKind::Expressions(exprs)) => exprs
                 .iter()
                 .map(|oe| {
                     (
                         resolve_order_expr_alias(&oe.expr, &select.projection),
-                        oe.options.sort == Some(OrderBySort::Desc),
+                        SortDir::new(oe),
                     )
                 })
                 .collect(),
@@ -657,9 +657,8 @@ impl<'p> Aggregator<'p> {
                 .collect();
             let mut order: Vec<usize> = (0..kept.len()).collect();
             order.sort_by(|&a, &b| {
-                for (i, (_, desc)) in plan.order_by.iter().enumerate() {
-                    let ord = keys[a][i].sort_cmp(&keys[b][i]);
-                    let ord = if *desc { ord.reverse() } else { ord };
+                for (i, (_, dir)) in plan.order_by.iter().enumerate() {
+                    let ord = dir.cmp(&keys[a][i], &keys[b][i]);
                     if ord.is_ne() {
                         return ord;
                     }

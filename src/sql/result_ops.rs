@@ -15,6 +15,45 @@ pub(super) fn expr_structurally_eq(a: &Expr, b: &Expr) -> bool {
     a == b
 }
 
+/// One `ORDER BY` key's direction and `NULL` placement.
+#[derive(Clone, Copy)]
+pub(super) struct SortDir {
+    desc: bool,
+    nulls_first: bool,
+}
+
+impl SortDir {
+    /// `NULL` is the lowest value unless `NULLS FIRST`/`LAST` says otherwise.
+    pub(super) fn new(ob: &OrderByExpr) -> Self {
+        let desc = ob.options.sort == Some(OrderBySort::Desc);
+        let nulls_first = ob.options.nulls_first.unwrap_or(!desc);
+        Self { desc, nulls_first }
+    }
+
+    pub(super) fn cmp(self, a: &Value, b: &Value) -> std::cmp::Ordering {
+        use std::cmp::Ordering::{Greater, Less};
+        match (a, b) {
+            (Value::Null, Value::Null) => std::cmp::Ordering::Equal,
+            (Value::Null, _) => {
+                if self.nulls_first {
+                    Less
+                } else {
+                    Greater
+                }
+            }
+            (_, Value::Null) => {
+                if self.nulls_first {
+                    Greater
+                } else {
+                    Less
+                }
+            }
+            _ if self.desc => a.sort_cmp(b).reverse(),
+            _ => a.sort_cmp(b),
+        }
+    }
+}
+
 /// Sorts `rows` by `exprs` (stable), keeping only the first `keep` rows when given.
 pub(super) fn apply_order_by_exprs(
     rows: &mut Vec<Row>,
@@ -29,26 +68,33 @@ pub(super) fn apply_order_by_exprs(
         .iter()
         .map(|ob| CompiledExpr::new(&ob.expr, &columns))
         .collect();
-    let desc: Vec<bool> = exprs
-        .iter()
-        .map(|ob| ob.options.sort == Some(OrderBySort::Desc))
-        .collect();
-    let n = exprs.len();
+    let dirs: Vec<SortDir> = exprs.iter().map(SortDir::new).collect();
     let keys: Vec<Value> = rows
         .iter()
         .flat_map(|row| compiled.iter().map(|c| c.eval(row)))
         .collect();
+    let order = sorted_order(&keys, &dirs, rows.len(), keep);
+    reorder(rows, order);
+}
+
+/// Row indexes in sorted order (stable), from `dirs.len()` keys per row.
+pub(super) fn sorted_order(
+    keys: &[Value],
+    dirs: &[SortDir],
+    len: usize,
+    keep: Option<usize>,
+) -> Vec<usize> {
+    let n = dirs.len();
     let cmp = |&a: &usize, &b: &usize| {
-        for (i, &d) in desc.iter().enumerate() {
-            let ord = keys[a * n + i].sort_cmp(&keys[b * n + i]);
-            let ord = if d { ord.reverse() } else { ord };
+        for (i, d) in dirs.iter().enumerate() {
+            let ord = d.cmp(&keys[a * n + i], &keys[b * n + i]);
             if ord.is_ne() {
                 return ord;
             }
         }
         a.cmp(&b)
     };
-    let mut order: Vec<usize> = (0..rows.len()).collect();
+    let mut order: Vec<usize> = (0..len).collect();
     match keep {
         Some(0) => order.clear(),
         Some(k) if k < order.len() => {
@@ -58,15 +104,20 @@ pub(super) fn apply_order_by_exprs(
         }
         _ => order.sort_unstable_by(cmp),
     }
-    let mut taken: Vec<Option<Row>> = std::mem::take(rows).into_iter().map(Some).collect();
-    *rows = order.into_iter().filter_map(|i| taken[i].take()).collect();
+    order
+}
+
+/// Rearranges `items` to `order`, dropping the ones it leaves out.
+pub(super) fn reorder<T>(items: &mut Vec<T>, order: Vec<usize>) {
+    let mut taken: Vec<Option<T>> = std::mem::take(items).into_iter().map(Some).collect();
+    *items = order.into_iter().filter_map(|i| taken[i].take()).collect();
 }
 
 /// Streaming `ORDER BY ... LIMIT k`: keeps the `k` best rows (ties by arrival
 /// order, like a stable sort) and clones a row only if it can still make it.
 pub(super) struct TopK<'e> {
     compiled: Vec<CompiledExpr<'e>>,
-    desc: Vec<bool>,
+    dirs: Vec<SortDir>,
     k: usize,
     seq: usize,
     buf: Vec<(Vec<Value>, usize, Row)>,
@@ -80,10 +131,7 @@ impl<'e> TopK<'e> {
                 .iter()
                 .map(|ob| CompiledExpr::new(&ob.expr, columns))
                 .collect(),
-            desc: exprs
-                .iter()
-                .map(|ob| ob.options.sort == Some(OrderBySort::Desc))
-                .collect(),
+            dirs: exprs.iter().map(SortDir::new).collect(),
             k,
             seq: 0,
             buf: Vec::new(),
@@ -92,9 +140,8 @@ impl<'e> TopK<'e> {
     }
 
     fn cmp_keys(&self, a: &[Value], b: &[Value]) -> std::cmp::Ordering {
-        for (i, &d) in self.desc.iter().enumerate() {
-            let ord = a[i].sort_cmp(&b[i]);
-            let ord = if d { ord.reverse() } else { ord };
+        for (i, d) in self.dirs.iter().enumerate() {
+            let ord = d.cmp(&a[i], &b[i]);
             if ord.is_ne() {
                 return ord;
             }
