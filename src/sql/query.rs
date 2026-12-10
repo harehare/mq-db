@@ -7,6 +7,7 @@ use super::analysis::{
     collect_column_names, collect_subqueries, expr_has_subquery, validate_expr_columns,
     validate_projection_columns, value_to_expr,
 };
+use super::cancel::cancelled;
 use super::compiled::CompiledExpr;
 use super::engine::SqlEngine;
 use super::expr::{eval_expr, retain_matching};
@@ -449,7 +450,7 @@ impl<'a> SqlEngine<'a> {
         let stop_at = keep.filter(|_| query.order_by.is_none());
 
         let mut iterations = 0usize;
-        while !working.is_empty() && stop_at.is_none_or(|n| result_rows.len() < n) {
+        while !cancelled() && !working.is_empty() && stop_at.is_none_or(|n| result_rows.len() < n) {
             iterations += 1;
             limits::check()?;
             if iterations > MAX_RECURSIVE_CTE_ITERATIONS {

@@ -5,6 +5,7 @@
 //! hidden column; the SELECT list, `ORDER BY` and `QUALIFY` are rewritten to
 //! read that column, so the rest of the pipeline treats it like any other.
 
+use super::cancel::cancelled;
 use super::compiled::CompiledExpr;
 use super::expr::function_name;
 use super::result_ops::SortDir;
@@ -373,6 +374,9 @@ fn compute(
 
     let mut out = vec![Value::Null; rows.len()];
     for part in partitions(&spec, rows, columns) {
+        if cancelled() {
+            break;
+        }
         let n = part.order.len();
         match name.as_str() {
             "row_number" => {

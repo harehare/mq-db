@@ -1,6 +1,7 @@
 //! Projection, `GROUP BY`, aggregates and `HAVING`.
 
 use super::analysis::{validate_expr_columns, value_to_expr};
+use super::cancel::cancelled;
 use super::compiled::CompiledExpr;
 use super::engine::SqlEngine;
 use super::expr::eval_expr;
@@ -789,7 +790,10 @@ impl<'a> SqlEngine<'a> {
                 return Vec::new();
             };
             let projector = Projector::new(&select.projection, &first.columns);
-            rows.iter().map(|row| projector.project(row)).collect()
+            rows.iter()
+                .take_while(|_| !cancelled())
+                .map(|row| projector.project(row))
+                .collect()
         };
         let result = if distinct {
             let mut seen = std::collections::HashSet::new();
