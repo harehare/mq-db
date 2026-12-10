@@ -270,22 +270,35 @@ fn is_cjk(c: char) -> bool {
     )
 }
 
+const SAMPLE_BYTES: usize = 64 * 1024;
+const MAX_SAMPLED_FILES: usize = 256;
+
 /// Picks [`TokenizerKind::Bigram`] if any of `paths` contains CJK text in its
 /// first 64 KiB (at most 256 files sampled), else [`TokenizerKind::Word`].
 pub fn detect_tokenizer(paths: &[std::path::PathBuf]) -> TokenizerKind {
     use std::io::Read;
-    const SAMPLE_BYTES: u64 = 64 * 1024;
-    const MAX_FILES: usize = 256;
-    for path in paths.iter().take(MAX_FILES) {
-        let Ok(file) = std::fs::File::open(path) else {
-            continue;
-        };
+    tokenizer_for_samples(paths.iter().take(MAX_SAMPLED_FILES).filter_map(|path| {
+        let file = std::fs::File::open(path).ok()?;
         let mut buf = Vec::new();
-        if file.take(SAMPLE_BYTES).read_to_end(&mut buf).is_err() {
-            continue;
-        }
+        file.take(SAMPLE_BYTES as u64).read_to_end(&mut buf).ok()?;
+        Some(buf)
+    }))
+}
+
+/// [`detect_tokenizer`] over contents already in memory.
+pub(crate) fn detect_tokenizer_in(contents: &[String]) -> TokenizerKind {
+    tokenizer_for_samples(
+        contents
+            .iter()
+            .take(MAX_SAMPLED_FILES)
+            .map(|c| &c.as_bytes()[..c.len().min(SAMPLE_BYTES)]),
+    )
+}
+
+fn tokenizer_for_samples(samples: impl Iterator<Item = impl AsRef<[u8]>>) -> TokenizerKind {
+    for sample in samples {
         // A truncated trailing multi-byte char becomes U+FFFD, which is not CJK.
-        if String::from_utf8_lossy(&buf).chars().any(is_cjk) {
+        if String::from_utf8_lossy(sample.as_ref()).chars().any(is_cjk) {
             return TokenizerKind::Bigram;
         }
     }
