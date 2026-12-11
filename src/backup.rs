@@ -256,7 +256,7 @@ pub fn archive_wal(db: &Path, dir: &Path) -> Result<Vec<ArchivedLog>, MqdbError>
         let mirror = wal_dir.join(format!("{timeline:016x}.wal"));
         // Held until the mirror is durable. The source is scanned under it, so
         // a job that waited cannot publish an older view of the log.
-        let _lock = lock_mirror(dir, timeline)?;
+        let _lock = lock_mirror(&wal_dir, timeline)?;
         (&held).seek(SeekFrom::Start(0))?;
         let mut groups = wal::Groups::from_file(held.try_clone()?)?;
         while groups.next_group().is_some() {}
@@ -821,6 +821,28 @@ mod tests {
             assert_eq!(mirrored, newer);
             assert_eq!(mirrored[0].last_generation, live.generation());
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archiving_needs_write_access_only_to_the_wal_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("store.mq-db");
+        let to = dir.path().join("bk");
+        let mut store = crate::DocumentStore::new();
+        store.upsert_document(Path::new("a.md"), "# A\n").unwrap();
+        store.save(&db).unwrap();
+        let mut live = crate::DocumentStore::open(&db).unwrap();
+        live.enable_wal().unwrap();
+        live.upsert_document(Path::new("b.md"), "# B\n").unwrap();
+        fs::create_dir_all(to.join("wal")).unwrap();
+
+        let mode = |m| fs::set_permissions(&to, fs::Permissions::from_mode(m)).unwrap();
+        mode(0o500);
+        let done = archive_wal(&db, &to);
+        mode(0o700);
+        assert_eq!(done.unwrap()[0].last_generation, live.generation());
     }
 
     #[test]
