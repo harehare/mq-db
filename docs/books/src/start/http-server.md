@@ -23,6 +23,10 @@ mq-db serve --db store.mq-db --host 0.0.0.0 \
 | Option | Description |
 | --- | --- |
 | `--timeout <SECS>` | Return `408` if a request runs longer than this many seconds, and stop the query if it only reads. A read is also cancelled when the client disconnects. A change that has started is always awaited (env `MQ_DB_TIMEOUT`) |
+| `--header-read-timeout <SECS>` | Close a connection that takes longer than this (default 30) to send its request headers, or stays idle this long between requests (env `MQ_DB_HEADER_READ_TIMEOUT`) |
+| `--body-read-timeout <SECS>` | Return `408` if a request body takes longer than this (default 30) to arrive; a shorter `--timeout` applies instead (env `MQ_DB_BODY_READ_TIMEOUT`) |
+| `--max-body-bytes <N>` | Return `413` for a request body larger than this (default 2097152, 2 MiB; env `MQ_DB_MAX_BODY_BYTES`) |
+| `--max-connections <N>` | Keep at most this many connections open (default 512); further ones, health checks included, are closed immediately. Keep it below the process's open-file limit (env `MQ_DB_MAX_CONNECTIONS`) |
 | `--max-concurrent-queries <N>` | Run at most this many `/sql` statements at once (default: unlimited). Others wait; the wait counts toward `--timeout` (env `MQ_DB_MAX_CONCURRENT_QUERIES`) |
 | `--max-intermediate-rows <N>` | Fail a statement with `400` if a join, `UNNEST` or recursive CTE would produce more rows than this (default: unlimited; env `MQ_DB_MAX_INTERMEDIATE_ROWS`) |
 | `--rate-limit <N>` | Max requests per second per client IP; excess requests get `429` |
@@ -35,7 +39,9 @@ mq-db serve --db store.mq-db --host 0.0.0.0 \
 | `--writable` | Allow `CREATE`/`DROP TABLE`, `INSERT`, `UPDATE`, `DELETE` on your own tables and keep the changes across restarts (env `MQ_DB_WRITABLE`). Without it the server is read-only and refuses these with `403`. A writable server holds the store's write lock, so no other process can write the same file |
 | `--shutdown-timeout <SECS>` | On `SIGTERM`/`SIGINT`, stop accepting connections and wait this long (default 30) for running requests; exit `1` if they do not finish |
 
-Every option can also be set with an environment variable: `MQ_DB_DB`, `MQ_DB_HOST`, `MQ_DB_PORT`, `MQ_DB_TIMEOUT`, `MQ_DB_MAX_CONCURRENT_QUERIES`, `MQ_DB_MAX_INTERMEDIATE_ROWS`, `MQ_DB_RATE_LIMIT`, `MQ_DB_SHUTDOWN_TIMEOUT`, `MQ_DB_TLS_CERT`, `MQ_DB_TLS_KEY`, `MQ_DB_API_KEY`, `MQ_DB_READ_API_KEY`, `MQ_DB_KEYS_FILE`, `MQ_DB_BASIC_AUTH`.
+Every option can also be set with an environment variable: `MQ_DB_DB`, `MQ_DB_HOST`, `MQ_DB_PORT`, `MQ_DB_TIMEOUT`, `MQ_DB_HEADER_READ_TIMEOUT`, `MQ_DB_BODY_READ_TIMEOUT`, `MQ_DB_MAX_BODY_BYTES`, `MQ_DB_MAX_CONNECTIONS`, `MQ_DB_MAX_CONCURRENT_QUERIES`, `MQ_DB_MAX_INTERMEDIATE_ROWS`, `MQ_DB_RATE_LIMIT`, `MQ_DB_SHUTDOWN_TIMEOUT`, `MQ_DB_TLS_CERT`, `MQ_DB_TLS_KEY`, `MQ_DB_API_KEY`, `MQ_DB_READ_API_KEY`, `MQ_DB_KEYS_FILE`, `MQ_DB_BASIC_AUTH`.
+
+Over TLS with HTTP/2, `--header-read-timeout` only covers the time to the first request; an idle HTTP/2 connection is bounded by `--max-connections`. Neither timeout limits how slowly a client reads a response.
 
 ## Keys and scopes
 
