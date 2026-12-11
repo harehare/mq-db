@@ -650,6 +650,9 @@ impl DocumentStore {
     }
 
     fn migrate_inner(path: &Path, replay_unproven: bool) -> Result<u32, MqdbError> {
+        // Work on what the path resolves to, so a symlink survives the rewrite
+        // and the log stays where `wal::path_for` looks for it.
+        let path = &std::fs::canonicalize(path)?;
         // Keep the writer lock from reading the old snapshot through the
         // final rename, otherwise another writer could be silently replaced.
         let migration_lock = Storage::acquire_write_lock(path)?;

@@ -225,6 +225,32 @@ fn migrating_a_logged_v8_store_keeps_logging_on_a_new_timeline() {
     cleanup(&path);
 }
 
+#[cfg(unix)]
+#[test]
+fn migrating_through_a_symlink_keeps_the_link_and_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data.mq-db");
+    let alias = dir.path().join("alias.mq-db");
+    let mut store = DocumentStore::new();
+    store.upsert_document(Path::new("a.md"), "# A\n").unwrap();
+    store.save(&path).unwrap();
+    DocumentStore::open(&path).unwrap().enable_wal().unwrap();
+    patch_version(&path, 8);
+    std::os::unix::fs::symlink(&path, &alias).unwrap();
+
+    assert_eq!(DocumentStore::migrate(&alias).unwrap(), 8);
+    assert!(std::fs::symlink_metadata(&alias).unwrap().is_symlink());
+    assert_eq!(DocumentStore::file_version(&path).unwrap(), FILE_VERSION);
+
+    let wal = crate::wal::path_for(&alias);
+    let mut s = DocumentStore::open(&alias).unwrap();
+    s.upsert_document(Path::new("b.md"), "# B\n").unwrap();
+    let g = s.generation().unwrap();
+    drop(s);
+    let mut groups = crate::wal::Groups::open(&wal).unwrap();
+    assert_eq!(groups.next_group().unwrap().commit.generation, g);
+}
+
 #[test]
 fn migrating_an_unlogged_v8_store_stays_unlogged() {
     let path = test_file_path("v8-no-wal");
