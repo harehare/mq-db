@@ -108,8 +108,22 @@ impl DocumentStore {
             let mut entries = Vec::with_capacity(self.documents.len());
 
             // Phase 1: write block data
-            for doc in &self.documents {
-                let first_block_page = storage.write_document(doc)?;
+            let mut unloaded = FxHashMap::default();
+            for (i, doc) in self.documents.iter().enumerate() {
+                // `open` loads blocks on demand; writing the empty list would
+                // erase the document.
+                let doc = if doc.blocks.is_empty() && doc.block_count > 0 {
+                    let mut full = doc.clone();
+                    let mut guard = self.storage.lock().unwrap();
+                    let source = guard.as_mut().ok_or_else(|| {
+                        MqdbError::Storage(format!("document {} is not loaded", doc.id))
+                    })?;
+                    full.blocks = source.read_blocks(doc.first_block_page, doc.block_count)?;
+                    std::borrow::Cow::Owned(full)
+                } else {
+                    std::borrow::Cow::Borrowed(doc)
+                };
+                let first_block_page = storage.write_document(&doc)?;
                 entries.push(CatalogEntry {
                     document_id: doc.id,
                     path: doc.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
@@ -118,6 +132,9 @@ impl DocumentStore {
                     zone_map_bytes: encode_zone_map(&doc.zone_maps),
                     index_start_page: 0,
                 });
+                if let std::borrow::Cow::Owned(full) = doc {
+                    unloaded.insert(i, full.blocks);
+                }
             }
 
             // Phase 2: write secondary indexes
@@ -125,7 +142,8 @@ impl DocumentStore {
                 let idx = if let Some(cached) = self.doc_indexes.get(i).and_then(|o| o.as_ref()) {
                     std::borrow::Cow::Borrowed(cached)
                 } else {
-                    std::borrow::Cow::Owned(DocumentIndex::build(&doc.blocks, self.tokenizer))
+                    let blocks = unloaded.get(&i).unwrap_or(&doc.blocks);
+                    std::borrow::Cow::Owned(DocumentIndex::build(blocks, self.tokenizer))
                 };
                 let bytes = idx.to_bytes();
                 entries[i].index_start_page = storage.write_index(&bytes)?;

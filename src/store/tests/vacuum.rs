@@ -248,3 +248,27 @@ fn vacuum_locks_the_replacement_inode_against_a_hard_link_alias() {
         .expect("second writer through the post-vacuum hard link must fail");
     assert!(err.to_string().contains("already open for writing"));
 }
+
+#[test]
+fn rewriting_a_store_whose_blocks_are_not_loaded_keeps_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("s.mq-db");
+    let copy = dir.path().join("copy.mq-db");
+    let mut s = DocumentStore::new();
+    s.add_str("# A\n\nalpha\n").unwrap();
+    s.save(&db).unwrap();
+    let contents = |path: &std::path::Path| -> Vec<String> {
+        let s = DocumentStore::load(path).unwrap();
+        s.documents()[0]
+            .blocks
+            .iter()
+            .map(|b| b.content.clone())
+            .collect()
+    };
+
+    let mut s = DocumentStore::open(&db).unwrap();
+    s.save(&copy).unwrap();
+    assert_eq!(contents(&copy), ["A", "alpha"]);
+    s.vacuum(&db).unwrap();
+    assert_eq!(contents(&db), ["A", "alpha"]);
+}
