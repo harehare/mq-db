@@ -412,6 +412,23 @@ pub(crate) struct ServeArgs {
     #[arg(long, env = "MQ_DB_TIMEOUT")]
     pub(crate) timeout: Option<u64>,
 
+    /// Close a connection that takes longer than this many seconds to send
+    /// its request headers, or stays idle that long between requests
+    #[arg(long, default_value = "30", env = "MQ_DB_HEADER_READ_TIMEOUT")]
+    pub(crate) header_read_timeout: std::num::NonZeroU64,
+
+    /// Return 408 if a request body takes longer than this many seconds to arrive
+    #[arg(long, default_value = "30", env = "MQ_DB_BODY_READ_TIMEOUT")]
+    pub(crate) body_read_timeout: std::num::NonZeroU64,
+
+    /// Largest request body accepted, in bytes
+    #[arg(long, default_value = "2097152", env = "MQ_DB_MAX_BODY_BYTES")]
+    pub(crate) max_body_bytes: std::num::NonZeroUsize,
+
+    /// Most connections open at once; further ones are closed immediately
+    #[arg(long, default_value = "512", env = "MQ_DB_MAX_CONNECTIONS")]
+    pub(crate) max_connections: std::num::NonZeroU16,
+
     /// Most `/sql` statements to run at once; the rest wait their turn
     /// [default: unlimited]
     #[arg(long, env = "MQ_DB_MAX_CONCURRENT_QUERIES")]

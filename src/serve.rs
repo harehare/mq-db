@@ -12,6 +12,7 @@ use tokio::sync::Semaphore;
 
 use axum::{
     Router,
+    extract::DefaultBodyLimit,
     middleware::{self},
     routing::{get, post},
 };
@@ -21,9 +22,10 @@ use crate::{cli::*, open::*};
 
 mod handlers;
 pub(crate) mod keys;
+mod limits;
 mod security;
 
-use self::{handlers::*, security::*};
+use self::{handlers::*, limits::*, security::*};
 
 /// Print the bound address as the first stdout line, machine-readable, so a
 /// supervisor can start with `--port 0`.
@@ -85,6 +87,10 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         host,
         port,
         timeout,
+        header_read_timeout,
+        body_read_timeout,
+        max_body_bytes,
+        max_connections,
         max_concurrent_queries,
         max_intermediate_rows,
         rate_limit,
@@ -149,6 +155,8 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         basic_auth,
         rate_limiter: rate_limit.map(RateLimiter::new),
         timeout: timeout.map(Duration::from_secs),
+        body_read_timeout: Duration::from_secs(body_read_timeout.get()),
+        max_body_bytes: max_body_bytes.get(),
         ready: ready.clone(),
     });
 
@@ -180,6 +188,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
                 .route("/metrics", get(serve_metrics))
                 .with_state(health),
         )
+        .layer(DefaultBodyLimit::max(max_body_bytes.get()))
         .layer(middleware::from_fn_with_state(
             security.clone(),
             serve_security,
@@ -219,75 +228,71 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         attach_all(&store, &attach)?;
         Ok(store)
     };
-    let outcome = if let (Some(cert), Some(key)) = (tls_cert, tls_key) {
-        let tls_config = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to load TLS certificate/key: {}", e))?;
-        let listener = std::net::TcpListener::bind(addr)
-            .map_err(|e| anyhow::anyhow!("Cannot bind {}: {}", addr, e))?;
-        listener.set_nonblocking(true)?;
-        let local = listener.local_addr()?;
-        let startup = start_up(
-            tokio::task::spawn_blocking(load),
-            store,
-            ready.clone(),
-            local,
-            tls,
-        );
-        let handle = axum_server::Handle::new();
-        let h = handle.clone();
-        // When shutdown began, so that "did the grace period run out"
-        // is measured from the signal, not from server start.
-        let signalled_at = Arc::new(Mutex::new(None::<Instant>));
-        let marker = signalled_at.clone();
-        tokio::spawn(async move {
-            signal.await;
-            *marker.lock().unwrap() = Some(Instant::now());
-            draining.store(true, Ordering::SeqCst);
-            h.graceful_shutdown(Some(grace));
-        });
-        let serve = axum_server::from_tcp_rustls(listener, tls_config)?
-            .handle(handle)
-            .serve(app.into_make_service_with_connect_info::<SocketAddr>());
-        let r = tokio::select! {
-            r = serve => r.map_err(|e| anyhow::anyhow!("{}", e)),
-            e = startup => Err(e),
-        };
-        let at = *signalled_at.lock().unwrap();
-        r.map(|_| at.is_some_and(|t| t.elapsed() >= grace))
-    } else {
-        let listener = tokio::net::TcpListener::bind(&addr)
-            .await
-            .map_err(|e| anyhow::anyhow!("Cannot bind {}: {}", addr, e))?;
-        let local = listener.local_addr()?;
-        let startup = start_up(
-            tokio::task::spawn_blocking(load),
-            store,
-            ready.clone(),
-            local,
-            tls,
-        );
-        let (signalled_tx, signalled_rx) = tokio::sync::oneshot::channel::<()>();
-        let serve = axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move {
-            signal.await;
-            draining.store(true, Ordering::SeqCst);
-            let _ = signalled_tx.send(());
-        });
-        let serve = std::future::IntoFuture::into_future(serve);
-        tokio::pin!(serve);
-        tokio::select! {
-            r = &mut serve => r.map(|_| false).map_err(|e| anyhow::anyhow!("{}", e)),
-            _ = async {
-                let _ = signalled_rx.await;
-                tokio::time::sleep(grace).await;
-            } => Ok(true),
-            e = startup => Err(e),
+    let tls_config = match (tls_cert, tls_key) {
+        (Some(cert), Some(key)) => Some(
+            axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key)
+                .await
+                .map_err(|e| anyhow::anyhow!("Failed to load TLS certificate/key: {}", e))?,
+        ),
+        _ => None,
+    };
+    let listener = std::net::TcpListener::bind(addr)
+        .map_err(|e| anyhow::anyhow!("Cannot bind {}: {}", addr, e))?;
+    listener.set_nonblocking(true)?;
+    let local = listener.local_addr()?;
+    let startup = start_up(
+        tokio::task::spawn_blocking(load),
+        store,
+        ready.clone(),
+        local,
+        tls,
+    );
+    let handle = axum_server::Handle::new();
+    let h = handle.clone();
+    // When shutdown began, so that "did the grace period run out"
+    // is measured from the signal, not from server start.
+    let signalled_at = Arc::new(Mutex::new(None::<Instant>));
+    let marker = signalled_at.clone();
+    tokio::spawn(async move {
+        signal.await;
+        *marker.lock().unwrap() = Some(Instant::now());
+        draining.store(true, Ordering::SeqCst);
+        h.graceful_shutdown(Some(grace));
+    });
+    let head = Duration::from_secs(header_read_timeout.get());
+    let mut server = axum_server::from_tcp(listener)?
+        .handle(handle)
+        // Covers a connection that sends nothing, before hyper's own timer runs.
+        .first_request_timeout(head);
+    // Covers the later requests of a kept-alive HTTP/1 connection.
+    server.http_builder().http1().header_read_timeout(head);
+    let app = app.into_make_service_with_connect_info::<SocketAddr>();
+    let max = max_connections.get().into();
+    let serve = async {
+        match tls_config {
+            Some(config) => {
+                let acceptor = axum_server::tls_rustls::RustlsAcceptor::new(config);
+                server
+                    .acceptor(LimitAcceptor::new(acceptor, max))
+                    .serve(app)
+                    .await
+            }
+            None => {
+                let acceptor = axum_server::accept::DefaultAcceptor::new();
+                server
+                    .http1_only()
+                    .acceptor(LimitAcceptor::new(acceptor, max))
+                    .serve(app)
+                    .await
+            }
         }
     };
+    let r = tokio::select! {
+        r = serve => r.map_err(|e| anyhow::anyhow!("{}", e)),
+        e = startup => Err(e),
+    };
+    let at = *signalled_at.lock().unwrap();
+    let outcome = r.map(|_| at.is_some_and(|t| t.elapsed() >= grace));
     if outcome? {
         eprintln!(
             "mq-db: running requests did not finish within {}s; exiting",

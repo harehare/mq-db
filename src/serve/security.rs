@@ -21,9 +21,6 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 
 use super::keys::{Access, KeySet};
 
-/// Largest request body received under the deadline (axum's default Json limit).
-const BODY_LIMIT: usize = 2 * 1024 * 1024;
-
 const RATE_WINDOW: Duration = Duration::from_secs(1);
 const RATE_SHARDS: usize = 16;
 
@@ -33,6 +30,9 @@ pub(crate) struct ServeSecurity {
     pub(crate) basic_auth: Option<String>,
     pub(crate) rate_limiter: Option<RateLimiter>,
     pub(crate) timeout: Option<Duration>,
+    /// Longest a client may take to send a request body.
+    pub(crate) body_read_timeout: Duration,
+    pub(crate) max_body_bytes: usize,
     /// Set once the store is loaded; until then only probes are answered.
     pub(crate) ready: Arc<AtomicBool>,
 }
@@ -147,13 +147,16 @@ pub(crate) async fn serve_security(
     let started = Instant::now();
     // `/sql` and `/documents` may start a write, which cannot be abandoned:
     // dropping the handler would answer 408 while the blocking worker still
-    // commits. Their body is received here, under the deadline, before any
+    // commits. Their body is received here, under a deadline, before any
     // work starts; `/sql` then applies the time left to reads, and document
     // writes wait for a definite outcome.
     let may_write = matches!(request.uri().path(), "/sql" | "/documents");
-    if may_write && let Some(d) = security.timeout {
+    if may_write {
+        let limit = security.body_read_timeout;
+        let d = security.timeout.map_or(limit, |t| t.min(limit));
         let (parts, body) = request.into_parts();
-        match tokio::time::timeout(d, axum::body::to_bytes(body, BODY_LIMIT)).await {
+        let read = axum::body::to_bytes(body, security.max_body_bytes);
+        match tokio::time::timeout(d, read).await {
             Ok(Ok(bytes)) => request = Request::from_parts(parts, axum::body::Body::from(bytes)),
             Ok(Err(_)) => {
                 return (StatusCode::PAYLOAD_TOO_LARGE, "Payload Too Large").into_response();
@@ -267,6 +270,8 @@ mod serve_security_tests {
             basic_auth: basic_auth.map(str::to_owned),
             rate_limiter: None,
             timeout: None,
+            body_read_timeout: Duration::from_secs(30),
+            max_body_bytes: 1024,
         }
     }
 

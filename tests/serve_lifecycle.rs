@@ -1402,3 +1402,114 @@ fn a_store_that_cannot_be_loaded_stops_the_server_with_an_error() {
     assert!(out.stdout.is_empty(), "announced without a store");
     assert!(String::from_utf8_lossy(&out.stderr).contains("Store file not found"));
 }
+
+/// Reads until the server closes the connection, returning what it sent.
+fn read_until_closed(s: &mut TcpStream) -> String {
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut out = Vec::new();
+    // A reset counts as closed too; only running out of time does not.
+    if let Err(e) = s.read_to_end(&mut out) {
+        assert!(
+            !matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ),
+            "the server kept the connection open"
+        );
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[rstest::rstest]
+#[case::silent("")]
+#[case::partial_headers("GET /health HTTP/1.1\r\nHost: x\r\n")]
+#[case::idle_after_a_request("GET /health HTTP/1.1\r\nHost: x\r\n\r\n")]
+fn a_connection_that_stalls_on_headers_is_closed(#[case] sent: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let srv = start(&db, |c| {
+        c.args(["--port", "0", "--header-read-timeout", "1"]);
+    });
+    let mut s = TcpStream::connect(&srv.addr).unwrap();
+    s.write_all(sent.as_bytes()).unwrap();
+    read_until_closed(&mut s);
+}
+
+#[test]
+fn a_stalled_body_is_cut_off_without_a_request_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let srv = start(&db, |c| {
+        c.args(["--port", "0", "--body-read-timeout", "1"]);
+    });
+    let mut s = TcpStream::connect(&srv.addr).unwrap();
+    s.write_all(
+        b"POST /sql HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\
+          Content-Length: 100\r\nConnection: close\r\n\r\n{",
+    )
+    .unwrap();
+    assert!(read_until_closed(&mut s).starts_with("HTTP/1.1 408"));
+}
+
+#[test]
+fn connections_over_the_cap_are_closed_until_one_is_freed() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let srv = start(&db, |c| {
+        c.args(["--port", "0", "--max-connections", "2"]);
+    });
+    let held: Vec<_> = (0..2)
+        .map(|_| TcpStream::connect(&srv.addr).unwrap())
+        .collect();
+    let mut extra = TcpStream::connect(&srv.addr).unwrap();
+    assert_eq!(read_until_closed(&mut extra), "");
+
+    drop(held);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut s = TcpStream::connect(&srv.addr).unwrap();
+        let _ = s.write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        if read_until_closed(&mut s).starts_with("HTTP/1.1 200") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no slot was freed");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_body_over_the_default_limit_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let srv = start(&db, |c| {
+        c.args(["--port", "0"]);
+    });
+    let mut s = TcpStream::connect(&srv.addr).unwrap();
+    let limit = 2 << 20;
+    write!(
+        s,
+        "POST /sql HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        limit * 2
+    )
+    .unwrap();
+    // One byte over and no more, so the server leaves nothing unread when it closes.
+    s.write_all(&vec![b'a'; limit + 1]).unwrap();
+    assert!(read_until_closed(&mut s).starts_with("HTTP/1.1 413"));
+}
+
+#[rstest::rstest]
+#[case::raised("4194304", 3 << 20, 200)]
+#[case::lowered("100", 200, 413)]
+fn max_body_bytes_bounds_the_request_body(
+    #[case] max: &str,
+    #[case] content: usize,
+    #[case] status: u16,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let srv = start(&db, |c| {
+        c.args(["--port", "0", "--writable"])
+            .env("MQ_DB_MAX_BODY_BYTES", max);
+    });
+    assert_eq!(put_doc(&srv.addr, "big.md", &"a".repeat(content)).0, status);
+}
