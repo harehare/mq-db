@@ -8,7 +8,7 @@ use crate::{DocumentStore, MqdbError, SqlEngine};
 use std::time::Duration;
 
 /// Where and how to compute embeddings.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EmbedConfig {
     /// Base URL; `/embeddings` is appended.
     pub endpoint: String,
@@ -22,6 +22,10 @@ pub struct EmbedConfig {
     pub rebuild: bool,
     /// Base delay before a retry, doubled each time (milliseconds).
     pub retry_backoff_ms: u64,
+    /// Limit for establishing a connection.
+    pub connect_timeout: Duration,
+    /// Limit for waiting for the response headers, and again for the body.
+    pub read_timeout: Duration,
     /// Keep an hnsw index on the table's `embedding` column up to date, so
     /// `vector_search()` stays fast. Writing to the table drops the index,
     /// so it is rebuilt here whenever it is missing.
@@ -38,8 +42,28 @@ impl Default for EmbedConfig {
             dimensions: None,
             rebuild: false,
             retry_backoff_ms: 1000,
+            connect_timeout: Duration::from_secs(10),
+            read_timeout: Duration::from_secs(60),
             build_index: true,
         }
+    }
+}
+
+/// Keeps the API key and any credentials in the endpoint out of `{:?}`.
+impl std::fmt::Debug for EmbedConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EmbedConfig")
+            .field("endpoint", &redact_url(&self.endpoint))
+            .field("model", &self.model)
+            .field("api_key", &self.api_key.as_ref().map(|_| "***"))
+            .field("batch_size", &self.batch_size)
+            .field("dimensions", &self.dimensions)
+            .field("rebuild", &self.rebuild)
+            .field("retry_backoff_ms", &self.retry_backoff_ms)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("read_timeout", &self.read_timeout)
+            .field("build_index", &self.build_index)
+            .finish()
     }
 }
 
@@ -58,6 +82,50 @@ pub struct EmbedReport {
 
 const MAX_ATTEMPTS: u32 = 3;
 
+/// Longest `Retry-After` that is waited out.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+
+/// Large batches of long vectors exceed ureq's 10 MB default.
+const MAX_RESPONSE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// `url` without userinfo, query and fragment, which may hold secrets.
+fn redact_url(url: &str) -> String {
+    let (scheme, rest) = match url.split_once("://") {
+        Some((s, r)) => (format!("{s}://"), r),
+        None => (String::new(), url),
+    };
+    let end = rest.find(['?', '#']).unwrap_or(rest.len());
+    let start = match rest.rfind('@') {
+        Some(at) if at > end => return format!("{scheme}***"),
+        Some(at) => at + 1,
+        None => 0,
+    };
+    format!("{scheme}{}", &rest[start..end])
+}
+
+/// Exponential backoff with up to 25% jitter, or the server's `Retry-After`
+/// when that is longer.
+fn retry_delay(base_ms: u64, attempt: u32, retry_after: Option<Duration>) -> Duration {
+    let backoff = base_ms.saturating_mul(1 << (attempt - 1));
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::from(d.subsec_nanos()));
+    let delay = Duration::from_millis(backoff.saturating_add(nanos % (backoff / 4 + 1)));
+    retry_after.map_or(delay, |after| delay.max(after.min(MAX_RETRY_AFTER)))
+}
+
+/// Whether a request that got no usable response is worth repeating.
+fn is_transient(e: &ureq::Error) -> bool {
+    matches!(
+        e,
+        ureq::Error::Io(_)
+            | ureq::Error::Timeout(_)
+            | ureq::Error::HostNotFound
+            | ureq::Error::ConnectionFailed
+            | ureq::Error::Protocol(_)
+    )
+}
+
 /// Pending rows are written once they reach about this many bytes of SQL.
 const FLUSH_BYTES: usize = 32 * 1024 * 1024;
 
@@ -67,38 +135,70 @@ pub fn embed_batch(cfg: &EmbedConfig, inputs: &[String]) -> Result<Vec<Vec<f32>>
         return Ok(Vec::new());
     }
     let url = format!("{}/embeddings", cfg.endpoint.trim_end_matches('/'));
+    let shown = redact_url(&url);
+    // Transport errors can quote the URL, so scrub them too.
+    let scrub = |e: &ureq::Error| {
+        let text = e.to_string().replace(&url, &shown);
+        match &cfg.api_key {
+            Some(key) if !key.is_empty() => text.replace(key, "***"),
+            _ => text,
+        }
+    };
     let mut body = serde_json::json!({ "model": cfg.model, "input": inputs });
     if let Some(d) = cfg.dimensions {
         body["dimensions"] = d.into();
     }
     let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(120)))
+        // Statuses are handled here to read `Retry-After`.
+        .http_status_as_error(false)
+        .timeout_connect(Some(cfg.connect_timeout))
+        .timeout_recv_response(Some(cfg.read_timeout))
+        .timeout_recv_body(Some(cfg.read_timeout))
         .build()
         .into();
 
-    let mut last_err = String::new();
-    for attempt in 0..MAX_ATTEMPTS {
-        if attempt > 0 {
-            std::thread::sleep(Duration::from_millis(cfg.retry_backoff_ms << (attempt - 1)));
-        }
+    let mut attempt = 1;
+    loop {
         let mut req = agent.post(&url);
         if let Some(key) = &cfg.api_key {
             req = req.header("Authorization", &format!("Bearer {key}"));
         }
-        match req.send_json(&body) {
-            Ok(mut resp) => {
-                let value: serde_json::Value = resp
+        let mut retry_after = None;
+        let (error, transient) = match req.send_json(&body) {
+            Ok(mut resp) if resp.status().is_success() => {
+                match resp
                     .body_mut()
-                    .read_json()
-                    .map_err(|e| MqdbError::Embed(format!("invalid response from {url}: {e}")))?;
-                return parse_embeddings(&value, inputs.len());
+                    .with_config()
+                    .limit(MAX_RESPONSE_BYTES)
+                    .read_json::<serde_json::Value>()
+                {
+                    Ok(value) => return parse_embeddings(&value, inputs.len()),
+                    Err(e) => (format!("invalid response: {}", scrub(&e)), is_transient(&e)),
+                }
             }
-            Err(e) => last_err = e.to_string(),
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                retry_after = resp
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.trim().parse().ok())
+                    .map(Duration::from_secs);
+                (
+                    format!("http status: {status}"),
+                    matches!(status, 408 | 429 | 500..=599),
+                )
+            }
+            Err(e) => (scrub(&e), is_transient(&e)),
+        };
+        if !transient || attempt == MAX_ATTEMPTS {
+            return Err(MqdbError::Embed(format!(
+                "request to {shown} failed after {attempt} attempt(s): {error}"
+            )));
         }
+        std::thread::sleep(retry_delay(cfg.retry_backoff_ms, attempt, retry_after));
+        attempt += 1;
     }
-    Err(MqdbError::Embed(format!(
-        "request to {url} failed after {MAX_ATTEMPTS} attempts: {last_err}"
-    )))
 }
 
 /// Extracts `data[].embedding`, ordered by `data[].index`.
@@ -192,6 +292,23 @@ pub fn sync_embeddings(
         }
     }
 
+    // Vectors of different lengths cannot share an index or be compared.
+    let mut dims = engine
+        .execute(&format!("SELECT embedding FROM {table} LIMIT 1"))?
+        .text_rows()
+        .first()
+        .and_then(|r| crate::vector::parse_vector_text(&r[0]))
+        .map(|v| v.len());
+    // Checked up front: with nothing new to embed, no response would reveal it.
+    if let (Some(have), Some(want)) = (dims, cfg.dimensions)
+        && have != want
+    {
+        return Err(MqdbError::Embed(format!(
+            "table '{table}' holds {have}-dimensional embeddings, not {want}; \
+             use --rebuild to replace them or a different --table"
+        )));
+    }
+
     let removed = engine
         .execute(&format!(
             "DELETE FROM {table} WHERE content_hash NOT IN (SELECT content_hash FROM blocks)"
@@ -242,14 +359,6 @@ pub fn sync_embeddings(
         *pending_bytes = 0;
         Ok(())
     };
-
-    // Vectors of different lengths cannot share an index or be compared.
-    let mut dims = engine
-        .execute(&format!("SELECT embedding FROM {table} LIMIT 1"))?
-        .text_rows()
-        .first()
-        .and_then(|r| crate::vector::parse_vector_text(&r[0]))
-        .map(|v| v.len());
 
     let mut failure = None;
     for chunk in todo.chunks(cfg.batch_size) {
@@ -437,28 +546,7 @@ mod tests {
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
-                let mut buf = Vec::new();
-                let mut chunk = [0u8; 4096];
-                let body = loop {
-                    let n = stream.read(&mut chunk).unwrap_or(0);
-                    buf.extend_from_slice(&chunk[..n]);
-                    let text = String::from_utf8_lossy(&buf).to_string();
-                    if let Some(split) = text.find("\r\n\r\n") {
-                        let len = text
-                            .lines()
-                            .find_map(|l| {
-                                l.to_ascii_lowercase()
-                                    .strip_prefix("content-length:")
-                                    .map(|v| v.trim().parse::<usize>().unwrap())
-                            })
-                            .unwrap_or(0);
-                        if buf.len() >= split + 4 + len || n == 0 {
-                            break text[split + 4..].to_string();
-                        }
-                    } else if n == 0 {
-                        break String::new();
-                    }
-                };
+                let body = read_request(&mut stream);
                 let req: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
                 let inputs = req["input"].as_array().cloned().unwrap_or_default();
                 // Reply in reverse order, with `index`, to exercise re-ordering.
@@ -495,6 +583,130 @@ mod tests {
             }
         });
         (format!("http://{addr}/v1"), requests)
+    }
+
+    /// Reads one request and returns its body.
+    fn read_request(stream: &mut std::net::TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = stream.read(&mut chunk).unwrap_or(0);
+            buf.extend_from_slice(&chunk[..n]);
+            let text = String::from_utf8_lossy(&buf).to_string();
+            if let Some(split) = text.find("\r\n\r\n") {
+                let len = text
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                if buf.len() >= split + 4 + len || n == 0 {
+                    break text[split + 4..].to_string();
+                }
+            } else if n == 0 {
+                break String::new();
+            }
+        }
+    }
+
+    /// Answers the n-th request with `statuses[n]`, repeating the last one, and
+    /// counts the requests. 200 carries one embedding.
+    fn status_server(statuses: &'static [u16]) -> (String, Arc<Mutex<usize>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = Arc::new(Mutex::new(0));
+        let seen = count.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                read_request(&mut stream);
+                let status = {
+                    let mut seen = seen.lock().unwrap();
+                    *seen += 1;
+                    statuses[(*seen - 1).min(statuses.len() - 1)]
+                };
+                let payload = r#"{"data":[{"index":0,"embedding":[1.0]}]}"#;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+            }
+        });
+        (format!("http://{addr}/v1"), count)
+    }
+
+    #[test]
+    fn retries_rate_limits_and_server_errors() {
+        let (endpoint, count) = status_server(&[429, 503, 200]);
+        assert!(embed_batch(&cfg(endpoint), &["a".into()]).is_ok());
+        assert_eq!(*count.lock().unwrap(), 3);
+    }
+
+    #[test]
+    fn does_not_retry_client_errors() {
+        for statuses in [&[400], &[401]] {
+            let (endpoint, count) = status_server(statuses);
+            let err = embed_batch(&cfg(endpoint), &["a".into()]).unwrap_err();
+            assert!(err.to_string().contains("after 1 attempt"), "{err}");
+            assert_eq!(*count.lock().unwrap(), 1);
+        }
+    }
+
+    #[test]
+    fn a_silent_server_times_out() {
+        // Connections are queued by the OS but never answered.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = cfg(format!("http://{}/v1", listener.local_addr().unwrap()));
+        c.read_timeout = Duration::from_millis(100);
+        let err = embed_batch(&c, &["a".into()]).unwrap_err();
+        assert!(err.to_string().contains("after 3 attempt"), "{err}");
+    }
+
+    #[test]
+    fn retry_delay_backs_off_and_honours_retry_after() {
+        let within = |d: Duration, ms: u64| (ms..=ms + ms / 4).contains(&(d.as_millis() as u64));
+        assert!(within(retry_delay(1000, 1, None), 1000));
+        assert!(within(retry_delay(1000, 2, None), 2000));
+        let secs = |s| Some(Duration::from_secs(s));
+        assert_eq!(retry_delay(1, 1, secs(5)), Duration::from_secs(5));
+        assert_eq!(retry_delay(1, 1, secs(3600)), MAX_RETRY_AFTER);
+    }
+
+    #[test]
+    fn secrets_stay_out_of_errors_and_debug_output() {
+        assert_eq!(redact_url("https://u:p@h/v1?key=s#f"), "https://h/v1");
+        assert_eq!(redact_url("https://h/v1?key=a@b"), "https://***");
+        assert_eq!(redact_url("u:p@h/v1"), "h/v1");
+
+        let (endpoint, _) = status_server(&[401]);
+        let mut c = cfg(endpoint.replace("http://", "http://user:hunter2@"));
+        c.api_key = Some("sk-secret".into());
+        let err = embed_batch(&c, &["a".into()]).unwrap_err().to_string();
+        let debug = format!("{c:?}");
+        for text in [&err, &debug] {
+            assert!(!text.contains("hunter2"), "{text}");
+            assert!(!text.contains("sk-secret"), "{text}");
+        }
+    }
+
+    #[test]
+    fn sync_rejects_changed_dimensions_even_with_nothing_to_embed() {
+        let (endpoint, requests) = mock_server();
+        let store = store_with(&["# T\n\nbody\n"]);
+        let mut c = cfg(endpoint);
+        sync_embeddings(&store, &c, "emb", |_, _| {}).unwrap();
+        requests.lock().unwrap().clear();
+
+        c.dimensions = Some(2);
+        let err = sync_embeddings(&store, &c, "emb", |_, _| {}).unwrap_err();
+        assert!(err.to_string().contains("--rebuild"), "{err}");
+        assert!(requests.lock().unwrap().is_empty());
+
+        c.dimensions = Some(3);
+        sync_embeddings(&store, &c, "emb", |_, _| {}).unwrap();
     }
 
     fn cfg(endpoint: String) -> EmbedConfig {
