@@ -856,7 +856,7 @@ impl Storage {
             first = false;
         }
 
-        let mut blocks = Vec::with_capacity(num_blocks as usize);
+        let mut blocks = Vec::with_capacity((num_blocks as usize).min(bytes.len()));
         let mut offset = 0usize;
         for _ in 0..num_blocks {
             let (block, consumed) = decode_block(&bytes[offset..])?;
@@ -1230,7 +1230,8 @@ impl Storage {
         if !dir.len().is_multiple_of(8) {
             return Err(invalid_data("table segment directory length"));
         }
-        let mut rows = Vec::with_capacity(num_rows as usize);
+        // A row is at least one byte per column on disk, in some page.
+        let mut rows = Vec::with_capacity(num_rows.min(1 << 16) as usize);
         let mut segments = Vec::with_capacity(dir.len() / 8);
         for entry in dir.as_chunks::<8>().0 {
             let first_page = u32::from_le_bytes(entry[..4].try_into().expect("4 bytes"));

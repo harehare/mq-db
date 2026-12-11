@@ -385,9 +385,10 @@ pub fn decode_table_rows(
     num_cols: usize,
 ) -> Result<Vec<Vec<String>>, MqdbError> {
     let mut decoder = Decoder::new(data);
-    let mut rows = Vec::with_capacity(num_rows);
+    // Counts come from disk: never reserve more than the data could hold.
+    let mut rows = Vec::with_capacity(num_rows.min(data.len()));
     for _ in 0..num_rows {
-        let mut row = Vec::with_capacity(num_cols);
+        let mut row = Vec::with_capacity(num_cols.min(data.len()));
         for _ in 0..num_cols {
             row.push(decoder.read_string_u32()?);
         }

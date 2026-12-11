@@ -640,7 +640,7 @@ impl DocumentIndex {
         for _ in 0..num_bitmap {
             let bt = block_type_from_ord(read_u8!())?;
             let count = read_u32!() as usize;
-            let mut indices = Vec::with_capacity(count);
+            let mut indices = Vec::with_capacity(count.min((data.len() - pos) / 4));
             for _ in 0..count {
                 indices.push(read_u32!());
             }
@@ -672,7 +672,7 @@ impl DocumentIndex {
             let key_len = read_u32!() as usize;
             let key = read_str!(key_len);
             let count = read_u32!() as usize;
-            let mut indices = Vec::with_capacity(count);
+            let mut indices = Vec::with_capacity(count.min((data.len() - pos) / 4));
             for _ in 0..count {
                 indices.push(read_u32!());
             }
@@ -686,7 +686,7 @@ impl DocumentIndex {
             let key_len = read_u32!() as usize;
             let key = read_str!(key_len);
             let count = read_u32!() as usize;
-            let mut indices = Vec::with_capacity(count);
+            let mut indices = Vec::with_capacity(count.min((data.len() - pos) / 4));
             for _ in 0..count {
                 indices.push(read_u32!());
             }
@@ -699,7 +699,7 @@ impl DocumentIndex {
         for _ in 0..num_depth {
             let depth = read_u8!();
             let count = read_u32!() as usize;
-            let mut indices = Vec::with_capacity(count);
+            let mut indices = Vec::with_capacity(count.min((data.len() - pos) / 4));
             for _ in 0..count {
                 indices.push(read_u32!());
             }
@@ -713,7 +713,7 @@ impl DocumentIndex {
             let term_len = read_u32!() as usize;
             let term = read_str!(term_len);
             let count = read_u32!() as usize;
-            let mut indices = Vec::with_capacity(count);
+            let mut indices = Vec::with_capacity(count.min((data.len() - pos) / 4));
             for _ in 0..count {
                 indices.push(read_u32!());
             }
