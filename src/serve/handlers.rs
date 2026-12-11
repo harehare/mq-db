@@ -198,6 +198,7 @@ pub(crate) struct HealthState {
     pub(crate) store: SharedStore,
     pub(crate) db: PathBuf,
     pub(crate) draining: Arc<AtomicBool>,
+    pub(crate) ready: Arc<AtomicBool>,
 }
 
 /// Liveness: the process answers. No authentication.
@@ -205,22 +206,19 @@ pub(crate) async fn serve_live() -> Json<serde_json::Value> {
     Json(serde_json::json!({ "status": "live" }))
 }
 
-/// Readiness: the store is loaded (it always is once we listen) and we are not
-/// shutting down. No authentication.
+/// Readiness: the store is loaded and we are not shutting down. No
+/// authentication.
 pub(crate) async fn serve_ready(
     State(h): State<HealthState>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    if h.draining.load(Ordering::SeqCst) {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({ "status": "draining" })),
-        )
+    let (code, status) = if h.draining.load(Ordering::SeqCst) {
+        (StatusCode::SERVICE_UNAVAILABLE, "draining")
+    } else if !h.ready.load(Ordering::SeqCst) {
+        (StatusCode::SERVICE_UNAVAILABLE, "starting")
     } else {
-        (
-            StatusCode::OK,
-            Json(serde_json::json!({ "status": "ready" })),
-        )
-    }
+        (StatusCode::OK, "ready")
+    };
+    (code, Json(serde_json::json!({ "status": status })))
 }
 
 /// Outermost layer: counts every request, including those refused by auth or

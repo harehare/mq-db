@@ -4,7 +4,10 @@ use std::{
     collections::{HashMap, VecDeque},
     hash::{BuildHasher, RandomState},
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex, MutexGuard, RwLock},
+    sync::{
+        Arc, Mutex, MutexGuard, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -30,6 +33,8 @@ pub(crate) struct ServeSecurity {
     pub(crate) basic_auth: Option<String>,
     pub(crate) rate_limiter: Option<RateLimiter>,
     pub(crate) timeout: Option<Duration>,
+    /// Set once the store is loaded; until then only probes are answered.
+    pub(crate) ready: Arc<AtomicBool>,
 }
 
 impl ServeSecurity {
@@ -120,7 +125,13 @@ pub(crate) async fn serve_security(
             .into_response();
     }
 
-    let probe = matches!(request.uri().path(), "/health/live" | "/health/ready");
+    let probe = matches!(
+        request.uri().path(),
+        "/health/live" | "/health/ready" | "/healthz" | "/readyz"
+    );
+    if !probe && !security.ready.load(Ordering::SeqCst) {
+        return (StatusCode::SERVICE_UNAVAILABLE, "Starting").into_response();
+    }
     let access = if probe {
         Access::full("probe") // answers nothing but liveness
     } else {
@@ -251,6 +262,7 @@ mod serve_security_tests {
             keys = keys.with_secret("api-key", k, Scopes::all());
         }
         ServeSecurity {
+            ready: Arc::new(AtomicBool::new(true)),
             keys: RwLock::new(Arc::new(keys)),
             basic_auth: basic_auth.map(str::to_owned),
             rate_limiter: None,
