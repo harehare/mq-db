@@ -2,9 +2,8 @@
 //! endings, refusing to edit it when it no longer matches the index, and
 //! replacing it atomically.
 
-use crate::{Document, MqdbError, index};
+use crate::{Document, MqdbError, fsio, index};
 use mq_markdown::Markdown;
-use std::io::Write;
 use std::path::Path;
 
 fn err(msg: impl Into<String>) -> MqdbError {
@@ -112,22 +111,22 @@ pub(super) fn write_atomic(path: &Path, contents: &str) -> Result<(), MqdbError>
         // Owner-only from creation; the original's mode is applied before the rename.
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options.open(&tmp)?;
+        let file = fsio::open(&options, &tmp)?;
         // Open the directory first so a failure here happens before the rename.
         #[cfg(unix)]
         let dir_handle = std::fs::File::open(dir)?;
-        file.write_all(contents.as_bytes())?;
+        fsio::write_all(&file, contents.as_bytes())?;
         file.set_permissions(permissions)?;
-        file.sync_all()?;
+        fsio::sync_all(&file)?;
         drop(file);
-        std::fs::rename(&tmp, &target)?;
+        fsio::rename(&tmp, &target)?;
         // Make the rename itself durable.
         #[cfg(unix)]
-        dir_handle.sync_all()?;
+        fsio::sync_dir_handle(&dir_handle, dir)?;
         Ok(())
     })();
     if let Err(e) = result {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = fsio::remove_file(&tmp);
         return Err(err(format!("cannot write {}: {e}", target.display())));
     }
     Ok(())

@@ -1,5 +1,6 @@
 use super::vector_indexes::states_from_entries;
 use super::*;
+use crate::fsio;
 
 /// A fully written replacement file, already renamed into place.
 struct Replacement {
@@ -24,7 +25,7 @@ fn create_like(tmp: &Path, existing: &Path) -> std::io::Result<()> {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         opts.mode(meta.permissions().mode() & 0o7777);
     }
-    opts.open(tmp)?;
+    crate::fsio::open(&opts, tmp)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -99,7 +100,7 @@ impl DocumentStore {
         };
         let tmp_path = PathBuf::from(format!("{}.tmp", path.to_string_lossy()));
         if tmp_path.exists() {
-            std::fs::remove_file(&tmp_path)?;
+            fsio::remove_file(&tmp_path)?;
         }
 
         let write_result = (|| -> Result<Replacement, MqdbError> {
@@ -224,21 +225,18 @@ impl DocumentStore {
         let mut replacement = match write_result {
             Ok(r) => r,
             Err(err) => {
-                let _ = std::fs::remove_file(&tmp_path);
+                let _ = fsio::remove_file(&tmp_path);
                 return Err(err);
             }
         };
 
-        if let Err(err) = std::fs::rename(&tmp_path, path) {
-            let _ = std::fs::remove_file(&tmp_path);
+        if let Err(err) = fsio::rename(&tmp_path, path) {
+            let _ = fsio::remove_file(&tmp_path);
             return Err(err.into());
         }
         // A rename is only power-loss durable after the containing directory
         // is synced as well.
-        replacement.sync_error = std::fs::File::open(containing_dir(path))
-            .and_then(|d| d.sync_all())
-            .err()
-            .map(Into::into);
+        replacement.sync_error = fsio::sync_dir(containing_dir(path)).err().map(Into::into);
         drop(save_lock);
         Ok(replacement)
     }
@@ -666,7 +664,6 @@ impl DocumentStore {
         let replacement = store.save_inner(path, true)?;
         // The rewrite restarts generations; keep the old log for restore and
         // keep logging if it was on.
-        crate::storage::rotate_wal(path)?;
         if had_wal {
             Storage::restart_wal_after_migrate(path, migration_lock, replacement)?;
         }

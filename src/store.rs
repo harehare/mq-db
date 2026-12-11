@@ -303,7 +303,7 @@ pub struct DocumentStore {
     /// entries (e.g. documents added via `add_str`, or loaded from an older
     /// `.mq-db` file predating this feature) are treated as "unknown, always
     /// reindex".
-    content_hashes: FxHashMap<DocumentId, u64>,
+    pub(crate) content_hashes: FxHashMap<DocumentId, u64>,
     pub(crate) tx_snapshot: Mutex<Option<TxSnapshot>>,
     /// Serializes mutate-then-flush-or-rollback DDL/DML as one operation, so
     /// a failing flush can't roll back into a catalog another thread already

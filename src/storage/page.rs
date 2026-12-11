@@ -1,10 +1,11 @@
 use std::{
     fs::{File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Read, Seek, SeekFrom},
     path::Path,
 };
 
 use crate::error::MqdbError;
+use crate::fsio;
 
 pub const PAGE_SIZE: usize = 8192;
 pub const PAGE_HEADER_SIZE: usize = 16;
@@ -114,12 +115,14 @@ pub struct PageFile {
 
 impl PageFile {
     pub fn create(path: &Path) -> Result<Self, MqdbError> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)?;
+        let file = fsio::open(
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true),
+            path,
+        )?;
         let mut page_file = Self {
             file,
             num_pages: 1,
@@ -267,7 +270,7 @@ impl PageFile {
         }
         self.file
             .seek(SeekFrom::Start(u64::from(page_id) * PAGE_SIZE as u64))?;
-        self.file.write_all(data)?;
+        fsio::write_all(&self.file, data)?;
         Ok(())
     }
 
@@ -280,7 +283,7 @@ impl PageFile {
         // leave a partial tail past `num_pages` (see `open`).
         self.file
             .seek(SeekFrom::Start(u64::from(page_id) * PAGE_SIZE as u64))?;
-        self.file.write_all(data)?;
+        fsio::write_all(&self.file, data)?;
         self.num_pages = self
             .num_pages
             .checked_add(1)
@@ -295,7 +298,7 @@ impl PageFile {
         if self.version >= SUPERBLOCK_VERSION {
             // The v8+ commit record is a superblock, not page 0.  Still make
             // the data durable for callers that use PageFile directly.
-            self.file.sync_all()?;
+            fsio::sync_all(&self.file)?;
             return Ok(());
         }
         if self.header_dirty {
@@ -314,7 +317,7 @@ impl PageFile {
     ) -> Result<(), MqdbError> {
         self.file
             .seek(SeekFrom::Start(u64::from(page_id) * PAGE_SIZE as u64))?;
-        self.file.write_all(data)?;
+        fsio::write_all(&self.file, data)?;
         self.num_pages = self.num_pages.max(page_id + 1);
         Ok(())
     }
@@ -360,7 +363,7 @@ impl PageFile {
 
     /// Durably flush appended data before publishing a new catalog root.
     pub fn sync_all(&self) -> Result<(), MqdbError> {
-        self.file.sync_all()?;
+        fsio::sync_all(&self.file)?;
         Ok(())
     }
 
@@ -368,7 +371,7 @@ impl PageFile {
         let body = file_header_body(self.num_pages);
         let page = make_page(PAGE_TYPE_FILE_HEADER, 0, 0, &body);
         self.file.seek(SeekFrom::Start(0))?;
-        self.file.write_all(&page)?;
+        fsio::write_all(&self.file, &page)?;
         Ok(())
     }
 }

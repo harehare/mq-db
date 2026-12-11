@@ -35,12 +35,15 @@
 pub mod accesslog;
 pub mod backup;
 pub mod block;
+#[cfg(all(test, unix))]
+mod crash_tests;
 pub mod discover;
 pub mod document;
 #[cfg(feature = "embed")]
 pub mod embed;
 pub mod error;
 pub mod export;
+mod fsio;
 pub mod index;
 pub mod indexes;
 pub mod metrics;

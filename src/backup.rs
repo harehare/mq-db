@@ -6,7 +6,7 @@
 //! replayed to any commit made after the base was taken.
 
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 
 use crate::accesslog::format_timestamp;
 use crate::error::MqdbError;
+use crate::fsio;
 use crate::storage::Storage;
 use crate::storage::page::{FILE_VERSION, PAGE_SIZE, SUPERBLOCK_VERSION, readable_versions};
 use crate::wal;
@@ -38,7 +39,7 @@ fn at(millis: u64) -> String {
 }
 
 fn sync_dir(dir: &Path) -> Result<(), MqdbError> {
-    File::open(dir)?.sync_all()?;
+    fsio::sync_dir(dir)?;
     Ok(())
 }
 
@@ -131,11 +132,13 @@ pub fn take_backup(db: &Path, dir: &Path) -> Result<BackupInfo, MqdbError> {
         let tmp = dir.join(format!(".{name}.tmp"));
         let (bytes, sha) = {
             let mut src = File::open(db)?;
-            let mut out = crate::wal::private_options()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&tmp)?;
+            let out = fsio::open(
+                crate::wal::private_options()
+                    .write(true)
+                    .create(true)
+                    .truncate(true),
+                &tmp,
+            )?;
             let mut left = u64::from(before.committed_pages) * PAGE_SIZE as u64;
             let total = left;
             let mut h = Sha256::new();
@@ -144,10 +147,10 @@ pub fn take_backup(db: &Path, dir: &Path) -> Result<BackupInfo, MqdbError> {
                 let n = buf.len().min(left as usize);
                 src.read_exact(&mut buf[..n])?;
                 h.update(&buf[..n]);
-                out.write_all(&buf[..n])?;
+                fsio::write_all(&out, &buf[..n])?;
                 left -= n as u64;
             }
-            out.sync_all()?;
+            fsio::sync_all(&out)?;
             (total, hex(&h.finalize()))
         };
         let after = Storage::peek_commit(db)?;
@@ -155,7 +158,7 @@ pub fn take_backup(db: &Path, dir: &Path) -> Result<BackupInfo, MqdbError> {
         if after.generation != before.generation
             || copy.map(|c| c.generation).ok() != Some(before.generation)
         {
-            let _ = fs::remove_file(&tmp);
+            let _ = fsio::remove_file(&tmp);
             std::thread::sleep(std::time::Duration::from_millis(10 * (attempt + 1)));
             continue;
         }
@@ -178,20 +181,23 @@ pub fn take_backup(db: &Path, dir: &Path) -> Result<BackupInfo, MqdbError> {
             store_format: before.file_version,
             timeline,
         };
-        fs::rename(&tmp, dir.join(&name))?;
+        fsio::rename(&tmp, &dir.join(&name))?;
         let json_tmp = dir.join(format!(".{name}.json.tmp"));
-        let mut j = crate::wal::private_options()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&json_tmp)?;
-        j.write_all(
+        let j = fsio::open(
+            crate::wal::private_options()
+                .write(true)
+                .create(true)
+                .truncate(true),
+            &json_tmp,
+        )?;
+        fsio::write_all(
+            &j,
             serde_json::to_string_pretty(&info)
                 .map_err(|e| err(e.to_string()))?
                 .as_bytes(),
         )?;
-        j.sync_all()?;
-        fs::rename(&json_tmp, dir.join(format!("{name}.json")))?;
+        fsio::sync_all(&j)?;
+        fsio::rename(&json_tmp, &dir.join(format!("{name}.json")))?;
         sync_dir(dir)?;
         return Ok(info);
     }
@@ -260,7 +266,7 @@ pub fn archive_wal(db: &Path, dir: &Path) -> Result<Vec<ArchivedLog>, MqdbError>
                     src.display()
                 )));
             }
-            let len = fs::metadata(&mirror)?.len();
+            let len = drop_unwritten_tail(&held, &src, &mirror)?;
             if len > end {
                 return Err(err(format!(
                     "the archived log {} is longer than its source",
@@ -291,17 +297,60 @@ pub fn archive_wal(db: &Path, dir: &Path) -> Result<Vec<ArchivedLog>, MqdbError>
             let mut s = File::open(&src)?;
             s.seek(SeekFrom::Start(have))?;
             let mut chunk = s.take(end - have);
-            let mut out = crate::wal::private_options()
-                .create(true)
-                .append(true)
-                .open(&mirror)?;
-            std::io::copy(&mut chunk, &mut out)?;
-            out.sync_all()?;
+            // A new mirror appears whole or not at all.
+            let target = if have == 0 {
+                mirror.with_extension("wal.tmp")
+            } else {
+                mirror.clone()
+            };
+            let mut options = crate::wal::private_options();
+            if have == 0 {
+                options.write(true).create(true).truncate(true);
+            } else {
+                options.append(true);
+            }
+            let out = fsio::open(&options, &target)?;
+            fsio::copy(&mut chunk, &out)?;
+            fsio::sync_all(&out)?;
+            if have == 0 {
+                fsio::rename(&target, &mirror)?;
+            }
         }
         done.push(describe_log(&mirror)?);
     }
     sync_dir(&wal_dir)?;
     Ok(done)
+}
+
+/// A power loss while appending can leave the end of an archived log partly
+/// unwritten (zeros). Cuts that tail so it is copied again, and returns the
+/// length. A tail that differs from the source in any other way is damage.
+fn drop_unwritten_tail(source: &File, src: &Path, mirror: &Path) -> Result<u64, MqdbError> {
+    let len = fs::metadata(mirror)?.len();
+    let mut groups = wal::Groups::open(mirror)?;
+    while groups.next_group().is_some() {}
+    let good = groups.committed_end;
+    if good >= len || source.metadata()?.len() < len {
+        return Ok(len);
+    }
+    let read_tail = |mut f: &File| -> std::io::Result<Vec<u8>> {
+        let mut tail = vec![0u8; (len - good) as usize];
+        f.seek(SeekFrom::Start(good))?;
+        f.read_exact(&mut tail)?;
+        Ok(tail)
+    };
+    let (ours, theirs) = (read_tail(&File::open(mirror)?)?, read_tail(source)?);
+    if ours.iter().zip(&theirs).any(|(a, b)| a != b && *a != 0) {
+        return Err(err(format!(
+            "{} does not continue {}",
+            src.display(),
+            mirror.display()
+        )));
+    }
+    let f = fsio::open(fs::OpenOptions::new().write(true), mirror)?;
+    fsio::set_len(&f, good)?;
+    fsio::sync_all(&f)?;
+    Ok(good)
 }
 
 fn describe_log(path: &Path) -> Result<ArchivedLog, MqdbError> {
@@ -505,13 +554,15 @@ pub fn restore(dir: &Path, target: Target, output: &Path) -> Result<RestoreRepor
         // Not `fs::copy`: it carries over the base's permissions, and a base
         // kept read-only would make the copy unwritable.
         // Owner-only, and never reuse a stale staging file with looser bits.
-        let _ = fs::remove_file(&tmp);
-        let mut f = wal::private_options()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        std::io::copy(&mut File::open(&base_path)?, &mut f)?;
+        let _ = fsio::remove_file(&tmp);
+        let mut f = fsio::open(
+            wal::private_options()
+                .read(true)
+                .write(true)
+                .create_new(true),
+            &tmp,
+        )?;
+        fsio::copy(&mut File::open(&base_path)?, &f)?;
         let mut last_millis = plan.base.taken_unix_millis;
         let mut final_pages = plan.base.committed_pages;
         if let Some(log) = &plan.log {
@@ -526,19 +577,19 @@ pub fn restore(dir: &Path, target: Target, output: &Path) -> Result<RestoreRepor
                 }
                 for (id, image) in &group.pages {
                     f.seek(SeekFrom::Start(u64::from(*id) * PAGE_SIZE as u64))?;
-                    f.write_all(&image[..])?;
+                    fsio::write_all(&f, &image[..])?;
                 }
                 f.seek(SeekFrom::Start(
                     u64::from(group.commit.slot) * PAGE_SIZE as u64,
                 ))?;
-                f.write_all(&group.commit.superblock[..])?;
+                fsio::write_all(&f, &group.commit.superblock[..])?;
                 last_millis = group.commit.unix_millis;
                 final_pages = group.commit.committed_pages;
                 applied += 1;
             }
         }
-        f.set_len(u64::from(final_pages) * PAGE_SIZE as u64)?;
-        f.sync_all()?;
+        fsio::set_len(&f, u64::from(final_pages) * PAGE_SIZE as u64)?;
+        fsio::sync_all(&f)?;
         drop(f);
         let state = Storage::peek_commit(&tmp)?;
         if state.generation != plan.generation {
@@ -559,12 +610,12 @@ pub fn restore(dir: &Path, target: Target, output: &Path) -> Result<RestoreRepor
     let (last_millis, bytes) = match result {
         Ok(v) => v,
         Err(e) => {
-            let _ = fs::remove_file(&tmp);
+            let _ = fsio::remove_file(&tmp);
             return Err(e);
         }
     };
     let sha = file_sha256(&tmp)?;
-    fs::rename(&tmp, output)?;
+    fsio::rename(&tmp, output)?;
     if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
         sync_dir(parent)?;
     }
