@@ -252,11 +252,18 @@ pub fn archive_wal(db: &Path, dir: &Path) -> Result<Vec<ArchivedLog>, MqdbError>
         // One open file for the scan, the prefix check and the copy: a log
         // replaced by `vacuum` meanwhile cannot be mistaken for this one.
         let held = File::open(&src)?;
+        let timeline = wal::Groups::from_file(held.try_clone()?)?.header.timeline;
+        let mirror = wal_dir.join(format!("{timeline:016x}.wal"));
+        // Held until the mirror is durable. The source is scanned under it, so
+        // a job that waited cannot publish an older view of the log.
+        let _lock = lock_mirror(dir, timeline)?;
+        (&held).seek(SeekFrom::Start(0))?;
         let mut groups = wal::Groups::from_file(held.try_clone()?)?;
         while groups.next_group().is_some() {}
         let (header, end) = (groups.header, groups.committed_end);
         drop(groups);
-        let mirror = wal_dir.join(format!("{:016x}.wal", header.timeline));
+        #[cfg(test)]
+        tests::pause_after_scan();
         let have = if mirror.exists() {
             let h = wal::read_header(&mirror)?;
             if h != header {
@@ -316,10 +323,22 @@ pub fn archive_wal(db: &Path, dir: &Path) -> Result<Vec<ArchivedLog>, MqdbError>
                 fsio::rename(&target, &mirror)?;
             }
         }
+        sync_dir(&wal_dir)?;
         done.push(describe_log(&mirror)?);
     }
-    sync_dir(&wal_dir)?;
     Ok(done)
+}
+
+/// Waits for exclusive use of one archived log, across processes.
+fn lock_mirror(dir: &Path, timeline: u64) -> Result<File, MqdbError> {
+    // Not through `fsio`: a lock file holds no data to recover.
+    let file = crate::wal::private_options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(format!(".{timeline:016x}.lock")))?;
+    fs2::FileExt::lock_exclusive(&file)?;
+    Ok(file)
 }
 
 /// A power loss while appending can leave the end of an archived log partly
@@ -752,6 +771,57 @@ fn check_with(path: &Path, require_current: bool) -> CheckReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    thread_local! {
+        static AFTER_SCAN: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn pause_after_scan() {
+        if let Some(pause) = AFTER_SCAN.take() {
+            pause();
+        }
+    }
+
+    #[test]
+    fn a_paused_archive_cannot_move_the_mirror_backward() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("store.mq-db");
+        let to = dir.path().join("bk");
+        let mut store = crate::DocumentStore::new();
+        store.upsert_document(Path::new("a.md"), "# A\n").unwrap();
+        store.save(&db).unwrap();
+        let mut live = crate::DocumentStore::open(&db).unwrap();
+        live.enable_wal().unwrap();
+        live.upsert_document(Path::new("b.md"), "# B\n").unwrap();
+
+        let (scanned_tx, scanned_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let (db, to) = (&db, &to);
+            let older = scope.spawn(move || {
+                AFTER_SCAN.set(Some(Box::new(move || {
+                    scanned_tx.send(()).unwrap();
+                    resume_rx.recv().unwrap();
+                })));
+                archive_wal(db, to)
+            });
+            scanned_rx.recv().unwrap();
+            live.upsert_document(Path::new("c.md"), "# C\n").unwrap();
+            scope.spawn(move || done_tx.send(archive_wal(db, to)).unwrap());
+            let early = done_rx.recv_timeout(Duration::from_millis(300));
+            resume_tx.send(()).unwrap();
+            assert!(early.is_err(), "the newer archive did not wait");
+            older.join().unwrap().unwrap();
+            let newer = done_rx.recv().unwrap().unwrap();
+            let mirrored = list_backups(to).unwrap().logs;
+            assert_eq!(mirrored, newer);
+            assert_eq!(mirrored[0].last_generation, live.generation());
+        });
+    }
 
     #[test]
     fn timestamps_parse_with_zones_and_fractions() {
