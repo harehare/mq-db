@@ -70,6 +70,7 @@ impl ParsedStatement {
                 kind: Kind::Meta(trimmed.to_string()),
             });
         }
+        super::nesting::check(sql)?;
         let stmt = Parser::parse_sql(&GenericDialect {}, sql)
             .map_err(|e| MqdbError::SqlParse(e.to_string()))?
             .into_iter()
