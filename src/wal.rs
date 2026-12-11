@@ -19,10 +19,11 @@
 //! is ignored (and cut off the next time the log is opened for writing).
 
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::error::MqdbError;
+use crate::fsio;
 use crate::storage::page::PAGE_SIZE;
 
 const MAGIC: &[u8; 8] = b"MQDBWAL2";
@@ -175,7 +176,7 @@ fn sync_dir(path: &Path) -> Result<(), MqdbError> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    File::open(dir)?.sync_all()?;
+    fsio::sync_dir(dir)?;
     Ok(())
 }
 
@@ -191,11 +192,53 @@ pub(crate) fn private_options() -> OpenOptions {
 }
 
 /// Creates a new log (failing if one exists) and makes it durable.
+/// The caller holds the store's write lock.
 pub fn create(path: &Path, header: Header) -> Result<(), MqdbError> {
-    let mut f = private_options().write(true).create_new(true).open(path)?;
-    f.write_all(&encode_header(&header))?;
-    f.sync_all()?;
+    if path.try_exists()? {
+        return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
+    }
+    start(path, header)
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+/// Atomically puts an empty log at `path`, replacing any log there, so a crash
+/// leaves a whole log or the previous one.
+fn start(path: &Path, header: Header) -> Result<(), MqdbError> {
+    let tmp = with_suffix(path, ".tmp");
+    if tmp.try_exists()? {
+        fsio::remove_file(&tmp)?;
+    }
+    let f = fsio::open(private_options().write(true).create_new(true), &tmp)?;
+    fsio::write_all(&f, &encode_header(&header))?;
+    fsio::sync_all(&f)?;
+    fsio::rename(&tmp, path)?;
     sync_dir(path)
+}
+
+/// Replaces the log at `path` with a new timeline, keeping the old one as
+/// `<path>.<timeline>.old`. A log stays at `path` throughout: a gap would read
+/// as logging being off.
+pub(crate) fn rotate(path: &Path, header: Header) -> Result<(), MqdbError> {
+    let old = read_header(path)?;
+    let kept = with_suffix(path, &format!(".{:016x}.old", old.timeline));
+    if !kept.try_exists()? && fsio::hard_link(path, &kept).is_err() {
+        // No hard links on this file system.
+        let tmp = with_suffix(&kept, ".tmp");
+        let f = fsio::open(
+            private_options().write(true).create(true).truncate(true),
+            &tmp,
+        )?;
+        fsio::copy(&mut File::open(path)?, &f)?;
+        fsio::sync_all(&f)?;
+        fsio::rename(&tmp, &kept)?;
+    }
+    sync_dir(path)?;
+    start(path, header)
 }
 
 pub fn read_header(path: &Path) -> Result<Header, MqdbError> {
@@ -325,8 +368,8 @@ pub fn repair(path: &Path) -> Result<Option<Commit>, MqdbError> {
     drop(g);
     let f = OpenOptions::new().write(true).open(path)?;
     if f.metadata()?.len() != end {
-        f.set_len(end)?;
-        f.sync_all()?;
+        fsio::set_len(&f, end)?;
+        fsio::sync_all(&f)?;
     }
     Ok(last)
 }
@@ -377,7 +420,7 @@ impl Writer {
 
     fn drain(&mut self) -> Result<(), MqdbError> {
         if !self.buf.is_empty() {
-            self.file.write_all(&self.buf)?;
+            fsio::write_all(&self.file, &self.buf)?;
             self.buf.clear();
         }
         Ok(())
@@ -406,7 +449,7 @@ impl Writer {
             ],
         );
         self.drain()?;
-        self.file.sync_data()?;
+        fsio::sync_data(&self.file)?;
         Ok(())
     }
 

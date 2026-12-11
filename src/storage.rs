@@ -451,21 +451,6 @@ pub(crate) fn recover_legacy_commit(path: &Path, replay_unproven: bool) -> Resul
     Ok(())
 }
 
-/// Moves the log aside as `<db>.wal.<timeline>.old` so it stays available
-/// for historical restore.
-pub(crate) fn rotate_wal(path: &Path) -> Result<(), MqdbError> {
-    use crate::wal;
-    let wal_path = wal::path_for(path);
-    if !wal_path.exists() {
-        return Ok(());
-    }
-    let header = wal::read_header(&wal_path)?;
-    let mut old = wal_path.clone().into_os_string();
-    old.push(format!(".{:016x}.old", header.timeline));
-    std::fs::rename(&wal_path, &old)?;
-    Ok(())
-}
-
 /// Brings the store file and its redo log (`<db>.wal`) into agreement and
 /// returns a writer for the log; `None` if the store has no log.
 ///
@@ -508,10 +493,7 @@ fn recover_wal(
         return Ok(Some(wal::Writer::open(&wal_path)?));
     }
 
-    let mut old = wal_path.clone().into_os_string();
-    old.push(format!(".{:016x}.old", header.timeline));
-    std::fs::rename(&wal_path, &old)?;
-    wal::create(
+    wal::rotate(
         &wal_path,
         wal::Header {
             timeline: wal::new_timeline_id(),
@@ -588,15 +570,29 @@ impl Storage {
             ));
         }
         let wal_path = crate::wal::path_for(&self.path);
-        let header = crate::wal::Header {
-            timeline: crate::wal::new_timeline_id(),
-            base_generation: self.generation,
-            base_digest: file_fingerprint(&mut self.page_file),
-        };
+        let header = self.new_wal_header();
         crate::wal::create(&wal_path, header)?;
         self.page_file
             .attach_wal(crate::wal::Writer::open(&wal_path)?);
         Ok(header)
+    }
+
+    fn new_wal_header(&mut self) -> crate::wal::Header {
+        crate::wal::Header {
+            timeline: crate::wal::new_timeline_id(),
+            base_generation: self.generation,
+            base_digest: file_fingerprint(&mut self.page_file),
+        }
+    }
+
+    /// Sets the store's log aside and starts a new timeline at this file.
+    fn rotate_wal(&mut self) -> Result<(), MqdbError> {
+        let wal_path = crate::wal::path_for(&self.path);
+        let header = self.new_wal_header();
+        crate::wal::rotate(&wal_path, header)?;
+        self.page_file
+            .attach_wal(crate::wal::Writer::open(&wal_path)?);
+        Ok(())
     }
 
     pub fn wal_header(&self) -> Option<crate::wal::Header> {
@@ -748,16 +744,9 @@ impl Storage {
         replacement._lock = Some(lock);
         replacement.path = path.clone();
         let mut error = None;
-        // The old log cannot be continued over a new page layout: set it
-        // aside and start a new timeline.
-        if let Some(h) = old_header {
-            let wal_path = crate::wal::path_for(&path);
-            let mut old = wal_path.clone().into_os_string();
-            old.push(format!(".{:016x}.old", h.timeline));
-            error = std::fs::rename(&wal_path, &old)
-                .map_err(MqdbError::from)
-                .and_then(|()| replacement.enable_wal().map(|_| ()))
-                .err();
+        // The old log cannot be continued over a new page layout.
+        if old_header.is_some() {
+            error = replacement.rotate_wal().err();
         }
         (replacement, error)
     }
@@ -771,9 +760,11 @@ impl Storage {
         mut replacement: Self,
     ) -> Result<(), MqdbError> {
         lock.adopt_inode_lock(replacement._lock.as_mut().and_then(|l| l.take_inode_lock()));
-        let mut reopened = Self::open_with_lock(path, Some(lock))?;
-        reopened.enable_wal()?;
-        Ok(())
+        // Not `open_with_lock`: the old log must not be recovered onto the
+        // rewritten file.
+        replacement._lock = Some(lock);
+        replacement.path = path.to_path_buf();
+        replacement.rotate_wal()
     }
 
     /// Write one document's blocks to the page file. Returns the first_block_page.

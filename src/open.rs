@@ -59,6 +59,7 @@ pub(crate) fn maybe_migrate(db: &Path) -> anyhow::Result<()> {
         );
     }
     std::fs::copy(db, &backup)?;
+    sync_backup(&backup)?;
 
     let replay = REPLAY_LEGACY_WAL.load(std::sync::atomic::Ordering::SeqCst);
     let migrated = if replay {
@@ -86,6 +87,20 @@ pub(crate) fn maybe_migrate(db: &Path) -> anyhow::Result<()> {
             anyhow::bail!("Migration failed: {e}");
         }
     }
+}
+
+/// The migration replaces the store durably, so its backup must be durable first.
+fn sync_backup(backup: &Path) -> std::io::Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(backup)?
+        .sync_all()?;
+    #[cfg(unix)]
+    {
+        let dir = backup.parent().filter(|p| !p.as_os_str().is_empty());
+        std::fs::File::open(dir.unwrap_or(Path::new(".")))?.sync_all()?;
+    }
+    Ok(())
 }
 
 pub(crate) fn load_store(db: &Path) -> anyhow::Result<DocumentStore> {

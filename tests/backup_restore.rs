@@ -290,10 +290,9 @@ fn a_gap_in_the_archived_log_stops_the_restore_before_it() {
     // Damage the archived log in its last commit: restore stops at the commit before.
     let mirror = std::fs::read_dir(e.backups.join("wal"))
         .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|x| x == "wal"))
+        .unwrap();
     let mut bytes = std::fs::read(&mirror).unwrap();
     let n = bytes.len();
     bytes[n - 200] ^= 0xff;
@@ -346,10 +345,9 @@ fn an_archive_that_is_not_a_prefix_of_the_log_is_refused() {
     // The archive now disagrees with the live log about what was written.
     let mirror = std::fs::read_dir(e.backups.join("wal"))
         .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|x| x == "wal"))
+        .unwrap();
     let mut b = std::fs::read(&mirror).unwrap();
     let n = b.len();
     b[n - 50] ^= 0xff;

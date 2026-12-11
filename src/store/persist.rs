@@ -1,5 +1,6 @@
 use super::vector_indexes::states_from_entries;
 use super::*;
+use crate::fsio;
 
 /// A fully written replacement file, already renamed into place.
 struct Replacement {
@@ -24,7 +25,7 @@ fn create_like(tmp: &Path, existing: &Path) -> std::io::Result<()> {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         opts.mode(meta.permissions().mode() & 0o7777);
     }
-    opts.open(tmp)?;
+    crate::fsio::open(&opts, tmp)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -99,7 +100,7 @@ impl DocumentStore {
         };
         let tmp_path = PathBuf::from(format!("{}.tmp", path.to_string_lossy()));
         if tmp_path.exists() {
-            std::fs::remove_file(&tmp_path)?;
+            fsio::remove_file(&tmp_path)?;
         }
 
         let write_result = (|| -> Result<Replacement, MqdbError> {
@@ -108,8 +109,22 @@ impl DocumentStore {
             let mut entries = Vec::with_capacity(self.documents.len());
 
             // Phase 1: write block data
-            for doc in &self.documents {
-                let first_block_page = storage.write_document(doc)?;
+            let mut unloaded = FxHashMap::default();
+            for (i, doc) in self.documents.iter().enumerate() {
+                // `open` loads blocks on demand; writing the empty list would
+                // erase the document.
+                let doc = if doc.blocks.is_empty() && doc.block_count > 0 {
+                    let mut full = doc.clone();
+                    let mut guard = self.storage.lock().unwrap();
+                    let source = guard.as_mut().ok_or_else(|| {
+                        MqdbError::Storage(format!("document {} is not loaded", doc.id))
+                    })?;
+                    full.blocks = source.read_blocks(doc.first_block_page, doc.block_count)?;
+                    std::borrow::Cow::Owned(full)
+                } else {
+                    std::borrow::Cow::Borrowed(doc)
+                };
+                let first_block_page = storage.write_document(&doc)?;
                 entries.push(CatalogEntry {
                     document_id: doc.id,
                     path: doc.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
@@ -118,6 +133,9 @@ impl DocumentStore {
                     zone_map_bytes: encode_zone_map(&doc.zone_maps),
                     index_start_page: 0,
                 });
+                if let std::borrow::Cow::Owned(full) = doc {
+                    unloaded.insert(i, full.blocks);
+                }
             }
 
             // Phase 2: write secondary indexes
@@ -125,7 +143,8 @@ impl DocumentStore {
                 let idx = if let Some(cached) = self.doc_indexes.get(i).and_then(|o| o.as_ref()) {
                     std::borrow::Cow::Borrowed(cached)
                 } else {
-                    std::borrow::Cow::Owned(DocumentIndex::build(&doc.blocks, self.tokenizer))
+                    let blocks = unloaded.get(&i).unwrap_or(&doc.blocks);
+                    std::borrow::Cow::Owned(DocumentIndex::build(blocks, self.tokenizer))
                 };
                 let bytes = idx.to_bytes();
                 entries[i].index_start_page = storage.write_index(&bytes)?;
@@ -206,21 +225,18 @@ impl DocumentStore {
         let mut replacement = match write_result {
             Ok(r) => r,
             Err(err) => {
-                let _ = std::fs::remove_file(&tmp_path);
+                let _ = fsio::remove_file(&tmp_path);
                 return Err(err);
             }
         };
 
-        if let Err(err) = std::fs::rename(&tmp_path, path) {
-            let _ = std::fs::remove_file(&tmp_path);
+        if let Err(err) = fsio::rename(&tmp_path, path) {
+            let _ = fsio::remove_file(&tmp_path);
             return Err(err.into());
         }
         // A rename is only power-loss durable after the containing directory
         // is synced as well.
-        replacement.sync_error = std::fs::File::open(containing_dir(path))
-            .and_then(|d| d.sync_all())
-            .err()
-            .map(Into::into);
+        replacement.sync_error = fsio::sync_dir(containing_dir(path)).err().map(Into::into);
         drop(save_lock);
         Ok(replacement)
     }
@@ -634,6 +650,9 @@ impl DocumentStore {
     }
 
     fn migrate_inner(path: &Path, replay_unproven: bool) -> Result<u32, MqdbError> {
+        // Work on what the path resolves to, so a symlink survives the rewrite
+        // and the log stays where `wal::path_for` looks for it.
+        let path = &std::fs::canonicalize(path)?;
         // Keep the writer lock from reading the old snapshot through the
         // final rename, otherwise another writer could be silently replaced.
         let migration_lock = Storage::acquire_write_lock(path)?;
@@ -648,7 +667,6 @@ impl DocumentStore {
         let replacement = store.save_inner(path, true)?;
         // The rewrite restarts generations; keep the old log for restore and
         // keep logging if it was on.
-        crate::storage::rotate_wal(path)?;
         if had_wal {
             Storage::restart_wal_after_migrate(path, migration_lock, replacement)?;
         }
