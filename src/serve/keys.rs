@@ -241,7 +241,7 @@ impl KeySet {
             };
             // Kept, not dropped: an empty set would mean no authentication.
             if entry.expired(SystemTime::now()) {
-                eprintln!("mq-db: warning: key {:?} has expired", entry.id);
+                eprintln!("mq-db: warning: key \"{}\" has expired", entry.id);
             }
             self.entries.push(entry);
         }
@@ -277,7 +277,7 @@ impl KeySet {
         let e = found?;
         if e.expired(now) {
             if !e.reported.swap(true, Ordering::Relaxed) {
-                eprintln!("mq-db: refused key {:?}: it has expired", e.id);
+                eprintln!("mq-db: refused key \"{}\": it has expired", e.id);
             }
             return None;
         }
