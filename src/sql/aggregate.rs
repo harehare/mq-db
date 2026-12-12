@@ -1,7 +1,6 @@
 //! Projection, `GROUP BY`, aggregates and `HAVING`.
 
 use super::analysis::{validate_expr_columns, value_to_expr};
-use super::cancel::cancelled;
 use super::compiled::CompiledExpr;
 use super::engine::SqlEngine;
 use super::expr::eval_expr;
@@ -638,6 +637,7 @@ impl<'p> Aggregator<'p> {
         let mut kept: Vec<&Group> = self
             .groups
             .iter()
+            .take_while(|_| !limits::stop())
             .filter(|g| {
                 select.having.as_ref().is_none_or(|h| {
                     eval_agg_expr_value(h, group_by, &g.key, &|f| agg_value(g, f)).is_truthy()
@@ -670,6 +670,7 @@ impl<'p> Aggregator<'p> {
         }
         let out_rows: Vec<Vec<Value>> = kept
             .iter()
+            .take_while(|_| !limits::stop())
             .map(|g| {
                 eval_agg_row(
                     &select.projection,
@@ -784,7 +785,7 @@ impl<'a> SqlEngine<'a> {
             };
             let projector = Projector::new(&select.projection, &first.columns);
             rows.iter()
-                .take_while(|_| !cancelled())
+                .take_while(|_| !limits::stop())
                 .map(|row| projector.project(row))
                 .collect()
         };

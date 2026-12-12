@@ -1,6 +1,7 @@
 //! DDL, custom-table `INSERT` and metadata statements.
 
 use super::engine::SqlEngine;
+use super::limits;
 use super::output::{QueryOutput, text_cells};
 use super::rows::{ident_value, ok_result, require_unqualified};
 use super::value::Value;
@@ -88,6 +89,7 @@ impl<'a> SqlEngine<'a> {
                 "malformed DETACH statement: unexpected trailing tokens".into(),
             ));
         }
+        limits::commit_point()?;
         if !self.store.detach(alias) {
             return Err(MqdbError::SqlExec(format!(
                 "database alias '{alias}' is not attached"
@@ -228,11 +230,13 @@ impl<'a> SqlEngine<'a> {
             }
             let result = self.exec_query(query)?;
             let n = result.rows.len();
+            let rows = result.text_rows();
+            limits::commit_point()?;
             self.store.drop_vector_indexes_for_table(&table_name);
             let previous = self.store.custom_tables.write().unwrap().insert(
                 table_name.clone(),
                 CustomTableState {
-                    rows: result.text_rows(),
+                    rows,
                     columns: result.columns,
                     first_row_page: 0,
                     last_row_page: 0,
@@ -284,6 +288,7 @@ impl<'a> SqlEngine<'a> {
             )));
         }
         let (not_null, unique) = table_constraints(&columns, &ct.columns, &ct.constraints);
+        limits::commit_point()?;
         self.store.custom_tables.write().unwrap().insert(
             table_name.clone(),
             CustomTableState {
@@ -375,6 +380,7 @@ impl<'a> SqlEngine<'a> {
             ));
         }
 
+        limits::commit_point()?;
         let previous = self
             .store
             .views
@@ -419,6 +425,7 @@ impl<'a> SqlEngine<'a> {
         // Serialize mutate+flush+rollback against other catalog writers.
         let _catalog_guard = self.store.catalog_commit.lock().unwrap();
 
+        limits::commit_point()?;
         let mut removed = Vec::new();
         let dropped = {
             let mut guard = self.store.views.write().unwrap();
@@ -504,6 +511,9 @@ impl<'a> SqlEngine<'a> {
 
             let mut new_rows = Vec::with_capacity(values_out.rows.len());
             for src_row in &values_out.rows {
+                if limits::stop() {
+                    limits::check()?;
+                }
                 let mut row = vec![String::new(); ncols];
                 match &col_indices {
                     None => {
@@ -527,6 +537,9 @@ impl<'a> SqlEngine<'a> {
             }
 
             for row in &new_rows {
+                if limits::stop() {
+                    limits::check()?;
+                }
                 for &idx in &state.not_null {
                     if row.get(idx).is_none_or(|v| v.is_empty() || v == "NULL") {
                         return Err(MqdbError::SqlExec(format!(
@@ -540,9 +553,17 @@ impl<'a> SqlEngine<'a> {
                 let key = |row: &[String]| -> Vec<String> {
                     group.iter().map(|&i| row[i].clone()).collect()
                 };
-                let mut seen: std::collections::HashSet<Vec<String>> =
-                    state.rows.iter().map(|r| key(r)).collect();
+                let mut seen = std::collections::HashSet::with_capacity(state.rows.len());
+                for row in &state.rows {
+                    if limits::stop() {
+                        limits::check()?;
+                    }
+                    seen.insert(key(row));
+                }
                 for row in &new_rows {
+                    if limits::stop() {
+                        limits::check()?;
+                    }
                     let k = key(row);
                     if !seen.insert(k) {
                         let cols: Vec<&str> =
@@ -556,6 +577,7 @@ impl<'a> SqlEngine<'a> {
                 }
             }
 
+            limits::commit_point()?;
             let first_new_row = state.rows.len();
             state.rows.extend(new_rows.iter().cloned());
             (new_rows, first_new_row)
@@ -604,6 +626,7 @@ impl<'a> SqlEngine<'a> {
         // Serialize mutate+flush+rollback against other catalog writers.
         let _catalog_guard = self.store.catalog_commit.lock().unwrap();
 
+        limits::commit_point()?;
         let mut removed = Vec::new();
         let dropped = {
             let mut guard = self.store.custom_tables.write().unwrap();

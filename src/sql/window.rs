@@ -1,9 +1,9 @@
 //! Window functions and `QUALIFY`. Each call is computed into a hidden column
 //! that the rest of the query reads.
 
-use super::cancel::cancelled;
 use super::compiled::CompiledExpr;
 use super::expr::function_name;
+use super::limits;
 use super::result_ops::SortDir;
 use super::value::{Row, Value, ValueKey, row_key};
 use crate::MqdbError;
@@ -365,7 +365,7 @@ fn compute(
 
     let mut out = vec![Value::Null; rows.len()];
     for part in partitions(&spec, rows, columns) {
-        if cancelled() {
+        if limits::stop() {
             break;
         }
         let n = part.order.len();
@@ -555,6 +555,9 @@ fn frame_aggregates(
     let mut acc = FrameAcc::new(0);
     let mut results = Vec::new();
     for frame in frames {
+        if limits::stop() {
+            limits::check()?;
+        }
         let (s, e) = frame?;
         if acc.start != s || e < acc.end {
             acc = FrameAcc::new(s);

@@ -1,4 +1,5 @@
 mod attach;
+mod cancel;
 mod columns;
 mod cte;
 mod ddl;

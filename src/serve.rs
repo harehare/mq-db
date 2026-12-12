@@ -74,7 +74,7 @@ async fn start_up(
         Ok(Err(e)) => return e,
         Err(e) => return e.into(),
     };
-    *store.write().unwrap_or_else(|p| p.into_inner()) = loaded;
+    *store.write().await = loaded;
     ready.store(true, Ordering::SeqCst);
     announce(addr, tls);
     std::future::pending().await
@@ -108,7 +108,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         auto_vacuum,
     } = args;
     // Empty until `start_up` fills it; requests are refused until then.
-    let store: SharedStore = Arc::new(std::sync::RwLock::new(DocumentStore::new()));
+    let store: SharedStore = Arc::new(tokio::sync::RwLock::new(DocumentStore::new()));
     let ready = Arc::new(AtomicBool::new(false));
     let state = ServeState {
         store: store.clone(),

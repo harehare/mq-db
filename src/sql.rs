@@ -68,7 +68,7 @@ mod external;
 mod fts;
 mod inline_edit;
 mod join;
-mod limits;
+pub(crate) mod limits;
 mod nesting;
 mod output;
 mod parsed;

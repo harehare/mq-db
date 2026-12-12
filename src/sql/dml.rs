@@ -2,6 +2,7 @@
 
 use super::engine::SqlEngine;
 use super::expr::eval_expr;
+use super::limits;
 use super::output::QueryOutput;
 use super::rows::{ident_value, qualify_row, require_unqualified};
 use super::value::{Row, Value};
@@ -133,6 +134,9 @@ impl SqlEngine<'_> {
         let mut new_rows = Vec::with_capacity(old_rows.len());
         let mut fates = vec![Fate::Same; old_rows.len()];
         for (i, cells) in old_rows.iter().enumerate() {
+            if limits::stop() {
+                limits::check()?;
+            }
             let row = row_of(&columns, cells, prefix);
             let hit = match selection {
                 None => true,
@@ -156,6 +160,7 @@ impl SqlEngine<'_> {
                 new_rows.push(updated);
             }
         }
+        limits::check()?;
         if matched == 0 {
             return Ok(0);
         }
@@ -167,14 +172,13 @@ impl SqlEngine<'_> {
                 .get_mut(table)
                 .ok_or_else(|| MqdbError::SqlExec(format!("unknown table: {table}")))?;
             check_constraints(table, state, &new_rows)?;
+            limits::commit_point()?;
             let previous = (
-                state.rows.clone(),
+                std::mem::replace(&mut state.rows, new_rows),
                 state.first_row_page,
                 state.last_row_page,
-                state.segments.clone(),
+                std::mem::replace(&mut state.segments, new_segments),
             );
-            state.rows = new_rows;
-            state.segments = new_segments;
             // Dropped under the write lock so a search never pairs a
             // surviving index with the changed rows.
             self.store.drop_vector_indexes_for_table(table);
@@ -264,6 +268,9 @@ fn check_constraints(
     rows: &[Vec<String>],
 ) -> Result<(), MqdbError> {
     for row in rows {
+        if limits::stop() {
+            limits::check()?;
+        }
         for &idx in &state.not_null {
             if row.get(idx).is_none_or(|v| v.is_empty() || v == "NULL") {
                 return Err(MqdbError::SqlExec(format!(
@@ -276,6 +283,9 @@ fn check_constraints(
     for group in &state.unique {
         let mut seen = std::collections::HashSet::new();
         for row in rows {
+            if limits::stop() {
+                limits::check()?;
+            }
             let key: Vec<&String> = group.iter().map(|&i| &row[i]).collect();
             if !seen.insert(key) {
                 let cols: Vec<&str> = group.iter().map(|&i| state.columns[i].as_str()).collect();

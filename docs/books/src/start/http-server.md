@@ -22,7 +22,7 @@ mq-db serve --db store.mq-db --host 0.0.0.0 \
 
 | Option | Description |
 | --- | --- |
-| `--timeout <SECS>` | Return `408` if a request runs longer than this many seconds, and stop the query if it only reads. A read is also cancelled when the client disconnects. A change that has started is always awaited (env `MQ_DB_TIMEOUT`) |
+| `--timeout <SECS>` | Return `408` if a request runs longer than this many seconds, and abort its statement. A statement is also aborted when the client disconnects. An aborted change leaves nothing behind; one already being applied runs to the end and is answered normally (env `MQ_DB_TIMEOUT`) |
 | `--header-read-timeout <SECS>` | Close a connection that takes longer than this (default 30) to send its request headers, or stays idle this long between requests (env `MQ_DB_HEADER_READ_TIMEOUT`) |
 | `--body-read-timeout <SECS>` | Return `408` if a request body takes longer than this (default 30) to arrive; a shorter `--timeout` applies instead (env `MQ_DB_BODY_READ_TIMEOUT`) |
 | `--max-body-bytes <N>` | Return `413` for a request body larger than this (default 2097152, 2 MiB; env `MQ_DB_MAX_BODY_BYTES`) |

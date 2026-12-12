@@ -1,6 +1,5 @@
 //! Table and view row materialisation with index hints.
 
-use super::cancel::cancelled;
 use super::compiled::CompiledExpr;
 use super::engine::SqlEngine;
 use super::external::resolve_table_function;
@@ -288,9 +287,6 @@ impl<'a> SqlEngine<'a> {
             };
             let anchor_at = |i: usize| anchors.get(i).map_or("", String::as_str);
             let mut emit = |local_i: u32| {
-                if cancelled() {
-                    return ControlFlow::Break(());
-                }
                 let Some(block) = blocks.get(local_i as usize) else {
                     return ControlFlow::Continue(());
                 };
@@ -363,7 +359,7 @@ impl<'a> SqlEngine<'a> {
                     let view = self.doc_view(di)?;
                     let blocks = view.blocks();
                     for (i, block) in blocks.iter().enumerate() {
-                        if cancelled() {
+                        if limits::stop() {
                             return Ok(true);
                         }
                         for row in link_rows(view.doc().id, block, global_idx + i as u32) {
@@ -377,7 +373,7 @@ impl<'a> SqlEngine<'a> {
             }
             "documents" => {
                 for doc in self.store.documents().iter() {
-                    if cancelled() || sink(&qualify_row(doc_to_row(doc), prefix)).is_break() {
+                    if limits::stop() || sink(&qualify_row(doc_to_row(doc), prefix)).is_break() {
                         break;
                     }
                 }
@@ -399,7 +395,7 @@ impl<'a> SqlEngine<'a> {
                         },
                         prefix,
                     );
-                    if cancelled() || sink(&row).is_break() {
+                    if limits::stop() || sink(&row).is_break() {
                         break;
                     }
                 }

@@ -1293,6 +1293,24 @@ fn a_timed_out_query_stops_and_frees_its_slot() {
 }
 
 #[test]
+fn a_timed_out_change_is_not_applied() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let mut srv = start(&db, |c| {
+        c.args(["--port", "0", "--timeout", "1", "--writable"]);
+    });
+    assert_eq!(post_sql(&srv.addr, "CREATE TABLE t (n TEXT)").0, 200);
+    let slow = "INSERT INTO t WITH RECURSIVE r(n) AS \
+                (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n < 9000) \
+                SELECT n FROM r a WHERE NOT EXISTS (SELECT 1 FROM r b WHERE a.n + b.n < 0)";
+    let (code, body) = post_sql(&srv.addr, slow);
+    assert_eq!(code, 408, "{body}");
+    let (code, body) = post_sql(&srv.addr, "SELECT count(*) AS c FROM t");
+    assert_eq!((code, body), (200, serde_json::json!([{ "c": 0 }])));
+    stop(&mut srv);
+}
+
+#[test]
 fn a_disconnect_cancels_the_read_and_frees_the_store() {
     let dir = tempfile::tempdir().unwrap();
     let md = dir.path().join("big.md");
