@@ -399,6 +399,24 @@ pub(crate) fn require(
     }
 }
 
+/// Applies a change under the exclusive guard. The guard is awaited here, as a
+/// blocking thread waiting for it could starve the job that holds it.
+async fn change_store<T: Send + 'static, E: Send + 'static>(
+    store: SharedStore,
+    change: impl FnOnce(&mut DocumentStore) -> Result<T, E> + Send + 'static,
+) -> Result<Result<T, E>, tokio::task::JoinError> {
+    let mut guard = store.write_owned().await;
+    tokio::task::spawn_blocking(move || {
+        let _abort = AbortOnPanic;
+        let out = change(&mut guard);
+        if out.is_ok() {
+            let _ = guard.auto_vacuum();
+        }
+        out
+    })
+    .await
+}
+
 pub(crate) async fn serve_put_document(
     State(state): State<ServeState>,
     Extension(access): Extension<Access>,
@@ -407,19 +425,11 @@ pub(crate) async fn serve_put_document(
     require(&access, Scope::Documents)?;
     require_writable(&state)?;
     let path = valid_document_path(&req.path).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
-    let store = state.store;
-    let (id, created) = tokio::task::spawn_blocking(move || {
-        let mut guard = store.blocking_write();
-        let _abort = AbortOnPanic;
-        let out = guard.upsert_document(&path, &req.content);
-        if out.is_ok() {
-            let _ = guard.auto_vacuum();
-        }
-        out
-    })
-    .await
-    .map_err(panicked)?
-    .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let content = req.content;
+    let (id, created) = change_store(state.store, move |s| s.upsert_document(&path, &content))
+        .await
+        .map_err(panicked)?
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(
         serde_json::json!({ "path": req.path, "document_id": id, "created": created }),
     ))
@@ -433,19 +443,10 @@ pub(crate) async fn serve_delete_document(
     require(&access, Scope::Documents)?;
     require_writable(&state)?;
     let path = valid_document_path(&q.path).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
-    let store = state.store;
-    let removed = tokio::task::spawn_blocking(move || {
-        let mut guard = store.blocking_write();
-        let _abort = AbortOnPanic;
-        let out = guard.remove_document(&path);
-        if out.is_ok() {
-            let _ = guard.auto_vacuum();
-        }
-        out
-    })
-    .await
-    .map_err(panicked)?
-    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let removed = change_store(state.store, move |s| s.remove_document(&path))
+        .await
+        .map_err(panicked)?
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     if removed {
         Ok(Json(serde_json::json!({ "path": q.path, "deleted": true })))
     } else {
@@ -495,5 +496,62 @@ mod tests {
         let guard = store.write().await;
         let engine = SqlEngine::new(&guard).unwrap();
         assert!(engine.execute("SELECT * FROM t").is_err());
+    }
+
+    #[test]
+    fn waiting_for_the_store_occupies_no_blocking_thread() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_time()
+            .build()
+            .unwrap();
+        let finished = runtime.block_on(async {
+            let store = SharedStore::default();
+            let state = ServeState {
+                store: Arc::clone(&store),
+                writable: true,
+                sql_slots: Arc::new(Semaphore::new(1)),
+                max_intermediate_rows: None,
+            };
+            let held = Arc::clone(&store).write_owned().await;
+            // The statement queues for the lock ahead of the document changes.
+            let sql = tokio::spawn(serve_sql(
+                State(state.clone()),
+                Extension(Access::full("test")),
+                Extension(RequestTimeout(None)),
+                HeaderMap::new(),
+                Json(SqlRequest {
+                    query: "CREATE TABLE t (a TEXT)".into(),
+                }),
+            ));
+            tokio::task::yield_now().await;
+            let put = tokio::spawn(serve_put_document(
+                State(state.clone()),
+                Extension(Access::full("test")),
+                Json(PutDocument {
+                    path: "a.md".into(),
+                    content: "# a".into(),
+                }),
+            ));
+            let delete = tokio::spawn(serve_delete_document(
+                State(state),
+                Extension(Access::full("test")),
+                axum::extract::Query(DocumentPath {
+                    path: "a.md".into(),
+                }),
+            ));
+            tokio::task::yield_now().await;
+            drop(held);
+
+            tokio::time::timeout(Duration::from_secs(10), async {
+                assert!(sql.await.unwrap().is_ok());
+                assert!(put.await.unwrap().is_ok());
+                assert!(delete.await.unwrap().is_ok());
+            })
+            .await
+        });
+        // A deadlocked blocking thread must not hang the test.
+        runtime.shutdown_timeout(Duration::from_secs(1));
+        finished.expect("requests deadlocked");
     }
 }
