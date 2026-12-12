@@ -465,12 +465,17 @@ pub(crate) struct ServeArgs {
     pub(crate) shutdown_timeout: u64,
 
     /// Required API key (via Api-Key header or Authorization: Bearer <key>)
-    #[arg(long, env = "MQ_DB_API_KEY")]
+    #[arg(long, env = "MQ_DB_API_KEY", hide_env_values = true)]
     pub(crate) api_key: Option<String>,
 
     /// A second API key that can only read: it may run SELECT-like queries but not change
     /// data (SQL writes, PUT/DELETE /documents). Needs --api-key.
-    #[arg(long, env = "MQ_DB_READ_API_KEY", requires = "api_key")]
+    #[arg(
+        long,
+        env = "MQ_DB_READ_API_KEY",
+        hide_env_values = true,
+        requires = "api_key"
+    )]
     pub(crate) read_api_key: Option<String>,
 
     /// JSON file of API keys, each with an id, the SHA-256 of its secret and the scopes it
@@ -480,7 +485,7 @@ pub(crate) struct ServeArgs {
     pub(crate) keys_file: Option<PathBuf>,
 
     /// Required Basic auth credentials in user:password format
-    #[arg(long, env = "MQ_DB_BASIC_AUTH")]
+    #[arg(long, env = "MQ_DB_BASIC_AUTH", hide_env_values = true)]
     pub(crate) basic_auth: Option<String>,
 
     /// Path to TLS certificate file (PEM); requires --tls-key
@@ -525,6 +530,7 @@ pub(crate) struct EndpointArgs {
     #[arg(
         long,
         env = "MQ_DB_EMBED_ENDPOINT",
+        hide_env_values = true,
         default_value = "https://api.openai.com/v1"
     )]
     pub(crate) endpoint: String,

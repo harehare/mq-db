@@ -655,6 +655,62 @@ fn json_request_logs_carry_the_trace_id_and_never_the_sql() {
 }
 
 #[test]
+fn a_failing_statement_is_logged_without_its_sql() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let lines = run_logged(&db, &["--log-format", "json"], |addr| {
+        let (code, _) = post_sql(addr, "SELECT 'failing-literal' FROM no_such_table");
+        assert_eq!(code, 400);
+    });
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let line = lines[0].to_string();
+    assert!(
+        !line.contains("failing-literal") && !line.contains("no_such_table"),
+        "{line}"
+    );
+}
+
+fn help(args: &[&str], env: &[(&str, &str)]) -> String {
+    let out = Command::new(BIN)
+        .args(args)
+        .arg("--help")
+        .envs(env.iter().copied())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn serve_help_does_not_print_secrets_from_the_environment() {
+    let text = help(
+        &["serve"],
+        &[
+            ("MQ_DB_API_KEY", "help-api-secret"),
+            ("MQ_DB_READ_API_KEY", "help-read-secret"),
+            ("MQ_DB_BASIC_AUTH", "user:help-password"),
+        ],
+    );
+    assert!(text.contains("MQ_DB_API_KEY"), "{text}");
+    for secret in ["help-api-secret", "help-read-secret", "help-password"] {
+        assert!(!text.contains(secret), "{text}");
+    }
+}
+
+#[cfg(feature = "embed")]
+#[test]
+fn embedding_help_does_not_print_the_endpoint_from_the_environment() {
+    for command in ["embed", "find"] {
+        let text = help(
+            &[command],
+            &[("MQ_DB_EMBED_ENDPOINT", "https://u:help-password@host/v1")],
+        );
+        assert!(text.contains("MQ_DB_EMBED_ENDPOINT"), "{text}");
+        assert!(!text.contains("help-password"), "{text}");
+    }
+}
+
+#[test]
 fn without_log_format_nothing_is_logged_per_request() {
     let dir = tempfile::tempdir().unwrap();
     let db = make_store(dir.path());
@@ -670,10 +726,11 @@ fn slow_queries_are_logged_even_without_log_format() {
     let db = make_store(dir.path());
     // 0 ms: every query counts as slow; health probes are never "queries".
     let lines = run_logged(&db, &["--slow-query-ms", "0"], |addr| {
-        assert_eq!(post_sql(addr, "SELECT 1 AS n").0, 200);
+        assert_eq!(post_sql(addr, "SELECT 'slow-literal' AS n").0, 200);
         get(addr, "/health/live", None);
     });
     assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(!lines[0].to_string().contains("slow-literal"));
     assert_eq!(
         (
             lines[0]["msg"].as_str(),

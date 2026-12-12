@@ -693,6 +693,22 @@ mod tests {
     }
 
     #[test]
+    fn transport_errors_do_not_quote_endpoint_secrets() {
+        for endpoint in [
+            "ftp://user:hunter2@host/v1",
+            "//user:hunter2@host/v1",
+            "http://user:hunter2@bad host/v1",
+            "http://127.0.0.1:1/v1?key=hunter2",
+        ] {
+            let mut c = cfg(endpoint.into());
+            c.api_key = Some("sk-secret".into());
+            let err = embed_batch(&c, &["a".into()]).unwrap_err().to_string();
+            assert!(!err.contains("hunter2"), "{err}");
+            assert!(!err.contains("sk-secret"), "{err}");
+        }
+    }
+
+    #[test]
     fn sync_rejects_changed_dimensions_even_with_nothing_to_embed() {
         let (endpoint, requests) = mock_server();
         let store = store_with(&["# T\n\nbody\n"]);
