@@ -31,9 +31,9 @@ It embeds the blocks that have no row in the table yet, in batches, and deletes 
 | `--rebuild` | off | Replace every stored embedding |
 | `--no-index` | off | Do not build or refresh the [HNSW index](#hnsw-index) |
 
-The table remembers which model produced its vectors. Running with a different `--model` is refused, because vectors from different models cannot be compared; pass `--rebuild` or use another `--table`.
+The table remembers which model produced its vectors. Running with a different `--model` is refused, because vectors from different models cannot be compared; pass `--rebuild` or use another `--table`. A `--dimensions` that differs from the stored vector size is refused the same way.
 
-Search it with the query from [Searching](#searching), or with an [HNSW index](#hnsw-index) for large tables. Failed requests are retried twice; text is sent to the configured endpoint, so use a local server for private documents.
+Search it with the query from [Searching](#searching), or with an [HNSW index](#hnsw-index) for large tables. Rate limits (429), request timeouts (408), server errors and network failures are retried twice with exponential backoff, waiting for `Retry-After` (up to 60 seconds) when the server sends it; other errors fail at once. Connecting is limited to 10 seconds, and waiting for the response to 60. Credentials and query strings in the endpoint URL are left out of error messages; text is sent to the configured endpoint, so use a local server for private documents.
 
 ## Bring your own embeddings
 
