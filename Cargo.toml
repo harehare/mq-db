@@ -48,6 +48,10 @@ proptest = "1.12.0"
 name = "store"
 harness = false
 
+[[bench]]
+name = "sql_latency"
+harness = false
+
 [[bin]]
 name = "mq-db"
 path = "src/main.rs"

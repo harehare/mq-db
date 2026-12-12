@@ -45,8 +45,19 @@ jobs:
         run: cargo nextest run
         env:
           NEXTEST_RETRIES: 3
-      - name: Build benchmarks
-        run: cargo bench --no-run
+
+  bench:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
+      - uses: Swatinem/rust-cache@v2.9.3
+      - name: Run benchmarks
+        run: cargo bench
+      - name: Compare against thresholds
+        run: python3 scripts/check_bench.py
 
   format-check:
     runs-on: ubuntu-latest

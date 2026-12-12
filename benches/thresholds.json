@@ -1,0 +1,22 @@
+{
+  "_comment": "Ceilings in ms, roughly 4-5x the local (Apple Silicon) result so shared CI runners don't flake; tighten as CI history accumulates. Gross regressions only.",
+  "criterion_median_ms": {
+    "index_2k_docs": 200,
+    "sql_group_by": 20,
+    "sql_group_by_many": 50,
+    "sql_fts_match": 15,
+    "sql_bm25_top5": 100,
+    "sql_join_nonequi": 1000,
+    "sql_left_join_equi": 100,
+    "sql_join_documents": 80,
+    "vector_search_exact_10k": 120,
+    "vector_search_hnsw_10k": 0.5
+  },
+  "sql_latency_p95_ms": {
+    "count": 20,
+    "group_by": 25,
+    "join": 50,
+    "bm25_top5": 80,
+    "scan_filter": 20
+  }
+}
