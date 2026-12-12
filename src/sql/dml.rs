@@ -174,13 +174,11 @@ impl SqlEngine<'_> {
             check_constraints(table, state, &new_rows)?;
             limits::commit_point()?;
             let previous = (
-                state.rows.clone(),
+                std::mem::replace(&mut state.rows, new_rows),
                 state.first_row_page,
                 state.last_row_page,
-                state.segments.clone(),
+                std::mem::replace(&mut state.segments, new_segments),
             );
-            state.rows = new_rows;
-            state.segments = new_segments;
             // Dropped under the write lock so a search never pairs a
             // surviving index with the changed rows.
             self.store.drop_vector_indexes_for_table(table);

@@ -10,7 +10,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, Semaphore};
 
 use axum::{
     Extension,
@@ -30,7 +30,7 @@ use serde::Deserialize;
 use super::keys::{Access, Scope};
 use super::security::{KeyId, RequestTimeout};
 
-pub(crate) type SharedStore = Arc<std::sync::RwLock<DocumentStore>>;
+pub(crate) type SharedStore = Arc<tokio::sync::RwLock<DocumentStore>>;
 
 #[derive(Clone)]
 pub(crate) struct ServeState {
@@ -66,6 +66,20 @@ impl Drop for AbortOnPanic {
             std::process::abort();
         }
     }
+}
+
+/// `None` if `deadline` passes before `future` finishes.
+async fn before<F: Future>(deadline: Option<Instant>, future: F) -> Option<F::Output> {
+    match deadline {
+        Some(d) => tokio::time::timeout_at(d.into(), future).await.ok(),
+        None => Some(future.await),
+    }
+}
+
+/// The store lock, taken before the blocking work starts.
+enum StoreGuard {
+    Read(OwnedRwLockReadGuard<DocumentStore>),
+    Write(OwnedRwLockWriteGuard<DocumentStore>),
 }
 
 /// The response to a task that panicked. The message stays in the server log.
@@ -133,14 +147,21 @@ pub(crate) async fn serve_sql(
     let deadline = timeout.map(|d| Instant::now() + d);
     let timed_out = || err(StatusCode::REQUEST_TIMEOUT, "Request timed out");
     // Nothing has started while waiting, so a change may give up here too.
-    let slot = state.sql_slots.acquire_owned();
-    let permit = match deadline {
-        Some(d) => tokio::time::timeout_at(d.into(), slot)
+    let permit = before(deadline, state.sql_slots.acquire_owned())
+        .await
+        .ok_or_else(timed_out)?
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    // Changes take the exclusive guard so they don't interleave.
+    let guard = if class == StatementClass::Read {
+        before(deadline, store.read_owned())
             .await
-            .map_err(|_| timed_out())?,
-        None => slot.await,
+            .map(StoreGuard::Read)
+    } else {
+        before(deadline, store.write_owned())
+            .await
+            .map(StoreGuard::Write)
     }
-    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    .ok_or_else(timed_out)?;
     let limits = QueryLimits {
         deadline,
         max_intermediate_rows: state.max_intermediate_rows,
@@ -151,37 +172,32 @@ pub(crate) async fn serve_sql(
     let task = tokio::task::spawn_blocking(move || {
         // Held until the work ends, not just until the client is answered.
         let _permit = permit;
-        // Changes take the exclusive guard so they don't interleave.
-        if class == StatementClass::Read {
-            let guard = store.read().unwrap_or_else(|p| p.into_inner());
-            SqlEngine::new(&guard).and_then(|e| {
+        match guard {
+            StoreGuard::Read(guard) => SqlEngine::new(&guard).and_then(|e| {
                 e.deny_files()
                     .with_limits(limits)
                     .cancel_on(flag)
                     .execute_parsed(&parsed)
-            })
-        } else {
-            let mut guard = store.write().unwrap_or_else(|p| p.into_inner());
-            let _abort = AbortOnPanic;
-            let out = SqlEngine::new(&guard).and_then(|e| {
-                e.deny_files()
-                    .with_limits(limits)
-                    .cancel_on(flag)
-                    .execute_parsed(&parsed)
-            });
-            if out.is_ok() {
-                let _ = guard.auto_vacuum();
+            }),
+            StoreGuard::Write(mut guard) => {
+                let _abort = AbortOnPanic;
+                let out = SqlEngine::new(&guard).and_then(|e| {
+                    e.deny_files()
+                        .with_limits(limits)
+                        .cancel_on(flag)
+                        .execute_parsed(&parsed)
+                });
+                if out.is_ok() {
+                    let _ = guard.auto_vacuum();
+                }
+                out
             }
-            out
         }
     });
     // A change is awaited, as only the engine knows whether it committed.
-    let joined = match deadline.filter(|_| class == StatementClass::Read) {
-        Some(d) => tokio::time::timeout_at(d.into(), task)
-            .await
-            .map_err(|_| timed_out())?,
-        None => task.await,
-    };
+    let joined = before(deadline.filter(|_| class == StatementClass::Read), task)
+        .await
+        .ok_or_else(timed_out)?;
     let out = joined.map_err(panicked)?.map_err(|e| {
         if e.is_timeout() {
             timed_out()
@@ -206,9 +222,7 @@ pub(crate) async fn serve_sql(
 pub(crate) async fn serve_health(
     State(ServeState { store, .. }): State<ServeState>,
 ) -> Json<serde_json::Value> {
-    Json(
-        serde_json::json!({ "status": "ok", "documents": store.read().unwrap_or_else(|p| p.into_inner()).len() }),
-    )
+    Json(serde_json::json!({ "status": "ok", "documents": store.read().await.len() }))
 }
 
 #[derive(Clone)]
@@ -299,7 +313,7 @@ pub(crate) async fn serve_metrics(
     let facts = mq_db::metrics::StoreFacts {
         version: env!("CARGO_PKG_VERSION"),
         store_format: mq_db::storage::page::FILE_VERSION,
-        documents: h.store.read().unwrap_or_else(|p| p.into_inner()).len(),
+        documents: h.store.read().await.len(),
         store_bytes: std::fs::metadata(&h.db).map(|m| m.len()).unwrap_or(0),
         writable: h.writable,
     };
@@ -323,7 +337,7 @@ pub(crate) async fn serve_version(
         "version": env!("CARGO_PKG_VERSION"),
         "store_format": mq_db::storage::page::FILE_VERSION,
         "store_bytes": store_bytes,
-        "documents": h.store.read().unwrap_or_else(|p| p.into_inner()).len(),
+        "documents": h.store.read().await.len(),
     })))
 }
 
@@ -395,7 +409,7 @@ pub(crate) async fn serve_put_document(
     let path = valid_document_path(&req.path).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     let store = state.store;
     let (id, created) = tokio::task::spawn_blocking(move || {
-        let mut guard = store.write().unwrap_or_else(|p| p.into_inner());
+        let mut guard = store.blocking_write();
         let _abort = AbortOnPanic;
         let out = guard.upsert_document(&path, &req.content);
         if out.is_ok() {
@@ -421,7 +435,7 @@ pub(crate) async fn serve_delete_document(
     let path = valid_document_path(&q.path).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     let store = state.store;
     let removed = tokio::task::spawn_blocking(move || {
-        let mut guard = store.write().unwrap_or_else(|p| p.into_inner());
+        let mut guard = store.blocking_write();
         let _abort = AbortOnPanic;
         let out = guard.remove_document(&path);
         if out.is_ok() {
@@ -444,4 +458,42 @@ pub(crate) fn err(
     e: impl std::fmt::Display,
 ) -> (StatusCode, Json<serde_json::Value>) {
     (status, Json(serde_json::json!({ "error": e.to_string() })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_change_waiting_for_the_store_times_out_and_is_not_applied() {
+        let store = SharedStore::default();
+        let state = ServeState {
+            store: Arc::clone(&store),
+            writable: true,
+            sql_slots: Arc::new(Semaphore::new(1)),
+            max_intermediate_rows: None,
+        };
+        let held = Arc::clone(&store).read_owned().await;
+        let request = serve_sql(
+            State(state),
+            Extension(Access::full("test")),
+            Extension(RequestTimeout(Some(Duration::from_millis(50)))),
+            HeaderMap::new(),
+            Json(SqlRequest {
+                query: "CREATE TABLE t (a TEXT)".into(),
+            }),
+        );
+        // Bounded, so that waiting for the lock regardless fails the test.
+        let (status, _) = tokio::time::timeout(Duration::from_secs(10), request)
+            .await
+            .expect("the request outlived its deadline")
+            .unwrap_err();
+        assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
+        drop(held);
+
+        // Queues behind any write the request might have left.
+        let guard = store.write().await;
+        let engine = SqlEngine::new(&guard).unwrap();
+        assert!(engine.execute("SELECT * FROM t").is_err());
+    }
 }

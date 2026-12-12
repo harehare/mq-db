@@ -553,8 +553,13 @@ impl<'a> SqlEngine<'a> {
                 let key = |row: &[String]| -> Vec<String> {
                     group.iter().map(|&i| row[i].clone()).collect()
                 };
-                let mut seen: std::collections::HashSet<Vec<String>> =
-                    state.rows.iter().map(|r| key(r)).collect();
+                let mut seen = std::collections::HashSet::with_capacity(state.rows.len());
+                for row in &state.rows {
+                    if limits::stop() {
+                        limits::check()?;
+                    }
+                    seen.insert(key(row));
+                }
                 for row in &new_rows {
                     if limits::stop() {
                         limits::check()?;
