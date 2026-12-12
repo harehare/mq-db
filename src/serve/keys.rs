@@ -1,6 +1,13 @@
 //! API keys and what each may do.
 
-use std::{path::Path, sync::Arc};
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, SystemTime},
+};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -89,6 +96,15 @@ struct Entry {
     id: Arc<str>,
     hash: [u8; 32],
     scopes: Scopes,
+    expires_at: Option<SystemTime>,
+    /// Set once the expiry has been reported, so retries don't flood the log.
+    reported: Arc<AtomicBool>,
+}
+
+impl Entry {
+    fn expired(&self, now: SystemTime) -> bool {
+        self.expires_at.is_some_and(|t| now >= t)
+    }
 }
 
 /// The keys a server accepts. Secrets are kept only as SHA-256 hashes.
@@ -109,6 +125,9 @@ pub(crate) struct FileKey {
     pub(crate) id: String,
     pub(crate) sha256: String,
     pub(crate) scopes: Vec<Scope>,
+    /// RFC 3339 in UTC, such as `2027-03-01T00:00:00Z`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) expires_at: Option<String>,
 }
 
 /// Keys shorter than this draw a startup warning.
@@ -134,6 +153,17 @@ fn unhex(s: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+/// The `expires_at` value for a key that lasts `ttl` from `now`.
+pub(crate) fn expiry_after(now: SystemTime, ttl: Duration) -> anyhow::Result<String> {
+    // Later times cannot be written as RFC 3339.
+    let last = humantime::parse_rfc3339("9999-12-31T23:59:59Z")?;
+    let at = now
+        .checked_add(ttl)
+        .filter(|t| *t <= last)
+        .ok_or_else(|| anyhow::anyhow!("the expiry is too far in the future"))?;
+    Ok(humantime::format_rfc3339_seconds(at).to_string())
+}
+
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
@@ -153,6 +183,8 @@ impl KeySet {
             id: id.into(),
             hash: hash_secret(secret),
             scopes,
+            expires_at: None,
+            reported: Arc::default(),
         });
         self
     }
@@ -189,11 +221,29 @@ impl KeySet {
                     k.id
                 );
             }
-            self.entries.push(Entry {
+            let expires_at = k
+                .expires_at
+                .as_deref()
+                .map(humantime::parse_rfc3339)
+                .transpose()
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "invalid keys file: key {:?} needs expires_at like \"2027-03-01T00:00:00Z\": {e}",
+                        k.id
+                    )
+                })?;
+            let entry = Entry {
                 id: k.id.into(),
                 hash,
                 scopes: Scopes::of(&k.scopes),
-            });
+                expires_at,
+                reported: Arc::default(),
+            };
+            // Kept, not dropped: an empty set would mean no authentication.
+            if entry.expired(SystemTime::now()) {
+                eprintln!("mq-db: warning: key {:?} has expired", entry.id);
+            }
+            self.entries.push(entry);
         }
         Ok(self)
     }
@@ -204,8 +254,13 @@ impl KeySet {
         self.with_file(&text)
     }
 
-    /// The access for `secret`. Checks every key to avoid timing leaks.
+    /// The access for `secret`, unless its key has expired.
     pub(crate) fn authenticate(&self, secret: &str) -> Option<Access> {
+        self.authenticate_at(secret, SystemTime::now())
+    }
+
+    /// Checks every key to avoid timing leaks.
+    fn authenticate_at(&self, secret: &str, now: SystemTime) -> Option<Access> {
         let hash = hash_secret(secret);
         let mut found = None;
         for e in &self.entries {
@@ -216,13 +271,20 @@ impl KeySet {
                 .fold(0u8, |acc, (a, b)| acc | (a ^ b))
                 == 0;
             if same && found.is_none() {
-                found = Some(Access {
-                    key_id: e.id.clone(),
-                    scopes: e.scopes,
-                });
+                found = Some(e);
             }
         }
-        found
+        let e = found?;
+        if e.expired(now) {
+            if !e.reported.swap(true, Ordering::Relaxed) {
+                eprintln!("mq-db: refused key {:?}: it has expired", e.id);
+            }
+            return None;
+        }
+        Some(Access {
+            key_id: e.id.clone(),
+            scopes: e.scopes,
+        })
     }
 }
 
@@ -322,6 +384,41 @@ mod tests {
             .unwrap();
         assert!(both.authenticate("main").unwrap().has(Scope::Schema));
         assert!(!both.authenticate("other").unwrap().has(Scope::Schema));
+    }
+
+    #[test]
+    fn a_key_stops_working_at_its_expiry() {
+        let at = "2100-01-01T00:00:00Z";
+        let text = file(&[entry("a", "s", r#""read""#)])
+            .replace(r#""id""#, &format!(r#""expires_at":"{at}","id""#));
+        let set = KeySet::default().with_file(&text).unwrap();
+        let end = humantime::parse_rfc3339(at).unwrap();
+        let before = end - Duration::from_secs(1);
+        assert!(set.authenticate_at("s", before).is_some());
+        assert!(set.authenticate_at("s", end).is_none());
+
+        // An expired key still counts, so the server does not become open.
+        let past = text.replace(at, "2000-01-01T00:00:00Z");
+        let set = KeySet::default().with_file(&past).unwrap();
+        assert!(!set.is_empty());
+        assert!(set.authenticate("s").is_none());
+
+        for bad in ["2100-01-01", "2100-01-01T00:00:00+09:00", "soon"] {
+            let err = KeySet::default()
+                .with_file(&text.replace(at, bad))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("expires_at"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn an_expiry_is_counted_from_now() {
+        let now = humantime::parse_rfc3339("2027-01-01T00:00:00Z").unwrap();
+        let day = Duration::from_secs(86_400);
+        assert_eq!(expiry_after(now, day).unwrap(), "2027-01-02T00:00:00Z");
+        assert!(expiry_after(now, Duration::MAX).is_err());
+        assert!(expiry_after(now, day * 4_000_000).is_err());
     }
 
     #[test]

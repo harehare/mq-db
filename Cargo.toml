@@ -33,6 +33,7 @@ regex = "1.13.1"
 fs2 = "0.4"
 saphyr = "0.4.1"
 ureq = { version = "3", features = ["json"], optional = true }
+humantime = "2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
