@@ -1,8 +1,10 @@
 //! `UPDATE`/`DELETE`/`INSERT` on `blocks` with write-back to Markdown files.
 
+use super::cancel::{CancelScope, CommitScope};
 use super::engine::SqlEngine;
 use super::expr::{eval_expr, retain_matching};
 use super::inline_edit;
+use super::limits::{self, LimitScope, QueryLimits};
 use super::output::QueryOutput;
 use super::parsed::{Kind, ParsedStatement};
 use super::rewrite::fold_constants;
@@ -18,6 +20,8 @@ use sqlparser::ast::{
     AssignmentTarget, Expr, FromTable, Insert, SetExpr, Statement, TableFactor, TableObject,
     TableWithJoins, Values,
 };
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 /// A row targeted by `UPDATE`/`DELETE`, keyed by `(document_id, pre)` since the
 /// SQL `id` column is not stored on [`Block`].
@@ -93,9 +97,13 @@ fn collect_matched_edits(
         let resolved = fold_constants(&engine.resolve_subqueries(sel, None)?);
         retain_matching(&mut rows, &resolved);
     }
+    limits::check()?;
 
     rows.iter()
         .map(|row| {
+            if limits::stop() {
+                limits::check()?;
+            }
             let document_id = row
                 .get("document_id")
                 .and_then(Value::as_i64)
@@ -462,6 +470,8 @@ fn commit_patches(store: &mut DocumentStore, patches: &[Patch]) -> Result<(), Mq
             )));
         }
     }
+    // The last chance to abort: files are written from here on.
+    limits::commit_point()?;
     let restore = |patches: &[Patch]| -> Vec<String> {
         patches
             .iter()
@@ -512,6 +522,7 @@ fn apply_matched_edits(
     let mut affected = 0usize;
     let mut patches = Vec::with_capacity(by_doc.len());
     for (doc_id, doc_edits) in by_doc {
+        limits::check()?;
         let (path, original, mut actions) = {
             let doc = store
                 .get_document(doc_id)
@@ -754,6 +765,7 @@ fn apply_new_blocks(
     let mut inserted = 0usize;
     let mut patches = Vec::with_capacity(by_doc.len());
     for (doc_id, doc_specs) in by_doc {
+        limits::check()?;
         /// What to write for one inserted block.
         enum Rendered {
             /// Ready-made text, separated from its neighbours by blank lines.
@@ -926,6 +938,7 @@ impl DocumentStore {
         &mut self,
         parsed: &ParsedStatement,
     ) -> Result<QueryOutput, MqdbError> {
+        let _commit_scope = CommitScope::enter();
         // Mutations read and replace `documents` in place.
         self.make_resident()?;
         let out = self.execute_parsed_mut_inner(parsed)?;
@@ -934,6 +947,20 @@ impl DocumentStore {
             eprintln!("mq-db: auto-vacuum failed: {e}");
         }
         Ok(out)
+    }
+
+    /// [`execute_parsed_mut`](Self::execute_parsed_mut), aborted once `limits`
+    /// are exceeded or `cancel` becomes true. An aborted statement changes
+    /// nothing; see [`SqlEngine::cancel_on`].
+    pub fn execute_parsed_mut_bounded(
+        &mut self,
+        parsed: &ParsedStatement,
+        limits: QueryLimits,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<QueryOutput, MqdbError> {
+        let _limit_scope = LimitScope::enter(limits);
+        let _cancel_scope = CancelScope::enter(cancel);
+        self.execute_parsed_mut(parsed)
     }
 
     fn execute_parsed_mut_inner(

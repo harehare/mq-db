@@ -1,5 +1,7 @@
 use thiserror::Error;
 
+pub(crate) const TIME_LIMIT_EXCEEDED: &str = "query exceeded its time limit";
+
 #[derive(Debug, Error)]
 pub enum MqdbError {
     #[error("I/O error: {0}")]
@@ -25,4 +27,11 @@ pub enum MqdbError {
 
     #[error("embedding error: {0}")]
     Embed(String),
+}
+
+impl MqdbError {
+    /// Whether a statement was aborted by [`QueryLimits::deadline`](crate::QueryLimits).
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::SqlExec(m) if m == TIME_LIMIT_EXCEEDED)
+    }
 }

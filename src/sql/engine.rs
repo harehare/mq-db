@@ -1,6 +1,6 @@
 //! `SqlEngine` and statement dispatch.
 
-use super::cancel::{CancelScope, cancelled};
+use super::cancel::{CancelScope, CommitScope, cancelled};
 use super::fts::{BM25_CACHE, QUERY_HAS_BM25, QUERY_TOKENIZER};
 use super::limits::{LimitScope, QueryLimits};
 use super::output::QueryOutput;
@@ -91,8 +91,9 @@ impl<'a> SqlEngine<'a> {
         self
     }
 
-    /// Makes read statements fail soon after `flag` becomes true. Statements
-    /// that change data ignore it, so a change is never half applied.
+    /// Makes statements fail soon after `flag` becomes true. A change is aborted
+    /// only before it is applied, so it is never half applied; once applying has
+    /// started it runs to the end and succeeds.
     #[must_use]
     pub fn cancel_on(mut self, flag: Arc<AtomicBool>) -> Self {
         self.cancel = Some(flag);
@@ -128,13 +129,14 @@ impl<'a> SqlEngine<'a> {
 
     /// [`execute`](Self::execute) for an already parsed statement.
     pub fn execute_parsed(&self, parsed: &ParsedStatement) -> Result<QueryOutput, MqdbError> {
+        let _commit_scope = CommitScope::enter();
         let _cancel_scope = self
             .cancel
             .as_ref()
-            .filter(|_| parsed.class() == StatementClass::Read)
             .map(|f| CancelScope::enter(Arc::clone(f)));
         let result = self.execute_scoped(parsed);
-        if cancelled() {
+        // Changes check at their commit point instead.
+        if parsed.class() == StatementClass::Read && cancelled() {
             return Err(MqdbError::SqlExec("query cancelled".into()));
         }
         result
@@ -242,6 +244,7 @@ impl<'a> SqlEngine<'a> {
                     )
                 })?;
                 let alias = DatabaseAlias::parse(&schema_name.value)?;
+                super::limits::commit_point()?;
                 self.store.attach(alias, std::path::Path::new(&path))?;
                 Ok(ok_result())
             }

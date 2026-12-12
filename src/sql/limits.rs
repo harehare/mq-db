@@ -1,7 +1,8 @@
 //! Deadline, cancellation and intermediate-row cap for one statement.
 
-use super::cancel::cancelled;
+use super::cancel::{cancelled, committed, set_committed};
 use crate::MqdbError;
+use crate::error::TIME_LIMIT_EXCEEDED;
 use std::cell::Cell;
 use std::time::Instant;
 
@@ -48,7 +49,10 @@ fn expired_now() -> bool {
 }
 
 /// For row loops: whether to give up. The caller must then reach [`check`].
-pub(super) fn stop() -> bool {
+pub(crate) fn stop() -> bool {
+    if committed() {
+        return false;
+    }
     let ticks = TICKS.get().wrapping_add(1);
     TICKS.set(ticks);
     if cancelled() {
@@ -61,13 +65,24 @@ pub(super) fn stop() -> bool {
     }
 }
 
-pub(super) fn check() -> Result<(), MqdbError> {
+pub(crate) fn check() -> Result<(), MqdbError> {
+    if committed() {
+        return Ok(());
+    }
     if cancelled() {
         return Err(MqdbError::SqlExec("query cancelled".into()));
     }
     if expired_now() {
-        return Err(MqdbError::SqlExec("query exceeded its time limit".into()));
+        return Err(MqdbError::SqlExec(TIME_LIMIT_EXCEEDED.into()));
     }
+    Ok(())
+}
+
+/// Call right before applying a change: the last chance to abort it. After this
+/// the statement runs to the end, so it is never half applied.
+pub(super) fn commit_point() -> Result<(), MqdbError> {
+    check()?;
+    set_committed();
     Ok(())
 }
 

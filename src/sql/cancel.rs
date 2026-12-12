@@ -1,21 +1,47 @@
 //! Cooperative query cancellation.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 thread_local! {
     static FLAG: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+    // Set once a statement starts applying its change; nothing may stop it then.
+    static COMMITTED: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Row loops stop early on this; the partial result is discarded by
-/// `execute_parsed`. Never check it while building a cache that outlives the query.
+pub(super) fn committed() -> bool {
+    COMMITTED.get()
+}
+
+pub(super) fn set_committed() {
+    COMMITTED.set(true);
+}
+
+/// Scopes [`committed`] to one statement.
+pub(super) struct CommitScope(bool);
+
+impl CommitScope {
+    pub(super) fn enter() -> Self {
+        Self(COMMITTED.replace(false))
+    }
+}
+
+impl Drop for CommitScope {
+    fn drop(&mut self) {
+        COMMITTED.set(self.0);
+    }
+}
+
+/// Row loops stop early on this; the partial result must never be returned or
+/// applied. Never check it while building a cache that outlives the query.
 pub(super) fn cancelled() -> bool {
-    FLAG.with(|f| {
-        f.borrow()
-            .as_ref()
-            .is_some_and(|f| f.load(Ordering::Relaxed))
-    })
+    !committed()
+        && FLAG.with(|f| {
+            f.borrow()
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::Relaxed))
+        })
 }
 
 pub(super) struct CancelScope(Option<Arc<AtomicBool>>);

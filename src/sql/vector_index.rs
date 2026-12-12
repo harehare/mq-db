@@ -2,6 +2,7 @@
 //! table function.
 
 use super::engine::SqlEngine;
+use super::limits;
 use super::output::QueryOutput;
 use super::plan::{expr_int_val, expr_str_val};
 use super::rows::{qualify_row, require_unqualified};
@@ -121,6 +122,7 @@ impl SqlEngine<'_> {
                 String::new()
             }
         );
+        limits::commit_point()?;
         self.store
             .put_vector_index(name.clone(), table, column, table_rows, index);
         if let Err(e) = self.store.flush_catalog_for(self.session_id) {
@@ -148,6 +150,7 @@ impl SqlEngine<'_> {
         {
             return Err(err(format!("index '{missing}' does not exist")));
         }
+        limits::commit_point()?;
         let removed = self.store.take_vector_indexes(&names);
         let dropped = removed.len();
         if dropped > 0 {
@@ -322,6 +325,7 @@ fn exact_search(rows: &[Vec<String>], col: usize, query: &[f32], k: usize) -> Ve
     let mut scored: Vec<(usize, f32)> = rows
         .iter()
         .enumerate()
+        .take_while(|_| !limits::stop())
         .filter_map(|(i, row)| {
             let v = normalized(&parse_vector_text(row.get(col)?)?)?;
             (v.len() == q.len()).then(|| (i, crate::vector::dot(&v, &q)))

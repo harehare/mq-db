@@ -1,6 +1,7 @@
 //! `COPY (query) TO 'file'` and `COPY table TO 'file'`.
 
 use super::engine::SqlEngine;
+use super::limits;
 use super::output::QueryOutput;
 use super::parsed::ParsedStatement;
 use super::value::Value;
@@ -131,6 +132,7 @@ impl SqlEngine<'_> {
             text.split_once('\n')
                 .map_or(String::new(), |(_, rest)| rest.to_string())
         };
+        limits::commit_point()?;
         std::fs::write(path, text)
             .map_err(|e| MqdbError::SqlExec(format!("COPY: cannot write {path}: {e}")))?;
         Ok(QueryOutput {

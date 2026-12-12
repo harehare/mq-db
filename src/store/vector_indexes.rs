@@ -161,6 +161,9 @@ impl DocumentStore {
         let mut index: Option<HnswIndex> = None;
         let mut skipped = 0usize;
         for (row_no, row) in state.rows.iter().enumerate() {
+            if crate::sql::limits::stop() {
+                crate::sql::limits::check()?;
+            }
             let Some(vec) = row.get(col).and_then(|v| parse_vector_text(v)) else {
                 skipped += 1;
                 continue;

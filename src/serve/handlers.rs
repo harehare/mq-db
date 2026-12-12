@@ -46,7 +46,7 @@ pub(crate) struct SqlRequest {
     pub(crate) query: String,
 }
 
-/// Cancels the running read once the request is gone.
+/// Cancels the running statement once the request is gone.
 #[derive(Default)]
 struct CancelOnDrop(Arc<AtomicBool>);
 
@@ -141,13 +141,11 @@ pub(crate) async fn serve_sql(
         None => slot.await,
     }
     .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    // Only a read may be abandoned at the deadline; a change is awaited.
-    let deadline = deadline.filter(|_| class == StatementClass::Read);
     let limits = QueryLimits {
         deadline,
         max_intermediate_rows: state.max_intermediate_rows,
     };
-    // Dropped with this future: on client disconnect or at the deadline.
+    // Dropped with this future: on client disconnect, or at a read's deadline.
     let cancel = CancelOnDrop::default();
     let flag = Arc::clone(&cancel.0);
     let task = tokio::task::spawn_blocking(move || {
@@ -165,24 +163,31 @@ pub(crate) async fn serve_sql(
         } else {
             let mut guard = store.write().unwrap_or_else(|p| p.into_inner());
             let _abort = AbortOnPanic;
-            let out = SqlEngine::new(&guard)
-                .and_then(|e| e.deny_files().with_limits(limits).execute_parsed(&parsed));
+            let out = SqlEngine::new(&guard).and_then(|e| {
+                e.deny_files()
+                    .with_limits(limits)
+                    .cancel_on(flag)
+                    .execute_parsed(&parsed)
+            });
             if out.is_ok() {
                 let _ = guard.auto_vacuum();
             }
             out
         }
     });
-    let joined = match deadline {
+    // A change is awaited, as only the engine knows whether it committed.
+    let joined = match deadline.filter(|_| class == StatementClass::Read) {
         Some(d) => tokio::time::timeout_at(d.into(), task)
             .await
             .map_err(|_| timed_out())?,
         None => task.await,
     };
-    let out = joined.map_err(panicked)?.map_err(|e| match deadline {
-        // The engine may notice the deadline before the timer does.
-        Some(d) if Instant::now() >= d => timed_out(),
-        _ => err(StatusCode::BAD_REQUEST, e),
+    let out = joined.map_err(panicked)?.map_err(|e| {
+        if e.is_timeout() {
+            timed_out()
+        } else {
+            err(StatusCode::BAD_REQUEST, e)
+        }
     })?;
     if !accepts_ndjson(&headers) {
         return Ok(Json(out.to_json_value()).into_response());
