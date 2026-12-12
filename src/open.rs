@@ -150,6 +150,19 @@ pub(crate) fn open_store_for_sql(db: &Path) -> anyhow::Result<DocumentStore> {
     open_store(db, true)
 }
 
+/// Opens the store read-only with every document left on disk until a query
+/// needs it (see [`DocumentStore::open_lazy`]). For statements that only read.
+pub(crate) fn open_store_lazy(db: &Path) -> anyhow::Result<DocumentStore> {
+    if !db.exists() {
+        anyhow::bail!(
+            "Store file not found: {}\nRun `mq-db index <files...>` to create it.",
+            db.display()
+        );
+    }
+    maybe_migrate(db)?;
+    DocumentStore::open_lazy(db).map_err(|e| anyhow::anyhow!("Failed to open store: {}", e))
+}
+
 /// Like [`open_store_for_sql`], but skips loading blocks and indexes when
 /// `with_blocks` is false (the query reads catalog metadata only).
 pub(crate) fn open_store(db: &Path, with_blocks: bool) -> anyhow::Result<DocumentStore> {

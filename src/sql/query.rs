@@ -642,16 +642,16 @@ impl<'a> SqlEngine<'a> {
         // that isn't actually about `from[0]` can drop rows that should
         // have survived the join. Same reasoning as `zone_filter` below.
         let single_unjoined_from = select.from.len() == 1 && select.from[0].joins.is_empty();
+        // Unlike `hint`, a skip has no later row-by-row recheck, so only
+        // allow it for a single un-joined FROM table (no alias ambiguity).
+        let zone_filter = where_expr.filter(|_| single_unjoined_from);
         let hint = if single_unjoined_from {
             where_expr
-                .map(|we| self.choose_best_hint(candidate_hints_for_where(we)))
+                .map(|we| self.choose_best_hint(candidate_hints_for_where(we), zone_filter))
                 .unwrap_or(IndexHint::FullScan)
         } else {
             IndexHint::FullScan
         };
-        // Unlike `hint`, a skip has no later row-by-row recheck, so only
-        // allow it for a single un-joined FROM table (no alias ambiguity).
-        let zone_filter = where_expr.filter(|_| single_unjoined_from);
         let windowed = window::has_window_or_qualify(select, order_by);
         if !windowed
             && let Some(prefix) = self.streamable_blocks_prefix(select)
@@ -894,7 +894,7 @@ impl<'a> SqlEngine<'a> {
         self.scan_blocks(&columns, hint, zone_filter, &mut |_| {
             nonempty = true;
             ControlFlow::Break(())
-        });
+        })?;
         let where_expr = select.selection.as_ref();
         if nonempty
             && let Some(we) = where_expr
@@ -946,7 +946,7 @@ impl<'a> SqlEngine<'a> {
                     agg.push(row);
                 }
                 ControlFlow::Continue(())
-            });
+            })?;
             return agg.finish(limit, offset).map(Some);
         }
 
@@ -982,7 +982,7 @@ impl<'a> SqlEngine<'a> {
                     }
                 }
                 ControlFlow::Continue(())
-            });
+            })?;
             return Ok(Some(QueryOutput {
                 columns: projection_columns(&select.projection, None, &known_columns),
                 rows: out,
@@ -1012,7 +1012,7 @@ impl<'a> SqlEngine<'a> {
                     top.offer(row);
                 }
                 ControlFlow::Continue(())
-            });
+            })?;
             return self
                 .project_and_aggregate(
                     select,
@@ -1030,7 +1030,7 @@ impl<'a> SqlEngine<'a> {
                 rows.push(row.clone());
             }
             ControlFlow::Continue(())
-        });
+        })?;
         self.project_and_aggregate(select, rows, order_by, limit, offset, &known_columns)
             .map(Some)
     }
@@ -1102,7 +1102,7 @@ impl<'a> SqlEngine<'a> {
         self.scan_table(&table, alias, &IndexHint::FullScan, None, &mut |row| {
             left_cols = Some(Arc::clone(&row.columns));
             ControlFlow::Break(())
-        });
+        })?;
         let Some(mut columns) = left_cols else {
             return Ok(None);
         };
@@ -1194,7 +1194,7 @@ impl<'a> SqlEngine<'a> {
                 return ControlFlow::Break(());
             }
             probe_chain(&mut probes, row, &mut emit)
-        });
+        })?;
         if let Some(e) = invalid {
             return Err(e);
         }

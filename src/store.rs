@@ -48,6 +48,7 @@ pub(crate) struct TxSnapshot {
 use mq_markdown::Markdown;
 
 mod ingest;
+pub(crate) mod lazy;
 mod persist;
 mod transaction;
 mod vector_indexes;
@@ -285,6 +286,9 @@ pub struct DocumentStore {
     /// Per-document secondary index cache (same order as `documents`).
     /// `None` means the index has not been built/loaded for that document yet.
     pub(crate) doc_indexes: Vec<Option<DocumentIndex>>,
+    /// Set by [`DocumentStore::open_lazy`]: documents with no blocks in
+    /// memory are read from here on demand.
+    pub(crate) lazy: Option<lazy::LazySource>,
     /// User-registered virtual tables: name → (columns, rows).
     /// Uses `RwLock` for interior mutability so `SqlEngine` can execute DDL
     /// (`CREATE TABLE`, `INSERT INTO`, `DROP TABLE`) with only `&DocumentStore`.
@@ -326,6 +330,7 @@ impl Default for DocumentStore {
             tokenizer: TokenizerKind::Word,
             storage: Mutex::new(None),
             doc_indexes: Vec::new(),
+            lazy: None,
             custom_tables: RwLock::new(FxHashMap::default()),
             views: RwLock::new(FxHashMap::default()),
             vector_indexes: RwLock::new(FxHashMap::default()),

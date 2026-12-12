@@ -7,9 +7,9 @@ use super::output::QueryOutput;
 use super::parsed::{Kind, ParsedStatement, StatementClass};
 use super::plan::expr_str_val;
 use super::rows::{ColumnNeeds, QUERY_NEEDS, ok_result};
-use crate::document::Document;
 use crate::indexes::{DocumentIndex, TokenizerKind};
 use crate::store::DatabaseAlias;
+use crate::store::lazy::DocView;
 use crate::{DocumentStore, MqdbError};
 use rustc_hash::FxHashMap;
 use sqlparser::ast::{ObjectType, Statement};
@@ -23,9 +23,11 @@ use std::sync::atomic::AtomicBool;
 /// (mq, list, show, stats …) pay no index-construction cost.
 pub struct SqlEngine<'a> {
     pub(super) store: &'a DocumentStore,
-    /// One `DocumentIndex` per document, in the same order as `store.documents()`.
-    /// Borrowed from the store when it has them cached, so no clone per engine.
-    pub(super) indexes: Vec<std::borrow::Cow<'a, DocumentIndex>>,
+    /// One `DocumentIndex` per resident document, in the same order as
+    /// `store.documents()`; `None` for a document the store loads on demand
+    /// (see [`Self::doc_view`]). Borrowed from the store when it has them
+    /// cached, so no clone per engine.
+    pub(super) indexes: Vec<Option<std::borrow::Cow<'a, DocumentIndex>>>,
     /// Stack of CTE scopes from `WITH` clauses, one frame per nested
     /// `exec_query` call. Looked up innermost-first so a nested subquery's
     /// own `WITH` shadows an outer CTE of the same name.
@@ -59,11 +61,17 @@ impl<'a> SqlEngine<'a> {
             .documents()
             .iter()
             .enumerate()
-            .map(|(i, doc)| match store.get_doc_index(i) {
-                Some(idx) => std::borrow::Cow::Borrowed(idx),
-                None => {
-                    std::borrow::Cow::Owned(DocumentIndex::build(&doc.blocks, store.tokenizer()))
+            .map(|(i, doc)| {
+                if store.is_lazy_doc(i) {
+                    return None;
                 }
+                Some(match store.get_doc_index(i) {
+                    Some(idx) => std::borrow::Cow::Borrowed(idx),
+                    None => std::borrow::Cow::Owned(DocumentIndex::build(
+                        &doc.blocks,
+                        store.tokenizer(),
+                    )),
+                })
             })
             .collect();
         Ok(Self {
@@ -114,13 +122,24 @@ impl<'a> SqlEngine<'a> {
         Ok(())
     }
 
-    pub(super) fn documents_with_indexes(
-        &self,
-    ) -> impl Iterator<Item = (&Document, &DocumentIndex)> {
-        self.store
-            .documents()
-            .iter()
-            .zip(self.indexes.iter().map(|i| &**i))
+    /// Document `i` with its blocks and index, reading them from disk first
+    /// if the store is lazy.
+    pub(super) fn doc_view(&self, i: usize) -> Result<DocView<'_>, MqdbError> {
+        let doc = &self.store.documents()[i];
+        match &self.indexes[i] {
+            Some(index) => Ok(DocView::Resident { doc, index }),
+            None => Ok(DocView::Lazy {
+                doc,
+                data: self.store.load_lazy_doc(i)?,
+            }),
+        }
+    }
+
+    /// Every document's view, loading all of them (for corpus-wide statistics).
+    pub(super) fn all_doc_views(&self) -> Result<Vec<DocView<'_>>, MqdbError> {
+        (0..self.store.documents().len())
+            .map(|i| self.doc_view(i))
+            .collect()
     }
 
     /// Execute a SQL statement against the store.

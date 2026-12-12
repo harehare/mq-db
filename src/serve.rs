@@ -96,6 +96,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         rate_limit,
         shutdown_timeout,
         writable,
+        doc_cache,
         log_format,
         slow_query_ms,
         api_key,
@@ -220,7 +221,9 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         let mut store = if writable {
             open_store(&db, true)?
         } else {
-            load_store_for_queries(&db)?
+            let store = open_store_lazy(&db)?;
+            store.set_doc_cache_capacity(doc_cache.get());
+            store
         };
         if auto_vacuum {
             store.set_auto_vacuum(mq_db::AutoVacuum::enabled());

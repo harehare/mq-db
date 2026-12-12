@@ -99,7 +99,7 @@ fn content_hash(block: &Block) -> String {
 /// A heading is its slug path (`guide/install`, repeated siblings get `-2`,
 /// `-3`). Any other block is `<section path>::<type>:<n>`, the `n`th block of
 /// that type directly under the section.
-pub(super) fn block_anchors(doc: &Document) -> Vec<String> {
+pub(super) fn block_anchors(blocks: &[Block]) -> Vec<String> {
     #[derive(Default)]
     struct Scope {
         depth: u8,
@@ -108,8 +108,8 @@ pub(super) fn block_anchors(doc: &Document) -> Vec<String> {
         types: FxHashMap<&'static str, usize>,
     }
     let mut stack = vec![Scope::default()];
-    let mut anchors = Vec::with_capacity(doc.blocks.len());
-    for block in &doc.blocks {
+    let mut anchors = Vec::with_capacity(blocks.len());
+    for block in blocks {
         if let Some(depth) = block.heading_depth() {
             while stack.len() > 1 && stack.last().is_some_and(|s| s.depth >= depth) {
                 stack.pop();

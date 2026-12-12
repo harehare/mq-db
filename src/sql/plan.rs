@@ -386,12 +386,25 @@ impl<'a> SqlEngine<'a> {
     /// read directly from each document's already-built secondary index,
     /// with no scanning. Shared by [`Self::choose_best_hint`] and `EXPLAIN`'s plan
     /// describer, so both report the same numbers.
-    pub(super) fn estimate_hint_cost(&self, hint: &IndexHint) -> u64 {
-        self.documents_with_indexes()
-            .map(|(doc, idx)| {
-                hint.resolve(idx)
-                    .map(|v| v.len() as u64)
-                    .unwrap_or(doc.blocks.len() as u64)
+    ///
+    /// A document `zone_filter` rules out costs nothing and is never loaded.
+    pub(super) fn estimate_hint_cost(&self, hint: &IndexHint, zone_filter: Option<&Expr>) -> u64 {
+        let docs = self.store.documents();
+        (0..docs.len())
+            .map(|i| {
+                if let Some(we) = zone_filter
+                    && zone_map_skip(&docs[i].zone_maps, we)
+                {
+                    return 0;
+                }
+                match self.doc_view(i) {
+                    Ok(view) => hint
+                        .resolve(view.index())
+                        .map(|v| v.len() as u64)
+                        .unwrap_or(view.blocks().len() as u64),
+                    // The scan itself reports a document that cannot be read.
+                    Err(_) => self.store.doc_block_len(i) as u64,
+                }
             })
             .sum()
     }
@@ -399,10 +412,14 @@ impl<'a> SqlEngine<'a> {
     /// Cheapest of several [`IndexHint`] candidates for the same WHERE
     /// clause, by [`Self::estimate_hint_cost`] (ties keep the first
     /// candidate, for deterministic output). `FullScan` if there are none.
-    pub(super) fn choose_best_hint(&self, candidates: Vec<IndexHint>) -> IndexHint {
+    pub(super) fn choose_best_hint(
+        &self,
+        candidates: Vec<IndexHint>,
+        zone_filter: Option<&Expr>,
+    ) -> IndexHint {
         candidates
             .into_iter()
-            .min_by_key(|h| self.estimate_hint_cost(h))
+            .min_by_key(|h| self.estimate_hint_cost(h, zone_filter))
             .unwrap_or(IndexHint::FullScan)
     }
 }

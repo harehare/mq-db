@@ -238,8 +238,9 @@ impl<'a> SqlEngine<'a> {
         store: &DocumentStore,
     ) -> Result<std::rc::Rc<Bm25Corpus>, MqdbError> {
         let engine = SqlEngine::new(store)?;
+        let views = engine.all_doc_views()?;
         Ok(std::rc::Rc::new(Bm25Corpus::build(
-            engine.indexes.iter().map(|i| &**i),
+            views.iter().map(|v| v.index()),
             store.tokenizer(),
         )))
     }
@@ -332,18 +333,22 @@ impl<'a> SqlEngine<'a> {
             return Ok(cached);
         }
         let corpus = match schema {
-            None => std::rc::Rc::new(Bm25Corpus::build(
-                self.indexes.iter().map(|i| &**i),
-                self.store.tokenizer(),
-            )),
+            None => {
+                let views = self.all_doc_views()?;
+                std::rc::Rc::new(Bm25Corpus::build(
+                    views.iter().map(|v| v.index()),
+                    self.store.tokenizer(),
+                ))
+            }
             Some(schema) => {
                 let guard = self.store.attached.read().unwrap();
                 let other = guard
                     .get(schema)
                     .ok_or_else(|| MqdbError::SqlExec(format!("unknown database '{schema}'")))?;
                 let engine = SqlEngine::new(other)?;
+                let views = engine.all_doc_views()?;
                 std::rc::Rc::new(Bm25Corpus::build(
-                    engine.indexes.iter().map(|i| &**i),
+                    views.iter().map(|v| v.index()),
                     other.tokenizer(),
                 ))
             }

@@ -23,7 +23,7 @@ fn cost_based_planner_picks_cheaper_of_two_candidates() {
     assert_eq!(candidates.len(), 2);
 
     // 4 paragraphs vs. 1 rust code block; the lang lookup is cheaper.
-    let chosen = engine.choose_best_hint(candidates);
+    let chosen = engine.choose_best_hint(candidates, None);
     assert_eq!(chosen, IndexHint::LangExact("rust".to_string()));
 }
 
@@ -50,8 +50,8 @@ fn cost_based_planner_tie_breaks_deterministically() {
     // Both candidates match exactly one block (the single H1) with equal
     // cost, so the first-encountered candidate (BlockType) must win,
     // consistently across repeated calls.
-    let first = engine.choose_best_hint(candidates.clone());
-    let second = engine.choose_best_hint(candidates);
+    let first = engine.choose_best_hint(candidates.clone(), None);
+    let second = engine.choose_best_hint(candidates, None);
     assert_eq!(first, second);
     assert_eq!(first, IndexHint::BlockType(vec![BlockType::Heading]));
 }

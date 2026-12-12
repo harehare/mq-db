@@ -222,7 +222,8 @@ impl<'a> SqlEngine<'a> {
                     match select.selection.as_ref() {
                         Some(we) if is_plain_blocks => {
                             let candidates = candidate_hints_for_where(we);
-                            let hint = self.choose_best_hint(candidates.clone());
+                            let zone = single_unjoined_from.then_some(we);
+                            let hint = self.choose_best_hint(candidates.clone(), zone);
                             if candidates.len() <= 1 {
                                 out.push((
                                     format!("{label}:where"),
@@ -231,7 +232,7 @@ impl<'a> SqlEngine<'a> {
                             } else {
                                 let mut costed: Vec<(u64, &IndexHint)> = candidates
                                     .iter()
-                                    .map(|h| (self.estimate_hint_cost(h), h))
+                                    .map(|h| (self.estimate_hint_cost(h, zone), h))
                                     .collect();
                                 costed.sort_by_key(|(cost, _)| *cost);
                                 let others: Vec<String> = costed
@@ -244,7 +245,7 @@ impl<'a> SqlEngine<'a> {
                                     format!(
                                         "{} used (est. {} row(s); also considered: {})",
                                         describe_hint(&hint),
-                                        self.estimate_hint_cost(&hint),
+                                        self.estimate_hint_cost(&hint, zone),
                                         others.join(", ")
                                     ),
                                 ));
@@ -388,24 +389,28 @@ impl<'a> SqlEngine<'a> {
 
         let where_expr = select.selection.as_ref();
         let hint = where_expr
-            .map(|we| self.choose_best_hint(candidate_hints_for_where(we)))
+            .map(|we| self.choose_best_hint(candidate_hints_for_where(we), where_expr))
             .unwrap_or(IndexHint::FullScan);
 
         let (mut docs_total, mut docs_skipped, mut candidate_rows, mut total_rows) =
             (0u32, 0u32, 0u32, 0u32);
-        for (doc, doc_idx) in self.documents_with_indexes() {
+        for i in 0..self.store.documents().len() {
             docs_total += 1;
-            total_rows += doc.blocks.len() as u32;
+            let len = self.store.doc_block_len(i) as u32;
+            total_rows += len;
             if let Some(we) = where_expr
-                && zone_map_skip(&doc.zone_maps, we)
+                && zone_map_skip(&self.store.documents()[i].zone_maps, we)
             {
                 docs_skipped += 1;
                 continue;
             }
-            candidate_rows += hint
-                .resolve(doc_idx)
-                .map(|v| v.len() as u32)
-                .unwrap_or(doc.blocks.len() as u32);
+            candidate_rows += match self.doc_view(i) {
+                Ok(view) => hint
+                    .resolve(view.index())
+                    .map(|v| v.len() as u32)
+                    .unwrap_or(len),
+                Err(_) => len,
+            };
         }
         out.push((
             "actual".to_string(),

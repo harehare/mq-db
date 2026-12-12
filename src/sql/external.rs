@@ -348,29 +348,29 @@ impl SqlEngine<'_> {
             .map(String::from)
             .to_vec()
             .into();
-        Ok(self
-            .store
-            .documents()
-            .iter()
-            .filter(|d| only.is_none_or(|id| i64::from(d.id) == id))
-            .map(|d| {
-                let path = d
-                    .path
-                    .as_ref()
-                    .map_or(Value::Null, |p| Value::str(p.to_string_lossy().as_ref()));
-                qualify_row(
-                    Row {
-                        columns: columns.clone(),
-                        values: vec![
-                            Value::Int(i64::from(d.id)),
-                            path,
-                            Value::str(crate::export::document_to_markdown(d)),
-                        ],
-                    },
-                    prefix,
-                )
-            })
-            .collect())
+        let mut rows = Vec::new();
+        for (i, d) in self.store.documents().iter().enumerate() {
+            if only.is_some_and(|id| i64::from(d.id) != id) {
+                continue;
+            }
+            let view = self.doc_view(i)?;
+            let path = d
+                .path
+                .as_ref()
+                .map_or(Value::Null, |p| Value::str(p.to_string_lossy().as_ref()));
+            rows.push(qualify_row(
+                Row {
+                    columns: columns.clone(),
+                    values: vec![
+                        Value::Int(i64::from(d.id)),
+                        path,
+                        Value::str(crate::export::blocks_to_markdown(view.blocks())),
+                    ],
+                },
+                prefix,
+            ));
+        }
+        Ok(rows)
     }
 }
 
