@@ -450,9 +450,10 @@ pub(crate) struct ServeArgs {
     pub(crate) writable: bool,
 
     /// Most documents a read-only server keeps in memory. Others are read
-    /// from the file when a query needs them, so startup does not read the
-    /// whole store. Ignored with --writable, which loads everything.
-    #[arg(long, default_value = "1024", env = "MQ_DB_DOC_CACHE")]
+    /// from the file when a query needs them, so a full scan of a larger
+    /// store reads from the file each time. Ignored with --writable, which
+    /// loads everything.
+    #[arg(long, default_value = "4096", env = "MQ_DB_DOC_CACHE")]
     pub(crate) doc_cache: std::num::NonZeroUsize,
 
     /// Log one JSON line per request to stderr (with the caller's

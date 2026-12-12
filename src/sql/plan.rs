@@ -384,42 +384,43 @@ impl BlockType {
 }
 
 impl<'a> SqlEngine<'a> {
-    /// Sum of `hint`'s predicted matching-block count across every document,
-    /// read directly from each document's already-built secondary index,
-    /// with no scanning. Shared by [`Self::choose_best_hint`] and `EXPLAIN`'s plan
-    /// describer, so both report the same numbers.
+    /// Predicted matching-block count of each hint across every document, read
+    /// from the secondary indexes with no scanning.
     ///
     /// A document `zone_filter` rules out costs nothing and is never loaded.
     ///
     /// Errors only when the query is cancelled or past its deadline.
-    pub(super) fn estimate_hint_cost(
+    pub(super) fn estimate_hint_costs(
         &self,
-        hint: &IndexHint,
+        hints: &[IndexHint],
         zone_filter: Option<&Expr>,
-    ) -> Result<u64, MqdbError> {
-        let docs = self.store.documents();
-        let mut total = 0;
-        for (i, doc) in docs.iter().enumerate() {
+    ) -> Result<Vec<u64>, MqdbError> {
+        let mut totals = vec![0; hints.len()];
+        // Documents outside, hints inside: a lazy store reads each one once.
+        for (i, doc) in self.store.documents().iter().enumerate() {
             if let Some(we) = zone_filter
                 && zone_map_skip(&doc.zone_maps, we)
             {
                 continue;
             }
             limits::check()?;
-            total += match self.doc_view(i) {
-                Ok(view) => hint
-                    .resolve(view.index())
-                    .map(|v| v.len() as u64)
-                    .unwrap_or(view.blocks().len() as u64),
-                // The scan itself reports a document that cannot be read.
-                Err(_) => self.store.doc_block_len(i) as u64,
-            };
+            let view = self.doc_view(i);
+            for (total, hint) in totals.iter_mut().zip(hints) {
+                *total += match &view {
+                    Ok(view) => hint
+                        .resolve(view.index())
+                        .map(|v| v.len() as u64)
+                        .unwrap_or(view.blocks().len() as u64),
+                    // The scan itself reports a document that cannot be read.
+                    Err(_) => self.store.doc_block_len(i) as u64,
+                };
+            }
         }
-        Ok(total)
+        Ok(totals)
     }
 
     /// Cheapest of several [`IndexHint`] candidates for the same WHERE
-    /// clause, by [`Self::estimate_hint_cost`] (ties keep the first
+    /// clause, by [`Self::estimate_hint_costs`] (ties keep the first
     /// candidate, for deterministic output). `FullScan` if there are none.
     pub(super) fn choose_best_hint(
         &self,
@@ -430,13 +431,11 @@ impl<'a> SqlEngine<'a> {
         if candidates.len() <= 1 {
             return Ok(candidates.into_iter().next().unwrap_or(IndexHint::FullScan));
         }
-        let mut best: Option<(u64, IndexHint)> = None;
-        for h in candidates {
-            let cost = self.estimate_hint_cost(&h, zone_filter)?;
-            if best.as_ref().is_none_or(|(c, _)| cost < *c) {
-                best = Some((cost, h));
-            }
-        }
-        Ok(best.map_or(IndexHint::FullScan, |(_, h)| h))
+        let costs = self.estimate_hint_costs(&candidates, zone_filter)?;
+        Ok(costs
+            .into_iter()
+            .zip(candidates)
+            .min_by_key(|(cost, _)| *cost)
+            .map_or(IndexHint::FullScan, |(_, h)| h))
     }
 }

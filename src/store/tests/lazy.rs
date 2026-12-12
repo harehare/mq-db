@@ -83,10 +83,6 @@ fn a_lazy_reader_survives_a_concurrent_writer_and_vacuum() {
     let dir = tempfile::tempdir().unwrap();
     let path = saved_store(&dir, 6);
     let lazy = DocumentStore::open_lazy(&path).unwrap();
-    let before = rows(&lazy, "SELECT content FROM blocks WHERE document_id = 0");
-    drop(before);
-    // Fresh lazy handle so nothing is cached yet.
-    let lazy = DocumentStore::open_lazy(&path).unwrap();
 
     let mut writer = DocumentStore::open(&path).unwrap();
     writer.load_all_blocks().unwrap();
@@ -278,4 +274,19 @@ fn a_ranked_search_keeps_only_the_cache_in_memory() {
     );
     assert_eq!(got.len(), 3);
     assert_eq!(lazy.lazy_loaded_count(), 2);
+}
+
+#[test]
+fn pricing_several_hints_reads_each_document_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = saved_store(&dir, 8);
+    let lazy = DocumentStore::open_lazy(&path).unwrap();
+    lazy.set_doc_cache_capacity(1);
+    let got = rows(
+        &lazy,
+        "SELECT content FROM blocks WHERE block_type = 'code' AND lang = 'rust'",
+    );
+    assert_eq!(got.len(), 2);
+    // Two Rust documents: one read to price, one to scan.
+    assert_eq!(lazy.lazy_load_total(), 4);
 }

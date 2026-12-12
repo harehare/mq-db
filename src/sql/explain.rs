@@ -226,33 +226,35 @@ impl<'a> SqlEngine<'a> {
                         Some(we) if is_plain_blocks => {
                             let candidates = candidate_hints_for_where(we);
                             let zone = single_unjoined_from.then_some(we);
-                            let hint = self.choose_best_hint(candidates.clone(), zone)?;
-                            if candidates.len() <= 1 {
+                            let hint = if candidates.len() <= 1 {
+                                let hint = self.choose_best_hint(candidates, zone)?;
                                 out.push((
                                     format!("{label}:where"),
                                     format!("{} used", describe_hint(&hint)),
                                 ));
+                                hint
                             } else {
-                                let mut costed: Vec<(u64, &IndexHint)> = Vec::new();
-                                for h in &candidates {
-                                    costed.push((self.estimate_hint_cost(h, zone)?, h));
-                                }
+                                let costs = self.estimate_hint_costs(&candidates, zone)?;
+                                let mut costed: Vec<(u64, &IndexHint)> =
+                                    costs.into_iter().zip(&candidates).collect();
+                                // Stable, so the head is what `choose_best_hint` picks.
                                 costed.sort_by_key(|(cost, _)| *cost);
+                                let (cost, hint) = costed[0];
                                 let others: Vec<String> = costed
                                     .iter()
-                                    .filter(|(_, h)| **h != hint)
+                                    .filter(|(_, h)| **h != *hint)
                                     .map(|(cost, h)| format!("{} [est. {cost}]", describe_hint(h)))
                                     .collect();
                                 out.push((
                                     format!("{label}:where"),
                                     format!(
-                                        "{} used (est. {} row(s); also considered: {})",
-                                        describe_hint(&hint),
-                                        self.estimate_hint_cost(&hint, zone)?,
+                                        "{} used (est. {cost} row(s); also considered: {})",
+                                        describe_hint(hint),
                                         others.join(", ")
                                     ),
                                 ));
-                            }
+                                hint.clone()
+                            };
 
                             if single_unjoined_from {
                                 let fields = zone_map_candidate_fields(we);

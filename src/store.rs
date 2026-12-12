@@ -531,6 +531,9 @@ impl DocumentStore {
 
     /// Aggregate block-type / code-language statistics across every
     /// document currently loaded in memory.
+    ///
+    /// On a store from [`open_lazy`](Self::open_lazy) no blocks are counted;
+    /// call [`make_resident`](Self::make_resident) first.
     pub fn stats(&self) -> StoreStats {
         let mut type_counts: FxHashMap<BlockType, usize> = FxHashMap::default();
         let mut lang_counts: FxHashMap<String, usize> = FxHashMap::default();

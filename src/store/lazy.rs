@@ -23,6 +23,8 @@ struct DocCache {
     entries: FxHashMap<DocumentId, (u64, Arc<LoadedDoc>)>,
     /// `tick -> id`, oldest first, so eviction is `O(log n)`.
     by_age: BTreeMap<u64, DocumentId>,
+    #[cfg(test)]
+    loads: usize,
 }
 
 impl DocCache {
@@ -44,6 +46,10 @@ impl DocCache {
             && let Some((_, oldest)) = self.by_age.pop_first()
         {
             self.entries.remove(&oldest);
+        }
+        #[cfg(test)]
+        {
+            self.loads += 1;
         }
         self.tick += 1;
         self.by_age.insert(self.tick, id);
@@ -70,6 +76,8 @@ impl LazySource {
                 tick: 0,
                 entries: FxHashMap::default(),
                 by_age: BTreeMap::new(),
+                #[cfg(test)]
+                loads: 0,
             }),
         }
     }
@@ -190,6 +198,14 @@ impl DocumentStore {
         self.lazy
             .as_ref()
             .map_or(0, |l| l.cache.lock().unwrap().entries.len())
+    }
+
+    /// Documents read from disk so far.
+    #[cfg(test)]
+    pub(crate) fn lazy_load_total(&self) -> usize {
+        self.lazy
+            .as_ref()
+            .map_or(0, |l| l.cache.lock().unwrap().loads)
     }
 
     /// Whether document `i` has no blocks in memory and must be read on demand.
