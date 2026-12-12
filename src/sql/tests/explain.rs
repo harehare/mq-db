@@ -179,3 +179,22 @@ fn explain_under_write_back_delegates_correctly() {
         .unwrap();
     assert!(explain_detail(&out, "query:where").contains("BitmapIndex"));
 }
+
+#[rstest]
+#[case::explain("EXPLAIN")]
+#[case::analyze("EXPLAIN ANALYZE")]
+fn explain_propagates_deadline_error_while_pricing(#[case] prefix: &str) {
+    let store = make_multi_doc_store();
+    let engine = SqlEngine::new(&store)
+        .unwrap()
+        .with_limits(crate::QueryLimits {
+            deadline: Some(std::time::Instant::now()),
+            max_intermediate_rows: None,
+        });
+    let err = engine
+        .execute(&format!(
+            "{prefix} SELECT content FROM blocks WHERE block_type = 'code' AND lang = 'rust'"
+        ))
+        .unwrap_err();
+    assert!(err.to_string().contains("time limit"), "{err}");
+}
