@@ -586,7 +586,7 @@ pub fn read_catalog_segments(
     let custom_tables = if decoder.remaining() >= 4 {
         let count = usize::try_from(decoder.read_u32()?)
             .map_err(|_| invalid_data("custom table count exceeds usize range"))?;
-        let mut tables = Vec::with_capacity(count);
+        let mut tables = Vec::with_capacity(count.min(decoder.remaining()));
         for _ in 0..count {
             let name = decoder.read_string_u16()?;
             let num_cols = usize::from(decoder.read_u16()?);
@@ -613,7 +613,7 @@ pub fn read_catalog_segments(
     let content_hashes = if decoder.remaining() >= 4 {
         let count = usize::try_from(decoder.read_u32()?)
             .map_err(|_| invalid_data("content hash count exceeds usize range"))?;
-        let mut hashes = Vec::with_capacity(count);
+        let mut hashes = Vec::with_capacity(count.min(decoder.remaining()));
         for _ in 0..count {
             let document_id = decoder.read_u32()?;
             let hash = decoder.read_u64()?;
@@ -633,7 +633,7 @@ pub fn read_catalog_segments(
     let views = if decoder.remaining() >= 4 {
         let count = usize::try_from(decoder.read_u32()?)
             .map_err(|_| invalid_data("view count exceeds usize range"))?;
-        let mut views = Vec::with_capacity(count);
+        let mut views = Vec::with_capacity(count.min(decoder.remaining()));
         for _ in 0..count {
             let name = decoder.read_string_u16()?;
             let sql = decoder.read_string_u16()?;

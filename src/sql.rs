@@ -71,6 +71,7 @@ mod fts;
 mod inline_edit;
 mod join;
 mod limits;
+mod nesting;
 mod output;
 mod parsed;
 mod pattern;

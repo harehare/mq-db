@@ -1,0 +1,36 @@
+[package]
+name = "mq-db-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+tempfile = "3"
+mq-db = { path = "..", default-features = false }
+
+[[bin]]
+name = "sql"
+path = "fuzz_targets/sql.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "markdown"
+path = "fuzz_targets/markdown.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "db_file"
+path = "fuzz_targets/db_file.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

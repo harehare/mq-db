@@ -56,6 +56,24 @@ impl Drop for CancelOnDrop {
     }
 }
 
+/// Ends the process if a change panics: the store may be half updated, and
+/// restarting recovers it from disk. A panicking read only fails its request.
+struct AbortOnPanic;
+
+impl Drop for AbortOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("mq-db: panic while changing the store; aborting");
+            std::process::abort();
+        }
+    }
+}
+
+/// The response to a task that panicked. The message stays in the server log.
+fn panicked(_: tokio::task::JoinError) -> (StatusCode, Json<serde_json::Value>) {
+    err(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+}
+
 pub(crate) type ApiResult = Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)>;
 
 const NDJSON: &str = "application/x-ndjson";
@@ -148,6 +166,7 @@ pub(crate) async fn serve_sql(
             })
         } else {
             let mut guard = store.write().unwrap_or_else(|p| p.into_inner());
+            let _abort = AbortOnPanic;
             let out = SqlEngine::new(&guard)
                 .and_then(|e| e.deny_files().with_limits(limits).execute_parsed(&parsed));
             if out.is_ok() {
@@ -162,13 +181,11 @@ pub(crate) async fn serve_sql(
             .map_err(|_| timed_out())?,
         None => task.await,
     };
-    let out = joined
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?
-        .map_err(|e| match deadline {
-            // The engine may notice the deadline before the timer does.
-            Some(d) if Instant::now() >= d => timed_out(),
-            _ => err(StatusCode::BAD_REQUEST, e),
-        })?;
+    let out = joined.map_err(panicked)?.map_err(|e| match deadline {
+        // The engine may notice the deadline before the timer does.
+        Some(d) if Instant::now() >= d => timed_out(),
+        _ => err(StatusCode::BAD_REQUEST, e),
+    })?;
     if !accepts_ndjson(&headers) {
         return Ok(Json(out.to_json_value()).into_response());
     }
@@ -376,6 +393,7 @@ pub(crate) async fn serve_put_document(
     let store = state.store;
     let (id, created) = tokio::task::spawn_blocking(move || {
         let mut guard = store.write().unwrap_or_else(|p| p.into_inner());
+        let _abort = AbortOnPanic;
         let out = guard.upsert_document(&path, &req.content);
         if out.is_ok() {
             let _ = guard.auto_vacuum();
@@ -383,7 +401,7 @@ pub(crate) async fn serve_put_document(
         out
     })
     .await
-    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?
+    .map_err(panicked)?
     .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(
         serde_json::json!({ "path": req.path, "document_id": id, "created": created }),
@@ -401,6 +419,7 @@ pub(crate) async fn serve_delete_document(
     let store = state.store;
     let removed = tokio::task::spawn_blocking(move || {
         let mut guard = store.write().unwrap_or_else(|p| p.into_inner());
+        let _abort = AbortOnPanic;
         let out = guard.remove_document(&path);
         if out.is_ok() {
             let _ = guard.auto_vacuum();
@@ -408,7 +427,7 @@ pub(crate) async fn serve_delete_document(
         out
     })
     .await
-    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?
+    .map_err(panicked)?
     .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     if removed {
         Ok(Json(serde_json::json!({ "path": q.path, "deleted": true })))
