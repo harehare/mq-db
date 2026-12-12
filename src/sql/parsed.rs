@@ -47,6 +47,25 @@ pub enum StatementClass {
 }
 
 impl ParsedStatement {
+    /// A fixed, low-cardinality name of the statement, for metrics.
+    pub fn type_label(&self) -> &'static str {
+        let Kind::Sql(stmt, _) = &self.kind else {
+            return "show";
+        };
+        match stmt.as_ref() {
+            Statement::Query(_) => "select",
+            Statement::Insert(_) => "insert",
+            Statement::Update(_) => "update",
+            Statement::Delete(_) => "delete",
+            Statement::CreateTable(_) | Statement::CreateIndex(_) | Statement::CreateView(_) => {
+                "create"
+            }
+            Statement::Drop { .. } => "drop",
+            Statement::Explain { .. } => "explain",
+            _ => "other",
+        }
+    }
+
     /// Parses the first statement of `sql`.
     pub fn parse(sql: &str) -> Result<Self, MqdbError> {
         let trimmed = sql.trim().trim_end_matches(';').trim();

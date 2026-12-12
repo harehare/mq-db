@@ -49,6 +49,7 @@ pub mod indexes;
 pub mod metrics;
 pub mod search;
 pub mod sql;
+mod stats;
 pub mod storage;
 pub mod store;
 pub mod tui;

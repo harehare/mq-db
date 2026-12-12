@@ -1,9 +1,9 @@
 //! Request metrics for `mq-db serve`, rendered in the Prometheus text format.
 //!
 //! Deliberately dependency-free and low-cardinality: labels come from a fixed
-//! set (route, status), never from SQL text, paths or client addresses.
+//! set (route, status, statement type), never from SQL text, paths or client addresses.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -22,8 +22,19 @@ struct Latency {
     count: u64,
 }
 
+/// How many recent statements of each type the quantiles cover.
+const QUERY_WINDOW: usize = 1024;
+
+#[derive(Default)]
+struct Queries {
+    recent: VecDeque<f64>,
+    sum: f64,
+    count: u64,
+}
+
 #[derive(Default)]
 struct Inner {
+    queries: BTreeMap<&'static str, Queries>,
     requests: BTreeMap<(&'static str, u16), u64>,
     latency: BTreeMap<&'static str, Latency>,
 }
@@ -67,6 +78,19 @@ impl Metrics {
         l.buckets[i] += 1;
         l.sum += secs;
         l.count += 1;
+    }
+
+    /// Records the execution time of one SQL statement, failed ones included.
+    pub fn observe_query(&self, kind: &'static str, took: Duration) {
+        let secs = took.as_secs_f64();
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let q = g.queries.entry(kind).or_default();
+        if q.recent.len() == QUERY_WINDOW {
+            q.recent.pop_front();
+        }
+        q.recent.push_back(secs);
+        q.sum += secs;
+        q.count += 1;
     }
 
     pub fn inflight(&self) -> i64 {
@@ -146,7 +170,86 @@ impl Metrics {
                 l.count
             );
         }
+        render_queries(&mut o, &g.queries);
+        render_stats(&mut o, &crate::stats::snapshot());
         o
+    }
+}
+
+fn render_queries(o: &mut String, queries: &BTreeMap<&'static str, Queries>) {
+    let _ = writeln!(
+        o,
+        "# HELP mqdb_query_duration_seconds SQL execution time by statement type; quantiles cover the last {QUERY_WINDOW}."
+    );
+    let _ = writeln!(o, "# TYPE mqdb_query_duration_seconds summary");
+    for (kind, q) in queries {
+        let mut sorted: Vec<f64> = q.recent.iter().copied().collect();
+        sorted.sort_unstable_by(f64::total_cmp);
+        for quantile in [0.5, 0.95] {
+            // Nearest rank.
+            let rank = (quantile * sorted.len() as f64).ceil() as usize;
+            let _ = writeln!(
+                o,
+                "mqdb_query_duration_seconds{{type=\"{kind}\",quantile=\"{quantile}\"}} {}",
+                sorted[rank.max(1) - 1]
+            );
+        }
+        let _ = writeln!(
+            o,
+            "mqdb_query_duration_seconds_sum{{type=\"{kind}\"}} {}",
+            q.sum
+        );
+        let _ = writeln!(
+            o,
+            "mqdb_query_duration_seconds_count{{type=\"{kind}\"}} {}",
+            q.count
+        );
+    }
+}
+
+fn render_stats(o: &mut String, s: &crate::stats::Snapshot) {
+    for (name, help, value) in [
+        (
+            "mqdb_zone_map_documents_checked_total",
+            "Documents tested against zone maps by scans.",
+            s.zone_map_checked,
+        ),
+        (
+            "mqdb_zone_map_documents_pruned_total",
+            "Documents skipped by zone maps.",
+            s.zone_map_pruned,
+        ),
+        (
+            "mqdb_doc_cache_hits_total",
+            "Lazy document cache hits (read-only server).",
+            s.doc_cache_hits,
+        ),
+        (
+            "mqdb_doc_cache_misses_total",
+            "Lazy document cache misses (read-only server).",
+            s.doc_cache_misses,
+        ),
+    ] {
+        let _ = writeln!(o, "# HELP {name} {help}");
+        let _ = writeln!(o, "# TYPE {name} counter");
+        let _ = writeln!(o, "{name} {value}");
+    }
+    for (name, help, t) in [
+        (
+            "mqdb_fsync_duration_seconds",
+            "Time spent in fsync.",
+            s.fsync,
+        ),
+        (
+            "mqdb_wal_commit_duration_seconds",
+            "Time writing and syncing write-ahead log commits.",
+            s.wal_commit,
+        ),
+    ] {
+        let _ = writeln!(o, "# HELP {name} {help}");
+        let _ = writeln!(o, "# TYPE {name} summary");
+        let _ = writeln!(o, "{name}_sum {}", t.total.as_secs_f64());
+        let _ = writeln!(o, "{name}_count {}", t.count);
     }
 }
 
@@ -253,6 +356,41 @@ mod tests {
         assert_eq!(
             value(&t, "mqdb_build_info{version=\"9.9.9\",store_format=\"8\"}"),
             1.0
+        );
+    }
+
+    #[test]
+    fn query_quantiles_are_per_type_over_a_window() {
+        let m = Metrics::new();
+        for ms in 1..=100 {
+            m.observe_query("select", Duration::from_millis(ms));
+        }
+        m.observe_query("insert", Duration::from_millis(7));
+        let t = m.render(&facts());
+        let q = |kind: &str, quantile: &str| {
+            value(
+                &t,
+                &format!("mqdb_query_duration_seconds{{type=\"{kind}\",quantile=\"{quantile}\"}}"),
+            )
+        };
+        assert_eq!(q("select", "0.5"), 0.05);
+        assert_eq!(q("select", "0.95"), 0.095);
+        assert_eq!(q("insert", "0.95"), 0.007);
+
+        for _ in 0..QUERY_WINDOW {
+            m.observe_query("select", Duration::from_secs(1));
+        }
+        let t = m.render(&facts());
+        assert_eq!(
+            value(
+                &t,
+                "mqdb_query_duration_seconds{type=\"select\",quantile=\"0.5\"}"
+            ),
+            1.0
+        );
+        assert_eq!(
+            value(&t, "mqdb_query_duration_seconds_count{type=\"select\"}"),
+            (100 + QUERY_WINDOW) as f64
         );
     }
 

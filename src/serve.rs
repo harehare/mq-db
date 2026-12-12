@@ -110,7 +110,9 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
     // Empty until `start_up` fills it; requests are refused until then.
     let store: SharedStore = Arc::new(tokio::sync::RwLock::new(DocumentStore::new()));
     let ready = Arc::new(AtomicBool::new(false));
+    let metrics = Arc::new(mq_db::metrics::Metrics::new());
     let state = ServeState {
+        metrics: metrics.clone(),
         store: store.clone(),
         writable,
         sql_slots: Arc::new(Semaphore::new(
@@ -160,7 +162,6 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         ready: ready.clone(),
     });
 
-    let metrics = Arc::new(mq_db::metrics::Metrics::new());
     let health = HealthState {
         metrics: metrics.clone(),
         writable,

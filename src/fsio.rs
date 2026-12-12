@@ -4,6 +4,8 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
 
+use crate::stats;
+
 #[cfg(test)]
 pub(crate) mod trace;
 
@@ -82,7 +84,7 @@ pub(crate) fn sync_all(file: &File) -> io::Result<()> {
             return Ok(());
         }
     }
-    file.sync_all()
+    stats::FSYNC.time(|| file.sync_all())
 }
 
 pub(crate) fn sync_data(file: &File) -> io::Result<()> {
@@ -95,7 +97,7 @@ pub(crate) fn sync_data(file: &File) -> io::Result<()> {
             return Ok(());
         }
     }
-    file.sync_data()
+    stats::FSYNC.time(|| file.sync_data())
 }
 
 /// Makes creations, renames and removals in `dir` durable.
@@ -114,7 +116,7 @@ pub(crate) fn sync_dir_handle(handle: &File, _dir: &Path) -> io::Result<()> {
             return Ok(());
         }
     }
-    handle.sync_all()
+    stats::FSYNC.time(|| handle.sync_all())
 }
 
 pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {

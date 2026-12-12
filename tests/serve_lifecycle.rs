@@ -543,6 +543,63 @@ fn metrics_count_requests_by_route_and_status_and_need_the_key() {
 }
 
 #[test]
+fn metrics_report_query_types_zone_maps_and_the_doc_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let srv = start(&db, |c| {
+        c.args(["--port", "0"]);
+    });
+    let q = "SELECT content FROM blocks WHERE lang = 'rust'";
+    let pruned = "mqdb_zone_map_documents_pruned_total";
+    assert_eq!(series(&metrics_text(&srv.addr, None).1, pruned), 0.0);
+    // The only document has no rust code.
+    assert_eq!(post_sql(&srv.addr, q).0, 200);
+    for _ in 0..2 {
+        assert_eq!(post_sql(&srv.addr, "SELECT content FROM blocks").0, 200);
+    }
+
+    let text = metrics_text(&srv.addr, None).1;
+    assert_eq!(series(&text, pruned), 1.0);
+    assert_eq!(series(&text, "mqdb_zone_map_documents_checked_total"), 1.0);
+    assert_eq!(series(&text, "mqdb_doc_cache_misses_total"), 1.0);
+    assert_eq!(series(&text, "mqdb_doc_cache_hits_total"), 1.0);
+    assert_eq!(
+        series(&text, "mqdb_query_duration_seconds_count{type=\"select\"}"),
+        3.0
+    );
+    for quantile in ["0.5", "0.95"] {
+        let name =
+            format!("mqdb_query_duration_seconds{{type=\"select\",quantile=\"{quantile}\"}}");
+        assert!(series(&text, &name) > 0.0);
+    }
+}
+
+#[test]
+fn metrics_report_wal_commits_and_fsyncs() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let st = Command::new(BIN)
+        .args(["wal", "enable", "--db"])
+        .arg(&db)
+        .output()
+        .unwrap();
+    assert!(st.status.success());
+    let srv = start(&db, |c| {
+        c.args(["--port", "0", "--writable"]);
+    });
+    assert_eq!(put_doc(&srv.addr, "b.md", "# B\n").0, 200);
+
+    let text = metrics_text(&srv.addr, None).1;
+    for name in [
+        "mqdb_wal_commit_duration_seconds",
+        "mqdb_fsync_duration_seconds",
+    ] {
+        assert!(series(&text, &format!("{name}_count")) >= 1.0);
+        assert!(series(&text, &format!("{name}_sum")) > 0.0);
+    }
+}
+
+#[test]
 fn stats_can_print_json() {
     let dir = tempfile::tempdir().unwrap();
     let db = make_store(dir.path());

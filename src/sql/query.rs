@@ -850,7 +850,7 @@ impl<'a> SqlEngine<'a> {
     ) -> Result<Option<QueryOutput>, MqdbError> {
         let columns = qualified_block_columns(prefix);
         let mut nonempty = false;
-        self.scan_blocks(&columns, hint, zone_filter, &mut |_| {
+        self.scan_blocks_counted(&columns, hint, zone_filter, false, &mut |_| {
             nonempty = true;
             ControlFlow::Break(())
         })?;

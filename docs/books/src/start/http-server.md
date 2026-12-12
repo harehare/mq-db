@@ -125,16 +125,28 @@ The query finishes before the first line is sent, so errors keep their status co
 
 ## Metrics
 
-`GET /metrics` exposes request and store metrics. Labels are a fixed set (route and HTTP status); SQL text, paths and client addresses are never used as labels.
+`GET /metrics` exposes request and store metrics. Labels are a fixed set (route, HTTP status and statement type); SQL text, paths and client addresses are never used as labels.
 
 | Metric | Type | Description |
 | --- | --- | --- |
 | `mqdb_requests_total{route,status}` | counter | Requests by route (`sql`, `documents`, `health`, `version`, `metrics`, `other`) and status, including those refused by auth or the rate limiter |
 | `mqdb_request_duration_seconds{route}` | histogram | Latency by route |
+| `mqdb_query_duration_seconds{type,quantile}` | summary | SQL execution time by statement type (`select`, `insert`, `update`, `delete`, `create`, `drop`, `explain`, `show`, `other`), failed statements included. p50 and p95 cover the last 1024 of each type |
+| `mqdb_zone_map_documents_checked_total`, `mqdb_zone_map_documents_pruned_total` | counter | Documents that scans with a `WHERE` clause tested against zone maps, and those skipped without being read. Only equality on `lang`, `depth` or a heading's `content` can skip |
+| `mqdb_doc_cache_hits_total`, `mqdb_doc_cache_misses_total` | counter | On-demand document cache of a read-only server: documents a statement needed that were already in memory, or had to be read. Each counts once per statement. Both stay `0` with `--writable`, which keeps every document in memory |
+| `mqdb_fsync_duration_seconds` | summary (sum, count) | Time spent in `fsync` |
+| `mqdb_wal_commit_duration_seconds` | summary (sum, count) | Time writing and syncing write-ahead log commits, their `fsync` included. `0` unless the log is enabled |
 | `mqdb_inflight_requests` | gauge | Requests being handled now |
 | `mqdb_documents`, `mqdb_store_bytes` | gauge | Documents in the store and the size of the store file |
 | `mqdb_writable` | gauge | `1` when started with `--writable` |
 | `mqdb_build_info{version,store_format}` | gauge | Always `1`; the labels carry the version |
+
+Cache hit rate and mean fsync time over five minutes, in PromQL:
+
+```promql
+rate(mqdb_doc_cache_hits_total[5m]) / (rate(mqdb_doc_cache_hits_total[5m]) + rate(mqdb_doc_cache_misses_total[5m]))
+rate(mqdb_fsync_duration_seconds_sum[5m]) / rate(mqdb_fsync_duration_seconds_count[5m])
+```
 
 `mq-db stats --format json` prints the same store figures (and block types and code languages) as one JSON object for scripts.
 
