@@ -30,7 +30,6 @@ fn like_dp(s: &[char], p: &[char], si: usize, pi: usize) -> bool {
         return si == s.len();
     }
     if p[pi] == '%' {
-        // skip consecutive %
         let mut npi = pi + 1;
         while npi < p.len() && p[npi] == '%' {
             npi += 1;

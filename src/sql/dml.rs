@@ -14,8 +14,7 @@ use sqlparser::ast::{
 
 const BUILT_IN: [&str; 3] = ["blocks", "documents", "links"];
 
-/// The table an `UPDATE`/`DELETE` names, and the prefix its columns carry in
-/// expressions (the alias if there is one).
+/// Target table name and the column prefix (alias if any).
 fn target(twj: &TableWithJoins) -> Result<(String, String), MqdbError> {
     if !twj.joins.is_empty() {
         return Err(MqdbError::SqlExec(
@@ -106,10 +105,8 @@ impl SqlEngine<'_> {
             .ok_or_else(|| MqdbError::SqlExec(format!("unknown table: {table}")))
     }
 
-    /// Applies `edit` to every row matching `selection` and persists the
-    /// result; returns how many rows matched. `edit` mutates the row's cells
-    /// and returns whether to keep it. Predicates and new values are all
-    /// evaluated against the table as it was before the statement.
+    /// Applies `edit` to matching rows (returns whether to keep) and persists.
+    /// Predicates and values see the pre-statement table. Returns the match count.
     fn rewrite_rows(
         &self,
         table: &str,
@@ -211,10 +208,8 @@ enum Fate {
     Deleted,
 }
 
-/// Segment layout after a statement: segments whose rows are all `Same` stay
-/// clean (their pages are reused); the others become dirty with their
-/// surviving row count. Returns no segments (rewrite everything) if `old`
-/// does not describe exactly the table's previous rows.
+/// Segment layout after a statement: untouched segments stay clean. Empty
+/// (rewrite all) if `old` doesn't match the previous rows.
 fn surviving_segments(old: &[RowSegment], fates: &[Fate]) -> Vec<RowSegment> {
     if old.iter().map(|s| s.len as usize).sum::<usize>() != fates.len() {
         return Vec::new();

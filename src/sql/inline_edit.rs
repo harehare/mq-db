@@ -14,10 +14,8 @@ struct Segment {
     depth: usize,
 }
 
-/// The paragraph at `span` in `original` with its text changed from `old` to
-/// `new`. `None` when the changed text does not fall inside one run of plain
-/// text in the source (it crosses a link boundary, or touches an image's alt
-/// text), so the edit cannot be placed without guessing.
+/// The paragraph with its text changed from `old` to `new`. `None` if the change
+/// isn't within one plain text run.
 pub(super) fn splice_paragraph(
     original: &str,
     span: &Span,
@@ -67,9 +65,8 @@ pub(super) fn splice_paragraph(
         &new[start..new_end],
         &source[to..]
     );
-    // New text can hold markup characters (`]` in a link label, a backtick in
-    // inline code); keep the edit only if it still reads back as `new`. Reparse
-    // the whole file so reference definitions elsewhere still resolve.
+    // Keep the edit only if it reads back as `new` (markup characters may not).
+    // Reparse the whole file so reference definitions resolve.
     let all: Vec<&str> = original.lines().collect();
     let before = span.start_line - 1;
     let after = (span.start_line - 1 + lines.len()).min(all.len());

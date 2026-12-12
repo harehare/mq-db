@@ -3,8 +3,6 @@ use saphyr::{LoadableYamlNode, ScalarOwned, YamlOwned};
 
 use crate::block::{Block, BlockId, BlockType, DocumentId, Properties, PropertyValue, Span};
 
-// Helper: extract span from a node's position
-
 fn node_to_span(node: &Node) -> Option<Span> {
     node.position().map(|p| Span {
         start_line: p.start.line as usize,
@@ -42,8 +40,7 @@ pub(crate) fn inline_text(nodes: &[Node]) -> String {
     out
 }
 
-// mq-markdown flattens a paragraph's inline children into the top-level node
-// list; these are the variants that can come from one paragraph.
+// Inline variants mq-markdown flattens into the top-level node list.
 fn is_paragraph_inline(node: &Node) -> bool {
     matches!(
         node,
@@ -64,8 +61,7 @@ fn is_paragraph_inline(node: &Node) -> bool {
     )
 }
 
-// Splits top-level nodes into blocks: consecutive inline nodes with no blank
-// line between them are one paragraph, every other node is a block of its own.
+// Consecutive inline nodes with no blank line form one paragraph.
 fn block_units(nodes: &[Node]) -> Vec<std::ops::Range<usize>> {
     let mut units: Vec<std::ops::Range<usize>> = Vec::with_capacity(nodes.len());
     for (i, node) in nodes.iter().enumerate() {
@@ -84,8 +80,6 @@ fn block_units(nodes: &[Node]) -> Vec<std::ops::Range<usize>> {
     units
 }
 
-// Helper: if a node is a Heading, return its depth
-
 fn heading_depth(node: &Node) -> Option<u8> {
     if let Node::Heading(h) = node {
         Some(h.depth.get())
@@ -94,7 +88,6 @@ fn heading_depth(node: &Node) -> Option<u8> {
     }
 }
 
-// Helper: convert a saphyr YamlOwned value to a PropertyValue
 fn yaml_value_to_property(v: YamlOwned) -> PropertyValue {
     match v {
         YamlOwned::Value(ScalarOwned::Null) => PropertyValue::Null,
@@ -145,8 +138,7 @@ fn collect_links(node: &Node, out: &mut Vec<PropertyValue>) {
     }
 }
 
-// Core conversion: Node → (BlockType, content, Properties)
-// Returns None for nodes that should be skipped (Fragment, Empty).
+// Returns `None` for skipped nodes (Fragment, Empty).
 
 fn node_to_parts(node: &Node) -> Option<(BlockType, String, Properties)> {
     let mut props = Properties::new();
@@ -217,7 +209,6 @@ fn node_to_parts(node: &Node) -> Option<(BlockType, String, Properties)> {
         Node::Html(h) => Some((BlockType::Html, h.value.clone(), props)),
 
         Node::Yaml(y) => {
-            // Parse YAML frontmatter and promote key-value pairs as properties
             if let Some(YamlOwned::Mapping(map)) = YamlOwned::load_from_str(&y.value)
                 .ok()
                 .and_then(|docs| docs.into_iter().next())
@@ -251,10 +242,7 @@ fn node_to_parts(node: &Node) -> Option<(BlockType, String, Properties)> {
 
         Node::HorizontalRule(_) => Some((BlockType::HorizontalRule, String::new(), props)),
 
-        // Inline / paragraph-level nodes – all map to Paragraph blocks.
-        // mq-markdown flattens mdast Paragraph children into the top-level
-        // node list, so Text, Emphasis, Strong, etc. can appear at the top
-        // level and represent paragraph content.
+        // mq-markdown flattens paragraph children to the top level.
         Node::Text(_)
         | Node::Emphasis(_)
         | Node::Strong(_)
@@ -279,35 +267,15 @@ fn node_to_parts(node: &Node) -> Option<(BlockType, String, Properties)> {
 
         Node::Fragment(_) | Node::Empty => None,
 
-        // New node types added by a newer mq-markdown, not yet mapped to a
-        // dedicated BlockType. Skip for now, consistent with Fragment/Empty.
+        // Unmapped node types from newer mq-markdown are skipped.
         #[allow(unreachable_patterns)]
         _ => None,
     }
 }
 
-// Public API: build_blocks
-
-/// Converts a flat mq-markdown node list into a [`Vec<Block>`] with
-/// **Nested Set / Pre-Post Order** interval indexing.
-///
-/// ## Algorithm
-///
-/// **Phase 1 – section tree construction:**  
-/// Walk the flat node list and assign each node as a child of its enclosing
-/// heading section. Headings push a new "section scope" onto a stack;
-/// non-heading nodes belong to the innermost open scope.
-///
-/// **Phase 2 – DFS interval assignment:**  
-/// Iterative DFS assigns a strictly increasing `pre` counter on entry and a
-/// `post` counter on exit for each tree slot. This produces the invariant:
-/// ```text
-/// ancestor.pre < descendant.pre  &&  descendant.post < ancestor.post
-/// ```
-///
-/// **Phase 3 – Block construction:**  
-/// Each accepted node is converted to a [`Block`] using the slot's pre/post
-/// pair and the type-specific properties extracted in [`node_to_parts`].
+/// Converts mq-markdown nodes into [`Block`]s with pre/post interval indexing
+/// over the heading hierarchy:
+/// `ancestor.pre < descendant.pre && descendant.post < ancestor.post`.
 pub fn build_blocks(doc_id: DocumentId, nodes: &[Node]) -> Vec<Block> {
     let units = block_units(nodes);
     let n = units.len();
@@ -315,18 +283,14 @@ pub fn build_blocks(doc_id: DocumentId, nodes: &[Node]) -> Vec<Block> {
         return Vec::new();
     }
 
-    // Phase 1: build section tree
-    //
-    // `children[slot]` holds the tree-slot indices of slot's direct children.
-    // Slot 0 is the virtual document root; nodes start at slot 1.
+    // Phase 1: section tree. Slot 0 is the virtual root; nodes start at 1.
 
     let mut children: Vec<Vec<usize>> = Vec::with_capacity(n + 1);
     children.push(Vec::new()); // slot 0 = root
 
-    // node_slot[i] = tree slot index for nodes[i]
     let mut node_slot: Vec<usize> = Vec::with_capacity(n);
 
-    // Stack: (slot_index, heading_depth). Starts with the virtual root at depth 0.
+    // (slot, heading depth)
     let mut stack: Vec<(usize, u8)> = vec![(0, 0)];
 
     for unit in &units {
@@ -352,14 +316,14 @@ pub fn build_blocks(doc_id: DocumentId, nodes: &[Node]) -> Vec<Block> {
         }
     }
 
-    // Phase 2: iterative DFS to assign pre/post numbers
+    // Phase 2: iterative DFS assigning pre/post
 
     let num_slots = children.len();
     let mut pre = vec![0u32; num_slots];
     let mut post = vec![0u32; num_slots];
     let mut counter = 0u32;
 
-    // Stack entries: (slot_index, next_child_to_visit)
+    // (slot, next child)
     let mut dfs: Vec<(usize, usize)> = Vec::with_capacity(num_slots);
     pre[0] = counter;
     counter += 1;
@@ -382,7 +346,7 @@ pub fn build_blocks(doc_id: DocumentId, nodes: &[Node]) -> Vec<Block> {
         }
     }
 
-    // Phase 3: construct Block objects
+    // Phase 3: build blocks
 
     let mut blocks: Vec<Block> = Vec::with_capacity(n);
     let mut next_id: BlockId = 0;

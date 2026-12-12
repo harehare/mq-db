@@ -70,9 +70,7 @@ const MAX_SEGMENT_ROWS: usize = 256;
 
 pub struct Storage {
     page_file: PageFile,
-    /// Held for the complete lifetime of a writable storage handle.  The
-    /// sidecar is stable across `save()`'s rename, unlike an inode lock on
-    /// the database file itself.
+    /// Lock on a sidecar, which unlike an inode lock survives `save()`'s rename.
     _lock: Option<DatabaseLock>,
     path: PathBuf,
     catalog_root: u32,
@@ -88,11 +86,7 @@ const SUPERBLOCK_B: u32 = 2;
 
 pub(crate) struct DatabaseLock {
     _file: File,
-    /// Second lock keyed by inode, held in addition to `_file` whenever the
-    /// database file exists yet, so hard-link aliases (different paths,
-    /// same inode) still contend for one lock. `create` runs its acquire
-    /// before the file exists, so it can only take the path-keyed lock;
-    /// this field stays `None` in that case.
+    /// Inode-keyed lock so hard links contend too; `None` if the file didn't exist.
     _inode_file: Option<File>,
 }
 
@@ -164,8 +158,7 @@ fn open_and_lock(lock_path: &Path) -> Result<File, MqdbError> {
         .read(true)
         .write(true)
         .create(true)
-        // The lock file is a stable coordination inode; never erase it
-        // when another process is merely attempting to acquire its lock.
+        // Never erase the lock file while merely trying to lock it.
         .truncate(false)
         .open(lock_path)?;
     file.try_lock_exclusive().map_err(|err| {
@@ -177,10 +170,7 @@ fn open_and_lock(lock_path: &Path) -> Result<File, MqdbError> {
     Ok(file)
 }
 
-/// Directory for inode-keyed lock sidecars. Deliberately independent of any
-/// alias's parent directory: two hard links to the same inode can live under
-/// different directories, but the inode lock must still resolve to one
-/// shared sidecar so they contend for it.
+/// Directory for inode lock sidecars, independent of any hard link's parent.
 fn inode_lock_dir() -> PathBuf {
     std::env::temp_dir()
 }
@@ -204,10 +194,7 @@ impl DatabaseLock {
         Ok(lock)
     }
 
-    /// Take the inode-keyed lock too, once the database file exists. A
-    /// no-op if already held, or if `path` still doesn't exist (e.g. called
-    /// from `acquire` by `Storage::create`, before the file is made); the
-    /// caller retries this after creating the file.
+    /// Takes the inode lock too; a no-op if held or `path` doesn't exist.
     fn acquire_inode_lock(&mut self, path: &Path) -> Result<(), MqdbError> {
         if self._inode_file.is_some() {
             return Ok(());
@@ -219,13 +206,11 @@ impl DatabaseLock {
         Ok(())
     }
 
-    /// Take the inode-keyed lock file, leaving `self` without one.
     fn take_inode_lock(&mut self) -> Option<File> {
         self._inode_file.take()
     }
 
-    /// Adopt an already-held inode lock in place of whatever `self` has.
-    /// Avoids a re-acquire gap: see [`Storage::adopt_replacement`].
+    /// Adopts a held inode lock, avoiding a re-acquire gap.
     fn adopt_inode_lock(&mut self, inode_file: Option<File>) {
         self._inode_file = inode_file;
     }
@@ -305,9 +290,8 @@ fn file_fingerprint(page_file: &mut PageFile) -> u64 {
     crate::storage::catalog::catalog_fingerprint(page_file, root).unwrap_or(0)
 }
 
-/// Whether log commit `c` is the commit `page_file` is at: same superblock
-/// image and slot, and the same catalog root content (the superblock alone
-/// repeats across files of the same shape).
+/// Whether the file is at log commit `c`. Also compares the catalog root,
+/// since superblocks alone repeat across same-shaped files.
 fn commit_matches_file(
     c: &crate::wal::Commit,
     slot: u32,
@@ -325,9 +309,7 @@ fn commit_matches_file(
             .is_ok_and(|d| d == c.root_digest)
 }
 
-/// Whether the log at `wal_path` provably continues the store file at
-/// `store`: its header fingerprints this file at the file's generation, or it
-/// holds the commit the file is at and that commit matches the file.
+/// Whether the log at `wal_path` provably continues the file at `store`.
 pub fn log_continues_store(wal_path: &Path, store: &Path) -> bool {
     use crate::wal;
     let Ok(mut page_file) = PageFile::open_read_only(store) else {
@@ -356,16 +338,13 @@ enum Redo {
     /// The log does not continue this file.
     No,
     Done,
-    /// Only the header's base fingerprint ties the log to the file. For a v8
-    /// log that digest ignores table rows, so a same-shaped replacement file
-    /// is indistinguishable from an interrupted commit; nothing was applied.
+    /// Only the header fingerprint ties the log to the file, which for v8 ignores
+    /// table rows. Nothing was applied.
     Ambiguous,
 }
 
-/// Redoes the log's last commit in `page_file` when the file is exactly one
-/// commit behind and the log provably continues it. With `allow_weak`, a log
-/// vouched for only by its header fingerprint is replayed too; without it
-/// that case is reported as [`Redo::Ambiguous`] and left untouched.
+/// Redoes the log's last commit if the file is exactly one behind. Header-only
+/// proof needs `allow_weak`, else [`Redo::Ambiguous`].
 fn redo_pending_commit(
     wal_path: &Path,
     header: crate::wal::Header,
@@ -380,13 +359,10 @@ fn redo_pending_commit(
     if c.generation != db_generation + 1 || db_generation == 0 {
         return Ok(Redo::No);
     }
-    // The log header records no fingerprint of the file the first commit
-    // builds on, so redo only when the log holds the commit this file is
-    // at and that commit matches the file. A foreign log is set aside.
+    // Redo only if the log provably continues this file.
     let mut groups = wal::Groups::open(wal_path)?;
     let mut redo = None;
-    // The first commit has no predecessor in the log: the header's
-    // fingerprint of its base file vouches for it.
+    // The first commit is vouched for by the header's base fingerprint.
     let mut proven = header.base_generation == db_generation
         && header.base_digest == file_fingerprint(page_file);
     let mut weak = proven;
@@ -413,14 +389,9 @@ fn redo_pending_commit(
     Ok(Redo::Done)
 }
 
-/// For migration: redoes a commit a crash left only in the log of an older
-/// (read-only) format store, so the snapshot being rewritten includes it.
-/// The caller holds the write lock.
-///
-/// A v8 log's header digest does not cover table rows, so a log tied to the
-/// file by that digest alone may belong to a replaced file. Unless
-/// `replay_unproven` is set, such a log is left untouched and the migration
-/// is refused.
+/// For migration: applies a commit left only in an old-format store's log.
+/// The caller holds the write lock. Without `replay_unproven`, a log tied only
+/// by header fingerprint refuses the migration (see [`Redo::Ambiguous`]).
 pub(crate) fn recover_legacy_commit(path: &Path, replay_unproven: bool) -> Result<(), MqdbError> {
     use crate::wal;
     let wal_path = wal::path_for(path);
@@ -451,16 +422,9 @@ pub(crate) fn recover_legacy_commit(path: &Path, replay_unproven: bool) -> Resul
     Ok(())
 }
 
-/// Brings the store file and its redo log (`<db>.wal`) into agreement and
-/// returns a writer for the log; `None` if the store has no log.
-///
-/// - the log ends at the file's generation: nothing to do;
-/// - the log is exactly one commit ahead (a crash between the log sync and
-///   the superblock write): that commit is redone in the file;
-/// - anything else means the file is not the one the log was written for
-///   (replaced by `save`/`vacuum`, restored, written by an older build): the
-///   old log is set aside as `<db>.wal.<timeline>.old` and a new timeline
-///   starts at the file's generation.
+/// Reconciles the store with `<db>.wal` and returns a log writer, if any.
+/// A log one commit ahead is redone; any other mismatch sets the log aside as
+/// `<db>.wal.<timeline>.old` and starts a new timeline.
 fn recover_wal(
     path: &Path,
     page_file: &mut PageFile,
@@ -653,9 +617,7 @@ impl Storage {
         let mut lock = DatabaseLock::acquire(path)?;
         let mut page_file = PageFile::create(path)?;
         lock.acquire_inode_lock(path)?;
-        // Reserve two fixed commit records before appending the first root.
-        // A zero-magic page is invalid and therefore never selected during
-        // recovery.
+        // Reserve both superblock pages; zero-magic pages are never selected.
         for page_id in [SUPERBLOCK_A, SUPERBLOCK_B] {
             let page = make_page(PAGE_TYPE_SUPERBLOCK, page_id, 0, &[]);
             if page_file.append_page(&page)? != page_id {
@@ -687,26 +649,18 @@ impl Storage {
         })
     }
 
-    /// Open an existing database file. Validates magic + version.
-    ///
-    /// Accepts both the current file format and older, still-recognised
-    /// versions (see `page::LEGACY_VERSIONS`); check [`Storage::file_version`]
-    /// to tell which one was actually read.
+    /// Opens an existing file, including legacy versions (see [`Storage::file_version`]).
     pub fn open(path: &Path) -> Result<Self, MqdbError> {
         let lock = DatabaseLock::acquire(path)?;
         Self::open_with_lock(path, Some(lock))
     }
 
-    /// Open a snapshot reader.  It holds no writer lock: v8's immutable
-    /// roots let it safely observe either the old or new committed catalog
-    /// while another process owns the writer lock.
+    /// Opens without the writer lock; immutable roots keep reads consistent.
     pub fn open_read_only(path: &Path) -> Result<Self, MqdbError> {
         Self::open_with_lock(path, None)
     }
 
-    /// The file-format version this store was read from. `page::FILE_VERSION`
-    /// for stores created by this build; an older value for a legacy file
-    /// that was opened for read/migration.
+    /// The file-format version that was read.
     pub fn file_version(&self) -> u32 {
         self.page_file.version
     }
@@ -728,10 +682,8 @@ impl Storage {
         self._lock.expect("a replacement handle must be writable")
     }
 
-    /// Makes the already-renamed `replacement` the store's handle, keeping
-    /// the sidecar lock from `previous` and the replacement's inode lock.
-    /// Infallible by design: a failure setting up the log is returned next to
-    /// the usable handle, never in place of it.
+    /// Adopts the renamed `replacement`, keeping the sidecar lock. Infallible: a
+    /// log setup error is returned beside the handle.
     pub(crate) fn adopt_replacement(
         previous: Self,
         mut replacement: Self,
@@ -751,9 +703,7 @@ impl Storage {
         (replacement, error)
     }
 
-    /// After a migration rewrote the store: reopens it under the migration's
-    /// lock (the replacement's inode lock is carried over) and starts a new
-    /// log timeline bound to the replacement.
+    /// Reopens a migrated store under the same lock and starts a new log timeline.
     pub(crate) fn restart_wal_after_migrate(
         path: &Path,
         mut lock: DatabaseLock,
@@ -898,8 +848,7 @@ impl Storage {
             tokenizer,
             vector_indexes,
         )?;
-        // Ordering is the transaction protocol: an on-disk commit record
-        // never points at catalog pages which have not reached stable media.
+        // A commit record must never point at unsynced catalog pages.
         self.page_file.sync_all()?;
         let generation = self
             .generation
@@ -1023,9 +972,7 @@ impl Storage {
             return Ok(tail_page);
         }
 
-        // The first page of an appended batch continues the existing chain,
-        // so it must be tagged OVERFLOW like every other non-head page;
-        // only the table's very first page is ever PAGE_TYPE_TABLE_DATA.
+        // Appended pages are all OVERFLOW; only a table's head is TABLE_DATA.
         let (first_new, last_new) = self.write_table_row_chunks(rows, PAGE_TYPE_OVERFLOW)?;
         self.relink_next(tail_page, first_new)?;
         Ok(last_new)
@@ -1072,15 +1019,9 @@ impl Storage {
         Ok((first, last))
     }
 
-    /// Persist a table's rows as segments plus a directory, writing only what
-    /// `old` does not already cover.
-    ///
-    /// `old` describes the segments of the last committed layout: a segment
-    /// with `first_page != 0` is clean and reused as is; one with
-    /// `first_page == 0` is dirty (its rows changed). Rows past the sum of
-    /// `old`'s lengths are new. Dirty runs and new rows are re-cut into fresh
-    /// segments. Returns the directory's first page (0 if `rows` is empty) and
-    /// the resulting segments.
+    /// Persists rows as segments plus a directory. Segments of `old` with
+    /// `first_page != 0` are reused; dirty and new rows are re-cut. Returns the
+    /// directory page (0 if empty) and the segments.
     pub(crate) fn write_table_segments(
         &mut self,
         rows: &[Vec<String>],
@@ -1158,13 +1099,8 @@ impl Storage {
         Ok(())
     }
 
-    /// Predict the page ids a run of `count` consecutive `append_page` calls
-    /// will produce, without writing anything. `append_page` always assigns
-    /// `num_pages` (then increments it), so as long as nothing else appends
-    /// to the file in between, the ids are exactly this contiguous range,
-    /// letting a page chain's `next_page` links be resolved and each page
-    /// written once in its final form, instead of appending zeroed
-    /// placeholders first and overwriting them in a second pass.
+    /// Page ids the next `count` `append_page` calls will get, so a chain can be
+    /// written in one pass.
     fn reserve_page_ids(&self, count: usize) -> Result<Vec<u32>, MqdbError> {
         let start = self.page_file.num_pages;
         (0..count as u32)
@@ -1176,9 +1112,7 @@ impl Storage {
             .collect()
     }
 
-    /// Rewrite a single page's `next_page` pointer in place, preserving its
-    /// type, id, and body. Used to extend a page chain without touching any
-    /// other page.
+    /// Rewrites only a page's `next_page` pointer.
     fn relink_next(&mut self, page_id: u32, next_page: u32) -> Result<(), MqdbError> {
         let page = self.page_file.read_page(page_id)?;
         let (page_type, _, stored_page_id, _) = parse_page_header(&page);

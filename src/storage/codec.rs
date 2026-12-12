@@ -366,8 +366,7 @@ pub fn decode_block(data: &[u8]) -> Result<(Block, usize), MqdbError> {
     ))
 }
 
-/// Encode custom-table rows as a flat stream of u32-length-prefixed cells.
-/// Decoding requires the column count since rows are not self-delimiting.
+/// Encodes rows as u32-length-prefixed cells; decoding needs the column count.
 pub fn encode_table_rows(rows: &[Vec<String>]) -> Vec<u8> {
     let mut out = Vec::new();
     for row in rows {

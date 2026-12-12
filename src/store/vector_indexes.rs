@@ -6,9 +6,7 @@ use crate::storage::catalog::VectorIndexEntry;
 use crate::vector::{HnswIndex, HnswParams, normalized, parse_vector_text};
 use std::sync::Arc;
 
-/// One named index. `index` is `None` until first used when the store was
-/// opened lazily from a file; `first_page` is 0 until the blob has been
-/// written to the backing file.
+/// One named index; `index` is loaded lazily, `first_page` 0 means unwritten.
 #[derive(Clone)]
 pub(crate) struct VectorIndexState {
     pub table: String,
@@ -102,8 +100,7 @@ impl DocumentStore {
         Ok(Some(index))
     }
 
-    /// Name of a current index on `table.column`, if any. An index built when
-    /// the table had a different number of rows is stale and is ignored.
+    /// Name of a non-stale index on `table.column`.
     pub(crate) fn find_vector_index(&self, table: &str, column: &str) -> Option<String> {
         let rows = self.custom_tables.read().unwrap().get(table)?.rows.len();
         self.vector_indexes
@@ -142,11 +139,8 @@ impl DocumentStore {
         self.vector_indexes.read().unwrap().contains_key(name)
     }
 
-    /// Builds an HNSW index over `table.column`, whose values are JSON arrays
-    /// of numbers. The first valid vector fixes the dimension; rows whose
-    /// value is not a vector of that length are left out (and counted).
-    /// Returns the index, the number of rows skipped, and the table's row
-    /// count.
+    /// Builds an index over JSON-array values. The first valid vector fixes the
+    /// dimension. Returns the index, skipped rows and row count.
     pub(crate) fn build_vector_index(
         &self,
         table: &str,
@@ -211,12 +205,8 @@ impl DocumentStore {
         );
     }
 
-    /// Brings every index on `table` up to date after rows were appended at
-    /// `first_new_row`, by inserting just the new rows' vectors. An index that
-    /// was already stale, or that cannot be loaded, is dropped instead: losing
-    /// an index only costs speed, but a wrong one would cost correctness.
-    ///
-    /// The blob in the file is rewritten by the next catalog flush.
+    /// Inserts appended rows into the table's indexes; stale or unloadable ones are
+    /// dropped, as a wrong index is worse than none.
     pub(crate) fn extend_vector_indexes(
         &self,
         table: &str,
@@ -299,8 +289,6 @@ impl DocumentStore {
     }
 
     /// `(name, table, column, current)` of every index, sorted by name.
-    /// `current` is false once the table's row count no longer matches the
-    /// count the index was built from.
     pub(crate) fn vector_index_list(&self) -> Vec<(String, String, String, bool)> {
         let tables = self.custom_tables.read().unwrap();
         let mut list: Vec<_> = self

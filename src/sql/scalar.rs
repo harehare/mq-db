@@ -104,14 +104,7 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
             if query_terms.is_empty() {
                 return Value::Float(0.0);
             }
-            // Simple term-frequency score, normalised by content length,
-            // deliberately not BM25 (no IDF/corpus-wide stats): `eval_expr`
-            // only ever sees one `Row` at a time with no back-reference to
-            // the corpus, so a real IDF term would need a much larger
-            // signature change (see `TermIndex`'s doc comment for the same
-            // constraint on the index side). Good enough to rank matches
-            // within a single query; a document that repeats a common word
-            // many times can outrank one with a rarer, more specific match.
+            // Term frequency over content length, not BM25: one row has no corpus stats.
             let mut counts = vec![0u32; query_terms.len()];
             let mut total = 0u32;
             for_each_token(content, query_tokenizer(), |tok| {
@@ -582,9 +575,7 @@ fn eval_mq_scalar(program: &str, content: &str) -> Value {
 type CachedVector = (String, std::rc::Rc<[f64]>);
 
 thread_local! {
-    /// The two most recently parsed vectors, most recent first. A similarity
-    /// query passes the same query vector for every row, so keeping it
-    /// alongside the current row's vector avoids re-parsing it each time.
+    /// Two most recent parsed vectors, so the query vector isn't re-parsed per row.
     static RECENT_VECTORS: std::cell::RefCell<Vec<CachedVector>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }

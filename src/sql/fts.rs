@@ -13,44 +13,31 @@ const BM25_K1: f64 = 1.2;
 
 const BM25_B: f64 = 0.75;
 
-// Corpus-wide stats for `bm25()`: the corpus for the FROM's driving (first)
-// table, mirroring `QUERY_TOKENIZER` below. Rebuilt per `exec_select` (via
-// `Bm25CorpusScope`), sourced from `BM25_CACHE` so repeated/correlated
-// selects against the same store don't rebuild it.
+// `bm25()` corpus of FROM's first table.
 thread_local! {
     pub(super) static BM25_CORPUS: std::cell::RefCell<Option<std::rc::Rc<Bm25Corpus>>> =
         const { std::cell::RefCell::new(None) };
 }
 
-// Per-alias override of `BM25_CORPUS`, for a `bm25()` call whose column
-// belongs to a *non-driving* joined table (see `QUERY_TABLE_TOKENIZERS`).
+// Per-alias overrides for joined tables.
 thread_local! {
     pub(super) static QUERY_TABLE_BM25: std::cell::RefCell<FxHashMap<String, std::rc::Rc<Bm25Corpus>>> =
         std::cell::RefCell::new(FxHashMap::default());
 }
 
-// Corpus cache keyed by store identity (the `DocumentStore`'s address), not
-// a schema name; a nested `SqlEngine` for an attached view/table sees its
-// own store as local too, so a name-relative key like `None` would collide
-// across engines. Shared across the whole top-level `execute()` call.
+// Keyed by `DocumentStore` address: a name would collide across nested engines.
 thread_local! {
     pub(super) static BM25_CACHE: std::cell::RefCell<FxHashMap<usize, std::rc::Rc<Bm25Corpus>>> =
         std::cell::RefCell::new(FxHashMap::default());
 }
 
-// Set once per top-level `execute()` call (cheap text scan) so `exec_select`
-// knows whether it's worth resolving/building any `Bm25Corpus` at all.
+// Whether the statement uses `bm25()`.
 thread_local! {
     pub(super) static QUERY_HAS_BM25: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-// Tokenizer for the free `match`/`score`/`bm25` functions below (no `&self`
-// access). `exec_select` sets the default via `TokenizerScope`, the FROM's
-// driving (first) table's tokenizer, for a plain, unqualified column
-// reference. `QUERY_TABLE_TOKENIZERS` overrides it per-call when the
-// referenced column is qualified by a *non-driving* joined table's alias,
-// so `match(o.content, …)` against a later-joined, differently-tokenized
-// attached table still tokenizes with `o`'s own tokenizer.
+// Tokenizer for `match`/`score`/`bm25`: FROM's first table by default, with
+// per-alias overrides for joined tables.
 thread_local! {
     pub(super) static QUERY_TOKENIZER: std::cell::Cell<TokenizerKind> =
         const { std::cell::Cell::new(TokenizerKind::Word) };
@@ -65,8 +52,7 @@ pub(super) fn query_tokenizer() -> TokenizerKind {
     QUERY_TOKENIZER.with(std::cell::Cell::get)
 }
 
-/// RAII override of `QUERY_TOKENIZER`, restored on drop; nests correctly
-/// across correlated subqueries.
+/// Restores `QUERY_TOKENIZER` on drop.
 pub(super) struct TokenizerScope(TokenizerKind);
 
 impl TokenizerScope {
@@ -142,8 +128,7 @@ pub(super) struct Bm25Corpus {
 }
 
 impl Bm25Corpus {
-    /// Counts every document of `engine`'s store one at a time, so only one
-    /// lazily loaded document is held at once.
+    /// Counts one document at a time, keeping one lazy document loaded.
     pub(super) fn from_engine(engine: &SqlEngine<'_>) -> Result<Self, MqdbError> {
         let mut n: u64 = 0;
         let mut total_tokens: u64 = 0;
@@ -194,8 +179,7 @@ impl Bm25Corpus {
             return 0.0;
         }
         let query_tokens = self.query_tokens(query);
-        // Only the query terms' frequencies matter, so count those directly
-        // instead of building a map over every term of `content`.
+        // Count only the query terms.
         let mut counts = vec![0u32; query_tokens.len()];
         let mut dl_tokens = 0u32;
         for_each_token(content, self.tokenizer, |tok| {
@@ -229,8 +213,7 @@ impl Bm25Corpus {
 }
 
 impl<'a> SqlEngine<'a> {
-    /// The scratch store behind a `read_markdown()` relation. `None` for any
-    /// other relation, or when it can't be read (the scan reports why).
+    /// Scratch store behind `read_markdown()`; `None` otherwise or if unreadable.
     fn markdown_relation_store(&self, factor: &TableFactor) -> Option<std::rc::Rc<DocumentStore>> {
         let pattern = read_markdown_pattern(factor)?;
         self.check_files_allowed("read_markdown").ok()?;
@@ -245,8 +228,7 @@ impl<'a> SqlEngine<'a> {
         Ok(std::rc::Rc::new(Bm25Corpus::from_engine(&engine)?))
     }
 
-    /// Tokenizer of `from`'s driving (first) table, an attached store's own
-    /// tokenizer for `<alias>.<table>`, not this engine's.
+    /// Tokenizer of FROM's first table, which may be an attached store.
     pub(super) fn tokenizer_for_from(
         &self,
         from: &[sqlparser::ast::TableWithJoins],
@@ -268,11 +250,7 @@ impl<'a> SqlEngine<'a> {
         self.store.tokenizer()
     }
 
-    /// `alias -> TokenizerKind` for every table in `from`, driving table
-    /// and every join, each resolved to its own attached store's tokenizer
-    /// where applicable. Overrides `tokenizer_for_from`'s single default for
-    /// a `match`/`score` call whose column is qualified by a non-driving
-    /// table's alias.
+    /// `alias -> TokenizerKind` for every table in `from`.
     pub(super) fn tokenizer_map_for_from(
         &self,
         from: &[sqlparser::ast::TableWithJoins],
@@ -313,8 +291,7 @@ impl<'a> SqlEngine<'a> {
         map
     }
 
-    /// The `Bm25Corpus` for `schema` (`None` = this store), cached in
-    /// `BM25_CACHE` under the resolved store's address (see its comment).
+    /// Cached corpus for `schema` (`None` = this store).
     fn bm25_corpus_for_schema(
         &self,
         schema: Option<&str>,
@@ -347,8 +324,7 @@ impl<'a> SqlEngine<'a> {
         Ok(corpus)
     }
 
-    /// `Bm25Corpus` for `from`'s driving (first) table, the default used by
-    /// an unqualified `bm25(content, …)` call, mirroring `tokenizer_for_from`.
+    /// Default corpus: that of FROM's first table.
     pub(super) fn bm25_corpus_for_from(
         &self,
         from: &[sqlparser::ast::TableWithJoins],
@@ -376,10 +352,7 @@ impl<'a> SqlEngine<'a> {
         self.bm25_corpus_for_schema(None)
     }
 
-    /// `alias -> Bm25Corpus` for every table in `from`, driving table and
-    /// every join, so `bm25(o.content, …)` against a non-driving joined
-    /// table uses that table's own store's corpus (indexes, statistics,
-    /// tokenizer) instead of the driving table's.
+    /// `alias -> Bm25Corpus` for every table in `from`.
     pub(super) fn bm25_corpus_map_for_from(
         &self,
         from: &[sqlparser::ast::TableWithJoins],

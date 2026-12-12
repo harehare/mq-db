@@ -99,9 +99,8 @@ impl Drop for MarkdownQueryScope {
     }
 }
 
-/// The files `pattern` names, parsed into a scratch store. The parse is reused
-/// across queries while the matched paths and contents are unchanged. Every
-/// query reads the files, so one that can no longer be read is never served.
+/// Parses the matched files into a scratch store, reused while paths and
+/// contents are unchanged. Files are always read, so unreadable ones error.
 pub(super) fn markdown_store(pattern: &str) -> Result<Rc<DocumentStore>, MqdbError> {
     if VALIDATED.with(|v| v.borrow().contains(pattern))
         && let Some(store) =

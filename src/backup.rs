@@ -85,7 +85,7 @@ pub fn parse_timestamp(s: &str) -> Option<u64> {
     } else {
         return None;
     };
-    // Civil date to days since 1970-01-01 (Howard Hinnant's algorithm).
+    // Days since 1970-01-01 (Howard Hinnant's algorithm).
     let yy = if m <= 2 { y - 1 } else { y };
     let era = yy.div_euclid(400);
     let yoe = yy.rem_euclid(400);
@@ -115,9 +115,8 @@ fn base_name(millis: u64, generation: u64) -> String {
     format!("base-{millis:013}-g{generation}.mq-db")
 }
 
-/// Copies the store to `dir` as a consistent base backup, without taking the
-/// write lock (a server may be running). The copy is of one committed
-/// generation; if a commit lands while copying, it is retried.
+/// Takes a consistent base backup of one generation without the write lock,
+/// retrying if a commit lands meanwhile.
 pub fn take_backup(db: &Path, dir: &Path) -> Result<BackupInfo, MqdbError> {
     fs::create_dir_all(dir)?;
     for attempt in 0..30 {
@@ -162,8 +161,7 @@ pub fn take_backup(db: &Path, dir: &Path) -> Result<BackupInfo, MqdbError> {
             std::thread::sleep(std::time::Duration::from_millis(10 * (attempt + 1)));
             continue;
         }
-        // Attach a log only if it provably builds on the copy; a stale log
-        // left by a replaced store would otherwise lend its history.
+        // Only attach a log that provably builds on the copy.
         let live = wal::path_for(db);
         let timeline = wal::read_header(&live)
             .ok()
@@ -242,20 +240,17 @@ fn log_sources(db: &Path) -> Vec<PathBuf> {
     v
 }
 
-/// Copies the committed part of the store's logs (the live one and the ones
-/// set aside by `vacuum` etc.) into `dir/wal/`, appending only what is new.
+/// Appends what is new in the store's logs (live and set aside) to `dir/wal/`.
 pub fn archive_wal(db: &Path, dir: &Path) -> Result<Vec<ArchivedLog>, MqdbError> {
     let wal_dir = dir.join("wal");
     fs::create_dir_all(&wal_dir)?;
     let mut done = Vec::new();
     for src in log_sources(db) {
-        // One open file for the scan, the prefix check and the copy: a log
-        // replaced by `vacuum` meanwhile cannot be mistaken for this one.
+        // One handle for scan and copy, so a replaced log can't be mixed in.
         let held = File::open(&src)?;
         let timeline = wal::Groups::from_file(held.try_clone()?)?.header.timeline;
         let mirror = wal_dir.join(format!("{timeline:016x}.wal"));
-        // Held until the mirror is durable. The source is scanned under it, so
-        // a job that waited cannot publish an older view of the log.
+        // Scan under the lock so a waiting job can't publish an older view.
         let _lock = lock_mirror(&wal_dir, timeline)?;
         (&held).seek(SeekFrom::Start(0))?;
         let mut groups = wal::Groups::from_file(held.try_clone()?)?;
@@ -341,9 +336,8 @@ fn lock_mirror(dir: &Path, timeline: u64) -> Result<File, MqdbError> {
     Ok(file)
 }
 
-/// A power loss while appending can leave the end of an archived log partly
-/// unwritten (zeros). Cuts that tail so it is copied again, and returns the
-/// length. A tail that differs from the source in any other way is damage.
+/// Cuts an unwritten (zeroed) tail left by power loss so it is recopied. Any
+/// other mismatch is damage.
 fn drop_unwritten_tail(source: &File, src: &Path, mirror: &Path) -> Result<u64, MqdbError> {
     let len = fs::metadata(mirror)?.len();
     let mut groups = wal::Groups::open(mirror)?;
@@ -499,7 +493,7 @@ fn plan(dir: &Path, target: Target) -> Result<Plan, MqdbError> {
         };
         if let Some(tl) = &base.timeline {
             let path = dir.join("wal").join(format!("{tl}.wal"));
-            // Recheck the binding: only a log that provably continues this base is replayed.
+            // Only replay a log that provably continues this base.
             if path.exists() && crate::storage::log_continues_store(&path, &dir.join(&base.file)) {
                 let mut g = wal::Groups::open(&path)?;
                 let mut expect = base.generation + 1;
@@ -518,9 +512,8 @@ fn plan(dir: &Path, target: Target) -> Result<Plan, MqdbError> {
                 p.log = Some(path);
             }
         }
-        // Generations restart on every timeline (after a vacuum), so only a
-        // generation target compares them; otherwise the furthest point in
-        // time wins. Ties go to the newer base.
+        // Generations restart per timeline, so only compare them for a generation
+        // target; otherwise latest time wins, then newer base.
         let score = |p: &Plan| match target {
             Target::Generation(_) => (p.generation, p.base.taken_unix_millis),
             _ => (p.reached_millis, p.base.taken_unix_millis),
@@ -570,9 +563,8 @@ pub fn restore(dir: &Path, target: Target, output: &Path) -> Result<RestoreRepor
     tmp_name.push(".restoring");
     let tmp = PathBuf::from(tmp_name);
     let result = (|| -> Result<(u64, u64), MqdbError> {
-        // Not `fs::copy`: it carries over the base's permissions, and a base
-        // kept read-only would make the copy unwritable.
-        // Owner-only, and never reuse a stale staging file with looser bits.
+        // Not `fs::copy`, which would carry over read-only permissions. Owner-only,
+        // never reusing a stale staging file.
         let _ = fsio::remove_file(&tmp);
         let mut f = fsio::open(
             wal::private_options()
@@ -656,8 +648,7 @@ pub struct WalStatus {
     pub timeline: String,
     pub base_generation: u64,
     pub last_generation: Option<u64>,
-    /// `in_sync`, `redo_pending` (the log is one commit ahead; a writable
-    /// open redoes it) or `out_of_step` (a writable open starts a new timeline).
+    /// `in_sync`, `redo_pending` or `out_of_step`.
     pub state: &'static str,
 }
 
@@ -679,9 +670,8 @@ pub struct CheckReport {
     pub problems: Vec<String>,
 }
 
-/// Verifies a store file without modifying it: header, newest commit,
-/// every page the catalog reaches (checksums, chains, decoding), indexes,
-/// and its log. Problems are collected, not thrown.
+/// Verifies header, commit, reachable pages, indexes and log without modifying.
+/// Problems are collected in the report.
 pub fn check(path: &Path) -> CheckReport {
     check_with(path, true)
 }

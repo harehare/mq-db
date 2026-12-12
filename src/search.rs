@@ -10,11 +10,8 @@ pub struct FindHit {
     pub score: f64,
 }
 
-/// Top `limit` hits for `query`, ranked by relevance.
-///
-/// Adds a substring fallback to `match()`/`bm25()` for stores using the
-/// `Word` tokenizer, which lumps a punctuation-free CJK run into one token
-/// (a `Bigram`/`Trigram` store doesn't need it, but the fallback is harmless).
+/// Top `limit` hits by relevance. Adds a substring fallback, since the `Word`
+/// tokenizer lumps a CJK run into one token.
 pub fn find_hits(
     store: &DocumentStore,
     query: &str,
@@ -128,8 +125,7 @@ fn char_positions(haystack: &[char], needle: &[char]) -> Vec<(usize, usize)> {
         .collect()
 }
 
-/// Merges overlapping/adjacent (start, end) ranges in place. Assumes `ranges`
-/// is already sorted by start.
+/// Merges overlapping or adjacent ranges, sorted by start.
 fn merge_overlapping(ranges: &mut Vec<(usize, usize)>) {
     let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
     for &(s, e) in ranges.iter() {

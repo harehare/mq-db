@@ -39,7 +39,6 @@ pub(crate) fn list(args: ListArgs) -> anyhow::Result<()> {
             }
         }
         OutputFormat::Table => {
-            // Compute column widths
             let path_width = store
                 .documents()
                 .iter()
@@ -345,7 +344,6 @@ pub(crate) fn show(args: ShowArgs) -> anyhow::Result<()> {
     }
     println!();
 
-    // Column widths
     let pre_w = doc
         .blocks
         .iter()
@@ -396,7 +394,6 @@ pub(crate) fn show(args: ShowArgs) -> anyhow::Result<()> {
         } else {
             preview
         };
-        // Strip newlines for display
         let preview = preview.replace('\n', " ");
         println!(
             "  {:<pre_w$}  {:<post_w$}  {:<16}  {}{}",

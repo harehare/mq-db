@@ -209,7 +209,6 @@ impl<'a> SqlEngine<'a> {
         }
 
         if let Some(query) = &ct.query {
-            // CREATE TABLE name AS SELECT ...
             let already_exists = self
                 .store
                 .custom_tables
@@ -261,7 +260,6 @@ impl<'a> SqlEngine<'a> {
             });
         }
 
-        // CREATE TABLE name (col1 TYPE, ...)
         let columns: Vec<String> = ct.columns.iter().map(|c| c.name.value.clone()).collect();
         if columns.is_empty() {
             return Err(MqdbError::SqlExec(
@@ -347,8 +345,7 @@ impl<'a> SqlEngine<'a> {
             )));
         }
 
-        // Validate the query now so a bad CREATE VIEW fails immediately
-        // rather than on first use.
+        // Fail at CREATE VIEW rather than first use.
         let probe = self.exec_query(&cv.query)?;
         if !cv.columns.is_empty() && cv.columns.len() != probe.columns.len() {
             return Err(MqdbError::SqlExec(format!(
@@ -425,8 +422,7 @@ impl<'a> SqlEngine<'a> {
         let mut removed = Vec::new();
         let dropped = {
             let mut guard = self.store.views.write().unwrap();
-            // Validate every target before mutating so a missing name later
-            // in the list can't leave earlier names partially dropped.
+            // Validate all targets first to avoid partial drops.
             if !if_exists {
                 for view_name in &view_names {
                     if !guard.contains_key(view_name) {
@@ -476,7 +472,6 @@ impl<'a> SqlEngine<'a> {
         // Serialize mutate+flush+rollback against other catalog writers.
         let _catalog_guard = self.store.catalog_commit.lock().unwrap();
 
-        // Determine column mapping
         let col_indices: Option<Vec<usize>> = if ins.columns.is_empty() {
             None // positional
         } else {
@@ -571,9 +566,7 @@ impl<'a> SqlEngine<'a> {
             self.store
                 .extend_vector_indexes(&table_name, first_new_row, &new_rows);
         }
-        // Append only the new rows to the on-disk chain instead of rewriting
-        // the whole table, so INSERT cost stays proportional to the rows
-        // being added rather than the table's total size.
+        // Append only the new rows.
         if let Err(err) =
             self.store
                 .append_table_rows_to_storage(&table_name, &new_rows, self.session_id)
@@ -614,8 +607,7 @@ impl<'a> SqlEngine<'a> {
         let mut removed = Vec::new();
         let dropped = {
             let mut guard = self.store.custom_tables.write().unwrap();
-            // Validate every target before mutating so a missing name later
-            // in the list can't leave earlier names partially dropped.
+            // Validate all targets first to avoid partial drops.
             if !if_exists {
                 for table_name in &table_names {
                     if !guard.contains_key(table_name) {

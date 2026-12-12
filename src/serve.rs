@@ -41,8 +41,7 @@ pub(crate) fn announce(addr: SocketAddr, tls: bool) {
     );
 }
 
-/// Resolves on SIGTERM or SIGINT (Ctrl-C on Windows). The SIGTERM handler is
-/// installed on call, not on first poll.
+/// Resolves on SIGTERM or SIGINT. The handler is installed on call, not on poll.
 pub(crate) fn shutdown_signal() -> impl Future<Output = ()> + Send + 'static {
     #[cfg(unix)]
     let mut term = {
@@ -211,9 +210,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
     let grace = Duration::from_secs(shutdown_timeout);
     let tls = tls_cert.is_some();
     let signal = shutdown_signal();
-    // A writable server keeps the file open (and locked) so that every
-    // change is flushed to it; a read-only one reads documents from it on
-    // demand, so it must not be overwritten in place while serving.
+    // Writable: keep the file open and locked. Read-only: read on demand.
     let load = move || -> anyhow::Result<DocumentStore> {
         #[cfg(debug_assertions)]
         if let Ok(ms) = std::env::var("MQ_DB_TEST_LOAD_DELAY_MS") {
@@ -253,8 +250,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
     );
     let handle = axum_server::Handle::new();
     let h = handle.clone();
-    // When shutdown began, so that "did the grace period run out"
-    // is measured from the signal, not from server start.
+    // The grace period is measured from the signal.
     let signalled_at = Arc::new(Mutex::new(None::<Instant>));
     let marker = signalled_at.clone();
     tokio::spawn(async move {
@@ -304,8 +300,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         );
         std::process::exit(1);
     }
-    // Stopped while still loading: do not wait for the load. An interrupted
-    // recovery is redone on the next start.
+    // Don't wait for the load; recovery is redone next start.
     if !ready.load(Ordering::SeqCst) {
         std::process::exit(0);
     }

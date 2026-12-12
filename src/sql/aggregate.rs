@@ -21,8 +21,7 @@ use sqlparser::ast::{
 };
 use std::sync::Arc;
 
-/// `known_columns` is the pre-WHERE FROM schema, so a wildcard keeps its
-/// names when WHERE filters out every row.
+/// `known_columns` keeps wildcard names when WHERE filters out every row.
 pub(super) fn projection_columns(
     projection: &[SelectItem],
     first_row: Option<&Row>,
@@ -688,9 +687,7 @@ impl<'p> Aggregator<'p> {
     }
 }
 
-/// An `ORDER BY <name>` after `GROUP BY` may refer to a `SELECT ... AS
-/// <name>` alias rather than an input column; resolve that one level so
-/// `eval_agg_expr_value` sees the aliased expression itself.
+/// Resolves an `ORDER BY` name referring to a `SELECT ... AS` alias.
 pub(super) fn resolve_order_expr_alias(expr: &Expr, projection: &[SelectItem]) -> Expr {
     if let Some(e) = projection_ordinal(expr, projection) {
         return e;
@@ -723,9 +720,7 @@ fn is_distinct(f: &Function) -> bool {
     )
 }
 
-/// Separator for `group_concat(expr[, sep])` / `string_agg(expr, sep)`; the
-/// second argument is expected to be a literal, so it's read straight off
-/// the AST rather than through `eval_expr` (which needs a row).
+/// Separator of `group_concat`/`string_agg`, read as a literal from the AST.
 fn agg_separator(f: &Function) -> String {
     if let FunctionArguments::List(al) = &f.args
         && let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(v)))) = al.args.get(1)
@@ -763,9 +758,7 @@ impl<'a> SqlEngine<'a> {
         let distinct = select.distinct.is_some();
         let (skip, take) = limit_offset_counts(limit, offset);
 
-        // ORDER BY: a plain identifier may name a `SELECT ... AS x` alias
-        // (a computed value with no column behind it, e.g. `bm25(...) AS
-        // score`) rather than an input column, so resolve that first.
+        // A plain identifier may name a SELECT alias.
         if let Some(ob) = order_by
             && let OrderByKind::Expressions(exprs) = &ob.kind
         {

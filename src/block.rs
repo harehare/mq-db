@@ -6,7 +6,7 @@ pub type BlockId = u32;
 /// Unique identifier for a document within the store.
 pub type DocumentId = u32;
 
-/// Line/column span in the source document (1-based, matching mq-markdown).
+/// Source span (1-based line/column).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Span {
     pub start_line: usize,
@@ -38,7 +38,7 @@ pub enum BlockType {
     HorizontalRule,
     /// Raw HTML block.
     Html,
-    /// YAML front-matter. Properties are populated from parsed YAML keys.
+    /// YAML front-matter; keys become properties.
     Yaml,
     /// TOML front-matter.
     Toml,
@@ -78,14 +78,14 @@ impl std::fmt::Display for BlockType {
     }
 }
 
-/// A row-polymorphic property value – any attribute that varies by block type.
+/// A property value that varies by block type.
 ///
-/// Common keys per block type:
-/// - `Heading`  → `"depth": Int`, `"slug": String`
-/// - `Code`     → `"lang": String`, `"meta": String`, `"fence": Bool`
-/// - `List`     → `"ordered": Bool`, `"level": Int`, `"checked": Bool`
-/// - `TableCell`→ `"row": Int`, `"column": Int`
-/// - `Yaml`     → parsed frontmatter keys (e.g. `"title"`, `"tags"`)
+/// Common keys:
+/// - `Heading`: `depth`, `slug`
+/// - `Code`: `lang`, `meta`, `fence`
+/// - `List`: `ordered`, `level`, `checked`
+/// - `TableCell`: `row`, `column`
+/// - `Yaml`: front-matter keys
 #[derive(Debug, Clone, PartialEq)]
 pub enum PropertyValue {
     String(String),
@@ -172,8 +172,7 @@ impl From<bool> for PropertyValue {
     }
 }
 
-/// Open-record property bag – acts like extra virtual columns in a
-/// row-polymorphic schema. Keyed by string name, typed by [`PropertyValue`].
+/// Per-block properties keyed by name.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Properties(FxHashMap<String, PropertyValue>);
 
@@ -199,19 +198,10 @@ impl Properties {
     }
 }
 
-/// A single logical block extracted from a Markdown document.
+/// A logical block of a Markdown document.
 ///
-/// # Interval Index
-///
-/// The `pre` and `post` fields implement the **Nested Set / Pre-Post Order**
-/// interval index for the *section hierarchy* (defined by headings).
-///
-/// A block `A` is a descendant of block `B` iff:
-/// ```text
-/// B.pre < A.pre  &&  A.post < B.post
-/// ```
-/// This reduces ancestor/descendant checks to O(1) integer comparisons,
-/// eliminating recursive tree traversal entirely.
+/// `pre`/`post` form an interval index over the heading hierarchy: `A` is a
+/// descendant of `B` iff `B.pre < A.pre && A.post < B.post`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Block {
     pub id: BlockId,
@@ -221,19 +211,16 @@ pub struct Block {
     pub content: String,
     /// Source location (line/column, 1-based). `None` for synthetic blocks.
     pub span: Option<Span>,
-    /// Pre-order DFS number – left boundary of the section interval.
+    /// Left bound of the section interval.
     pub pre: u32,
-    /// Post-order DFS number – right boundary of the section interval.
+    /// Right bound of the section interval.
     pub post: u32,
-    /// Row-polymorphic extra attributes; keyed by property name.
+    /// Type-specific attributes.
     pub properties: Properties,
 }
 
 impl Block {
-    /// Returns `true` if `other` is a descendant of `self` in the section
-    /// hierarchy (i.e. `other` is "under" `self`).
-    ///
-    /// Uses the interval index for O(1) comparison.
+    /// Whether `other` is under `self` in the section hierarchy.
     pub fn contains(&self, other: &Block) -> bool {
         self.pre < other.pre && other.post < self.post
     }
@@ -243,8 +230,7 @@ impl Block {
         ancestor.pre < self.pre && self.post < ancestor.post
     }
 
-    /// Returns `true` if `self` falls within the given ancestor interval
-    /// `(anc_pre, anc_post)`.
+    /// Whether `self` falls within `(anc_pre, anc_post)`.
     pub fn is_under_interval(&self, anc_pre: u32, anc_post: u32) -> bool {
         anc_pre < self.pre && self.post < anc_post
     }

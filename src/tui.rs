@@ -42,8 +42,6 @@ mod theme {
     pub const DUSK: Color = Color::Rgb(140, 150, 191);
 }
 
-// State
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueryMode {
     Sql,
@@ -128,11 +126,10 @@ struct App {
     cursor_pos: usize,
     result_lines: Vec<ResultLine>,
     doc_list_state: ListState,
-    // (file name, meta line) per document, built once: the store is fixed while the TUI runs.
+    // (file name, meta line) per document; the store doesn't change.
     doc_labels: Vec<(String, String)>,
     doc_offset: usize,
-    // The document shown in the right pane instead of `result_lines`. Its rows are
-    // built per frame for the visible window only, so size does not slow navigation.
+    // Document shown instead of `result_lines`; only visible rows are built.
     detail_doc: Option<usize>,
     input_focused: bool,
     result_scroll: usize,
@@ -485,8 +482,6 @@ fn find_hit_style(block_type: &str) -> (&'static str, Color) {
     }
 }
 
-// Entry point
-
 /// Launch the TUI. Blocks until the user quits.
 pub fn run(store: DocumentStore) -> Result<(), MqdbError> {
     enable_raw_mode()?;
@@ -581,8 +576,6 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
     }
     false
 }
-
-// Rendering
 
 fn ui(f: &mut Frame, app: &mut App) {
     let area = f.area();
@@ -743,7 +736,6 @@ fn render_input(f: &mut Frame, app: &App, area: Rect) {
     };
     let title = format!(" {} ", app.mode.label());
 
-    // Build input content with cursor indicator
     let before_cursor: String = app.input.chars().take(app.cursor_pos).collect();
     let at_cursor: String = app
         .input
@@ -783,8 +775,7 @@ fn render_input(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_results(f: &mut Frame, app: &App, area: Rect) {
-    // Scrolling counts result lines, so only the lines that can be on screen
-    // are built and wrapped, however long the result is.
+    // Build only the lines that can be on screen.
     let lines: Vec<Line> = app
         .result_window(area.height as usize)
         .iter()

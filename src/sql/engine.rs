@@ -16,21 +16,13 @@ use sqlparser::ast::{ObjectType, Statement};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-/// Custom SQL execution engine backed by a [`DocumentStore`] reference.
-///
-/// Secondary indexes are built once on construction (O(n) in total block count)
-/// and reused for every query. Commands that do not create a `SqlEngine`
-/// (mq, list, show, stats …) pay no index-construction cost.
+/// SQL engine over a [`DocumentStore`]; secondary indexes are built once.
 pub struct SqlEngine<'a> {
     pub(super) store: &'a DocumentStore,
-    /// One `DocumentIndex` per resident document, in the same order as
-    /// `store.documents()`; `None` for a document the store loads on demand
-    /// (see [`Self::doc_view`]). Borrowed from the store when it has them
-    /// cached, so no clone per engine.
+    /// Per-document indexes parallel to `store.documents()`; `None` if loaded on
+    /// demand (see [`Self::doc_view`]).
     pub(super) indexes: Vec<Option<std::borrow::Cow<'a, DocumentIndex>>>,
-    /// Stack of CTE scopes from `WITH` clauses, one frame per nested
-    /// `exec_query` call. Looked up innermost-first so a nested subquery's
-    /// own `WITH` shadows an outer CTE of the same name.
+    /// CTE scopes, one frame per nested query, searched innermost first.
     pub(super) cte_scopes: std::cell::RefCell<Vec<FxHashMap<String, std::rc::Rc<QueryOutput>>>>,
     /// CTEs (keyed by `Rc` address) read exactly once by their query, so the
     /// read can move the rows out; `true` once moved.
@@ -45,10 +37,7 @@ pub struct SqlEngine<'a> {
 }
 
 impl<'a> SqlEngine<'a> {
-    /// Build the engine and its secondary indexes.
-    ///
-    /// Uses cached indexes from [`DocumentStore::load_all_indexes`] when
-    /// available (O(1) per document); otherwise rebuilds from blocks (O(n)).
+    /// Builds the engine, reusing cached indexes where available.
     pub fn new(store: &'a DocumentStore) -> Result<Self, MqdbError> {
         Self::with_session(store, DocumentStore::new_session_id())
     }
@@ -87,11 +76,8 @@ impl<'a> SqlEngine<'a> {
         })
     }
 
-    /// Refuse every operation that reads or writes files named in SQL
-    /// (`read_csv`/`read_json`/`read_markdown`, `COPY ... TO 'file'`,
-    /// `ATTACH DATABASE`), however execution reaches it: nested queries,
-    /// `SUMMARIZE` and saved views included. For servers running SQL from
-    /// remote clients.
+    /// Refuses anything that reads or writes files named in SQL, for servers
+    /// running remote SQL.
     #[must_use]
     pub fn deny_files(mut self) -> Self {
         self.deny_files = true;

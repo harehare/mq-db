@@ -13,8 +13,8 @@
 //!   that ancestor/descendant checks are `O(1)` integer comparisons.
 //!
 //! * **Zone Maps** – per-document statistics (max heading depth, heading
-//!   slugs, code languages, front-matter keys/tags) that let the query
-//!   engine skip irrelevant documents before scanning their blocks.
+//!   contents, code languages) that let the query engine skip irrelevant
+//!   documents before scanning their blocks.
 //!
 //! ## Quick Start
 //!

@@ -94,11 +94,8 @@ fn content_hash(block: &Block) -> String {
     out
 }
 
-/// A location key for every block of `doc` that survives edits elsewhere.
-///
-/// A heading is its slug path (`guide/install`, repeated siblings get `-2`,
-/// `-3`). Any other block is `<section path>::<type>:<n>`, the `n`th block of
-/// that type directly under the section.
+/// A location key per block that survives edits elsewhere: a heading's slug
+/// path, else `<section path>::<type>:<n>`.
 pub(super) fn block_anchors(blocks: &[Block]) -> Vec<String> {
     #[derive(Default)]
     struct Scope {

@@ -19,10 +19,8 @@ use sqlparser::ast::{
     TableWithJoins, Values,
 };
 
-/// A single matched `blocks` row targeted by `UPDATE`/`DELETE`, identified
-/// by `(document_id, pre)`: `pre` is a unique per-document DFS number, so
-/// this is stable even though the SQL-visible `id` column is a store-wide
-/// running index that doesn't correspond to any field on [`Block`].
+/// A row targeted by `UPDATE`/`DELETE`, keyed by `(document_id, pre)` since the
+/// SQL `id` column is not stored on [`Block`].
 struct MatchedBlockEdit {
     document_id: u32,
     pub(super) pre: u32,
@@ -44,11 +42,8 @@ fn single_table_name(twj: &TableWithJoins) -> Result<String, MqdbError> {
     }
 }
 
-/// Whether `sql` would modify Markdown files, i.e. `UPDATE`/`DELETE`/`INSERT`
-/// targeting `blocks`. Statements on custom tables do not. A target that is
-/// not a plain table name counts as needing write-back, the safe default; SQL
-/// that does not parse needs nothing, since executing it only reports the
-/// parse error.
+/// Whether `sql` would modify Markdown files. A non-plain table target counts
+/// as yes; unparsable SQL as no.
 pub fn statement_needs_write_back(sql: &str) -> bool {
     ParsedStatement::parse(sql).is_ok_and(|p| p.needs_write_back())
 }
@@ -74,10 +69,7 @@ pub(super) fn statement_writes_markdown(stmt: &Statement) -> bool {
     }
 }
 
-/// Materialises the rows matched by `target`/`selection`, optionally
-/// evaluating `set_value` (the `UPDATE ... SET content = <expr>` value,
-/// per matched row) into `MatchedBlockEdit`s. `set_value` is `None` for
-/// `DELETE`.
+/// Collects matched rows, evaluating `set_value` per row (`None` for `DELETE`).
 fn collect_matched_edits(
     store: &DocumentStore,
     target: &TableWithJoins,
@@ -157,9 +149,8 @@ fn is_insertable_type(bt: &BlockType) -> bool {
 
 const WRITABLE_TYPES: &str = "heading/paragraph/code/blockquote/math/html/list";
 
-/// Renders Markdown source text for a block that is replaced or inserted as
-/// whole lines. List items and table cells are edited in place instead, see
-/// [`Action`].
+/// Markdown for a block replaced or inserted as whole lines (list items and
+/// table cells are edited in place, see [`Action`]).
 fn render_markdown_for(
     block_type: &BlockType,
     opts: &RenderOpts,
@@ -206,8 +197,7 @@ fn render_markdown_for(
     }
 }
 
-/// Renders `edit`'s replacement text for an existing matched block,
-/// keeping its depth / language / fence style.
+/// Replacement text for `block`, keeping its depth / language / fence style.
 fn render_replacement(block: &Block, new_content: &str) -> Result<String, MqdbError> {
     let prop_str = |k: &str| {
         block
@@ -238,9 +228,8 @@ enum Action {
         end_line: usize,
         text: String,
     },
-    /// Replace the text between two `(line, column)` points. Used for list
-    /// items, whose span is just their text: the indent, marker and task
-    /// checkbox before it stay as they are.
+    /// Replace between two `(line, column)` points; used for list items, keeping
+    /// indent, marker and checkbox.
     ReplaceRange {
         start: (usize, usize),
         end: (usize, usize),
@@ -257,8 +246,7 @@ enum Action {
 }
 
 impl Action {
-    /// Where the change starts. Applying from the largest to the smallest
-    /// keeps the positions of the changes still to come valid.
+    /// Start position. Apply largest first so pending positions stay valid.
     fn position(&self) -> (usize, usize) {
         match self {
             Action::ReplaceLines { start_line, .. } | Action::RemoveLines { start_line, .. } => {
@@ -292,7 +280,6 @@ fn plan_edit(
         MqdbError::SqlExec("write-back requires source spans; reindex without --no-spans".into())
     })?;
     let Some(new_content) = edit.new_content.as_deref() else {
-        // DELETE
         match block.block_type {
             BlockType::TableCell | BlockType::TableAlign | BlockType::TableRow => {
                 return Err(MqdbError::SqlExec(
@@ -318,7 +305,6 @@ fn plan_edit(
             end_line: span.end_line,
         });
     };
-    // UPDATE
     match block.block_type {
         BlockType::List => {
             single_line("list item", new_content)?;
@@ -378,8 +364,7 @@ fn plan_edit(
     }
 }
 
-/// The list items nested under `item`: the run of list blocks right after it
-/// with a deeper level.
+/// List blocks nested under `item`.
 fn list_descendants<'a>(blocks: &'a [Block], item: &Block) -> Vec<&'a Block> {
     let level = list_level(item);
     let Some(idx) = blocks.iter().position(|b| b.pre == item.pre) else {
@@ -463,14 +448,9 @@ struct Patch {
     patched: String,
 }
 
-/// Writes every patch, then re-parses each document in the store.
-///
-/// All the patches were computed and checked before this runs, so a bad
-/// statement writes nothing. Each file is replaced atomically. If a later
-/// write fails, the files already replaced are put back, so a multi-file
-/// statement is applied to all of its files or to none. Two documents that
-/// resolve to the same file are refused, since their patches would overwrite
-/// each other.
+/// Writes every patch, then re-parses the documents. All or nothing: files
+/// already replaced are restored if a later write fails. Two documents
+/// resolving to one file are refused.
 fn commit_patches(store: &mut DocumentStore, patches: &[Patch]) -> Result<(), MqdbError> {
     let mut seen = FxHashSet::default();
     for p in patches {
@@ -518,14 +498,7 @@ fn commit_patches(store: &mut DocumentStore, patches: &[Patch]) -> Result<(), Mq
     Ok(())
 }
 
-/// Applies `edits` (grouped by document) as a source-text patch + reparse:
-/// for each affected document, reads the *current* file off disk, applies
-/// each matched block's planned [`Action`] (replacing its lines, its list-item
-/// text or a table cell, or removing its lines for a `DELETE`), writes the
-/// patched text back to the file, then calls
-/// [`DocumentStore::replace_document`] to re-parse it in place (same
-/// `DocumentId`, fresh blocks/index/catalog entry).
-///
+/// Patches each affected source file from its current content and re-parses it.
 /// Returns the number of blocks affected.
 fn apply_matched_edits(
     store: &mut DocumentStore,
@@ -566,8 +539,7 @@ fn apply_matched_edits(
         };
 
         let mut source = source_file::SourceLines::parse(&original)?;
-        // Apply from the bottom up so earlier edits don't shift later
-        // (already-resolved) positions.
+        // Bottom-up so positions don't shift.
         actions.sort_by_key(|a| std::cmp::Reverse(a.position()));
         for action in &actions {
             apply_action(&mut source.lines, action)?;
@@ -586,8 +558,7 @@ fn apply_matched_edits(
     Ok(affected)
 }
 
-/// A new block to insert via `INSERT INTO blocks (...) VALUES (...)`.
-/// Mirrors [`MatchedBlockEdit`] but for insertion.
+/// A block to insert via `INSERT INTO blocks`.
 struct NewBlockSpec {
     document_id: u32,
     pub(super) block_type: BlockType,
@@ -611,9 +582,7 @@ const INSERT_BLOCKS_COLUMNS: [&str; 6] = [
     "lang",
 ];
 
-/// Parses an `INSERT INTO blocks (...) VALUES (...)` statement into
-/// [`NewBlockSpec`]s. Only an explicit column list and a literal `VALUES`
-/// source are supported (no `INSERT ... SELECT`).
+/// Parses `INSERT INTO blocks`; needs a column list and literal `VALUES`.
 fn collect_new_blocks(ins: &Insert) -> Result<Vec<NewBlockSpec>, MqdbError> {
     if ins.columns.is_empty() {
         return Err(MqdbError::SqlExec(
@@ -771,11 +740,8 @@ fn collect_new_blocks(ins: &Insert) -> Result<Vec<NewBlockSpec>, MqdbError> {
         .collect()
 }
 
-/// Applies `specs` (grouped by document) by splicing rendered Markdown text
-/// into the source file at each spec's anchor position, then reparsing via
-/// [`DocumentStore::replace_document`], same as [`apply_matched_edits`].
-///
-/// Returns the number of blocks inserted.
+/// Splices rendered blocks into source files and re-parses them. Returns the
+/// number of blocks inserted.
 fn apply_new_blocks(
     store: &mut DocumentStore,
     specs: Vec<NewBlockSpec>,
@@ -792,10 +758,8 @@ fn apply_new_blocks(
         enum Rendered {
             /// Ready-made text, separated from its neighbours by blank lines.
             Block(String),
-            /// A sibling of the list item whose text starts at
-            /// (`marker_line`, `text_col`): it copies that item's indent and
-            /// marker, and goes in without blank lines so the list stays
-            /// tight. Resolved once the file's lines are known.
+            /// A sibling list item: copies the indent and marker of the item at
+            /// (`marker_line`, `text_col`), with no blank lines.
             ListItem {
                 marker_line: usize,
                 text_col: usize,
@@ -804,8 +768,7 @@ fn apply_new_blocks(
         }
 
         struct Insertion {
-            /// 0-indexed line to insert before. `usize::MAX` means "end of
-            /// file", resolved once the line count is known, below.
+            /// 0-indexed line to insert before; `usize::MAX` = end of file.
             at: usize,
             row_index: usize,
             rendered: Rendered,
@@ -897,8 +860,7 @@ fn apply_new_blocks(
             }
         }
 
-        // Bottom-up so earlier insertions don't shift later line numbers;
-        // ties broken by declared VALUES order.
+        // Bottom-up; ties keep `VALUES` order.
         insertions.sort_by_key(|ins| (std::cmp::Reverse(ins.at), std::cmp::Reverse(ins.row_index)));
 
         for insertion in &insertions {
@@ -950,19 +912,11 @@ fn apply_new_blocks(
 }
 
 impl DocumentStore {
-    /// Execute a SQL statement that may mutate the store.
+    /// Executes a statement that may mutate the store.
     ///
-    /// `UPDATE`/`DELETE` against the `blocks` table are handled directly,
-    /// see the module-level write-back notes above, and are written back
-    /// to the affected document's *source Markdown file* (re-parsed in
-    /// place, same `DocumentId`). Everything else (`SELECT`, `CREATE
-    /// TABLE`, `INSERT`, `DROP TABLE`, `DESC`, `SHOW TABLES`) delegates to
-    /// the regular read-only [`SqlEngine::execute`].
-    ///
-    /// Callers that expose this over an interface an end user might not
-    /// expect to mutate files (a CLI, an HTTP/MCP endpoint) should gate it
-    /// behind an explicit opt-in before calling this: write-back mutates
-    /// the user's Markdown source on disk.
+    /// `UPDATE`/`DELETE`/`INSERT` on `blocks` rewrite the source Markdown files, so
+    /// gate this behind an opt-in where users might not expect that. Everything
+    /// else delegates to [`SqlEngine::execute`].
     pub fn execute_sql_mut(&mut self, sql: &str) -> Result<QueryOutput, MqdbError> {
         self.execute_parsed_mut(&ParsedStatement::parse(sql)?)
     }
@@ -975,8 +929,7 @@ impl DocumentStore {
         // Mutations read and replace `documents` in place.
         self.make_resident()?;
         let out = self.execute_parsed_mut_inner(parsed)?;
-        // The statement is already committed; a failed compaction must not
-        // turn it into an error.
+        // Already committed; a failed compaction isn't an error.
         if let Err(e) = self.auto_vacuum() {
             eprintln!("mq-db: auto-vacuum failed: {e}");
         }

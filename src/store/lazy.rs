@@ -139,18 +139,13 @@ impl DocView<'_> {
 }
 
 impl DocumentStore {
-    /// Opens a `.mq-db` file read-only with every document left on disk.
+    /// Opens a file read-only, loading documents on demand into an LRU (see
+    /// [`set_doc_cache_capacity`](Self::set_doc_cache_capacity)), so those ruled out
+    /// by zone maps are never read.
     ///
-    /// Blocks and indexes are read per document the first time a query needs
-    /// them and kept in an LRU (see
-    /// [`set_doc_cache_capacity`](Self::set_doc_cache_capacity)), so
-    /// documents that zone maps rule out are never read. Custom tables,
-    /// views and vector indexes load eagerly.
-    ///
-    /// [`documents`](Self::documents) entries carry catalog data only
-    /// (`blocks` is empty); [`SqlEngine`](crate::SqlEngine) is the way to
-    /// read them. The store is read-only: call
-    /// [`make_resident`](Self::make_resident) before mutating it.
+    /// [`documents`](Self::documents) have empty `blocks`; read through
+    /// [`SqlEngine`](crate::SqlEngine), and call
+    /// [`make_resident`](Self::make_resident) before mutating.
     pub fn open_lazy(path: impl AsRef<Path>) -> Result<Self, MqdbError> {
         Self::load_catalog_with(path.as_ref(), true)
     }
@@ -171,8 +166,7 @@ impl DocumentStore {
 
     /// Reads every lazily loaded document into memory and ends lazy mode.
     pub fn make_resident(&mut self) -> Result<(), MqdbError> {
-        // Keep the source until every document is loaded, so a failed read
-        // leaves the still-unloaded documents lazy rather than empty.
+        // Keep the source until all loads succeed.
         let Some(lazy) = self.lazy.as_ref() else {
             return Ok(());
         };

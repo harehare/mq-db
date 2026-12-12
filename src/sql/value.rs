@@ -59,9 +59,7 @@ impl Value {
             Value::Null => "NULL".to_string(),
         }
     }
-    /// SQL `=`: like `==`, but an integer also equals a string holding that
-    /// integer's canonical form (`1` and `'1'`, not `'01'`). Custom table
-    /// cells are stored as text, so this lets them join against integers.
+    /// SQL `=`: like `==`, but `1` also equals `'1'` (table cells are text).
     pub(super) fn sql_eq(&self, other: &Value) -> bool {
         match (self, other) {
             (Value::Int(i), Value::Str(s)) | (Value::Str(s), Value::Int(i)) => {
@@ -71,10 +69,8 @@ impl Value {
         }
     }
 
-    /// A total order for `ORDER BY`: `NULL`, then booleans, then numbers
-    /// (integers, floats and canonical integer strings, by exact numeric
-    /// value; `NaN` last), then other strings. `NULL` sorts lowest, so it
-    /// comes last under `DESC`.
+    /// Total order for `ORDER BY`: `NULL`, booleans, numbers (incl. canonical
+    /// integer strings, `NaN` last), other strings.
     pub(super) fn sort_cmp(&self, other: &Value) -> std::cmp::Ordering {
         fn rank(v: &Value) -> u8 {
             match v {
@@ -196,9 +192,7 @@ pub(super) fn canonical_int(s: &str) -> Option<i64> {
     s.parse::<i64>().ok().filter(|n| n.to_string() == s)
 }
 
-/// Hashable projection of [`Value`], mirroring [`Value::sql_eq`] (a canonical
-/// integer string keys like the integer, `NULL` equals `NULL`, `NaN` matches
-/// nothing).
+/// Hash key matching [`Value::sql_eq`].
 #[derive(PartialEq, Eq, Hash)]
 pub(super) enum JoinKey {
     Str(String),

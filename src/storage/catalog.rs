@@ -19,12 +19,8 @@ pub struct CatalogEntry {
     pub index_start_page: u32,
 }
 
-/// A user-defined table entry stored in the catalog.
-///
-/// Row data is *not* stored inline; it lives in its own page chain
-/// (see [`crate::storage::Storage::write_table_rows`]) so that appending
-/// rows only requires writing the new pages plus this small fixed-size
-/// entry, instead of rewriting every previously-inserted row.
+/// A custom table's catalog entry. Rows live in their own page chain, so
+/// appending doesn't rewrite them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CustomTableEntry {
     pub name: String,
@@ -36,20 +32,15 @@ pub struct CustomTableEntry {
     pub num_rows: u32,
 }
 
-/// A persisted `CREATE VIEW` definition: just a name and its `SELECT` text,
-/// re-executed against live data on every reference (never materialized).
+/// A persisted `CREATE VIEW`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ViewEntry {
     pub name: String,
     pub sql: String,
 }
 
-/// A persisted vector (HNSW) index over one column of a custom table. The
-/// index itself is a blob in its own page chain, see
-/// [`crate::storage::Storage::write_index`].
-///
-/// Stored in a trailing catalog section, so files written without it still
-/// read, and older readers that don't know the section ignore it.
+/// A persisted vector index over a custom table column, stored as a blob in a
+/// trailing catalog section that older readers ignore.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VectorIndexEntry {
     pub name: String,
@@ -212,8 +203,7 @@ fn serialize_catalog(
     out
 }
 
-/// Everything after the document entries: tables, hashes, views, tokenizer,
-/// vector indexes.
+/// Everything after the document entries.
 fn serialize_tail(
     out: &mut Vec<u8>,
     custom_tables: &[CustomTableEntry],
@@ -236,18 +226,14 @@ fn serialize_tail(
         out.extend_from_slice(&ct.num_rows.to_le_bytes());
     }
 
-    // Trailing optional sections (added after custom tables so older catalog
-    // blobs without them still parse; `read_catalog` only reads a section if
-    // bytes remain). Maps `document_id` -> content hash, used to skip
-    // re-parsing unchanged files on `reindex_paths`.
+    // Trailing optional sections, read only if bytes remain, so older blobs parse.
     out.extend_from_slice(&as_u32(content_hashes.len(), "content hash count").to_le_bytes());
     for (document_id, hash) in content_hashes {
         out.extend_from_slice(&document_id.to_le_bytes());
         out.extend_from_slice(&hash.to_le_bytes());
     }
 
-    // `CREATE VIEW` definitions: name -> SELECT text, re-executed live on
-    // every reference (see `SqlEngine::resolve_view`), so no row data here.
+    // Views: name -> SELECT text.
     out.extend_from_slice(&as_u32(views.len(), "view count").to_le_bytes());
     for view in views {
         out.extend_from_slice(&as_u16(view.name.len(), "view name length").to_le_bytes());
@@ -259,8 +245,7 @@ fn serialize_tail(
     // Store's tokenizer choice, one tag byte, absent in older blobs.
     out.push(tokenizer.to_u8());
 
-    // Vector indexes; only written when there are some, so a store that never
-    // used them stays byte-identical to what older versions produce.
+    // Written only if present, so other stores stay byte-identical to older ones.
     if !vector_indexes.is_empty() {
         out.extend_from_slice(&as_u32(vector_indexes.len(), "vector index count").to_le_bytes());
         for vi in vector_indexes {
@@ -322,16 +307,13 @@ pub fn write_catalog(
     Ok(())
 }
 
-/// Marks a root whose document entries live in separate segments. It sits
-/// where the entry count would, so a root of the older inline layout never
-/// starts with it.
+/// Marks a segmented root; sits where the inline layout's entry count would.
 const SEGMENTED_MARKER: u32 = u32::MAX;
 
 /// Documents per segment. A commit rewrites only segments whose bytes changed.
 const SEGMENT_ENTRIES: usize = 64;
 
-/// A committed document segment: its first page and encoded bytes (without
-/// page padding).
+/// A committed document segment (bytes exclude page padding).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CatalogSegment {
     pub first_page: u32,
@@ -368,16 +350,9 @@ fn append_chain(pf: &mut PageFile, bytes: &[u8]) -> Result<u32, MqdbError> {
     Ok(first_page)
 }
 
-/// Append an immutable catalog and return its root page id.
-///
-/// Small catalogs are one inline chain. Larger ones keep documents in
-/// fixed-size segments: a segment whose bytes equal the one `previous` holds
-/// at the same position is referenced again instead of rewritten, so a commit
-/// writes O(changed) pages plus a root. Returns the new segment list for the
-/// caller to keep once the commit is published.
-///
-/// No reachable page is overwritten. The caller must make the pages durable
-/// and then publish the returned root through its commit record.
+/// Appends an immutable catalog and returns its root page and segments. Large
+/// catalogs are segmented, and segments unchanged from `previous` are reused.
+/// The caller must sync before publishing the root.
 #[allow(clippy::too_many_arguments)]
 pub fn append_catalog(
     pf: &mut PageFile,
@@ -448,12 +423,8 @@ pub fn append_catalog(
     Ok((append_chain(pf, &root)?, segments))
 }
 
-/// Fingerprint of the catalog rooted at `root`, recorded in the redo log to
-/// tie it to one store's contents.
-///
-/// An inline catalog is one digest of its root page (the rule logs written
-/// before segmentation use). A segmented root holds only segment page ids, so
-/// its fingerprint also covers the bytes of every segment it references.
+/// Catalog fingerprint recorded in the redo log. For a segmented root it also
+/// covers every segment's bytes.
 pub(crate) fn catalog_fingerprint(pf: &mut PageFile, root: u32) -> Result<u64, MqdbError> {
     use sha2::{Digest, Sha256};
     let first = pf.read_page(root)?;
@@ -482,8 +453,7 @@ pub(crate) fn catalog_fingerprint(pf: &mut PageFile, root: u32) -> Result<u64, M
     Ok(u64::from_le_bytes(d[..8].try_into().expect("8 bytes")))
 }
 
-/// Read a catalog chain from an explicit root.  v8 obtains that root from a
-/// checksummed superblock; legacy files still use page 1 via `read_catalog`.
+/// Reads the catalog chain rooted at `start_page`.
 pub fn read_catalog_at(pf: &mut PageFile, start_page: u32) -> Result<CatalogData, MqdbError> {
     if start_page == 0 || start_page >= pf.num_pages {
         return Err(invalid_data("catalog start page is missing"));

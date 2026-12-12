@@ -9,13 +9,9 @@ use rustc_hash::FxHashMap;
 
 /// In-memory state for a user-defined table.
 ///
-/// `first_row_page`/`last_row_page` track where this table's rows live in
-/// the backing storage file (0 = not persisted yet), so a SQL `INSERT`
-/// can append just the new rows instead of rewriting `rows` in full on every
-/// call. `first_row_page` is the table's segment directory; `segments` mirrors
-/// it so a commit rewrites only segments whose rows changed (see
-/// [`Storage::write_table_segments`]). Empty or not summing to `rows.len()`
-/// means "unknown": everything is rewritten.
+/// `first_row_page` (the segment directory, 0 = not persisted), `last_row_page`
+/// and `segments` track the on-disk rows, so commits rewrite only what changed.
+/// `segments` that don't sum to `rows.len()` mean "rewrite everything".
 #[derive(Clone)]
 pub(crate) struct CustomTableState {
     pub columns: Vec<String>,
@@ -33,13 +29,9 @@ pub(crate) struct TxSnapshot {
     pub views: FxHashMap<String, String>,
     pub vector_indexes: FxHashMap<String, VectorIndexState>,
     pub content_hashes: FxHashMap<DocumentId, u64>,
-    /// Session (`SqlEngine`) that ran `BEGIN`. Catalog mutations from any
-    /// other session while this transaction is open are external commits.
+    /// Session that ran `BEGIN`.
     pub owner: u64,
-    /// Set by [`DocumentStore::note_catalog_mutation`] when a session other
-    /// than `owner` mutates the catalog while this transaction is open.
-    /// Rollback refuses to run over such a mutation rather than silently
-    /// discarding it.
+    /// Another session mutated the catalog, so rollback must refuse.
     pub external_write: bool,
     /// The owner changed something whose catalog flush waits for `COMMIT`.
     pub flush_pending: bool,
@@ -54,20 +46,12 @@ mod transaction;
 mod vector_indexes;
 pub(crate) use vector_indexes::VectorIndexState;
 
-/// A validated alias for a store mounted via `ATTACH DATABASE ... AS
-/// <alias>` (or the CLI's `--attach PATH:ALIAS`).
-///
-/// Normalizes to lowercase, since aliases are matched case-insensitively
-/// like unquoted SQL identifiers, and rejects names that would collide with
-/// the local store's own namespace (`main`, `blocks`, `documents`).
-/// [`DatabaseAlias::parse`] is the only constructor, so every attach path
-/// gets the same validation instead of each call site re-implementing it.
+/// Alias of a store mounted via `ATTACH` or `--attach`: lowercased, and never
+/// a reserved name. Only constructible through [`DatabaseAlias::parse`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DatabaseAlias(String);
 
 impl DatabaseAlias {
-    /// Names reserved for the local store's own namespace; an attached
-    /// database may not use one of these as its alias.
     const RESERVED: [&'static str; 4] = ["main", "blocks", "documents", "links"];
 
     /// Validates and normalizes a raw alias string.
@@ -115,12 +99,7 @@ use crate::{
     },
 };
 
-/// Persists any table whose rows have never been written to `storage` (i.e.
-/// `first_row_page == 0`), then builds catalog entries for every table.
-///
-/// Tables that already have a row-page chain are left untouched here; their
-/// pages were already written by an earlier flush or incremental `INSERT`
-/// append (see [`DocumentStore::append_table_rows_to_storage`]).
+/// Writes rows of tables not yet persisted, then builds all catalog entries.
 fn persist_unsaved_table_rows(
     storage: &mut Storage,
     custom_tables: &RwLock<FxHashMap<String, CustomTableState>>,
@@ -149,17 +128,14 @@ fn persist_unsaved_table_rows(
 /// Summary of a [`DocumentStore::reindex_paths`] run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReindexReport {
-    /// Paths that were newly indexed.
     pub added: Vec<PathBuf>,
-    /// Paths whose content changed and were re-parsed in place.
+    /// Paths re-parsed because their content changed.
     pub updated: Vec<PathBuf>,
-    /// Count of paths whose content hash matched the catalog (skipped).
+    /// Paths skipped because their content hash matched.
     pub unchanged: usize,
-    /// Paths that were dropped from the store because `prune` was set and
-    /// they were no longer present in the reindexed file list.
+    /// Paths pruned from the store.
     pub removed: Vec<PathBuf>,
-    /// Paths that could not be read or parsed, with the error message.
-    /// Reindexing continues with the remaining paths.
+    /// Unreadable or unparsable paths, with errors.
     pub failed: Vec<(PathBuf, String)>,
 }
 
@@ -188,13 +164,9 @@ impl VacuumReport {
     }
 }
 
-/// When [`DocumentStore::auto_vacuum`] compacts the file on its own.
-///
-/// Copy-on-write commits leave replaced pages unreachable, so the file only
-/// grows. After a write the store vacuums once the file has reached
-/// `min_pages` and grown by `growth_percent` since it was last known compact
-/// (opened or vacuumed). Off by default, and never runs while a write-ahead
-/// log is active (vacuum would end its timeline).
+/// When [`DocumentStore::auto_vacuum`] compacts the file: after a write, once it
+/// has `min_pages` and grew by `growth_percent` since last compact. Off by
+/// default, and never while a write-ahead log is active.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AutoVacuum {
     pub enabled: bool,
@@ -246,20 +218,13 @@ impl AutoVacuum {
 
 /// The top-level embedded document store.
 ///
-/// Holds a collection of parsed Markdown documents and provides access to
-/// the query interface. Documents are stored in memory with their flattened
-/// block lists and interval indexes.
-///
-/// ## Load modes
-///
-/// - [`DocumentStore::new`] / [`DocumentStore::add_str`]: in-memory, blocks immediately available
-/// - [`DocumentStore::load`]: reads all blocks from a `.mq-db` file into memory
-/// - [`DocumentStore::open`]: reads catalog only; blocks loaded on demand via
+/// - [`DocumentStore::new`] / [`DocumentStore::add_str`]: in memory
+/// - [`DocumentStore::load`]: reads all blocks from a `.mq-db` file
+/// - [`DocumentStore::open`]: reads the catalog only; see
 ///   [`load_all_blocks`](DocumentStore::load_all_blocks)
 ///
-/// Secondary indexes ([`DocumentIndex`]) are built once via
-/// [`load_all_indexes`](DocumentStore::load_all_indexes) and cached, so
-/// subsequent [`crate::SqlEngine`] construction is O(1).
+/// Call [`load_all_indexes`](DocumentStore::load_all_indexes) to cache
+/// secondary indexes across [`crate::SqlEngine`] constructions.
 ///
 /// # Example
 ///
@@ -278,43 +243,29 @@ pub struct DocumentStore {
     store_spans: bool,
     /// Full-text tokenizer strategy, fixed at creation (see `set_tokenizer`).
     tokenizer: TokenizerKind,
-    /// Open storage file kept for lazy block / index loading. `None` when the
-    /// store was built entirely in memory or fully loaded via `load()`.
-    /// Wrapped in `Mutex` so DDL operations (which hold only `&DocumentStore`)
-    /// can flush the updated catalog to disk.
+    /// Storage file kept for lazy loading; `None` for in-memory or `load()`ed stores.
     pub(crate) storage: Mutex<Option<Storage>>,
-    /// Per-document secondary index cache (same order as `documents`).
-    /// `None` means the index has not been built/loaded for that document yet.
+    /// Index cache, parallel to `documents`; `None` = not built yet.
     pub(crate) doc_indexes: Vec<Option<DocumentIndex>>,
     /// Set by [`DocumentStore::open_lazy`]: documents with no blocks in
     /// memory are read from here on demand.
     pub(crate) lazy: Option<lazy::LazySource>,
-    /// User-registered virtual tables: name → (columns, rows).
-    /// Uses `RwLock` for interior mutability so `SqlEngine` can execute DDL
-    /// (`CREATE TABLE`, `INSERT INTO`, `DROP TABLE`) with only `&DocumentStore`.
+    /// User tables by name. `RwLock` so DDL works with `&DocumentStore`.
     pub(crate) custom_tables: RwLock<FxHashMap<String, CustomTableState>>,
-    /// `CREATE VIEW` definitions: name → `SELECT` SQL text, re-executed live
-    /// on every reference rather than materialized.
+    /// Views: name → `SELECT` text, run on every reference.
     pub(crate) views: RwLock<FxHashMap<String, String>>,
     /// Vector (HNSW) indexes over custom-table columns, keyed by index name.
     pub(crate) vector_indexes: RwLock<FxHashMap<String, VectorIndexState>>,
-    /// Stores attached via `ATTACH DATABASE`, keyed by alias. Session-scoped
-    /// only: never persisted.
+    /// `ATTACH`ed stores; never persisted.
     pub(crate) attached: RwLock<FxHashMap<DatabaseAlias, DocumentStore>>,
-    /// Content hash of each document's source, keyed by `DocumentId`. Used by
-    /// [`reindex_paths`](DocumentStore::reindex_paths) to skip re-parsing
-    /// files whose content hasn't changed since the last index run. Absent
-    /// entries (e.g. documents added via `add_str`, or loaded from an older
-    /// `.mq-db` file predating this feature) are treated as "unknown, always
-    /// reindex".
+    /// Source content hashes for [`reindex_paths`](DocumentStore::reindex_paths);
+    /// a missing entry means "always reindex".
     pub(crate) content_hashes: FxHashMap<DocumentId, u64>,
     pub(crate) tx_snapshot: Mutex<Option<TxSnapshot>>,
-    /// Serializes mutate-then-flush-or-rollback DDL/DML as one operation, so
-    /// a failing flush can't roll back into a catalog another thread already
-    /// committed durably.
+    /// Serializes DDL/DML with flush or rollback, so a failed flush can't undo
+    /// another thread's commit.
     pub(crate) catalog_commit: Mutex<()>,
-    /// Session identity for [`execute_sql_mut`](DocumentStore::execute_sql_mut);
-    /// stable across calls so `BEGIN`/`ROLLBACK` see one owner.
+    /// Fixed session for [`execute_sql_mut`](DocumentStore::execute_sql_mut).
     pub(crate) write_session: u64,
     pub(crate) auto_vacuum: AutoVacuum,
 }
@@ -344,20 +295,15 @@ impl Default for DocumentStore {
     }
 }
 
-/// Hash of file/document content used for change detection (not
-/// cryptographic: this only needs to detect "did this file change since
-/// last index", not resist adversarial collisions).
-/// The directory holding `path`; `.` for a bare file name, whose `parent()`
-/// is the empty path rather than `None`.
+/// The directory holding `path`; `.` for a bare file name.
 fn containing_dir(path: &Path) -> &Path {
     path.parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
 }
 
-// Bump when `index::build_blocks` turns the same Markdown into different
-// blocks: stored hashes stop matching, so `reindex_paths` re-parses every
-// document instead of keeping blocks built by the old rules.
+// Bump when `index::build_blocks` produces different blocks for the same
+// Markdown, so `reindex_paths` re-parses everything.
 // 2: one block per paragraph, link text instead of URLs in `content`.
 const BLOCK_MODEL_VERSION: u32 = 2;
 
@@ -382,8 +328,7 @@ fn diff_written_paths(before: &[Document], after: &[Document]) -> Vec<String> {
         .collect()
 }
 
-/// Reads every file in `files`, in order, using a small worker-thread pool:
-/// indexing many small files is I/O-latency bound, not CPU bound.
+/// Reads `files` in order on a small thread pool.
 pub(crate) fn read_files_parallel(files: &[PathBuf]) -> Vec<Result<String, MqdbError>> {
     let worker_count = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -416,10 +361,8 @@ pub(crate) fn read_files_parallel(files: &[PathBuf]) -> Vec<Result<String, MqdbE
 }
 
 impl DocumentStore {
-    /// Creates an empty document store.
-    /// Allocate a fresh transaction-owner ID. Pass it to
-    /// [`SqlEngine::with_session`](crate::sql::SqlEngine::with_session) so
-    /// every statement of one client's transaction shares an owner.
+    /// A fresh transaction-owner ID for
+    /// [`SqlEngine::with_session`](crate::sql::SqlEngine::with_session).
     pub fn new_session_id() -> u64 {
         NEXT_SESSION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
@@ -428,19 +371,17 @@ impl DocumentStore {
         Self::default()
     }
 
-    /// When set to `false`, source line/column spans are stripped from every
-    /// block added after this call. Reduces memory by ~21 bytes per block.
+    /// When `false`, later added blocks drop source spans (~21 bytes per block).
     pub fn set_store_spans(&mut self, val: bool) {
         self.store_spans = val;
     }
 
-    /// This store's full-text tokenizer strategy (see [`TokenizerKind`]).
+    /// The full-text tokenizer.
     pub fn tokenizer(&self) -> TokenizerKind {
         self.tokenizer
     }
 
-    /// Sets the tokenizer. Errors if the store already has documents, since
-    /// `save()` may reuse indexes cached under the old tokenizer otherwise.
+    /// Sets the tokenizer. Errors once documents exist, as cached indexes depend on it.
     pub fn set_tokenizer(&mut self, kind: TokenizerKind) -> Result<(), MqdbError> {
         if !self.documents.is_empty() {
             return Err(MqdbError::Storage(
@@ -451,12 +392,7 @@ impl DocumentStore {
         Ok(())
     }
 
-    /// Register a custom virtual table that can be queried via SQL.
-    ///
-    /// The table is queryable with `SELECT … FROM <name>`. All column values
-    /// are treated as strings; cast them in SQL as needed.
-    ///
-    /// Calling this a second time with the same name replaces the previous table.
+    /// Registers or replaces a custom table. Values are all strings.
     pub fn register_table(
         &mut self,
         name: impl Into<String>,
@@ -509,31 +445,28 @@ impl DocumentStore {
             .is_some()
     }
 
-    /// Returns a slice of all documents in the store.
+    /// All documents.
     pub fn documents(&self) -> &[Document] {
         &self.documents
     }
 
-    /// Looks up a document by its `DocumentId`.
+    /// Looks up a document by ID.
     pub fn get_document(&self, id: DocumentId) -> Option<&Document> {
         self.documents.iter().find(|d| d.id == id)
     }
 
-    /// Returns the number of documents in the store.
+    /// Number of documents.
     pub fn len(&self) -> usize {
         self.documents.len()
     }
 
-    /// Returns `true` if the store contains no documents.
+    /// Whether there are no documents.
     pub fn is_empty(&self) -> bool {
         self.documents.is_empty()
     }
 
-    /// Aggregate block-type / code-language statistics across every
-    /// document currently loaded in memory.
-    ///
-    /// On a store from [`open_lazy`](Self::open_lazy) no blocks are counted;
-    /// call [`make_resident`](Self::make_resident) first.
+    /// Block-type and code-language statistics. Lazy stores count no blocks until
+    /// [`make_resident`](Self::make_resident).
     pub fn stats(&self) -> StoreStats {
         let mut type_counts: FxHashMap<BlockType, usize> = FxHashMap::default();
         let mut lang_counts: FxHashMap<String, usize> = FxHashMap::default();
@@ -583,11 +516,8 @@ impl DocumentStore {
         Ok(())
     }
 
-    /// Build or load persisted secondary indexes for every document and cache them.
-    ///
-    /// Must be called after [`load_all_blocks`](DocumentStore::load_all_blocks).
-    /// Subsequent [`crate::SqlEngine`] construction reuses the cache and pays no
-    /// per-block index rebuild cost.
+    /// Builds or loads and caches every document's index. Call after
+    /// [`load_all_blocks`](DocumentStore::load_all_blocks).
     pub fn load_all_indexes(&mut self) -> Result<(), MqdbError> {
         for i in 0..self.documents.len() {
             if self.doc_indexes[i].is_some() {
@@ -617,12 +547,10 @@ impl DocumentStore {
         ))
     }
 
-    /// Returns the cached `DocumentIndex` for the document at position `i`.
     pub(crate) fn get_doc_index(&self, i: usize) -> Option<&DocumentIndex> {
         self.doc_indexes.get(i).and_then(|o| o.as_ref())
     }
 
-    /// Builds catalog entries for every in-memory document.
     fn catalog_entries(&self) -> Vec<CatalogEntry> {
         self.documents
             .iter()
@@ -637,10 +565,8 @@ impl DocumentStore {
             .collect()
     }
 
-    /// The stored documents whose file at `path` still holds exactly the
-    /// bytes that were indexed, as `(path, bytes)`. A document whose path
-    /// names some other file (such as one uploaded over HTTP) is left out, so
-    /// a path can never be used to read a file the store did not index.
+    /// `(path, bytes)` of documents whose file still holds the indexed bytes, so a
+    /// stored path can't be used to read a file the store did not index.
     pub fn verified_file_contents(&self) -> Vec<(PathBuf, String)> {
         self.documents
             .iter()
@@ -654,12 +580,10 @@ impl DocumentStore {
             .collect()
     }
 
-    /// Builds the `(document_id, content_hash)` pairs to persist alongside the catalog.
     fn content_hash_pairs(&self) -> Vec<(u32, u64)> {
         self.content_hashes.iter().map(|(k, v)| (*k, *v)).collect()
     }
 
-    /// Builds the `CREATE VIEW` entries to persist alongside the catalog.
     fn views_entries(&self) -> Vec<ViewEntry> {
         self.views
             .read()

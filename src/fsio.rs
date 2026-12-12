@@ -1,7 +1,4 @@
-//! Every file mutation (write, truncate, sync, create, rename, remove) goes
-//! through here, so the crash tests can record them and rebuild what the disk
-//! would hold after a crash at any step. Outside tests these only forward to
-//! `std`.
+//! All file mutations go through here so crash tests can record and replay them.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};

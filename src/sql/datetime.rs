@@ -4,9 +4,7 @@ use super::expr::eval_expr;
 use super::value::{Row, Value};
 use sqlparser::ast::{DateTimeField, Expr};
 
-/// Returns the current UTC time formatted for `now()`/`current_timestamp`/
-/// `current_date`/`current_time`. No date columns exist in the schema, so
-/// this only needs to support clock-style scalar lookups, not arithmetic.
+/// Current UTC time for `now()`, `current_date` etc.
 pub(super) fn current_datetime_utc(with_date: bool, with_time: bool) -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -27,8 +25,7 @@ pub(super) fn current_datetime_utc(with_date: bool, with_time: bool) -> String {
     }
 }
 
-/// Howard Hinnant's `civil_from_days` algorithm: converts a day count
-/// since the Unix epoch (1970-01-01) into a proleptic-Gregorian (year, month, day).
+/// Days since the Unix epoch to (year, month, day) (Howard Hinnant).
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719468;
     let era = if z >= 0 { z } else { z - 146096 } / 146097;

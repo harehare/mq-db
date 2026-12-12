@@ -1,6 +1,4 @@
-//! Text-level edits that write-back applies to Markdown source: locating
-//! list-item text, replacing one table cell, and removing lines without
-//! leaving the neighbours merged or double-spaced.
+//! Text-level edits for Markdown write-back.
 
 use crate::MqdbError;
 use regex::Regex;
@@ -10,10 +8,8 @@ fn err(msg: impl Into<String>) -> MqdbError {
     MqdbError::SqlExec(msg.into())
 }
 
-/// Byte offset in `line` of the 1-based column `col`, which counts UTF-16
-/// code units (what the parser reports: one per BMP character, two for an
-/// emoji). `None` if `col` is past the end of the line or splits a
-/// surrogate pair.
+/// Byte offset of the 1-based UTF-16 column `col`; `None` if past the end or
+/// inside a surrogate pair.
 pub(super) fn byte_offset(line: &str, col: usize) -> Option<usize> {
     let mut units = 1usize;
     for (i, ch) in line.char_indices() {
@@ -41,9 +37,7 @@ pub(super) fn is_list_prefix(prefix: &str) -> bool {
     list_prefix_regex().is_match(prefix)
 }
 
-/// The prefix a new sibling of the item with `prefix` should start with:
-/// the same indent and marker, without a task checkbox. `None` if `prefix`
-/// is not a list-item prefix.
+/// Indent and marker for a new sibling of a list item, without the checkbox.
 pub(super) fn sibling_prefix(prefix: &str) -> Option<String> {
     if !is_list_prefix(prefix) {
         return None;
@@ -74,8 +68,7 @@ pub(super) fn escape_cell(text: &str) -> Result<String, MqdbError> {
     Ok(out)
 }
 
-/// Splits a table row on unescaped pipes, like GFM (a pipe inside a code
-/// span still separates cells unless it is escaped).
+/// Splits a table row on unescaped pipes, like GFM.
 fn split_row(line: &str) -> Vec<String> {
     let mut segments = vec![String::new()];
     let mut escaped = false;
@@ -96,8 +89,7 @@ fn split_row(line: &str) -> Vec<String> {
     segments
 }
 
-/// Replaces cell number `column` (0-based) of the table row `line` with
-/// `text`, leaving every other character of the row as it was.
+/// Replaces the 0-based cell `column`, leaving the rest of the row as is.
 pub(super) fn set_table_cell(line: &str, column: usize, text: &str) -> Result<String, MqdbError> {
     let escaped = escape_cell(text)?;
     let mut segments = split_row(line);
@@ -119,10 +111,8 @@ pub(super) fn set_table_cell(line: &str, column: usize, text: &str) -> Result<St
     Ok(segments.join("|"))
 }
 
-/// Removes lines `start..end` (0-based, end exclusive) and tidies the seam:
-/// two blank lines are never left side by side, and a blank line is not left
-/// at the start or end of the file. Neighbouring non-blank lines are never
-/// joined or separated, so a list or paragraph that followed keeps its place.
+/// Removes lines `start..end` without leaving doubled, leading or trailing blank
+/// lines.
 pub(super) fn remove_lines(lines: &mut Vec<String>, start: usize, end: usize) {
     lines.splice(start..end, std::iter::empty());
     let blank = |l: &String| l.trim().is_empty();

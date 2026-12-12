@@ -2,10 +2,7 @@ use super::vector_indexes::persist_unsaved_vector_indexes;
 use super::*;
 
 impl DocumentStore {
-    /// Starts a transaction owned by `session`: snapshots the documents,
-    /// custom tables, views and vector indexes so
-    /// [`rollback_transaction`](DocumentStore::rollback_transaction) can
-    /// restore them. Errors if one is already open.
+    /// Snapshots state for rollback. Errors if a transaction is already open.
     pub(crate) fn begin_transaction(&self, session: u64) -> Result<(), MqdbError> {
         // Snapshot must not observe a writer's half-applied mutation.
         let _catalog_guard = self.catalog_commit.lock().unwrap();
@@ -28,8 +25,7 @@ impl DocumentStore {
         Ok(())
     }
 
-    /// Publishes the owner's deferred changes as one catalog commit. If that
-    /// fails the transaction stays open, so it can be retried or rolled back.
+    /// Publishes deferred changes; on failure the transaction stays open.
     pub(crate) fn commit_transaction(&self) -> Result<(), MqdbError> {
         let _catalog_guard = self.catalog_commit.lock().unwrap();
         let pending = match self.tx_snapshot.lock().unwrap().as_ref() {
@@ -43,8 +39,7 @@ impl DocumentStore {
         Ok(())
     }
 
-    /// Whether `session`'s catalog flush waits for its `COMMIT`: true when it
-    /// owns the open transaction, which is then marked as having changes.
+    /// Whether `session` owns the open transaction, deferring its flush to `COMMIT`.
     fn defer_to_commit(&self, session: u64) -> bool {
         match self.tx_snapshot.lock().unwrap().as_mut() {
             Some(tx) if tx.owner == session => {
@@ -55,12 +50,8 @@ impl DocumentStore {
         }
     }
 
-    /// Called by a catalog-mutating executor after it has actually changed
-    /// and durably flushed the catalog. Callers must still hold
-    /// `catalog_commit`, so rollback can't slip in between the commit and
-    /// this mark. Flags an open transaction owned by another session so its
-    /// rollback refuses to overwrite this commit. A no-op for the owner's own
-    /// mutations: its rollback is expected to undo those.
+    /// Call after flushing a catalog change, still holding `catalog_commit`. Marks
+    /// another session's open transaction so its rollback refuses to overwrite.
     pub(crate) fn note_catalog_mutation(&self, session: u64) {
         if let Some(tx) = self.tx_snapshot.lock().unwrap().as_mut()
             && tx.owner != session
@@ -70,8 +61,7 @@ impl DocumentStore {
     }
 
     pub(crate) fn rollback_transaction_tables_only(&self) -> Result<(), MqdbError> {
-        // Guard the whole snapshot-take-and-restore, or a concurrent commit
-        // in the gap gets silently overwritten by this restore.
+        // Hold across snapshot take and restore, or a concurrent commit is lost.
         let _catalog_guard = self.catalog_commit.lock().unwrap();
         let snapshot = self
             .tx_snapshot
@@ -98,8 +88,7 @@ impl DocumentStore {
     }
 
     pub(crate) fn rollback_transaction(&mut self) -> Result<Vec<String>, MqdbError> {
-        // See `rollback_transaction_tables_only` for why the guard covers
-        // the whole snapshot-take-and-restore.
+        // Guarded as in `rollback_transaction_tables_only`.
         let _catalog_guard = self.catalog_commit.lock().unwrap();
         let snapshot = self
             .tx_snapshot
@@ -128,34 +117,19 @@ impl DocumentStore {
         Ok(unrevertable_paths)
     }
 
-    /// Publish the complete in-memory metadata (including custom tables, views
-    /// and vector indexes) as a durable COW catalog, if a backing storage file
-    /// is open. Called after DDL such as `CREATE TABLE` and `DROP TABLE`.
-    /// No-op for in-memory stores. Errors are deliberately propagated:
-    /// reporting success after a failed commit is worse than leaving the
-    /// caller to retry.
-    ///
-    /// Any table whose rows, or index whose blob, has never been persisted is
-    /// written out in full here (a one-time cost). Tables already backed by a
-    /// row-page chain keep their existing pages untouched; see
-    /// [`append_table_rows_to_storage`](DocumentStore::append_table_rows_to_storage)
-    /// for the incremental `INSERT` path.
-    ///
-    /// Inside a transaction opened by the same session only the pages are
-    /// written; the catalog is published at `COMMIT`.
+    /// Publishes tables, views and vector indexes as a new catalog; no-op in
+    /// memory. Unsaved rows and indexes are written out. Inside the session's own
+    /// transaction, publishing waits for `COMMIT`.
     pub(crate) fn flush_catalog_to_storage(&self) -> Result<(), MqdbError> {
         self.flush_catalog_for(self.write_session)
     }
 
-    /// [`flush_catalog_to_storage`](Self::flush_catalog_to_storage) on behalf
-    /// of `session`.
     pub(crate) fn flush_catalog_for(&self, session: u64) -> Result<(), MqdbError> {
         let publish = !self.defer_to_commit(session);
         self.write_catalog(publish)
     }
 
-    /// Writes unsaved table rows and vector indexes; with `publish`, also a
-    /// new catalog and superblock. Unpublished pages are unreachable on disk.
+    /// Writes unsaved rows and indexes; with `publish`, also catalog and superblock.
     fn write_catalog(&self, publish: bool) -> Result<(), MqdbError> {
         let mut guard = self.storage.lock().unwrap();
         if let Some(storage) = guard.as_mut() {
@@ -177,12 +151,8 @@ impl DocumentStore {
         Ok(())
     }
 
-    /// Persist `table_name`'s changed row segments and flush a catalog
-    /// update; unchanged segments are reused, not rewritten. No-op for in-memory
-    /// stores or unknown tables.
-    ///
-    /// This is what makes `INSERT INTO <table>` incremental: the cost is
-    /// proportional to the rows being inserted, not to the table's total size.
+    /// Persists `table_name`'s changed segments only, so `INSERT` cost scales with
+    /// the new rows.
     pub(crate) fn append_table_rows_to_storage(
         &self,
         table_name: &str,
@@ -205,10 +175,7 @@ impl DocumentStore {
                     state.last_row_page,
                     state.segments.clone(),
                 ));
-                // Segments are immutable once written, so nothing reachable
-                // is patched in place; only dirty/new segments and the
-                // directory are appended, and they are published with the
-                // catalog.
+                // Only new segments and the directory are appended; nothing is patched.
                 let (first, segments) =
                     storage.write_table_segments(&state.rows, &state.segments)?;
                 state.first_row_page = first;

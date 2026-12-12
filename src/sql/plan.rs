@@ -15,8 +15,7 @@ use sqlparser::ast::{
     TableWithJoins, Value as SqlValue,
 };
 
-/// Flattens a top-level AND-chain into its conjuncts, unwrapping parens.
-/// Anything else (including `OR`) is returned as a single, unrecognized leaf.
+/// Conjuncts of a top-level AND chain; `OR` stays a single leaf.
 pub(super) fn flatten_and_conjuncts(expr: &Expr) -> Vec<&Expr> {
     match expr {
         Expr::BinaryOp {
@@ -33,8 +32,7 @@ pub(super) fn flatten_and_conjuncts(expr: &Expr) -> Vec<&Expr> {
     }
 }
 
-/// Whether `schema` has a column matching `short` (an already-lowercased,
-/// unqualified name from [`expr_col_name`]). Mirrors `Row::get`'s fallback.
+/// Whether `schema` has a column named `short` (lowercased, unqualified).
 fn schema_has_short_col(schema: &[String], short: &str) -> bool {
     schema.iter().any(|c| {
         let cl = c.to_lowercase();
@@ -42,10 +40,8 @@ fn schema_has_short_col(schema: &[String], short: &str) -> bool {
     })
 }
 
-/// First top-level `AND`-conjunct of `on` that is a plain `column = column`
-/// equality across `left_cols`/`right_cols`, as `(left_key_expr,
-/// right_key_expr)`. `None` if there's no such conjunct (e.g. only a
-/// computed key like `nxt.pre = h.pre + 1`); caller falls back to cross-join.
+/// First `column = column` conjunct of `on` spanning both sides, as
+/// `(left_key, right_key)`. `None` falls back to a cross join.
 pub(super) fn find_equi_join_exprs<'a>(
     on: &'a Expr,
     left_cols: &[String],
@@ -73,10 +69,8 @@ pub(super) fn find_equi_join_exprs<'a>(
     None
 }
 
-/// Decides whether a whole document can be skipped using [`ZoneMaps`],
-/// without reading any of its blocks. Unlike [`IndexHint`], a wrong skip
-/// here silently drops matching rows, so this only returns `true` when it
-/// can prove no block in the document satisfies `where_expr`.
+/// Whether a document can be skipped without reading its blocks. Skips are
+/// never rechecked, so `true` only when no block can match.
 pub(super) fn zone_map_skip(zone_maps: &ZoneMaps, where_expr: &Expr) -> bool {
     let mut eq_block_type: Option<BlockType> = None;
     let mut eq_content: Option<String> = None;
@@ -105,8 +99,7 @@ pub(super) fn zone_map_skip(zone_maps: &ZoneMaps, where_expr: &Expr) -> bool {
                 }
             }
             Some("content") => eq_content = val,
-            // lang = '' means "no lang" (matches non-code blocks), which
-            // code_languages says nothing about.
+            // lang = '' matches non-code blocks, which code_languages doesn't cover.
             Some("lang") => {
                 if let Some(s) = val
                     && !s.is_empty()
@@ -114,8 +107,7 @@ pub(super) fn zone_map_skip(zone_maps: &ZoneMaps, where_expr: &Expr) -> bool {
                     eq_lang = Some(s);
                 }
             }
-            // depth = 0 means "no heading depth" (matches non-heading
-            // blocks), which max_heading_depth says nothing about.
+            // depth = 0 matches non-headings, which max_heading_depth doesn't cover.
             Some("depth") => {
                 if let Some(n) = int_val
                     && let Ok(n) = u8::try_from(n)
@@ -138,8 +130,7 @@ pub(super) fn zone_map_skip(zone_maps: &ZoneMaps, where_expr: &Expr) -> bool {
     {
         return true;
     }
-    // Only safe when `block_type = 'heading'` is also required; `content`
-    // alone could match a non-heading block.
+    // `content` alone could match a non-heading block.
     if let Some(content) = &eq_content
         && eq_block_type == Some(BlockType::Heading)
         && !zone_maps
@@ -153,10 +144,8 @@ pub(super) fn zone_map_skip(zone_maps: &ZoneMaps, where_expr: &Expr) -> bool {
     false
 }
 
-/// True if `twj`'s relation is the real `blocks` table, not a `WITH`-clause
-/// CTE of the same name shadowing it, which is what `table_rows_with_hint`
-/// actually applies [`IndexHint`]s to. Used to gate skipping the WHERE
-/// row-by-row recheck: that's only sound when the index was truly consulted.
+/// Whether `twj` is the real `blocks` table rather than a CTE shadowing it,
+/// i.e. whether index hints apply and the WHERE recheck may be skipped.
 pub(super) fn from_names_unshadowed_blocks(
     twj: &TableWithJoins,
     cte_scopes: &[FxHashMap<String, std::rc::Rc<QueryOutput>>],
@@ -170,24 +159,9 @@ pub(super) fn from_names_unshadowed_blocks(
     !cte_scopes.iter().any(|scope| scope.contains_key("blocks"))
 }
 
-/// Recognises a single conjunct's index-hint shape; no `AND` handling (see
-/// [`candidate_hints_for_where`] for combining multiple conjuncts). The full
-/// WHERE predicate is still evaluated row-by-row after pre-filtering, so a
-/// false positive from an index lookup is harmless (but there shouldn't be
-/// any).
-///
-/// Patterns recognised:
-/// - `block_type = 'X'` → [`IndexHint::BlockType`]
-/// - `block_type IN ('X','Y',...)` → [`IndexHint::BlockType`] (union)
-/// - `pre = N` → [`IndexHint::PreExact`]
-/// - `pre BETWEEN lo AND hi` → [`IndexHint::PreRange`]
-/// - `content = 'X'` → [`IndexHint::ContentExact`]
-/// - `lang = 'X'` → [`IndexHint::LangExact`]
-/// - `depth = N` → [`IndexHint::DepthExact`]
-/// - `match(content, 'terms')` → [`IndexHint::TermMatch`]
+/// Index hint for a single conjunct (no `AND` handling).
 fn hint_for_conjunct(expr: &Expr) -> IndexHint {
     match expr {
-        // col = 'value'
         Expr::BinaryOp {
             left,
             op: BinaryOperator::Eq,
@@ -228,7 +202,7 @@ fn hint_for_conjunct(expr: &Expr) -> IndexHint {
                 }
                 Some("depth") => {
                     if let Some(n) = int_val {
-                        // depth 0 means "no heading depth" and isn't in the index
+                        // depth 0 isn't indexed
                         if n > 0 {
                             return IndexHint::DepthExact(n as u8);
                         }
@@ -238,7 +212,6 @@ fn hint_for_conjunct(expr: &Expr) -> IndexHint {
                 _ => IndexHint::FullScan,
             }
         }
-        // block_type IN ('heading', 'code')
         Expr::In {
             expr,
             target: InTarget::List(list),
@@ -257,7 +230,6 @@ fn hint_for_conjunct(expr: &Expr) -> IndexHint {
             }
             IndexHint::FullScan
         }
-        // pre BETWEEN lo AND hi
         Expr::Between {
             expr,
             negated: false,
@@ -271,8 +243,6 @@ fn hint_for_conjunct(expr: &Expr) -> IndexHint {
             }
             IndexHint::FullScan
         }
-        // match(content, 'query terms') used directly as a boolean predicate
-        // (unlike the other arms above, this isn't wrapped in a BinaryOp).
         Expr::Function(_) => match match_terms_from_expr(expr) {
             Some(terms) => IndexHint::TermMatch(terms),
             None => IndexHint::FullScan,
@@ -282,9 +252,7 @@ fn hint_for_conjunct(expr: &Expr) -> IndexHint {
     }
 }
 
-/// Every viable (non-[`IndexHint::FullScan`]) index-hint candidate for
-/// `expr`'s conjuncts. The actual choice among them is cost-based; see
-/// [`SqlEngine::choose_best_hint`].
+/// Index hint candidates from all conjuncts; see [`SqlEngine::choose_best_hint`].
 pub(super) fn candidate_hints_for_where(expr: &Expr) -> Vec<IndexHint> {
     flatten_and_conjuncts(expr)
         .into_iter()
@@ -293,12 +261,7 @@ pub(super) fn candidate_hints_for_where(expr: &Expr) -> Vec<IndexHint> {
         .collect()
 }
 
-/// Recognises `match(content, 'query terms')` and returns its tokenized
-/// query terms, or `None` if `expr` isn't that exact shape (wrong function
-/// name, wrong column, or a non-literal query argument). Shared by
-/// [`hint_for_conjunct`] (to build the [`IndexHint::TermMatch`] hint)
-/// and [`zone_map_skip`] (to rule out whole documents via the term bloom
-/// filter) so the two stay in lockstep.
+/// Tokenized query terms of `match(content, 'terms')`, `None` for any other shape.
 fn match_terms_from_expr(expr: &Expr) -> Option<Vec<String>> {
     let Expr::Function(f) = expr else {
         return None;
@@ -331,7 +294,7 @@ fn match_terms_from_expr(expr: &Expr) -> Option<Vec<String>> {
     if terms.is_empty() { None } else { Some(terms) }
 }
 
-/// Returns the column name if the expression is a bare identifier or `alias.col`.
+/// Column name of a bare identifier or `alias.col`.
 pub(super) fn expr_col_name(expr: &Expr) -> Option<String> {
     match expr {
         Expr::Identifier(i) => Some(i.value.to_lowercase()),
@@ -384,12 +347,9 @@ impl BlockType {
 }
 
 impl<'a> SqlEngine<'a> {
-    /// Predicted matching-block count of each hint across every document, read
-    /// from the secondary indexes with no scanning.
-    ///
-    /// A document `zone_filter` rules out costs nothing and is never loaded.
-    ///
-    /// Errors only when the query is cancelled or past its deadline.
+    /// Matching-block count per hint across documents, read from the indexes.
+    /// Documents `zone_filter` rules out are never loaded.
+    /// Errors only on cancellation or deadline.
     pub(super) fn estimate_hint_costs(
         &self,
         hints: &[IndexHint],
@@ -419,9 +379,7 @@ impl<'a> SqlEngine<'a> {
         Ok(totals)
     }
 
-    /// Cheapest of several [`IndexHint`] candidates for the same WHERE
-    /// clause, by [`Self::estimate_hint_costs`] (ties keep the first
-    /// candidate, for deterministic output). `FullScan` if there are none.
+    /// Cheapest candidate (ties keep the first), or `FullScan` if none.
     pub(super) fn choose_best_hint(
         &self,
         candidates: Vec<IndexHint>,

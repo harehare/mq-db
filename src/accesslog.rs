@@ -12,8 +12,7 @@ pub struct TraceContext {
     pub parent_id: String,
 }
 
-/// Parses a `traceparent` value; anything malformed (wrong lengths, non-hex,
-/// all-zero ids, version `ff`) yields `None` so a bad header is ignored.
+/// Parses a `traceparent` value; `None` if malformed.
 pub fn parse_traceparent(value: &str) -> Option<TraceContext> {
     let mut parts = value.trim().split('-');
     let (version, trace, parent, flags) =
@@ -72,8 +71,7 @@ pub struct Entry<'a> {
     pub key_id: Option<&'a str>,
 }
 
-/// One log line (no trailing newline). `slow` marks a query over the
-/// `--slow-query-ms` threshold, which is logged at `warn`.
+/// One log line without newline; `slow` logs at `warn`.
 pub fn render(at: SystemTime, e: &Entry<'_>, slow: bool) -> String {
     let mut v = serde_json::json!({
         "ts": format_timestamp(at),

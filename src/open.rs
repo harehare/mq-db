@@ -14,14 +14,8 @@ pub(crate) static MIGRATE_POLICY: std::sync::atomic::AtomicU8 = std::sync::atomi
 pub(crate) static REPLAY_LEGACY_WAL: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// If `db` was written by an older but still-readable `mq-db` file format,
-/// offers to migrate it in place before any command opens it.
-///
-/// Only prompts on an interactive terminal; non-interactive runs (scripts,
-/// `serve`) are left alone so they never block waiting on stdin; the current
-/// store file formats stay readable without migrating (see
-/// `DocumentStore::open`'s doc comment for the one mode that still requires
-/// it: in-place writes to an existing store).
+/// Offers to migrate an older-format store. Prompts only on an interactive
+/// terminal, so scripts and `serve` never block.
 pub(crate) fn maybe_migrate(db: &Path) -> anyhow::Result<()> {
     let version = match DocumentStore::file_version(db) {
         Ok(v) => v,
@@ -187,8 +181,7 @@ pub(crate) fn open_store(db: &Path, with_blocks: bool) -> anyhow::Result<Documen
     Ok(store)
 }
 
-/// Parses `--attach PATH:ALIAS` values and attaches each to `store`. Splits
-/// on the *last* `:` so a Windows drive-letter path still works.
+/// Attaches each `PATH:ALIAS`, splitting on the last `:` for Windows paths.
 pub(crate) fn attach_all(store: &DocumentStore, specs: &[String]) -> anyhow::Result<()> {
     for spec in specs {
         let (path, alias) = spec.rsplit_once(':').ok_or_else(|| {
@@ -203,8 +196,7 @@ pub(crate) fn attach_all(store: &DocumentStore, specs: &[String]) -> anyhow::Res
     Ok(())
 }
 
-/// Load only catalog metadata (zone maps, paths, block counts), no block data.
-/// Use this for commands that don't need block content.
+/// Loads catalog metadata only, no block data.
 pub(crate) fn load_catalog_store(db: &Path) -> anyhow::Result<DocumentStore> {
     if !db.exists() {
         anyhow::bail!(

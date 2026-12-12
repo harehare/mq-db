@@ -1,9 +1,5 @@
-//! Window functions (`... OVER (PARTITION BY ... ORDER BY ... ROWS ...)`) and
-//! `QUALIFY`.
-//!
-//! Each window call is computed over the filtered FROM rows and stored in a
-//! hidden column; the SELECT list, `ORDER BY` and `QUALIFY` are rewritten to
-//! read that column, so the rest of the pipeline treats it like any other.
+//! Window functions and `QUALIFY`. Each call is computed into a hidden column
+//! that the rest of the query reads.
 
 use super::cancel::cancelled;
 use super::compiled::CompiledExpr;
@@ -37,9 +33,7 @@ pub(super) fn has_window_or_qualify(select: &Select, order_by: &Option<OrderBy>)
         || visit_expressions(order_by, is_window).is_break()
 }
 
-/// Computes every window call in `select` over `rows`, applies `QUALIFY`, and
-/// returns the rewritten SELECT and ORDER BY that read the hidden columns.
-/// Rewritten select, ORDER BY, rows, and the schema they resolve against.
+/// Rewritten SELECT, ORDER BY, rows and the schema they resolve against.
 pub(super) type Windowed = (Select, Option<OrderBy>, Vec<Row>, Vec<String>);
 
 pub(super) fn apply(
@@ -52,8 +46,7 @@ pub(super) fn apply(
     let mut order_by = order_by.clone();
     let named = named_windows(&select)?;
 
-    // Collect window calls from the SELECT list, ORDER BY and QUALIFY,
-    // replacing each with a reference to its hidden column.
+    // Replace window calls with references to hidden columns.
     let mut calls: Vec<Function> = Vec::new();
     let mut replace = |e: &mut Expr| {
         if let Expr::Function(f) = e
@@ -86,8 +79,7 @@ pub(super) fn apply(
     let _ = visit_expressions_mut(&mut order_by, &mut replace);
     let _ = visit_expressions_mut(&mut select.qualify, &mut replace);
 
-    // The schema ORDER BY / projection resolve against, hidden columns
-    // included, even when no row carries it.
+    // Includes hidden columns, even with no rows.
     let mut schema = rows.first().map_or(known_columns, |r| r.columns.to_vec());
     if !schema.is_empty() {
         schema.extend((0..calls.len()).map(|i| format!("{HIDDEN_PREFIX}{i}")));
@@ -298,8 +290,7 @@ fn frame_bounds(
 ) -> Result<(usize, usize), MqdbError> {
     let n = part.order.len();
     let Some(frame) = frame else {
-        // Default: RANGE UNBOUNDED PRECEDING .. CURRENT ROW (peers included)
-        // with ORDER BY; the whole partition without.
+        // Default frame: up to current peers with ORDER BY, else the whole partition.
         return Ok(if has_order {
             (0, part.peer_end[pos])
         } else {

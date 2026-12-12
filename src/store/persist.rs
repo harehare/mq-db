@@ -12,8 +12,8 @@ struct Replacement {
     sync_error: Option<MqdbError>,
 }
 
-/// Creates `tmp` with `existing`'s permissions and group (when it exists) before any
-/// data goes in, so a replaced store never becomes more readable.
+/// Creates `tmp` with `existing`'s permissions and group before writing data,
+/// so a replaced store never becomes more readable.
 fn create_like(tmp: &Path, existing: &Path) -> std::io::Result<()> {
     let Ok(meta) = std::fs::metadata(existing) else {
         return Ok(());
@@ -41,12 +41,8 @@ fn create_like(tmp: &Path, existing: &Path) -> std::io::Result<()> {
 }
 
 impl DocumentStore {
-    /// Persist all in-memory documents to a `.mq-db` file, including secondary
-    /// indexes. Writes atomically: writes to `path.tmp` then renames to `path`.
-    ///
-    /// Errors if `path` is the store's own open backing file (would keep
-    /// writing through the old, unlinked inode); use
-    /// [`vacuum`](Self::vacuum) instead.
+    /// Atomically persists all documents and indexes to `path` via `path.tmp`.
+    /// Errors for the store's own backing file; use [`vacuum`](Self::vacuum).
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), MqdbError> {
         let path = path.as_ref();
         if let Some(storage) = self.storage.lock().unwrap().as_ref()
@@ -59,13 +55,8 @@ impl DocumentStore {
         self.save_inner(path, false).map(|_| ())
     }
 
-    /// `write_lock_held` is used by migration, whose snapshot and replacement
-    /// must be one writer-critical section rather than two separately locked
-    /// operations.
-    ///
-    /// Returns the temp storage the new file was written through, still
-    /// holding its inode lock, so [`vacuum`](Self::vacuum) can carry that
-    /// lock into the reopened storage without a re-acquire gap.
+    /// `write_lock_held` is for migration, which holds one lock throughout.
+    /// Returns the new file's storage, still holding its inode lock.
     fn save_inner(&self, path: &Path, write_lock_held: bool) -> Result<Storage, MqdbError> {
         let replacement = self.build_and_publish(path, write_lock_held)?;
         match replacement.sync_error {
@@ -74,17 +65,14 @@ impl DocumentStore {
         }
     }
 
-    /// Builds the replacement and renames it over `path`. A failed directory
-    /// sync after the rename is returned inside the result, not as an error:
-    /// the path already names the replacement, so the caller needs its handle.
+    /// Builds and renames over `path`. A failed directory sync is returned inside
+    /// the result, since the path already names the replacement.
     fn build_and_publish(
         &self,
         path: &Path,
         write_lock_held: bool,
     ) -> Result<Replacement, MqdbError> {
-        // `save` publishes via rename, so lock a stable sidecar for the
-        // whole build-and-publish window.  An already-open store holds that
-        // same lock for its lifetime; do not attempt to lock it twice.
+        // Lock the sidecar for build and publish, unless this store already holds it.
         let save_lock = {
             let guard = self.storage.lock().unwrap();
             let already_locked = write_lock_held
@@ -111,8 +99,7 @@ impl DocumentStore {
             // Phase 1: write block data
             let mut unloaded = FxHashMap::default();
             for (i, doc) in self.documents.iter().enumerate() {
-                // `open` loads blocks on demand; writing the empty list would
-                // erase the document.
+                // Writing a lazy document's empty block list would erase it.
                 let doc = if doc.blocks.is_empty() && doc.block_count > 0 {
                     let mut full = doc.clone();
                     let mut guard = self.storage.lock().unwrap();
@@ -150,10 +137,7 @@ impl DocumentStore {
                 entries[i].index_start_page = storage.write_index(&bytes)?;
             }
 
-            // This writes into a brand-new file, so each table's rows are
-            // written fresh here rather than reusing `first_row_page` /
-            // `last_row_page` from `self`, which (if set) point into a
-            // *different*, already-open backing file.
+            // Rows are written fresh: `first_row_page` points into the old file.
             let ct_guard = self.custom_tables.read().unwrap();
             let mut custom = Vec::with_capacity(ct_guard.len());
             let mut tables = Vec::with_capacity(ct_guard.len());
@@ -171,8 +155,7 @@ impl DocumentStore {
             }
             drop(ct_guard);
 
-            // Same reasoning for vector indexes: load each (it may still be
-            // in the old file) and write it into this one.
+            // Likewise for vector indexes.
             let mut vector_entries = Vec::new();
             let mut vectors = Vec::new();
             let states: Vec<(String, VectorIndexState)> = self
@@ -206,8 +189,7 @@ impl DocumentStore {
                 self.tokenizer,
                 &vector_entries,
             )?;
-            // Everything fallible about the new file happens before the
-            // rename, so a bad replacement is never published.
+            // Validate the new file before the rename publishes it.
             let (written, ..) = storage.load_catalog()?;
             let documents = written
                 .into_iter()
@@ -234,18 +216,14 @@ impl DocumentStore {
             let _ = fsio::remove_file(&tmp_path);
             return Err(err.into());
         }
-        // A rename is only power-loss durable after the containing directory
-        // is synced as well.
+        // The rename is durable only once the directory is synced.
         replacement.sync_error = fsio::sync_dir(containing_dir(path)).err().map(Into::into);
         drop(save_lock);
         Ok(replacement)
     }
 
-    /// Rewrites the backing `.mq-db` file at `path` from scratch (same
-    /// compaction [`save`](Self::save) already does), reclaiming dead page
-    /// chains left behind by [`replace_document`](Self::replace_document),
-    /// `DROP TABLE`/`DROP VIEW`, and re-indexing changed files. Requires a
-    /// store opened via [`open`](Self::open) (a live backing file).
+    /// Rewrites the backing file at `path`, reclaiming dead pages. Requires a
+    /// store from [`open`](Self::open).
     pub fn vacuum(&mut self, path: impl AsRef<Path>) -> Result<VacuumReport, MqdbError> {
         let path = path.as_ref();
         let pages_before = {
@@ -267,8 +245,7 @@ impl DocumentStore {
             storage.num_pages()
         };
 
-        // Replace the file the path resolves to, so a symlinked store stays a
-        // symlink to the one database.
+        // Resolve symlinks so the link stays a link.
         let target = std::fs::canonicalize(path)?;
         let replacement = self.build_and_publish(&target, false)?;
         let Replacement {
@@ -279,8 +256,7 @@ impl DocumentStore {
             sync_error,
         } = replacement;
 
-        // The path now names the replacement: carry its open handle over
-        // instead of reopening, so storage is never left without a backing file.
+        // Keep the open handle instead of reopening.
         let previous = self
             .storage
             .lock()
@@ -318,8 +294,7 @@ impl DocumentStore {
         }
 
         self.auto_vacuum.baseline_pages = pages_after;
-        // The in-memory state is consistent whatever happened above; report
-        // what could not be completed.
+        // In-memory state is consistent; report what failed.
         if let Some(err) = adopt_error.or(sync_error) {
             return Err(err);
         }
@@ -354,9 +329,8 @@ impl DocumentStore {
         self.vacuum(&path).map(Some)
     }
 
-    /// Starts the write-ahead log (`<db>.wal`) for a store opened with
-    /// [`open`](Self::open): from now on every commit is logged first, which
-    /// allows crash redo and point-in-time recovery. Fails if one exists.
+    /// Starts logging commits to `<db>.wal` (crash redo, point-in-time recovery).
+    /// Fails if a log exists.
     pub fn enable_wal(&self) -> Result<crate::wal::Header, MqdbError> {
         self.storage
             .lock()
@@ -376,10 +350,8 @@ impl DocumentStore {
             .map(|s| s.generation())
     }
 
-    /// Reads every page the committed catalog reaches (block chains, stored
-    /// indexes, table rows, vector indexes) and checks checksums, chains and
-    /// decoding, without taking the write lock. Returns `(documents, blocks)`;
-    /// the first problem found is the error.
+    /// Reads and checks every reachable page without the write lock. Returns
+    /// `(documents, blocks)`.
     pub fn verify(path: impl AsRef<Path>) -> Result<(usize, usize), MqdbError> {
         let mut storage = Storage::open_read_only(path.as_ref())?;
         let (entries, custom_tables, _hashes, _views, _tokenizer, vector_indexes) =
@@ -402,18 +374,13 @@ impl DocumentStore {
         Ok((entries.len(), blocks))
     }
 
-    /// Open a `.mq-db` file in lazy mode: reads only catalog and zone maps.
-    ///
-    /// Block data is not loaded until you call
-    /// [`load_all_blocks`](DocumentStore::load_all_blocks).  Secondary indexes
-    /// are not built until you call
+    /// Opens a `.mq-db` file reading only the catalog and zone maps. See
+    /// [`load_all_blocks`](DocumentStore::load_all_blocks) and
     /// [`load_all_indexes`](DocumentStore::load_all_indexes).
     pub fn open(path: impl AsRef<Path>) -> Result<Self, MqdbError> {
         let mut storage = Storage::open(path.as_ref())?;
-        // Unlike `load`/`load_catalog_only` (read-only, always rebuild
-        // indexes from blocks), this mode keeps `storage` open for later
-        // in-place writes, which only emit current-format index bytes;
-        // mixed with a legacy file's untouched ones, that would corrupt it.
+        // Later in-place writes are current-format only; mixing would corrupt a
+        // legacy file.
         if storage.file_version() != FILE_VERSION {
             return Err(MqdbError::Storage(format!(
                 "store file is version {} (expected {FILE_VERSION}); run `DocumentStore::migrate` \
@@ -493,10 +460,8 @@ impl DocumentStore {
         })
     }
 
-    /// Load a `.mq-db` file and reconstruct the in-memory `DocumentStore`.
-    ///
-    /// All block data is read from disk. Secondary indexes are **not** built
-    /// here: [`crate::SqlEngine`] builds them lazily on construction.
+    /// Loads all blocks of a `.mq-db` file. Indexes are built by
+    /// [`crate::SqlEngine`].
     pub fn load(path: impl AsRef<Path>) -> Result<Self, MqdbError> {
         Self::load_catalog_with(path.as_ref(), false)
     }
@@ -588,11 +553,7 @@ impl DocumentStore {
         })
     }
 
-    /// Load only the catalog metadata from a `.mq-db` file, no block data.
-    ///
-    /// Documents have `block_count` populated from the catalog but `blocks`
-    /// is empty. Useful for commands that only need zone-map metadata (e.g.
-    /// `list`), avoiding the cost of deserialising all block data.
+    /// Loads catalog metadata only; `blocks` stays empty.
     pub fn load_catalog_only(path: impl AsRef<Path>) -> Result<Self, MqdbError> {
         let mut storage = Storage::open_read_only(path.as_ref())?;
         let (
@@ -641,24 +602,15 @@ impl DocumentStore {
         })
     }
 
-    /// The on-disk file-format version at `path`, without loading the
-    /// catalog. Use this to decide whether [`DocumentStore::migrate`] is
-    /// needed before calling [`DocumentStore::open`].
+    /// The file-format version at `path`, to decide whether to
+    /// [`migrate`](DocumentStore::migrate).
     pub fn file_version(path: impl AsRef<Path>) -> Result<u32, MqdbError> {
         Ok(Storage::open_read_only(path.as_ref())?.file_version())
     }
 
-    /// Rewrites a store written by an older but still-recognised file
-    /// format (see `storage::page`) in the current format, rebuilding every
-    /// document's secondary index (including any index sections added since
-    /// that version) from its stored blocks. Returns the version the file
-    /// was in before migrating; a no-op if it was already current.
-    ///
-    /// This does not touch the original bytes in place, like [`Self::save`],
-    /// it writes a new file to `<path>.tmp` and renames it over `path`, so a
-    /// failure or interruption midway leaves the original file untouched.
-    /// Callers that want a backup of the pre-migration file should copy it
-    /// before calling this.
+    /// Rewrites an older-format store in the current format, rebuilding indexes.
+    /// Returns the previous version; no-op if current. Atomic like [`Self::save`];
+    /// copy the file first if you want a backup.
     pub fn migrate(path: impl AsRef<Path>) -> Result<u32, MqdbError> {
         Self::migrate_inner(path.as_ref(), false)
     }
@@ -671,11 +623,9 @@ impl DocumentStore {
     }
 
     fn migrate_inner(path: &Path, replay_unproven: bool) -> Result<u32, MqdbError> {
-        // Work on what the path resolves to, so a symlink survives the rewrite
-        // and the log stays where `wal::path_for` looks for it.
+        // Resolve symlinks so the link survives and the log is found.
         let path = &std::fs::canonicalize(path)?;
-        // Keep the writer lock from reading the old snapshot through the
-        // final rename, otherwise another writer could be silently replaced.
+        // Hold the writer lock through the rename.
         let migration_lock = Storage::acquire_write_lock(path)?;
         let old_version = Storage::open_read_only(path)?.file_version();
         if old_version == FILE_VERSION {
@@ -686,8 +636,7 @@ impl DocumentStore {
         crate::storage::recover_legacy_commit(path, replay_unproven)?;
         let store = Self::load(path)?;
         let replacement = store.save_inner(path, true)?;
-        // The rewrite restarts generations; keep the old log for restore and
-        // keep logging if it was on.
+        // Generations restart, so keep the old log and continue logging.
         if had_wal {
             Storage::restart_wal_after_migrate(path, migration_lock, replacement)?;
         }

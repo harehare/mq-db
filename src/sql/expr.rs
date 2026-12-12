@@ -30,7 +30,6 @@ pub(super) fn eval_expr(expr: &Expr, row: &Row) -> Value {
         Expr::Value(v) => eval_sql_value(&v.value),
         Expr::Identifier(i) => row.get(&i.value).cloned().unwrap_or(Value::Null),
         Expr::CompoundIdentifier(parts) => {
-            // CompoundIdentifier holds Vec<Ident> (not Vec<ObjectNamePart>)
             let full = parts
                 .iter()
                 .map(|i| i.value.as_str())
@@ -216,8 +215,7 @@ fn eval_substring(
     let take = substring_for
         .as_ref()
         .map(|e| eval_expr(e, row).as_i64().unwrap_or(len));
-    // SQL substring is 1-based; positions before 1 are clamped, consuming from
-    // the requested length as if the string started earlier.
+    // 1-based; a start before 1 consumes from the length.
     let start_0based = (start_1based - 1).max(0) as usize;
     let end_0based = match take {
         Some(n) => {
@@ -432,9 +430,8 @@ fn arith_op(
     }
 }
 
-/// The alias/table qualifier of a function's first argument, e.g. `o` for
-/// `match(o.content, …)` or `match(lower(o.content), …)`; `None` if
-/// unqualified or if columns from more than one alias are mixed in.
+/// Qualifier of the first argument, e.g. `o` in `match(o.content, …)`; `None`
+/// if absent or mixed.
 pub(super) fn first_arg_alias(f: &Function) -> Option<String> {
     let FunctionArguments::List(al) = &f.args else {
         return None;

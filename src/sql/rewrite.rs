@@ -8,13 +8,8 @@ use sqlparser::ast::{
     SelectItem, SetExpr, TableFactor,
 };
 
-/// Replaces any `<alias>.<column>` reference in `expr` with its literal
-/// value from `outer_row`, unless `<alias>` is one of `own_aliases` (i.e. it
-/// resolves locally, not to the enclosing correlated query). Only qualified
-/// references are substituted; an unqualified identifier is always left to
-/// resolve against the subquery's own rows, which is the common and
-/// unambiguous style for a correlated subquery (`WHERE b.document_id =
-/// d.id`, not a bare `id`).
+/// Replaces `<alias>.<column>` with values from `outer_row` for aliases not
+/// bound locally. Unqualified names are left alone.
 fn substitute_outer_refs(expr: &Expr, outer_row: &Row, own_aliases: &[String]) -> Expr {
     match expr {
         Expr::CompoundIdentifier(parts) => {
@@ -174,10 +169,8 @@ fn substitute_outer_refs(expr: &Expr, outer_row: &Row, own_aliases: &[String]) -
     }
 }
 
-/// Binds a (possibly correlated) subquery's free `<outer alias>.<column>`
-/// references to `outer_row`'s values before it is executed. Only rewrites
-/// a plain `SELECT` body; a nested set operation or further `WITH` is left
-/// as-is, so correlation there simply won't resolve (no worse than before).
+/// Binds outer references in a correlated subquery. Only plain `SELECT` bodies
+/// are rewritten.
 pub(super) fn substitute_outer_refs_query(query: &Query, outer_row: &Row) -> Query {
     let SetExpr::Select(select) = query.body.as_ref() else {
         return query.clone();

@@ -40,8 +40,7 @@ fn wal_err(msg: impl Into<String>) -> MqdbError {
     MqdbError::Storage(format!("wal: {}", msg.into()))
 }
 
-/// `<db>.wal` next to the store file. A symlinked store resolves to its
-/// target first, so the store is reached through one log whichever path names it.
+/// `<db>.wal` next to the store file, resolving symlinks first.
 pub fn path_for(db: &Path) -> PathBuf {
     let resolved = std::fs::canonicalize(db).unwrap_or_else(|_| db.to_path_buf());
     let mut s = resolved.into_os_string();
@@ -73,16 +72,13 @@ fn crc32(data: &[u8]) -> u32 {
     !c
 }
 
-/// Identity of a log: `timeline` changes whenever the chain of commits is
-/// broken (a new store file, a vacuum), and `base_generation` is the store
-/// generation the first commit builds on.
+/// Log identity: `timeline` changes when the commit chain breaks;
+/// `base_generation` is what the first commit builds on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Header {
     pub timeline: u64,
     pub base_generation: u64,
-    /// [`digest`] of the catalog root page of the store file at
-    /// `base_generation`: it binds the log to the file its first commit builds
-    /// on, which no earlier commit in the log can vouch for.
+    /// Catalog root [`digest`] of the base file, binding the log to it.
     pub base_digest: u64,
 }
 
@@ -95,8 +91,7 @@ pub struct Commit {
     pub catalog_root: u32,
     /// Superblock slot (page id) this commit's superblock occupies.
     pub slot: u32,
-    /// Catalog fingerprint (see `catalog_fingerprint`): it ties the log to this file's
-    /// contents, which the superblock alone (generation, page counts) does not.
+    /// Catalog fingerprint; the superblock alone doesn't identify the contents.
     pub root_digest: u64,
     pub superblock: PageImage,
 }
@@ -192,8 +187,7 @@ pub(crate) fn private_options() -> OpenOptions {
     o
 }
 
-/// Creates a new log (failing if one exists) and makes it durable.
-/// The caller holds the store's write lock.
+/// Creates a durable new log, failing if one exists. Needs the write lock.
 pub fn create(path: &Path, header: Header) -> Result<(), MqdbError> {
     if path.try_exists()? {
         return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
@@ -221,9 +215,8 @@ fn start(path: &Path, header: Header) -> Result<(), MqdbError> {
     sync_dir(path)
 }
 
-/// Replaces the log at `path` with a new timeline, keeping the old one as
-/// `<path>.<timeline>.old`. A log stays at `path` throughout: a gap would read
-/// as logging being off.
+/// Starts a new timeline, keeping the old log as `<path>.<timeline>.old`. A log
+/// stays at `path` throughout, since a gap would read as logging being off.
 pub(crate) fn rotate(path: &Path, header: Header) -> Result<(), MqdbError> {
     let old = read_header(path)?;
     let kept = with_suffix(path, &format!(".{:016x}.old", old.timeline));
@@ -266,9 +259,8 @@ impl Groups {
         Self::from_file(File::open(path)?)
     }
 
-    /// Like [`open`](Self::open) on a file the caller already holds, so what
-    /// was scanned and what is read afterwards are the same file even if the
-    /// path is replaced in between.
+    /// [`open`](Self::open) on a held file, so a replaced path can't change what is
+    /// read.
     pub fn from_file(file: File) -> Result<Self, MqdbError> {
         let mut r = BufReader::new(file);
         let mut b = [0u8; HEADER_LEN as usize];
@@ -282,8 +274,7 @@ impl Groups {
         })
     }
 
-    /// Reads the next record: `None` at a clean end, `Err`-free `Some(None)`
-    /// is not used; damage is reported through `self.damaged`.
+    /// Next record, or `None` at the end or on damage (sets `damaged`).
     fn record(&mut self) -> Option<(u8, Vec<u8>)> {
         let mut head = [0u8; 5];
         match self.r.read(&mut head[..1]) {
@@ -357,8 +348,7 @@ impl Groups {
     }
 }
 
-/// Cuts any unfinished tail off the log so appending can resume at the last
-/// commit. Returns the last commit, if any.
+/// Cuts any unfinished tail; returns the last commit.
 pub fn repair(path: &Path) -> Result<Option<Commit>, MqdbError> {
     let mut g = Groups::open(path)?;
     let mut last = None;
@@ -385,9 +375,7 @@ pub fn last_commit(path: &Path) -> Result<Option<Commit>, MqdbError> {
     Ok(last)
 }
 
-/// Appends page and commit records. Page records are buffered; a commit
-/// writes everything out and syncs, so after `commit` returns the group is
-/// durable.
+/// Appends records. `commit` syncs, making the group durable.
 pub struct Writer {
     file: File,
     buf: Vec<u8>,

@@ -22,15 +22,8 @@ pub(crate) const PAGE_TYPE_TABLE_DATA: u32 = 6;
 pub(crate) const PAGE_TYPE_TABLE_DIR: u32 = 7;
 
 const FILE_MAGIC: u32 = 0x4D51_4442;
-// v7 adds the persisted tokenizer tag; a v6 reader ignores it and always
-// queries as Word, so it must not accept a Bigram/Trigram store as v6.
-// v8 replaces the mutable catalog head with a copy-on-write catalog rooted
-// from one of two alternating superblocks.  This is deliberately a format
-// bump: a v7 reader would otherwise mistake a superblock for catalog data.
-// v9 adds segmented catalogs (a root that references document segments). A v8
-// reader would take the segment marker for an inline entry count, so segmented
-// roots are only written under v9; v8 stores stay readable and are rewritten
-// by migration before any write.
+// v7: persisted tokenizer tag. v8: copy-on-write catalog with two superblocks.
+// v9: segmented catalogs. Each bump stops older readers misreading the file.
 pub const FILE_VERSION: u32 = 9;
 const LEGACY_VERSIONS: &[u32] = &[4, 5, 6, 7, 8];
 /// First version whose commit record is a superblock rather than page 0/1.
@@ -100,14 +93,10 @@ pub fn make_page(page_type: u32, page_id: u32, next_page: u32, body: &[u8]) -> [
 pub struct PageFile {
     file: File,
     pub num_pages: u32,
-    /// `true` if `num_pages` has advanced since the header page was last
-    /// written to disk.  v8 deliberately never rewrites the header during a
-    /// commit; the physical file length is authoritative and the selected
-    /// superblock bounds the committed logical file.
+    /// Whether `num_pages` grew since the header was written. Commits never rewrite
+    /// the header; file length is authoritative.
     header_dirty: bool,
-    /// File-format version read from the header. `FILE_VERSION` for files
-    /// created by this build; an older value if `open` accepted a legacy
-    /// version (see `LEGACY_VERSIONS`).
+    /// File-format version from the header.
     pub version: u32,
     /// Redo log every page write is copied to, when the store has one.
     wal: Option<crate::wal::Writer>,
@@ -187,11 +176,8 @@ impl PageFile {
         }
 
         let file_len = file.metadata()?.len();
-        // v8's mutable catalog head doesn't depend on the file ending on a
-        // page boundary; a concurrent append can leave a partial tail page
-        // that a lock-free `open_read_only` would otherwise wrongly reject,
-        // even though the committed superblock never references it. Legacy
-        // formats' catalog protocol does depend on that boundary.
+        // Since v8 a concurrent append may leave a partial tail page; legacy formats
+        // require page alignment.
         if version < SUPERBLOCK_VERSION && file_len % PAGE_SIZE as u64 != 0 {
             return Err(invalid_data(
                 "database file size is not aligned to page size",
@@ -203,18 +189,12 @@ impl PageFile {
             ));
         }
 
-        // A v8 crash can leave unreachable pages after the last committed
-        // superblock, so use physical length to inspect and recover the
-        // newest valid root. Floor division also drops any partial tail
-        // page left by a concurrent in-flight append.
+        // Use the physical length: a crash may leave pages past the last commit.
         let physical_pages = u32::try_from(file_len / PAGE_SIZE as u64)
             .map_err(|_| invalid_data("database file has too many pages"))?;
         Ok(Self {
             file,
-            // The physical length is also a safe upper bound for legacy
-            // files.  Their catalog root remains page 1, while this permits
-            // v8 recovery even when a deliberately downgraded header is
-            // inspected by migration tooling.
+            // Also a safe upper bound for legacy files.
             num_pages: physical_pages,
             header_dirty: false,
             version,
@@ -279,8 +259,7 @@ impl PageFile {
         if let Some(wal) = &mut self.wal {
             wal.log_page(page_id, data)?;
         }
-        // Seek to the aligned logical end, not physical EOF: a crash can
-        // leave a partial tail past `num_pages` (see `open`).
+        // Not physical EOF: a partial tail may exist past `num_pages`.
         self.file
             .seek(SeekFrom::Start(u64::from(page_id) * PAGE_SIZE as u64))?;
         fsio::write_all(&self.file, data)?;
@@ -296,8 +275,7 @@ impl PageFile {
     /// before the file is reopened from disk (see `Storage::flush_catalog`).
     pub fn sync_header(&mut self) -> Result<(), MqdbError> {
         if self.version >= SUPERBLOCK_VERSION {
-            // The v8+ commit record is a superblock, not page 0.  Still make
-            // the data durable for callers that use PageFile directly.
+            // Still make data durable for direct `PageFile` users.
             fsio::sync_all(&self.file)?;
             return Ok(());
         }
@@ -330,8 +308,7 @@ impl PageFile {
         self.wal.as_ref().map(|w| w.header)
     }
 
-    /// Logs the commit that is about to be published and syncs the log, so
-    /// the commit is durable before the store file's superblock changes.
+    /// Logs and syncs the commit before the superblock changes.
     pub(crate) fn wal_commit(
         &mut self,
         generation: u64,

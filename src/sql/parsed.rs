@@ -1,6 +1,4 @@
-//! A statement parsed once and analysed from its AST, so callers that first
-//! ask "does this need block data?" or "does this write Markdown?" and then
-//! run it never parse the SQL text again.
+//! A statement parsed once and analysed from its AST.
 
 use super::copy::writes_files;
 use super::rows::ColumnNeeds;
@@ -91,20 +89,13 @@ impl ParsedStatement {
         }
     }
 
-    /// Whether this statement can change data or schema: anything but a plain
-    /// query, `EXPLAIN`, `DESC`, `SUMMARIZE` and `SHOW`. (`DETACH` counts, since
-    /// it changes what the session can see.) A server that is not writable
-    /// refuses these.
+    /// Anything that can change data, schema or the session (`DETACH`).
     pub fn modifies_data(&self) -> bool {
         self.class() != StatementClass::Read
     }
 
-    /// What kind of change this statement can make. Only plain queries,
-    /// `EXPLAIN`, `DESC`, `SUMMARIZE` and `SHOW` are [`StatementClass::Read`],
-    /// and only `INSERT`, `UPDATE` and `DELETE` are [`StatementClass::Write`];
-    /// everything else (including anything not recognised) is
-    /// [`StatementClass::Schema`], so a new kind of statement is refused to the
-    /// narrower keys until it is classified here.
+    /// Unrecognised statements are [`StatementClass::Schema`], so narrower keys
+    /// refuse them until classified here.
     pub fn class(&self) -> StatementClass {
         match &self.kind {
             Kind::Meta(text) => {
@@ -147,10 +138,8 @@ impl ParsedStatement {
         }
     }
 
-    /// Whether the outcome of this change depends on rows already stored
-    /// (`UPDATE`/`DELETE` filters, `INSERT .. SELECT`, `CREATE TABLE .. AS`).
-    /// Its result (a row count, an error) then reveals data, so a key allowed
-    /// to change data but not to read it must be refused.
+    /// Whether the outcome depends on stored rows and so reveals data: a key
+    /// without read access must be refused.
     pub fn reads_existing_data(&self) -> bool {
         match &self.kind {
             Kind::Meta(_) => false,
@@ -167,10 +156,8 @@ impl ParsedStatement {
         }
     }
 
-    /// Whether running this reads or writes files named in the SQL itself
-    /// (`read_csv()`, `read_json()`, `read_markdown()`, `COPY ... TO 'file'`,
-    /// `ATTACH DATABASE`).
-    /// A server taking SQL from remote clients should refuse these.
+    /// Whether this reads or writes files named in the SQL. Servers taking remote
+    /// SQL should refuse these.
     pub fn touches_files(&self) -> bool {
         match &self.kind {
             Kind::Meta(text) => match text.get(..10) {

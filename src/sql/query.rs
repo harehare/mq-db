@@ -51,10 +51,8 @@ fn select_references_table(select: &Select, name: &str) -> bool {
     })
 }
 
-/// CTEs of `query` whose only reference anywhere is one plain table in the
-/// top-level `FROM` of a single-`SELECT` body, which runs once per `WITH`
-/// materialisation, so that read may take the rows. A name any saved view
-/// mentions is excluded: the view body resolves it against the same scopes.
+/// CTEs referenced exactly once, by the top-level `FROM` of a plain `SELECT`,
+/// so that read may take the rows. Names used by saved views are excluded.
 fn single_use_ctes(query: &Query, views: &FxHashMap<String, String>) -> Vec<String> {
     let SetExpr::Select(select) = query.body.as_ref() else {
         return Vec::new();
@@ -106,9 +104,7 @@ fn relation_refs(query: &Query) -> FxHashMap<String, usize> {
     refs
 }
 
-/// For a non-recursive `WITH` whose body needs only the first `n` rows of a
-/// CTE read nowhere else, that CTE's query limited to `n`; likewise down a
-/// chain of such CTEs. Keyed by position in the `WITH` list.
+/// CTEs (by position) that only need their first `n` rows, limited to `n`.
 fn capped_ctes(query: &Query, views: &FxHashMap<String, String>) -> FxHashMap<usize, Query> {
     let mut capped = FxHashMap::default();
     let Some(with) = query.with.as_ref().filter(|w| !w.recursive) else {
@@ -163,8 +159,7 @@ fn int_expr(n: i64) -> Expr {
     value_to_expr(&Value::Int(n))
 }
 
-/// The `LIMIT` + `OFFSET` count for a `SELECT` that turns each row of its one
-/// `FROM` item into one output row, so only that many input rows are needed.
+/// `LIMIT` + `OFFSET` of a `SELECT` mapping each input row to one output row.
 fn row_cap(
     select: &Select,
     order_by: &Option<sqlparser::ast::OrderBy>,
@@ -201,9 +196,8 @@ fn with_limit(query: &Query, cap: i64) -> Option<Query> {
     Some(query)
 }
 
-/// `ORDER BY` over a set operation's output, which only its column names and
-/// positions can refer to. Each name is looked up in `names`, then in the
-/// output's own columns (they differ for a CTE with a column list).
+/// `ORDER BY` over a set operation, resolving names against `names` then the
+/// output columns (they differ for a CTE with a column list).
 fn order_set_output(
     mut out: QueryOutput,
     names: &[String],
@@ -329,8 +323,7 @@ fn capped_derived_from(
 }
 
 impl<'a> SqlEngine<'a> {
-    /// Materialises any `WITH` clause's CTEs into a new scope frame, then
-    /// delegates to [`Self::exec_query_body`].
+    /// Materialises `WITH` CTEs into a new scope, then runs the body.
     pub(super) fn exec_query(&self, query: &Query) -> Result<QueryOutput, MqdbError> {
         let Some(with) = &query.with else {
             return self.exec_query_body(query);
@@ -353,8 +346,7 @@ impl<'a> SqlEngine<'a> {
                     .iter()
                     .map(|c| c.name.value.clone())
                     .collect();
-                // `name` isn't in scope yet, so no self-reference outside
-                // `exec_cte_body`'s own recursive-CTE handling.
+                // `name` isn't in scope yet, so only `exec_cte_body` handles self-reference.
                 let body = capped.get(&i).unwrap_or(&cte.query);
                 let mut out = self.exec_cte_body(&name, body, with.recursive, &aliases)?;
                 apply_column_aliases(&name, &mut out, &aliases)?;
@@ -380,12 +372,8 @@ impl<'a> SqlEngine<'a> {
         result
     }
 
-    /// Dispatches a `WITH [RECURSIVE]` CTE body: the recursive fixed-point
-    /// driver ([`Self::exec_recursive_cte`]) if `recursive` is set and
-    /// `query.body` has the standard `<anchor> UNION [ALL] <term
-    /// referencing name>` shape, otherwise the plain evaluate-once path
-    /// (also covers a `WITH RECURSIVE` block containing a CTE that doesn't
-    /// actually self-reference).
+    /// Runs a CTE body, using [`Self::exec_recursive_cte`] for
+    /// `<anchor> UNION [ALL] <term referencing name>` under `WITH RECURSIVE`.
     fn exec_cte_body(
         &self,
         name: &str,
@@ -415,16 +403,8 @@ impl<'a> SqlEngine<'a> {
         self.exec_query(query)
     }
 
-    /// Iterative fixed-point evaluation of a recursive CTE: run `anchor`
-    /// once to seed the result, then repeatedly bind `name` to only the
-    /// *previous iteration's new rows* (not the whole accumulated result;
-    /// standard recursive-CTE semantics) and run `recursive` again, until it
-    /// produces no new rows. `all` selects `UNION ALL` (no dedup) vs. `UNION`
-    /// (dedup against everything produced so far, which is also what drives
-    /// termination for a query that would otherwise cycle).
-    ///
-    /// `query`'s `ORDER BY` sorts the finished result. Without one, its
-    /// `LIMIT` also ends the recursion once enough rows exist.
+    /// Fixed-point evaluation of a recursive CTE; each step sees only the previous
+    /// step's new rows. Without `ORDER BY`, `LIMIT` also ends the recursion.
     fn exec_recursive_cte(
         &self,
         name: &str,
@@ -610,17 +590,12 @@ impl<'a> SqlEngine<'a> {
         if let Some(resolved) = self.resolve_projection_subqueries(select)? {
             return self.exec_select(&resolved, order_by, limit, offset);
         }
-        // Match FROM's own tokenizer, not necessarily this engine's; the
-        // default for an unqualified column, overridden per-alias below for
-        // `match`/`score`/`bm25` calls against a non-driving joined table.
+        // FROM's tokenizer is the default; aliases of other tables override it.
         let _tokenizer_scope = TokenizerScope::set(self.tokenizer_for_from(&select.from));
         let _table_tokenizers_scope =
             TableTokenizersScope::set(self.tokenizer_map_for_from(&select.from));
 
-        // Same driving-table-default + per-alias-override split for
-        // `bm25()`'s corpus, gated on whether the statement uses `bm25()` at
-        // all (set once in `execute()`) so a plain query never pays for
-        // resolving/building a corpus it doesn't need.
+        // Likewise for the `bm25()` corpus, built only if the statement uses it.
         let (default_bm25, table_bm25) = if QUERY_HAS_BM25.with(std::cell::Cell::get) {
             (
                 Some(self.bm25_corpus_for_from(&select.from)?),
@@ -632,18 +607,12 @@ impl<'a> SqlEngine<'a> {
         let _bm25_scope = Bm25CorpusScope::set(default_bm25);
         let _table_bm25_scope = TableBm25Scope::set(table_bm25);
 
-        // 1. Materialise FROM, with cost-based index predicate pushdown
+        // 1. Materialise FROM, with cost-based index pushdown
         let where_expr = select.selection.as_ref();
-        // A hint built from the whole WHERE clause is only sound to push
-        // into `from[0]`'s own scan when there's exactly one FROM table: a
-        // JOIN's WHERE may reference a same-named column on a *different*
-        // table (e.g. `match(o.content, …)` when `from[0]` also has a
-        // `content` column), and pre-filtering `from[0]` by a predicate
-        // that isn't actually about `from[0]` can drop rows that should
-        // have survived the join. Same reasoning as `zone_filter` below.
+        // Only for an un-joined FROM: a JOIN's WHERE may name another table's
+        // same-named column, and pre-filtering by it would drop rows.
         let single_unjoined_from = select.from.len() == 1 && select.from[0].joins.is_empty();
-        // Unlike `hint`, a skip has no later row-by-row recheck, so only
-        // allow it for a single un-joined FROM table (no alias ambiguity).
+        // A skip is never rechecked, so the same restriction applies.
         let zone_filter = where_expr.filter(|_| single_unjoined_from);
         let hint = if single_unjoined_from {
             match where_expr {
@@ -680,11 +649,7 @@ impl<'a> SqlEngine<'a> {
         let mut rows = self.materialise_from_with_hint(from, &hint, zone_filter)?;
         limits::check()?;
 
-        // Best-effort "does this column exist" check, against the schema of
-        // whatever FROM actually materialised (joins included). Skipped when
-        // that's empty: a `FROM`-less `SELECT` (no schema at all) or a
-        // table with zero rows whose schema is not declared, rather than
-        // false-reject.
+        // Skipped when empty (no FROM, or no rows and no declared schema).
         let known_columns: Vec<String> = match rows.first() {
             Some(r) => r.columns.to_vec(),
             None => self.declared_columns(&select.from),
@@ -696,15 +661,10 @@ impl<'a> SqlEngine<'a> {
             validate_projection_columns(&select.projection, &known_columns)?;
         }
 
-        // 2. WHERE (full predicate evaluation; index only pre-filtered)
+        // 2. WHERE (index only pre-filtered)
         //
-        // Exception: `WHERE match(content, 'q')` with nothing else ANDed in,
-        // against a plain (un-shadowed, un-joined) `blocks` table, is already
-        // an *exact* result; `TermIndex::intersect` and `match()` share the
-        // same `tokenize()` (see its doc comment), so there's no false
-        // positive to filter out. Re-tokenizing every matched block's
-        // content here would be pure waste, and for a common query term that
-        // can mean re-scanning most of the table.
+        // A lone `match()` on plain `blocks` is already exact, since the index and
+        // `match()` share `tokenize()`, so don't re-tokenize.
         let where_fully_indexed = matches!(hint, IndexHint::TermMatch(_))
             && single_unjoined_from
             && matches!(where_expr.map(unwrap_nested), Some(Expr::Function(_)))
@@ -733,9 +693,7 @@ impl<'a> SqlEngine<'a> {
                         self.check_query_relations(q, &mut ctes)?;
                     }
                 }
-                // A subquery may be correlated (reference this row's
-                // columns), so it must be re-resolved per row rather than
-                // once up front.
+                // May be correlated, so resolve per row.
                 let mut err = None;
                 rows.retain(|row| {
                     if err.is_some() || limits::stop() {
@@ -1036,10 +994,8 @@ impl<'a> SqlEngine<'a> {
             .map(Some)
     }
 
-    /// `LIMIT` without `ORDER BY` or aggregation over `blocks`, `links`,
-    /// `documents` or a custom table, with any equi-joins: rows of the first
-    /// table are joined and filtered one at a time until enough are out.
-    /// `None` leaves the query to the materialising path.
+    /// Streams `LIMIT` queries without `ORDER BY`/aggregation, including
+    /// equi-joins. `None` falls back to materialising.
     fn select_limited_streaming(
         &self,
         select: &Select,
@@ -1210,11 +1166,8 @@ impl<'a> SqlEngine<'a> {
         }))
     }
 
-    /// Whether `expr` must be resolved per row: some subquery references the
-    /// outer row's columns. Substitution depends only on column names, which are identical for
-    /// every row, so one sample row (or a null row of the declared schema)
-    /// decides it for all of them. Without either, nothing is known to
-    /// correlate.
+    /// Whether some subquery references outer columns. Only column names matter,
+    /// so one sample row (or a null row of the schema) decides for all rows.
     fn where_is_correlated(&self, expr: &Expr, sample: Option<&Row>) -> bool {
         let Some(sample) = sample else {
             return false;
@@ -1226,9 +1179,7 @@ impl<'a> SqlEngine<'a> {
             .any(|q| substitute_outer_refs_query(q, sample) != *q)
     }
 
-    /// Errors on a plain table name in `query` (and its nested WHERE
-    /// subqueries) that no CTE, view, built-in or custom table provides.
-    /// Names only; nothing is executed.
+    /// Errors on an unknown table name in `query` or its WHERE subqueries.
     fn check_query_relations(
         &self,
         query: &Query,
@@ -1296,11 +1247,8 @@ impl<'a> SqlEngine<'a> {
         Ok(())
     }
 
-    /// Resolves scalar subqueries, `[NOT] IN (SELECT ...)`, and
-    /// `[NOT] EXISTS (SELECT ...)` into constant `Expr`s so the rest of the
-    /// evaluator never has to know about them. When `outer_row` is given,
-    /// the subquery is first correlated against it (see
-    /// [`substitute_outer_refs_query`]) before being executed.
+    /// Replaces scalar, `IN` and `EXISTS` subqueries with constant `Expr`s,
+    /// correlating against `outer_row` if given.
     pub(super) fn resolve_subqueries(
         &self,
         expr: &Expr,
@@ -1379,9 +1327,7 @@ impl<'a> SqlEngine<'a> {
                 let out = self.exec_query(&q)?;
                 let needle_expr = self.resolve_subqueries(e, outer_row)?;
                 let Some(row) = outer_row else {
-                    // No row to evaluate the left-hand side against yet (the
-                    // subquery is uncorrelated and resolved once), so expand
-                    // into a literal list evaluated per row later.
+                    // Uncorrelated: expand into a literal list.
                     let list = out
                         .rows
                         .iter()
@@ -1447,9 +1393,7 @@ impl<'a> SqlEngine<'a> {
         }
     }
 
-    /// Binds a nested query's free references to the outer row it's
-    /// correlated against (a no-op clone when there is no outer row, i.e.
-    /// this subquery sits somewhere that isn't evaluated per-row).
+    /// Binds `query`'s outer references to `outer_row`, if any.
     fn correlate_subquery(&self, query: &Query, outer_row: Option<&Row>) -> Query {
         match outer_row {
             Some(row) => substitute_outer_refs_query(query, row),

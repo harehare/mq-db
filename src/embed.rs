@@ -1,8 +1,5 @@
-//! Computes embeddings with an OpenAI-compatible `/embeddings` endpoint and
-//! keeps them in a custom table keyed by `blocks.content_hash`.
-//!
-//! Works with anything that speaks that API: OpenAI, Ollama
-//! (`http://localhost:11434/v1`), llama.cpp's server, vLLM, ...
+//! Embeddings from an OpenAI-compatible `/embeddings` endpoint, kept in a
+//! custom table keyed by `blocks.content_hash`.
 
 use crate::{DocumentStore, MqdbError, SqlEngine};
 use std::time::Duration;
@@ -26,9 +23,8 @@ pub struct EmbedConfig {
     pub connect_timeout: Duration,
     /// Limit for waiting for the response headers, and again for the body.
     pub read_timeout: Duration,
-    /// Keep an hnsw index on the table's `embedding` column up to date, so
-    /// `vector_search()` stays fast. Writing to the table drops the index,
-    /// so it is rebuilt here whenever it is missing.
+    /// Maintain an hnsw index on `embedding`. Table writes drop it, so it is
+    /// rebuilt when missing.
     pub build_index: bool,
 }
 
@@ -103,8 +99,7 @@ fn redact_url(url: &str) -> String {
     format!("{scheme}{}", &rest[start..end])
 }
 
-/// Exponential backoff with up to 25% jitter, or the server's `Retry-After`
-/// when that is longer.
+/// Jittered exponential backoff, or `Retry-After` if longer.
 fn retry_delay(base_ms: u64, attempt: u32, retry_after: Option<Duration>) -> Duration {
     let backoff = base_ms.saturating_mul(1 << (attempt - 1));
     let nanos = std::time::SystemTime::now()
@@ -256,12 +251,9 @@ fn vector_json(v: &[f32]) -> String {
     format!("[{}]", parts.join(","))
 }
 
-/// Brings `table` (`content_hash`, `embedding`, `model`) in line with the
-/// store's blocks: embeds blocks that have no row yet and drops rows whose
-/// block is gone. `progress` is called with `(done, total)` after each batch.
-///
-/// Blocks with identical type and content share one embedding. Front matter
-/// and empty blocks are skipped.
+/// Syncs `table` with the store's blocks: embeds new content, drops stale rows.
+/// `progress` gets `(done, total)` per batch. Front matter and empty blocks are
+/// skipped.
 pub fn sync_embeddings(
     store: &DocumentStore,
     cfg: &EmbedConfig,
@@ -340,11 +332,8 @@ pub fn sync_embeddings(
         index_built: false,
     };
 
-    // Each INSERT still appends a tail segment and a fresh segment directory,
-    // and the old ones stay in the file until `vacuum`, so inserting per API
-    // batch wastes space. Collect rows and write them in a few large INSERTs
-    // instead: when enough has piled up, at the end, and before returning an
-    // error so a failed run keeps what it already paid for.
+    // Each INSERT leaves dead pages until `vacuum`, so buffer rows into few large
+    // ones, flushing before errors to keep paid-for work.
     let mut pending: Vec<String> = Vec::new();
     let mut pending_bytes = 0usize;
     let flush = |pending: &mut Vec<String>, pending_bytes: &mut usize| -> Result<(), MqdbError> {
@@ -421,12 +410,8 @@ pub fn sync_embeddings(
     Ok(report)
 }
 
-/// Embeds `query` and returns the `limit` blocks whose stored embedding is
-/// closest to it, as search hits (`score` is cosine similarity).
-///
-/// The query is embedded with the model the table was built with, since
-/// vectors from different models cannot be compared; `cfg.model` is only a
-/// fallback and is ignored when the table records one.
+/// The `limit` blocks most similar to `query`. Uses the table's recorded model;
+/// `cfg.model` is only a fallback.
 pub fn semantic_hits(
     store: &DocumentStore,
     cfg: &EmbedConfig,
@@ -483,9 +468,7 @@ pub fn semantic_hits(
         )));
     }
 
-    // One embedding row serves every block with the same content, so `limit`
-    // embeddings can join to fewer than `limit` blocks. Widen the candidate
-    // set until enough blocks come back or every embedding has been tried.
+    // Blocks can share an embedding, so widen until `limit` blocks come back.
     let total = engine
         .execute(&format!("SELECT count(*) FROM {table}"))?
         .text_rows()[0][0]

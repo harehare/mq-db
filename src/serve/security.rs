@@ -145,11 +145,8 @@ pub(crate) async fn serve_security(
     request.extensions_mut().insert(access);
 
     let started = Instant::now();
-    // `/sql` and `/documents` may start a write, which cannot be abandoned:
-    // dropping the handler would answer 408 while the blocking worker still
-    // commits. Their body is received here, under a deadline, before any
-    // work starts; `/sql` then applies the time left to reads, and document
-    // writes wait for a definite outcome.
+    // A write can't be abandoned (we'd answer 408 while it still commits), so read
+    // the body under a deadline first; `/sql` applies the time left only to reads.
     let may_write = matches!(request.uri().path(), "/sql" | "/documents");
     if may_write {
         let limit = security.body_read_timeout;

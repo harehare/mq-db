@@ -19,9 +19,7 @@ pub(super) fn value_to_expr(v: &Value) -> Expr {
     }
 }
 
-/// Is `name` one of `columns`, matched the same way [`Row::get`] matches:
-/// exact (qualified) match first, then a bare/short-name match against
-/// either side.
+/// Whether `name` is in `columns`, matched like [`Row::get`].
 fn column_known(columns: &[String], name: &str) -> bool {
     if columns.iter().any(|c| c.eq_ignore_ascii_case(name)) {
         return true;
@@ -35,11 +33,7 @@ fn column_known(columns: &[String], name: &str) -> bool {
     })
 }
 
-/// Collects every column reference (`Identifier`/`CompoundIdentifier`) in
-/// `expr` into `out`. Mirrors the `Expr` variants [`eval_expr`] and
-/// [`fold_constants`] already walk; an unhandled variant is simply not
-/// descended into, which only means a reference buried in it goes
-/// unchecked: never a false positive.
+/// Collects column references. Unhandled variants are just not checked.
 pub(super) fn collect_column_names(expr: &Expr, out: &mut Vec<String>) {
     match expr {
         Expr::Identifier(i) => out.push(i.value.clone()),
@@ -174,10 +168,7 @@ pub(super) fn validate_projection_columns(
     Ok(())
 }
 
-/// Does `expr` contain a scalar subquery, `IN (SELECT ...)`, or `EXISTS
-/// (SELECT ...)` anywhere in its tree? Gates the (potentially correlated,
-/// re-resolved-per-row) slow path in [`SqlEngine::exec_select`]'s WHERE
-/// handling so ordinary predicates keep the fast once-only resolution.
+/// Whether `expr` has a subquery, gating the slow per-row path.
 pub(super) fn expr_has_subquery(expr: &Expr) -> bool {
     match expr {
         Expr::Subquery(_)
@@ -208,8 +199,7 @@ pub(super) fn expr_has_subquery(expr: &Expr) -> bool {
     }
 }
 
-/// Pushes every subquery (scalar, `IN (SELECT ...)`, `EXISTS`) found in
-/// `expr` onto `out`. Mirrors [`expr_has_subquery`]'s traversal.
+/// Pushes every subquery in `expr` onto `out`.
 pub(super) fn collect_subqueries<'e>(expr: &'e Expr, out: &mut Vec<&'e Query>) {
     match expr {
         Expr::Subquery(q) => out.push(q),
@@ -259,9 +249,7 @@ pub(super) fn collect_subqueries<'e>(expr: &'e Expr, out: &mut Vec<&'e Query>) {
     }
 }
 
-/// The table names/aliases a `Select` binds itself, i.e. the names an
-/// identifier inside it should resolve to *locally* rather than being
-/// treated as a reference to an enclosing (correlated) query.
+/// Table names/aliases `select` binds itself, as opposed to outer references.
 pub(super) fn select_own_aliases(select: &Select) -> Vec<String> {
     fn factor_alias(factor: &TableFactor, out: &mut Vec<String>) {
         match factor {

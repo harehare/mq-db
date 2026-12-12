@@ -12,8 +12,7 @@ use rustc_hash::FxHashSet;
 use sqlparser::ast::{BinaryOperator, DataType, Expr, Function, InTarget, UnaryOperator};
 use std::sync::Arc;
 
-/// An [`Expr`] bound to one schema. Rows with a different schema fall back
-/// to [`eval_expr`], so the result always matches it.
+/// An [`Expr`] bound to one schema; other schemas fall back to [`eval_expr`].
 pub(super) struct CompiledExpr<'e> {
     columns: Arc<[String]>,
     root: Node<'e>,

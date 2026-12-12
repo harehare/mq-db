@@ -77,7 +77,7 @@ impl<'a> SqlEngine<'a> {
                 rows = unnest_lateral(rows, &join.relation, outer, on.as_ref())?;
                 continue;
             }
-            // Joined tables always full-scan (join partner)
+            // The join partner always full-scans
             let right = self.table_rows_with_hint(&join.relation, &IndexHint::FullScan, None)?;
             let outer = matches!(
                 &join.join_operator,
@@ -210,8 +210,7 @@ impl<'a> SqlEngine<'a> {
             return resolve_table_function(&table_name, func_args, &prefix);
         }
 
-        // `<alias>.<table>`: resolve against an ATTACHed store instead of
-        // this one. No CTE shadowing or transitive attach across it.
+        // `<alias>.<table>` reads an ATTACHed store, without CTE shadowing.
         if let Some(schema) = schema {
             let guard = self.store.attached.read().unwrap();
             let other = guard.get(schema.as_str()).ok_or_else(|| {
@@ -223,8 +222,7 @@ impl<'a> SqlEngine<'a> {
             return engine.table_rows_unqualified(&table_name, alias.as_deref(), hint, zone_filter);
         }
 
-        // A `WITH x AS (...)` shadows a real table named `x`; search
-        // innermost-to-outermost so nested `WITH`s shadow outer ones.
+        // CTEs shadow real tables, innermost first.
         if let Some(rows) = self.cte_rows(&table_name, alias.as_deref().unwrap_or(&table_name)) {
             return rows;
         }
@@ -320,9 +318,7 @@ impl<'a> SqlEngine<'a> {
         Ok(())
     }
 
-    /// Resolves `blocks`/`documents`/a view/a custom table by name, with no
-    /// schema qualifier or CTE shadowing, shared by local and
-    /// `<alias>.<table>` (attached-store) resolution.
+    /// Resolves a table or view name, with no schema qualifier or CTE shadowing.
     fn table_rows_unqualified(
         &self,
         table_name: &str,
@@ -455,10 +451,8 @@ impl<'a> SqlEngine<'a> {
     }
 }
 
-/// `UNNEST(expr, ...)`: for each row of `rows`, one output row per element of
-/// the JSON array each `expr` gives for it (several arrays are zipped, the
-/// shorter padded with NULL). With `outer`, a row whose arrays are all empty
-/// is kept once with NULLs.
+/// `UNNEST`: one row per array element, shorter arrays padded with NULL.
+/// `outer` keeps a row whose arrays are all empty.
 fn unnest_lateral(
     rows: Vec<Row>,
     factor: &TableFactor,

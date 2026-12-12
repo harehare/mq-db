@@ -81,9 +81,7 @@ fn splitmix64(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Dot product. Eight independent accumulators let the compiler use SIMD;
-/// a single running sum cannot be vectorised because float addition is not
-/// associative.
+/// Dot product; separate accumulators allow SIMD.
 pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
     let (chunks_a, rest_a) = a.as_chunks::<8>();
     let (chunks_b, rest_b) = b.as_chunks::<8>();
@@ -102,8 +100,7 @@ pub fn parse_vector_text(text: &str) -> Option<Vec<f32>> {
     serde_json::from_str::<Vec<f32>>(text.trim()).ok()
 }
 
-/// Scales `v` to unit length. `None` for an empty, all-zero or non-finite
-/// vector, which has no direction to compare.
+/// Unit-length `v`; `None` if empty, zero or non-finite.
 pub fn normalized(v: &[f32]) -> Option<Vec<f32>> {
     let norm = dot(v, v).sqrt();
     if v.is_empty() || !norm.is_finite() || norm == 0.0 {
@@ -166,9 +163,7 @@ impl HnswIndex {
         ((-u.ln() * ml).floor() as usize).min(32)
     }
 
-    /// Adds a vector under `key`. Returns `false`, adding nothing, if its
-    /// length differs from the index's or it has no direction (zero or
-    /// non-finite).
+    /// Adds a vector; `false` on wrong length or no direction.
     pub fn insert(&mut self, key: u32, vector: &[f32]) -> bool {
         if vector.len() != self.dim {
             return false;
@@ -269,10 +264,7 @@ impl HnswIndex {
         best.into_sorted_vec()
     }
 
-    /// Keeps up to `m` of `candidates` (nearest first), preferring ones that
-    /// are closer to the base point than to any already-kept neighbour so the
-    /// links spread over different directions; fills any remainder with the
-    /// nearest rejected ones.
+    /// Picks up to `m` diverse neighbours, filling the rest with the nearest.
     fn select_neighbors(&self, candidates: &[Candidate], m: usize) -> Vec<u32> {
         let mut kept: Vec<Candidate> = Vec::with_capacity(m);
         let mut rejected: Vec<Candidate> = Vec::new();
@@ -313,10 +305,8 @@ impl HnswIndex {
         self.links[node as usize][level] = self.select_neighbors(&cands, limit);
     }
 
-    /// The `k` nearest keys to `query` as `(key, cosine similarity)`, most
-    /// similar first. `ef` (at least `k`) is the candidate list size: larger
-    /// is slower and more accurate. Empty if `query` has the wrong length or
-    /// no direction.
+    /// The `k` nearest `(key, cosine similarity)`. Larger `ef` is slower and more
+    /// accurate.
     pub fn search(&self, query: &[f32], k: usize, ef: usize) -> Vec<(u32, f32)> {
         let Some(entry) = self.entry else {
             return Vec::new();
@@ -367,9 +357,8 @@ impl HnswIndex {
         out
     }
 
-    /// Parses [`HnswIndex::to_bytes`] output, ignoring trailing bytes (page
-    /// chains are padded to a whole page). Rejects anything inconsistent
-    /// rather than risking an out-of-range access during a search.
+    /// Parses [`HnswIndex::to_bytes`] output (trailing padding ignored), rejecting
+    /// inconsistencies.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, MqdbError> {
         fn bad(msg: &str) -> MqdbError {
             MqdbError::Storage(format!("corrupt vector index: {msg}"))
@@ -411,8 +400,7 @@ impl HnswIndex {
         if dim == 0 || !(2..=MAX_M).contains(&m) || max_level > 32 {
             return Err(bad("invalid header"));
         }
-        // Reject a header that promises more data than the buffer holds
-        // before allocating for it.
+        // Check the size before allocating.
         let need = n
             .checked_mul(4 + dim * 4)
             .ok_or_else(|| bad("size overflow"))?;

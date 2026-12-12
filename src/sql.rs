@@ -1,9 +1,7 @@
 //! Custom SQL execution engine for mq-db.
 //!
-//! Executes SQL queries directly against the in-memory [`DocumentStore`](crate::DocumentStore)
-//! without copying data into an external database. Uses [`sqlparser`] to parse
-//! SQL and evaluates predicates natively against [`Block`](crate::block::Block) data, including the
-//! O(1) `under(pre, post, anc_pre, anc_post)` interval-index function.
+//! Executes SQL directly against the in-memory [`DocumentStore`](crate::DocumentStore),
+//! using [`sqlparser`] for parsing.
 //!
 //! # Virtual Schema
 //!

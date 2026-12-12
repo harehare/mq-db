@@ -56,8 +56,7 @@ impl Drop for CancelOnDrop {
     }
 }
 
-/// Ends the process if a change panics: the store may be half updated, and
-/// restarting recovers it from disk. A panicking read only fails its request.
+/// Exits if a change panics, since the store may be half updated.
 struct AbortOnPanic;
 
 impl Drop for AbortOnPanic {
@@ -154,8 +153,7 @@ pub(crate) async fn serve_sql(
     let task = tokio::task::spawn_blocking(move || {
         // Held until the work ends, not just until the client is answered.
         let _permit = permit;
-        // A change takes the exclusive guard so it cannot interleave with
-        // another change (a stale column offset, a replaced table).
+        // Changes take the exclusive guard so they don't interleave.
         if class == StatementClass::Read {
             let guard = store.read().unwrap_or_else(|p| p.into_inner());
             SqlEngine::new(&guard).and_then(|e| {
@@ -335,8 +333,8 @@ pub(crate) struct DocumentPath {
     pub(crate) path: String,
 }
 
-/// A document name is a relative path inside the store, never a file-system
-/// location: no `..`, no root, no empty parts, no control characters.
+/// A document name is a relative path inside the store: no `..`, root, empty
+/// parts or control characters.
 pub(crate) fn valid_document_path(path: &str) -> Result<PathBuf, String> {
     if path.is_empty() || path.len() > 1024 {
         return Err("path must be 1 to 1024 bytes".into());

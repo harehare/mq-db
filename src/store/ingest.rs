@@ -7,25 +7,19 @@ fn check_document_encodable(doc: &Document) -> Result<(), MqdbError> {
 }
 
 impl DocumentStore {
-    /// Parses and adds a Markdown file from disk.
-    ///
-    /// Returns the assigned `DocumentId` on success.
+    /// Parses and adds a Markdown file.
     pub fn add_file(&mut self, path: impl AsRef<Path>) -> Result<DocumentId, MqdbError> {
         let path = path.as_ref();
         let content = std::fs::read_to_string(path)?;
         self.add_str_with_path(&content, Some(path.to_path_buf()))
     }
 
-    /// Parses and adds Markdown content from a string.
-    ///
-    /// Returns the assigned `DocumentId` on success.
+    /// Parses and adds a Markdown string.
     pub fn add_str(&mut self, content: &str) -> Result<DocumentId, MqdbError> {
         self.add_str_with_path(content, None)
     }
 
-    /// Parses and adds already-read Markdown content, attributing it to
-    /// `path`. For callers that read files concurrently and want to skip
-    /// [`add_file`](Self::add_file)'s own read.
+    /// Adds already-read content attributed to `path`.
     pub fn add_str_with_path(
         &mut self,
         content: &str,
@@ -50,33 +44,20 @@ impl DocumentStore {
         Ok(doc_id)
     }
 
-    /// Append a Markdown string to the existing `.mq-db` file (in-place).
-    ///
-    /// Works only when the store was opened via [`DocumentStore::open`] (i.e.
-    /// `self.storage` is `Some`).  New block pages and an index page chain are
-    /// appended to the file and the catalog is rewritten to include the new
-    /// entry.
-    ///
-    /// When called on an in-memory store (no backing file) this behaves
-    /// identically to [`add_str`](DocumentStore::add_str).
+    /// Appends Markdown to the open `.mq-db` file; same as
+    /// [`add_str`](DocumentStore::add_str) without a backing file.
     pub fn append_str(&mut self, content: &str) -> Result<DocumentId, MqdbError> {
         self.do_append(content, None, true)
     }
 
-    /// Append a Markdown file to the existing `.mq-db` file (in-place).
-    ///
-    /// See [`append_str`](DocumentStore::append_str) for full semantics.
+    /// File version of [`append_str`](DocumentStore::append_str).
     pub fn append_file(&mut self, path: impl AsRef<Path>) -> Result<DocumentId, MqdbError> {
         let path = path.as_ref();
         let content = std::fs::read_to_string(path)?;
         self.do_append(&content, Some(path.to_path_buf()), true)
     }
 
-    /// Core of [`append_str`](Self::append_str)/[`append_file`](Self::append_file).
-    ///
-    /// `flush` rewrites the on-disk catalog immediately if `true`. Bulk
-    /// callers like [`reindex_paths`](Self::reindex_paths) pass `false` and
-    /// flush once after the whole batch instead.
+    /// Core of the appends. Bulk callers pass `flush = false` and flush once.
     fn do_append(
         &mut self,
         content: &str,
@@ -127,20 +108,9 @@ impl DocumentStore {
         Ok(doc_id)
     }
 
-    /// Replace the content of an existing document in place, keeping its
-    /// `DocumentId` stable (so any external references to it, e.g. `mq()`
-    /// join columns, application code holding the id, stay valid).
-    ///
-    /// Re-parses `content`, writes fresh block/index page chains to the
-    /// backing storage file (if one is open) and overwrites that document's
-    /// catalog entry; the old page chains become orphaned dead space (no
-    /// compaction yet; a future `vacuum` command could reclaim them).
-    ///
-    /// For in-memory-only stores (no backing file open), this only updates
-    /// in-memory state; call [`save`](DocumentStore::save) afterward to
-    /// persist.
-    ///
-    /// Returns an error if no document with `doc_id` exists.
+    /// Replaces a document's content, keeping its `DocumentId`. Old pages become
+    /// dead space until [`vacuum`](DocumentStore::vacuum). Without a backing file,
+    /// only memory changes. Errors if `doc_id` is unknown.
     pub fn replace_document(
         &mut self,
         doc_id: DocumentId,
@@ -150,10 +120,7 @@ impl DocumentStore {
         self.do_replace(doc_id, content, path, true)
     }
 
-    /// Replaces several documents and publishes them with one catalog flush.
-    /// If any replacement or the flush fails, every in-memory entry is put
-    /// back to its original and the catalog on disk still references the
-    /// original page chains (nothing is rewritten to recover).
+    /// Replaces several documents with one catalog flush, all or nothing.
     pub(crate) fn replace_documents(
         &mut self,
         items: &[(DocumentId, String, Option<PathBuf>)],
@@ -180,8 +147,7 @@ impl DocumentStore {
             .zip(&saved)
             .try_for_each(|((id, content, path), (pos, _, _))| {
                 self.do_replace_at(*pos, *id, content, path.clone(), false)?;
-                // The file now holds `content`; keep its hash in step so the
-                // document stays eligible as a verified file.
+                // Keep the hash in step so the file stays verified.
                 if path.is_some() {
                     self.content_hashes
                         .insert(*id, super::hash_bytes(content.as_bytes()));
@@ -221,8 +187,7 @@ impl DocumentStore {
         self.do_replace_at(pos, doc_id, content, path, flush)
     }
 
-    /// Like [`do_replace`](Self::do_replace) but takes the document's index
-    /// in `self.documents` directly instead of scanning for it.
+    /// [`do_replace`](Self::do_replace) by position in `documents`.
     fn do_replace_at(
         &mut self,
         pos: usize,
@@ -269,13 +234,8 @@ impl DocumentStore {
         Ok(())
     }
 
-    /// Stores `content` under the logical `path`: replaces the document that
-    /// already has that path (same `DocumentId`) or appends a new one, and
-    /// flushes the catalog so the change is durable when a backing file is
-    /// open. Returns the id and whether the document is new.
-    ///
-    /// Unlike [`reindex_paths`](Self::reindex_paths) this never touches the
-    /// file system: `path` is only a name.
+    /// Adds or replaces the document at the logical `path` and flushes. Returns the
+    /// id and whether it is new. Never touches the file system.
     pub fn upsert_document(
         &mut self,
         path: &Path,
@@ -287,8 +247,7 @@ impl DocumentStore {
             .iter()
             .find(|d| d.path.as_deref() == Some(path))
             .map(|d| d.id);
-        // The hash is part of the catalog the flush publishes, so it must be
-        // in place before the flush and rolled back if the flush fails.
+        // The flush publishes the hash, so set it first.
         match existing {
             Some(id) => {
                 let previous = self.content_hashes.insert(id, hash);
@@ -323,9 +282,8 @@ impl DocumentStore {
         }
     }
 
-    /// Removes the document stored under `path` and flushes the catalog.
-    /// Returns `false` if there is none. Its pages become dead space until
-    /// [`vacuum`](Self::vacuum). On a failed flush the store is unchanged.
+    /// Removes the document at `path` and flushes; `false` if absent. A failed
+    /// flush leaves the store unchanged.
     pub fn remove_document(&mut self, path: &Path) -> Result<bool, MqdbError> {
         let Some(pos) = self
             .documents
@@ -348,18 +306,9 @@ impl DocumentStore {
         Ok(true)
     }
 
-    /// Index `files`, skipping any whose content hash matches what's already
-    /// catalogued (see `content_hashes`), replacing changed ones in place via
-    /// [`replace_document`](DocumentStore::replace_document) (same
-    /// `DocumentId`), and adding new ones exactly like
-    /// [`append_file`](DocumentStore::append_file)/[`add_file`](DocumentStore::add_file)
-    /// depending on whether a backing file is open.
-    ///
-    /// When `prune` is `true`, any catalogued document whose path is not
-    /// present in `files` is dropped from the store.
-    ///
-    /// Documents with no path (added via `add_str`) are left untouched and
-    /// are never counted as "removed" by `prune`.
+    /// Indexes `files`: unchanged ones (by content hash) are skipped, changed ones
+    /// replaced in place, new ones added. With `prune`, documents whose path is not
+    /// in `files` are dropped; pathless documents are untouched.
     pub fn reindex_paths(
         &mut self,
         files: &[PathBuf],
@@ -371,8 +320,7 @@ impl DocumentStore {
         let documents_snapshot = self.documents.clone();
         let content_hashes_snapshot = self.content_hashes.clone();
 
-        // Path -> (DocumentId, position), for O(1) lookup instead of an
-        // O(N) scan per file below.
+        // Avoids an O(N) scan per file.
         let mut by_path: FxHashMap<PathBuf, (DocumentId, usize)> = self
             .documents
             .iter()

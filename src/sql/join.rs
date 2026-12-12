@@ -58,10 +58,7 @@ pub(super) fn into_rows(out: QueryOutput, prefix: &str) -> Vec<Row> {
 type Columns = Arc<[String]>;
 
 thread_local! {
-    /// Last `(left, right, combined)` column sets. Join loops combine the same
-    /// pair of column sets for every row, so this saves rebuilding the names.
-    /// It owns the `Arc`s, so a cached pointer can never be reused by a
-    /// different allocation.
+    /// Caches the last combined column set; owning the `Arc`s prevents pointer reuse.
     static LAST_COMBINED: RefCell<Option<(Columns, Columns, Columns)>> = const { RefCell::new(None) };
 }
 
@@ -101,9 +98,7 @@ pub(super) fn null_extended_columns(l: &Row, right_cols: &[String]) -> Arc<[Stri
     l.columns.iter().chain(right_cols).cloned().collect()
 }
 
-/// Extends a left row with NULLs for every right-hand column, for a `LEFT
-/// JOIN` left row that found no matching partner. `columns` is
-/// [`null_extended_columns`] for the same join.
+/// NULL-extends an unmatched `LEFT JOIN` row.
 pub(super) fn null_extend_row(l: &Row, columns: &Arc<[String]>) -> Row {
     let mut vals = Vec::with_capacity(columns.len());
     vals.extend(l.values.iter().cloned());
@@ -131,10 +126,8 @@ pub(super) fn cross_join(left: Vec<Row>, right: Vec<Row>) -> Result<Vec<Row>, Mq
     Ok(out)
 }
 
-/// The hashed right side of an equi-join, probed one left row at a time.
-/// `full_predicate` is checked per candidate pair, so results match
-/// `cross_join` + `.retain(full_predicate)` exactly. When `outer` is set (a
-/// `LEFT JOIN`), a left row with no match is emitted once, NULL-extended.
+/// Hashed right side of an equi-join. `full_predicate` is still checked per
+/// pair; `outer` emits unmatched left rows NULL-extended.
 pub(super) struct HashProbe<'e> {
     left_key: CompiledExpr<'e>,
     predicate: CompiledExpr<'e>,
@@ -211,8 +204,7 @@ impl<'e> HashProbe<'e> {
     }
 }
 
-/// Equi-join fast path: hashes `right` and probes it per left row instead of
-/// building the full `left * right` cross product.
+/// Hash equi-join, avoiding the full cross product.
 pub(super) fn hash_equi_join(
     left: Vec<Row>,
     right: Vec<Row>,

@@ -1,33 +1,14 @@
-//! Secondary indexes for fast block lookups in the SQL engine.
+//! Per-document secondary indexes for the SQL engine.
 //!
-//! Four index types, matching the characteristics of each column:
+//! | Index | Column(s) |
+//! |---|---|
+//! | [`BitmapIndex`] | `block_type` |
+//! | [`BTreeIndex`] | `pre`, `post` |
+//! | [`HashIndex`] | `content`, `lang`, `depth` |
+//! | [`TermIndex`] | tokenized `content` (`match()`/`score()`/`bm25()`) |
 //!
-//! | Index | Column(s) | Type | Why |
-//! |---|---|---|---|
-//! | [`BitmapIndex`] | `block_type` | Inverted list per type | 15 variants → very low cardinality |
-//! | [`BTreeIndex`] | `pre`, `post` | Sorted Vec + binary search | Monotonically increasing integers, range queries |
-//! | [`HashIndex`] | `content`, `lang`, `depth` | HashMap | Point/equality lookups |
-//! | [`TermIndex`] | `content` (tokenized) | Inverted postings list | Full-text `match()`/`score()`/`bm25()` |
-//!
-//! ## Complexity
-//!
-//! Block counts per document are small, so plain structures are enough:
-//!
-//! - Bitmap lookup: `O(1)` key + `O(k)` iteration (k = matching blocks)
-//! - B-Tree range: `O(log n)` to find start + `O(k)` iteration
-//! - Hash lookup: `O(1)` average
-//!
-//! All three beat the `O(n)` full scan when `k << n`.
-//!
-//! ## Zone maps
-//!
-//! [`crate::document::ZoneMaps`] provides document-level skipping (skip entire
-//! files that cannot match). These indexes operate *within* a document once
-//! Zone Maps have decided it is worth scanning.
-//!
-//! `SqlEngine` applies this automatically (see `zone_map_skip` in
-//! `src/sql/plan.rs`) for `lang =` / `depth =` / heading `content =` conjuncts,
-//! but only for a single, non-`JOIN`ed `FROM blocks`.
+//! These work within a document; [`crate::document::ZoneMaps`] skips whole
+//! documents first.
 
 use std::collections::BTreeMap;
 
@@ -38,16 +19,7 @@ use crate::{
     error::MqdbError,
 };
 
-// BitmapIndex: block_type → sorted Vec of block positions
-
-/// Bitmap-style inverted index on `block_type`.
-///
-/// Each entry maps a [`BlockType`] to a sorted list of block indices
-/// (positions in `Document::blocks`). Equivalent to a RoaringBitmap but
-/// using plain `Vec<u32>` since block counts per document are small.
-///
-/// Best for: `WHERE block_type = 'heading'`  
-/// Complexity: build O(n), lookup O(1) key + O(k) iterate
+/// Sorted block positions per [`BlockType`].
 #[derive(Debug, Default, Clone)]
 pub struct BitmapIndex {
     map: FxHashMap<BlockType, Vec<u32>>,
@@ -64,12 +36,12 @@ impl BitmapIndex {
         Self { map }
     }
 
-    /// Returns block indices for a single type. O(1).
+    /// Block indices of one type.
     pub fn get(&self, block_type: &BlockType) -> &[u32] {
         self.map.get(block_type).map(Vec::as_slice).unwrap_or(&[])
     }
 
-    /// Returns block indices matching any of the given types (union). O(k).
+    /// Block indices of any of `types`.
     pub fn get_any(&self, types: &[BlockType]) -> Vec<u32> {
         let mut result: Vec<u32> = types
             .iter()
@@ -86,18 +58,8 @@ impl BitmapIndex {
     }
 }
 
-// BTreeIndex: pre/post → block position
-
-/// B-Tree index on `pre` (and a secondary one on `post`).
-///
-/// Since blocks produced by [`crate::index::build_blocks`] are already in
-/// DFS pre-order, `blocks[i].pre` is *not* necessarily equal to `i`: the
-/// pre counter increments for every tree slot, including heading scopes.
-/// We need an explicit map for O(log n) lookup.
-///
-/// Best for: `WHERE pre = X`, `WHERE pre BETWEEN X AND Y`,
-///           `JOIN … ON b.pre = h.post + 1` (next-sibling join)  
-/// Complexity: build O(n log n), point O(log n), range O(log n + k)
+/// Maps `pre`/`post` to block positions. Needed because `pre` also counts
+/// heading scopes, so `blocks[i].pre` is not necessarily `i`.
 #[derive(Debug, Default, Clone)]
 pub struct BTreeIndex {
     /// pre value → index in `Document::blocks`
@@ -117,36 +79,26 @@ impl BTreeIndex {
         Self { by_pre, by_post }
     }
 
-    /// O(log n) point lookup by `pre`.
     pub fn get_by_pre(&self, pre: u32) -> Option<u32> {
         self.by_pre.get(&pre).copied()
     }
 
-    /// O(log n) point lookup by `post`.
     pub fn get_by_post(&self, post: u32) -> Option<u32> {
         self.by_post.get(&post).copied()
     }
 
-    /// O(log n + k) range scan over `pre` values in `[lo, hi]`.
+    /// Positions with `pre` in `[lo, hi]`.
     pub fn range_by_pre(&self, lo: u32, hi: u32) -> impl Iterator<Item = u32> + '_ {
         self.by_pre.range(lo..=hi).map(|(_, &idx)| idx)
     }
 
-    /// O(log n + k) range scan over `post` values in `[lo, hi]`.
+    /// Positions with `post` in `[lo, hi]`.
     pub fn range_by_post(&self, lo: u32, hi: u32) -> impl Iterator<Item = u32> + '_ {
         self.by_post.range(lo..=hi).map(|(_, &idx)| idx)
     }
 }
 
-// HashIndex: content / lang / depth → block positions
-
-/// Hash index for point-equality lookups on string/integer columns.
-///
-/// Covers `content` (exact match), `lang` (code language), and heading `depth`.
-///
-/// Best for: `WHERE content = 'Architecture'`, `WHERE lang = 'rust'`,
-///           `WHERE depth = 2`  
-/// Complexity: build O(n), lookup O(1) average
+/// Equality lookups on `content`, `lang` and heading `depth`.
 #[derive(Debug, Default, Clone)]
 pub struct HashIndex {
     /// content (exact lowercase) → block indices
@@ -185,7 +137,7 @@ impl HashIndex {
         }
     }
 
-    /// Exact content match (case-insensitive). O(1).
+    /// Case-insensitive exact content match.
     pub fn by_content(&self, content: &str) -> &[u32] {
         self.by_content
             .get(&content.to_lowercase())
@@ -193,12 +145,10 @@ impl HashIndex {
             .unwrap_or(&[])
     }
 
-    /// Exact lang match. O(1).
     pub fn by_lang(&self, lang: &str) -> &[u32] {
         self.by_lang.get(lang).map(Vec::as_slice).unwrap_or(&[])
     }
 
-    /// Heading depth lookup. O(1).
     pub fn by_depth(&self, depth: u8) -> &[u32] {
         self.by_depth.get(&depth).map(Vec::as_slice).unwrap_or(&[])
     }
@@ -247,8 +197,7 @@ impl TokenizerKind {
     }
 }
 
-/// Hiragana, Katakana, Han, and Hangul ranges, scripts needing n-gram
-/// tokenization instead of whole-run tokens.
+/// Scripts that need n-gram tokenization.
 fn is_cjk(c: char) -> bool {
     matches!(c as u32,
         0x1100..=0x11FF     // Hangul Jamo (decomposed Korean)
@@ -305,18 +254,15 @@ fn tokenizer_for_samples(samples: impl Iterator<Item = impl AsRef<[u8]>>) -> Tok
     TokenizerKind::Word
 }
 
-/// Tokenizes `text` per `kind`. Used at both index build time and query time
-/// (`src/sql/`); the two **must** pass the same `kind`, or the index
-/// silently drops true matches instead of just mis-ranking them.
+/// Tokenizes `text`. Index build and query must use the same `kind`, or true
+/// matches are silently dropped.
 pub fn tokenize(text: &str, kind: TokenizerKind) -> Vec<String> {
     let mut tokens = Vec::new();
     for_each_token(text, kind, |t| tokens.push(t.to_string()));
     tokens
 }
 
-/// Calls `f` with every token [`tokenize`] would return, in the same order,
-/// without allocating a `String` per token (every token is a slice of the
-/// lowercased text).
+/// Like [`tokenize`], but passes each token to `f` without allocating.
 pub fn for_each_token(text: &str, kind: TokenizerKind, mut f: impl FnMut(&str)) {
     let lower = text.to_lowercase();
     let Some(n) = kind.ngram_size() else {
@@ -327,8 +273,7 @@ pub fn for_each_token(text: &str, kind: TokenizerKind, mut f: impl FnMut(&str)) 
         return;
     };
 
-    // A script transition (CJK <-> non-CJK) is also a run boundary, so
-    // "abc日本語" splits into "abc" + a CJK run instead of staying one token.
+    // A CJK <-> non-CJK transition also ends a run.
     #[derive(PartialEq, Clone, Copy)]
     enum Class {
         Other,
@@ -366,9 +311,7 @@ pub fn for_each_token(text: &str, kind: TokenizerKind, mut f: impl FnMut(&str)) 
             Class::Cjk => {
                 offsets.push(end);
                 let len = offsets.len() - 1;
-                // All window sizes up to n, not just n, so a query shorter than
-                // n (e.g. one character against Bigram) can still match inside
-                // a longer indexed run.
+                // Sizes up to n, so queries shorter than n still match.
                 for w in 1..=n.min(len) {
                     for i in 0..=len - w {
                         f(&lower[offsets[i]..offsets[i + w]]);
@@ -379,15 +322,8 @@ pub fn for_each_token(text: &str, kind: TokenizerKind, mut f: impl FnMut(&str)) 
     }
 }
 
-/// Inverted index on tokenized `content`: term → sorted, deduped block
-/// indices containing that term at least once.
-///
-/// Best for: `WHERE match(content, 'foo bar')` (AND intersection across
-/// query terms).
-/// Complexity: build `O(n * avg_tokens)`, intersect `O(k)` for the rarest
-/// term's postings length.
-///
-/// `block_count`/`total_token_count` feed `bm25()`'s corpus stats in `sql/fts.rs`.
+/// Inverted index: term → sorted, deduped block indices.
+/// `block_count`/`total_token_count` are `bm25()` corpus stats.
 #[derive(Debug, Default, Clone)]
 pub struct TermIndex {
     postings: FxHashMap<String, Vec<u32>>,
@@ -402,9 +338,7 @@ impl TermIndex {
         for (idx, block) in blocks.iter().enumerate() {
             let mut terms = tokenize(&block.content, kind);
             total_token_count += terms.len() as u64;
-            // Sort + dedup the token list itself rather than allocating a
-            // side `HashSet` per block, cheaper for the small token counts
-            // typical of one block, and avoids an allocation per block.
+            // Sort + dedup avoids a `HashSet` allocation per block.
             terms.sort_unstable();
             terms.dedup();
             for term in terms {
@@ -425,15 +359,8 @@ impl TermIndex {
             .map(|(term, list)| (term.as_str(), list.len() as u32))
     }
 
-    /// AND-intersection of postings for `terms`. Empty `terms` → empty
-    /// result (mirrors `match()`'s "no terms → no match" semantics).
-    ///
-    /// Each per-term postings list is already sorted ascending and deduped
-    /// (see `build`), so this intersects them with a plain sorted merge,
-    /// no hashing, no per-call `BTreeSet`/`HashSet` allocation. Terms are
-    /// processed shortest-postings-first so the accumulator shrinks as fast
-    /// as possible and a term with an empty postings list short-circuits
-    /// immediately.
+    /// Blocks containing all `terms`; no terms matches nothing. Intersects the
+    /// shortest postings first.
     pub fn intersect(&self, terms: &[String]) -> Vec<u32> {
         if terms.is_empty() {
             return Vec::new();
@@ -458,7 +385,7 @@ impl TermIndex {
     }
 }
 
-/// Two-pointer intersection of two sorted, deduped slices. O(a.len() + b.len()).
+/// Intersection of two sorted, deduped slices.
 fn merge_intersect(a: &[u32], b: &[u32]) -> Vec<u32> {
     let mut out = Vec::with_capacity(a.len().min(b.len()));
     let (mut i, mut j) = (0usize, 0usize);
@@ -476,12 +403,7 @@ fn merge_intersect(a: &[u32], b: &[u32]) -> Vec<u32> {
     out
 }
 
-// DocumentIndex: all four indexes bundled for one document
-
-/// All secondary indexes for a single [`crate::document::Document`].
-///
-/// Built once when the document is added to the store (O(n) construction),
-/// then consulted by the SQL engine's predicate pushdown to skip full scans.
+/// All secondary indexes of one [`crate::document::Document`].
 #[derive(Debug, Default, Clone)]
 pub struct DocumentIndex {
     pub bitmap: BitmapIndex,
@@ -504,7 +426,6 @@ impl DocumentIndex {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
 
-        // BitmapIndex
         let mut bitmap_entries: Vec<(&BlockType, &Vec<u32>)> = self.bitmap.map.iter().collect();
         bitmap_entries.sort_by_key(|(bt, _)| block_type_ord(bt));
         out.extend_from_slice(&(bitmap_entries.len() as u32).to_le_bytes());
@@ -516,29 +437,24 @@ impl DocumentIndex {
             }
         }
 
-        // BTreeIndex by_pre
         out.extend_from_slice(&(self.btree.by_pre.len() as u32).to_le_bytes());
         for (&pre, &idx) in &self.btree.by_pre {
             out.extend_from_slice(&pre.to_le_bytes());
             out.extend_from_slice(&idx.to_le_bytes());
         }
 
-        // BTreeIndex by_post
         out.extend_from_slice(&(self.btree.by_post.len() as u32).to_le_bytes());
         for (&post, &idx) in &self.btree.by_post {
             out.extend_from_slice(&post.to_le_bytes());
             out.extend_from_slice(&idx.to_le_bytes());
         }
 
-        // HashIndex by_content
         let mut content_entries: Vec<(&String, &Vec<u32>)> = self.hash.by_content.iter().collect();
         content_entries.sort_by_key(|(k, _)| k.as_str());
         out.extend_from_slice(&(content_entries.len() as u32).to_le_bytes());
         for (key, indices) in &content_entries {
             let kb = key.as_bytes();
-            // Block content is unbounded (e.g. a large code block or table cell can
-            // exceed 64KB), so the length prefix must be u32; a u16 here would
-            // silently wrap and desync the rest of the index stream.
+            // u32 length: block content can exceed 64KB.
             out.extend_from_slice(&(kb.len() as u32).to_le_bytes());
             out.extend_from_slice(kb);
             out.extend_from_slice(&(indices.len() as u32).to_le_bytes());
@@ -547,7 +463,6 @@ impl DocumentIndex {
             }
         }
 
-        // HashIndex by_lang
         let mut lang_entries: Vec<(&String, &Vec<u32>)> = self.hash.by_lang.iter().collect();
         lang_entries.sort_by_key(|(k, _)| k.as_str());
         out.extend_from_slice(&(lang_entries.len() as u32).to_le_bytes());
@@ -561,7 +476,6 @@ impl DocumentIndex {
             }
         }
 
-        // HashIndex by_depth
         let mut depth_entries: Vec<(&u8, &Vec<u32>)> = self.hash.by_depth.iter().collect();
         depth_entries.sort_by_key(|&(&d, _)| d);
         out.extend_from_slice(&(depth_entries.len() as u32).to_le_bytes());
@@ -573,9 +487,7 @@ impl DocumentIndex {
             }
         }
 
-        // TermIndex postings, appended after the four pre-existing sections
-        // above; each of those is self-length-prefixed, so this is purely
-        // additive and doesn't disturb their encoding/decoding order.
+        // Term postings, appended last to keep the earlier layout.
         let mut term_entries: Vec<(&String, &Vec<u32>)> = self.term.postings.iter().collect();
         term_entries.sort_by_key(|(k, _)| k.as_str());
         out.extend_from_slice(&(term_entries.len() as u32).to_le_bytes());
@@ -589,14 +501,13 @@ impl DocumentIndex {
             }
         }
 
-        // TermIndex corpus stats
         out.extend_from_slice(&self.term.block_count.to_le_bytes());
         out.extend_from_slice(&self.term.total_token_count.to_le_bytes());
 
         out
     }
 
-    /// Deserialize an index from bytes previously produced by [`to_bytes`].
+    /// Deserialize an index from bytes previously produced by [`Self::to_bytes`].
     pub fn from_bytes(data: &[u8]) -> Result<Self, MqdbError> {
         let mut pos = 0usize;
 
@@ -634,7 +545,6 @@ impl DocumentIndex {
             }};
         }
 
-        // BitmapIndex
         let num_bitmap = read_u32!() as usize;
         let mut bitmap_map: FxHashMap<BlockType, Vec<u32>> = FxHashMap::default();
         for _ in 0..num_bitmap {
@@ -647,7 +557,6 @@ impl DocumentIndex {
             bitmap_map.insert(bt, indices);
         }
 
-        // BTreeIndex by_pre
         let num_pre = read_u32!() as usize;
         let mut by_pre = BTreeMap::new();
         for _ in 0..num_pre {
@@ -656,7 +565,6 @@ impl DocumentIndex {
             by_pre.insert(pre, idx);
         }
 
-        // BTreeIndex by_post
         let num_post = read_u32!() as usize;
         let mut by_post = BTreeMap::new();
         for _ in 0..num_post {
@@ -665,7 +573,6 @@ impl DocumentIndex {
             by_post.insert(post, idx);
         }
 
-        // HashIndex by_content
         let num_content = read_u32!() as usize;
         let mut by_content: FxHashMap<String, Vec<u32>> = FxHashMap::default();
         for _ in 0..num_content {
@@ -679,7 +586,6 @@ impl DocumentIndex {
             by_content.insert(key, indices);
         }
 
-        // HashIndex by_lang
         let num_lang = read_u32!() as usize;
         let mut by_lang: FxHashMap<String, Vec<u32>> = FxHashMap::default();
         for _ in 0..num_lang {
@@ -693,7 +599,6 @@ impl DocumentIndex {
             by_lang.insert(key, indices);
         }
 
-        // HashIndex by_depth
         let num_depth = read_u32!() as usize;
         let mut by_depth: FxHashMap<u8, Vec<u32>> = FxHashMap::default();
         for _ in 0..num_depth {
@@ -706,7 +611,6 @@ impl DocumentIndex {
             by_depth.insert(depth, indices);
         }
 
-        // TermIndex postings
         let num_terms = read_u32!() as usize;
         let mut postings: FxHashMap<String, Vec<u32>> = FxHashMap::default();
         for _ in 0..num_terms {
@@ -720,7 +624,6 @@ impl DocumentIndex {
             postings.insert(term, indices);
         }
 
-        // TermIndex corpus stats
         let block_count = read_u32!();
         let end = pos + 8;
         if end > data.len() {
@@ -786,11 +689,7 @@ fn block_type_from_ord(v: u8) -> Result<BlockType, MqdbError> {
     }
 }
 
-// IndexHint: what the SQL planner decided to use
-
-/// A candidate (or chosen) access plan for a WHERE clause. Multiple viable
-/// candidates for the same query are cost-compared, see
-/// `SqlEngine::choose_best_hint`, rather than picked by syntax alone.
+/// Access plan for a WHERE clause; candidates are compared by cost.
 #[derive(Debug, Clone, PartialEq)]
 pub enum IndexHint {
     /// Use the bitmap index: `WHERE block_type = 'X'` or `IN (...)`.
@@ -812,9 +711,7 @@ pub enum IndexHint {
 }
 
 impl IndexHint {
-    /// Apply the hint against a `DocumentIndex` to get matching block indices.
-    ///
-    /// Returns `None` if the hint is `FullScan` (caller does the scan).
+    /// Matching block indices, or `None` for `FullScan`.
     pub fn resolve(&self, idx: &DocumentIndex) -> Option<Vec<u32>> {
         match self {
             IndexHint::BlockType(types) => Some(idx.bitmap.get_any(types)),
@@ -828,8 +725,6 @@ impl IndexHint {
         }
     }
 }
-
-// Tests
 
 #[cfg(test)]
 mod tests {
@@ -873,7 +768,6 @@ mod tests {
         let blocks = blocks_from("# H1\n\nParagraph\n");
         let idx = DocumentIndex::build(&blocks, TokenizerKind::Word);
 
-        // Every block's pre must be findable
         for (i, block) in blocks.iter().enumerate() {
             let found = idx.btree.get_by_pre(block.pre);
             assert_eq!(

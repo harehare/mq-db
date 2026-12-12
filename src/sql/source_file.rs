@@ -1,6 +1,4 @@
-//! Safe handling of a Markdown source file for write-back: keeping its line
-//! endings, refusing to edit it when it no longer matches the index, and
-//! replacing it atomically.
+//! Safe write-back to Markdown source files.
 
 use crate::{Document, MqdbError, fsio, index};
 use mq_markdown::Markdown;
@@ -18,9 +16,7 @@ pub(super) struct SourceLines {
 }
 
 impl SourceLines {
-    /// Splits `text`, remembering whether it uses `\n` or `\r\n` and whether
-    /// it ends with a line break. A file that mixes the two is refused:
-    /// writing it back would change the endings of lines nobody edited.
+    /// Splits `text`, keeping line endings. Mixed endings are refused.
     pub(super) fn parse(text: &str) -> Result<Self, MqdbError> {
         let crlf_count = text.matches("\r\n").count();
         let lf_count = text.matches('\n').count();
@@ -36,8 +32,7 @@ impl SourceLines {
         })
     }
 
-    /// The file's text again, with its original line endings. Replacement text
-    /// may contain `\n` (a rendered code block); it follows the file's style.
+    /// Rejoins with the original line endings.
     pub(super) fn join(&self) -> String {
         let eol = if self.crlf { "\r\n" } else { "\n" };
         let mut out = self
@@ -60,10 +55,8 @@ impl SourceLines {
     }
 }
 
-/// Errors unless `current`, the file's text right now, parses to exactly the
-/// blocks the store holds for `doc`. Write-back locates text by the positions
-/// recorded when the file was indexed; if the file was edited since, those
-/// positions point at the wrong text and the edit would hit the wrong place.
+/// Errors unless `current` still parses to the indexed blocks; stale positions
+/// would edit the wrong text.
 pub(super) fn ensure_fresh(doc: &Document, current: &str) -> Result<(), MqdbError> {
     let describe = || {
         doc.path.as_ref().map_or_else(
@@ -88,11 +81,7 @@ pub(super) fn ensure_fresh(doc: &Document, current: &str) -> Result<(), MqdbErro
     Ok(())
 }
 
-/// Replaces the file at `path` with `contents` so that a crash cannot leave it
-/// half-written: the new text goes to a temporary file in the same
-/// directory, is flushed to disk, and then renamed over the original. The
-/// original's permissions are kept, and a symlink is followed so the link
-/// itself survives.
+/// Atomic replace via a temporary file, keeping permissions and symlinks.
 pub(super) fn write_atomic(path: &Path, contents: &str) -> Result<(), MqdbError> {
     let target = std::fs::canonicalize(path)?;
     let permissions = std::fs::metadata(&target)?.permissions();

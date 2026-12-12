@@ -163,11 +163,8 @@ impl SqlEngine<'_> {
         })
     }
 
-    /// `vector_search(table, column, '[query vector]', k [, ef])`: the `k`
-    /// rows of `table` whose `column` is most cosine-similar to the query,
-    /// with an extra `score` column, most similar first. Uses the table's
-    /// hnsw index when it has a current one (approximate; `ef` trades speed
-    /// for accuracy), otherwise compares every row exactly.
+    /// `vector_search(table, column, '[vector]', k [, ef])`: the `k` most
+    /// cosine-similar rows plus `score`; exact scan without a current hnsw index.
     pub(super) fn vector_search_rows(
         &self,
         args: &TableFunctionArgs,
@@ -217,8 +214,8 @@ impl SqlEngine<'_> {
             ));
         }
 
-        // Loading an index takes the storage lock, which `INSERT` holds while
-        // waiting for the table lock, so do it before taking the table lock.
+        // Load before the table lock: `INSERT` holds the storage lock while waiting
+        // for it.
         let index = match self.store.find_vector_index(&table, &column) {
             Some(name) => self.store.get_vector_index(&name)?.map(|i| (name, i)),
             None => None,
@@ -247,9 +244,7 @@ impl SqlEngine<'_> {
                 ))
             })?;
 
-        // A writer may have changed the table since the index was picked;
-        // writers drop indexes under the table's write lock, so this holds
-        // for as long as we keep the read lock.
+        // Recheck: writers drop indexes under the table's write lock.
         let index = index.and_then(|(name, index)| {
             self.store
                 .vector_index_matches(&name, &index, state.rows.len())

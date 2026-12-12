@@ -1,13 +1,9 @@
-//! Markdown file discovery helper shared by the `mq-db` CLI and other
-//! front-ends (e.g. `mq-mcp`'s `db_index` tool) that index files/directories
-//! given by the caller.
+//! Markdown file discovery shared by the CLI and other front-ends.
 
 use std::path::{Path, PathBuf};
 
-/// Collects every `.md`/`.markdown` file among `paths`, descending into
-/// directories (recursively when `recursive` is `true`). Paths that don't
-/// exist are skipped with a warning printed to stderr; non-Markdown files
-/// passed explicitly are silently skipped.
+/// Collects `.md`/`.markdown` files among `paths`. Missing paths warn; other
+/// files are skipped.
 pub fn collect_markdown_files(paths: &[PathBuf], recursive: bool) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for path in paths {

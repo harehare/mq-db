@@ -114,8 +114,7 @@ pub(crate) struct FileKey {
 /// Keys shorter than this draw a startup warning.
 pub(crate) const MIN_KEY_LEN: usize = 16;
 
-/// A plain SHA-256 is enough only because keys are high-entropy random values
-/// (see `new_secret`); it would be too fast for human-chosen passwords.
+/// Plain SHA-256 suffices only because keys are high-entropy random values.
 pub(crate) fn hash_secret(secret: &str) -> [u8; 32] {
     Sha256::digest(secret.as_bytes()).into()
 }
@@ -158,9 +157,7 @@ impl KeySet {
         self
     }
 
-    /// Adds the keys of a keys file, refusing a file that would leave the
-    /// server open or ambiguous: no keys, a repeated id or secret, a key with
-    /// no scope, or an id that clashes with one already present.
+    /// Adds a keys file, rejecting empty, duplicate or scopeless entries.
     pub(crate) fn with_file(mut self, text: &str) -> anyhow::Result<Self> {
         let file: File =
             serde_json::from_str(text).map_err(|e| anyhow::anyhow!("invalid keys file: {e}"))?;
@@ -207,8 +204,7 @@ impl KeySet {
         self.with_file(&text)
     }
 
-    /// The access a secret gives, or `None` if it is not a key. Looks at every
-    /// key whatever the answer, so timing does not say which prefix matched.
+    /// The access for `secret`. Checks every key to avoid timing leaks.
     pub(crate) fn authenticate(&self, secret: &str) -> Option<Access> {
         let hash = hash_secret(secret);
         let mut found = None;

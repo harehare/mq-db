@@ -2,26 +2,22 @@ use std::{collections::HashSet, path::PathBuf};
 
 use crate::block::{Block, BlockType, DocumentId, PropertyValue};
 
-/// Statistical metadata per document used for query pruning (Zone Maps).
-///
-/// Before scanning a document's blocks, the query engine checks these
-/// statistics to decide whether the document can be skipped entirely.
+/// Per-document statistics (zone maps) used to skip documents.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ZoneMaps {
     /// Maximum heading depth (1–6) found in the document.
     pub max_heading_depth: u8,
-    /// Set of heading slugs (lowercased, hyphenated) present in the document.
-    /// Used to skip documents that don't contain a requested heading.
+    /// Heading slugs (lowercased, hyphenated).
     pub heading_slugs: HashSet<String>,
-    /// Set of heading content strings (plain text) for exact-match skipping.
+    /// Plain-text heading contents.
     pub heading_contents: HashSet<String>,
-    /// Set of code-block language tags present (e.g. `"rust"`, `"python"`).
+    /// Code-block language tags.
     pub code_languages: HashSet<String>,
-    /// Set of top-level front-matter keys.
+    /// Top-level front-matter keys.
     pub frontmatter_keys: HashSet<String>,
-    /// Document title – from front-matter `title` field or first H1.
+    /// Front-matter `title`, or the first H1.
     pub title: Option<String>,
-    /// Tags list from front-matter `tags` array.
+    /// Front-matter `tags`.
     pub tags: Vec<String>,
     /// Top-level front-matter entries, sorted by key.
     pub frontmatter: Vec<(String, PropertyValue)>,
@@ -37,7 +33,6 @@ pub struct Document {
     pub blocks: Vec<Block>,
     /// Authoritative block count, valid even when `blocks` is empty (lazy mode).
     pub block_count: u32,
-    /// Per-document statistics for query pruning.
     pub zone_maps: ZoneMaps,
     /// First page of this document's block chain. Used for on-demand block loading.
     pub(crate) first_block_page: u32,
@@ -87,7 +82,7 @@ impl Document {
         }
     }
 
-    /// Construct from catalog metadata for lazy block loading.
+    /// [`Self::from_catalog`] with the block chain's first page, for lazy loading.
     pub(crate) fn from_catalog_lazy(
         id: DocumentId,
         path: Option<PathBuf>,
@@ -107,26 +102,19 @@ impl Document {
         }
     }
 
-    /// Returns the block immediately following `block` in document order
-    /// after its entire section (i.e. the next sibling section), or `None`.
-    ///
-    /// Uses the interval index: the next sibling has `pre == block.post + 1`.
+    /// The block following `block`'s entire section, if any.
     pub fn next_sibling<'a>(&'a self, block: &Block) -> Option<&'a Block> {
         let target_pre = block.post + 1;
         self.blocks.iter().find(|b| b.pre == target_pre)
     }
 
-    /// Returns the first content block INSIDE `block`'s section, or `None`.
-    ///
-    /// Uses the interval index: the first child has `pre == block.pre + 1`.
-    /// For leaf blocks (no children), this returns `None`.
+    /// The first block inside `block`'s section, if any.
     pub fn first_child<'a>(&'a self, block: &Block) -> Option<&'a Block> {
         let target_pre = block.pre + 1;
         self.blocks.iter().find(|b| b.pre == target_pre)
     }
 
-    /// Returns all blocks that are direct or indirect descendants of
-    /// `ancestor` in the section hierarchy.
+    /// All blocks under `ancestor` in the section hierarchy.
     pub fn descendants_of<'a>(&'a self, ancestor: &Block) -> impl Iterator<Item = &'a Block> {
         let (anc_pre, anc_post) = (ancestor.pre, ancestor.post);
         self.blocks
@@ -149,7 +137,7 @@ impl ZoneMaps {
                     if let Some(PropertyValue::String(slug)) = block.properties.get("slug") {
                         maps.heading_slugs.insert(slug.clone());
                     }
-                    // First H1 becomes the document title if not set via frontmatter
+                    // Front-matter `title` takes precedence
                     if block.heading_depth() == Some(1) && maps.title.is_none() {
                         maps.title = Some(block.content.clone());
                     }
