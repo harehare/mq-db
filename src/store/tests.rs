@@ -1,5 +1,6 @@
 mod alias;
 mod containing_dir;
+mod lazy;
 mod reindex;
 mod rollback;
 mod tokenizer;

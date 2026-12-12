@@ -8,9 +8,13 @@ use crate::{
 
 /// Renders `doc` as Markdown.
 pub fn document_to_markdown(doc: &Document) -> String {
+    blocks_to_markdown(&doc.blocks)
+}
+
+/// Renders `blocks` as Markdown.
+pub(crate) fn blocks_to_markdown(blocks: &[Block]) -> String {
     let mut parts: Vec<String> = Vec::new();
     let mut i = 0;
-    let blocks = &doc.blocks;
     while i < blocks.len() {
         let b = &blocks[i];
         match b.block_type {

@@ -96,6 +96,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         rate_limit,
         shutdown_timeout,
         writable,
+        doc_cache,
         log_format,
         slow_query_ms,
         api_key,
@@ -211,7 +212,8 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
     let tls = tls_cert.is_some();
     let signal = shutdown_signal();
     // A writable server keeps the file open (and locked) so that every
-    // change is flushed to it; a read-only one reads it once.
+    // change is flushed to it; a read-only one reads documents from it on
+    // demand, so it must not be overwritten in place while serving.
     let load = move || -> anyhow::Result<DocumentStore> {
         #[cfg(debug_assertions)]
         if let Ok(ms) = std::env::var("MQ_DB_TEST_LOAD_DELAY_MS") {
@@ -220,7 +222,9 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         let mut store = if writable {
             open_store(&db, true)?
         } else {
-            load_store_for_queries(&db)?
+            let store = open_store_lazy(&db)?;
+            store.set_doc_cache_capacity(doc_cache.get());
+            store
         };
         if auto_vacuum {
             store.set_auto_vacuum(mq_db::AutoVacuum::enabled());

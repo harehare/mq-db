@@ -972,6 +972,8 @@ impl DocumentStore {
         &mut self,
         parsed: &ParsedStatement,
     ) -> Result<QueryOutput, MqdbError> {
+        // Mutations read and replace `documents` in place.
+        self.make_resident()?;
         let out = self.execute_parsed_mut_inner(parsed)?;
         // The statement is already committed; a failed compaction must not
         // turn it into an error.

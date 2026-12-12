@@ -268,20 +268,23 @@ impl<'a> SqlEngine<'a> {
         hint: &IndexHint,
         zone_filter: Option<&Expr>,
         sink: &mut dyn FnMut(&Row) -> ControlFlow<()>,
-    ) {
+    ) -> Result<(), MqdbError> {
         let mut builder = BlockRowBuilder::new(Arc::clone(columns));
         let mut row = builder.scratch();
         let mut global_idx: u32 = 0;
-        for (doc, doc_idx) in self.documents_with_indexes() {
-            let doc_len = doc.blocks.len() as u32;
+        for i in 0..self.store.documents().len() {
+            let doc_len = self.store.doc_block_len(i) as u32;
+            // Checked before `doc_view`, so a skipped document is never read.
             if let Some(we) = zone_filter
-                && zone_map_skip(&doc.zone_maps, we)
+                && zone_map_skip(&self.store.documents()[i].zone_maps, we)
             {
                 global_idx += doc_len;
                 continue;
             }
+            let view = self.doc_view(i)?;
+            let (doc, blocks, doc_idx) = (view.doc(), view.blocks(), view.index());
             let anchors = if builder.needs_anchor() {
-                block_anchors(doc)
+                block_anchors(blocks)
             } else {
                 Vec::new()
             };
@@ -290,7 +293,7 @@ impl<'a> SqlEngine<'a> {
                 if cancelled() {
                     return ControlFlow::Break(());
                 }
-                let Some(block) = doc.blocks.get(local_i as usize) else {
+                let Some(block) = blocks.get(local_i as usize) else {
                     return ControlFlow::Continue(());
                 };
                 if limits::stop() {
@@ -310,10 +313,11 @@ impl<'a> SqlEngine<'a> {
                 None => (0..doc_len).try_for_each(&mut emit),
             };
             if flow.is_break() {
-                return;
+                return Ok(());
             }
             global_idx += doc_len;
         }
+        Ok(())
     }
 
     /// Resolves `blocks`/`documents`/a view/a custom table by name, with no
@@ -330,7 +334,7 @@ impl<'a> SqlEngine<'a> {
         let found = self.scan_table(table_name, alias, hint, zone_filter, &mut |row| {
             rows.push(row.clone());
             ControlFlow::Continue(())
-        });
+        })?;
         if found {
             return Ok(rows);
         }
@@ -350,27 +354,29 @@ impl<'a> SqlEngine<'a> {
         hint: &IndexHint,
         zone_filter: Option<&Expr>,
         sink: &mut dyn FnMut(&Row) -> ControlFlow<()>,
-    ) -> bool {
+    ) -> Result<bool, MqdbError> {
         let prefix = alias.unwrap_or(table_name);
         match table_name {
             "blocks" => {
                 let columns = qualified_block_columns(prefix);
-                self.scan_blocks(&columns, hint, zone_filter, sink);
+                self.scan_blocks(&columns, hint, zone_filter, sink)?;
             }
             "links" => {
                 let mut global_idx: u32 = 0;
-                for doc in self.store.documents() {
-                    for (i, block) in doc.blocks.iter().enumerate() {
+                for di in 0..self.store.documents().len() {
+                    let view = self.doc_view(di)?;
+                    let blocks = view.blocks();
+                    for (i, block) in blocks.iter().enumerate() {
                         if cancelled() {
-                            return true;
+                            return Ok(true);
                         }
-                        for row in link_rows(doc.id, block, global_idx + i as u32) {
+                        for row in link_rows(view.doc().id, block, global_idx + i as u32) {
                             if sink(&qualify_row(row, prefix)).is_break() {
-                                return true;
+                                return Ok(true);
                             }
                         }
                     }
-                    global_idx += doc.blocks.len() as u32;
+                    global_idx += blocks.len() as u32;
                 }
             }
             "documents" => {
@@ -383,11 +389,11 @@ impl<'a> SqlEngine<'a> {
             other => {
                 // A view of the same name wins over a custom table.
                 if self.store.views.read().unwrap().contains_key(other) {
-                    return false;
+                    return Ok(false);
                 }
                 let guard = self.store.custom_tables.read().unwrap();
                 let Some(state) = guard.get(other) else {
-                    return false;
+                    return Ok(false);
                 };
                 for row_vals in &state.rows {
                     let row = qualify_row(
@@ -403,7 +409,7 @@ impl<'a> SqlEngine<'a> {
                 }
             }
         }
-        true
+        Ok(true)
     }
 
     pub(super) fn exec_view_query(

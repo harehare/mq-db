@@ -2,6 +2,7 @@
 
 use super::engine::SqlEngine;
 use super::external::table_factor_ident;
+use super::limits;
 use super::output::QueryOutput;
 use super::plan::{
     candidate_hints_for_where, expr_col_name, expr_int_val, expr_str_val, flatten_and_conjuncts,
@@ -117,7 +118,7 @@ impl<'a> SqlEngine<'a> {
         };
 
         let mut rows: Vec<(String, String)> = Vec::new();
-        self.describe_query(query, "query", &mut Vec::new(), &mut rows);
+        self.describe_query(query, "query", &mut Vec::new(), &mut rows)?;
 
         if analyze {
             let start = std::time::Instant::now();
@@ -128,8 +129,9 @@ impl<'a> SqlEngine<'a> {
                 "actual:rows".to_string(),
                 format!("{} row(s) returned", out.rows.len()),
             ));
-            self.explain_analyze_scan_stats(query, &mut rows);
+            self.explain_analyze_scan_stats(query, &mut rows)?;
         }
+        limits::check()?;
 
         Ok(QueryOutput {
             columns: vec!["step".to_string(), "detail".to_string()],
@@ -146,12 +148,12 @@ impl<'a> SqlEngine<'a> {
         label: &str,
         cte_names: &mut Vec<String>,
         out: &mut Vec<(String, String)>,
-    ) {
+    ) -> Result<(), MqdbError> {
         let mut local_ctes = 0;
         if let Some(with) = &query.with {
             for cte in &with.cte_tables {
                 let name = cte.alias.name.value.to_lowercase();
-                self.describe_query(&cte.query, &format!("cte:{name}"), cte_names, out);
+                self.describe_query(&cte.query, &format!("cte:{name}"), cte_names, out)?;
                 cte_names.push(name);
                 local_ctes += 1;
             }
@@ -167,7 +169,7 @@ impl<'a> SqlEngine<'a> {
                     label,
                     cte_names,
                     out,
-                );
+                )?;
             }
             _ => {
                 out.push((
@@ -177,6 +179,7 @@ impl<'a> SqlEngine<'a> {
             }
         }
         cte_names.truncate(cte_names.len() - local_ctes);
+        Ok(())
     }
 
     fn describe_select(
@@ -187,7 +190,7 @@ impl<'a> SqlEngine<'a> {
         label: &str,
         cte_names: &[String],
         out: &mut Vec<(String, String)>,
-    ) {
+    ) -> Result<(), MqdbError> {
         let (limit, offset) = limit_offset;
         if select.from.is_empty() {
             out.push((
@@ -222,33 +225,36 @@ impl<'a> SqlEngine<'a> {
                     match select.selection.as_ref() {
                         Some(we) if is_plain_blocks => {
                             let candidates = candidate_hints_for_where(we);
-                            let hint = self.choose_best_hint(candidates.clone());
-                            if candidates.len() <= 1 {
+                            let zone = single_unjoined_from.then_some(we);
+                            let hint = if candidates.len() <= 1 {
+                                let hint = self.choose_best_hint(candidates, zone)?;
                                 out.push((
                                     format!("{label}:where"),
                                     format!("{} used", describe_hint(&hint)),
                                 ));
+                                hint
                             } else {
-                                let mut costed: Vec<(u64, &IndexHint)> = candidates
-                                    .iter()
-                                    .map(|h| (self.estimate_hint_cost(h), h))
-                                    .collect();
+                                let costs = self.estimate_hint_costs(&candidates, zone)?;
+                                let mut costed: Vec<(u64, &IndexHint)> =
+                                    costs.into_iter().zip(&candidates).collect();
+                                // Stable, so the head is what `choose_best_hint` picks.
                                 costed.sort_by_key(|(cost, _)| *cost);
+                                let (cost, hint) = costed[0];
                                 let others: Vec<String> = costed
                                     .iter()
-                                    .filter(|(_, h)| **h != hint)
+                                    .filter(|(_, h)| **h != *hint)
                                     .map(|(cost, h)| format!("{} [est. {cost}]", describe_hint(h)))
                                     .collect();
                                 out.push((
                                     format!("{label}:where"),
                                     format!(
-                                        "{} used (est. {} row(s); also considered: {})",
-                                        describe_hint(&hint),
-                                        self.estimate_hint_cost(&hint),
+                                        "{} used (est. {cost} row(s); also considered: {})",
+                                        describe_hint(hint),
                                         others.join(", ")
                                     ),
                                 ));
-                            }
+                                hint.clone()
+                            };
 
                             if single_unjoined_from {
                                 let fields = zone_map_candidate_fields(we);
@@ -365,17 +371,22 @@ impl<'a> SqlEngine<'a> {
         if let Some(off) = offset {
             out.push((format!("{label}:offset"), format!("{off}")));
         }
+        Ok(())
     }
 
-    fn explain_analyze_scan_stats(&self, query: &Query, out: &mut Vec<(String, String)>) {
+    fn explain_analyze_scan_stats(
+        &self,
+        query: &Query,
+        out: &mut Vec<(String, String)>,
+    ) -> Result<(), MqdbError> {
         let SetExpr::Select(select) = query.body.as_ref() else {
-            return;
+            return Ok(());
         };
         if select.from.len() != 1 || !select.from[0].joins.is_empty() {
-            return;
+            return Ok(());
         }
         let Some(table_name) = table_factor_ident(&select.from[0].relation) else {
-            return;
+            return Ok(());
         };
         let shadowed_by_cte = query.with.as_ref().is_some_and(|w| {
             w.cte_tables
@@ -383,29 +394,35 @@ impl<'a> SqlEngine<'a> {
                 .any(|c| c.alias.name.value.eq_ignore_ascii_case("blocks"))
         });
         if table_name != "blocks" || shadowed_by_cte {
-            return;
+            return Ok(());
         }
 
         let where_expr = select.selection.as_ref();
-        let hint = where_expr
-            .map(|we| self.choose_best_hint(candidate_hints_for_where(we)))
-            .unwrap_or(IndexHint::FullScan);
+        let hint = match where_expr {
+            Some(we) => self.choose_best_hint(candidate_hints_for_where(we), where_expr)?,
+            None => IndexHint::FullScan,
+        };
 
         let (mut docs_total, mut docs_skipped, mut candidate_rows, mut total_rows) =
             (0u32, 0u32, 0u32, 0u32);
-        for (doc, doc_idx) in self.documents_with_indexes() {
+        for i in 0..self.store.documents().len() {
+            limits::check()?;
             docs_total += 1;
-            total_rows += doc.blocks.len() as u32;
+            let len = self.store.doc_block_len(i) as u32;
+            total_rows += len;
             if let Some(we) = where_expr
-                && zone_map_skip(&doc.zone_maps, we)
+                && zone_map_skip(&self.store.documents()[i].zone_maps, we)
             {
                 docs_skipped += 1;
                 continue;
             }
-            candidate_rows += hint
-                .resolve(doc_idx)
-                .map(|v| v.len() as u32)
-                .unwrap_or(doc.blocks.len() as u32);
+            candidate_rows += match self.doc_view(i) {
+                Ok(view) => hint
+                    .resolve(view.index())
+                    .map(|v| v.len() as u32)
+                    .unwrap_or(len),
+                Err(_) => len,
+            };
         }
         out.push((
             "actual".to_string(),
@@ -417,5 +434,6 @@ impl<'a> SqlEngine<'a> {
                 "{candidate_rows} candidate row(s) from index/scan (of {total_rows} total blocks)"
             ),
         ));
+        Ok(())
     }
 }

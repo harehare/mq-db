@@ -2,8 +2,9 @@
 
 use super::engine::SqlEngine;
 use super::external::{markdown_store, read_markdown_pattern};
+use super::limits;
 use super::rows::ident_value;
-use crate::indexes::{DocumentIndex, TokenizerKind, for_each_token, tokenize};
+use crate::indexes::{TokenizerKind, for_each_token, tokenize};
 use crate::{DocumentStore, MqdbError};
 use rustc_hash::FxHashMap;
 use sqlparser::ast::TableFactor;
@@ -141,14 +142,16 @@ pub(super) struct Bm25Corpus {
 }
 
 impl Bm25Corpus {
-    pub(super) fn build<'i>(
-        indexes: impl IntoIterator<Item = &'i DocumentIndex>,
-        tokenizer: TokenizerKind,
-    ) -> Self {
+    /// Counts every document of `engine`'s store one at a time, so only one
+    /// lazily loaded document is held at once.
+    pub(super) fn from_engine(engine: &SqlEngine<'_>) -> Result<Self, MqdbError> {
         let mut n: u64 = 0;
         let mut total_tokens: u64 = 0;
         let mut df: FxHashMap<String, u32> = FxHashMap::default();
-        for idx in indexes {
+        for i in 0..engine.store.documents().len() {
+            limits::check()?;
+            let view = engine.doc_view(i)?;
+            let idx = view.index();
             n += u64::from(idx.term.block_count);
             total_tokens += idx.term.total_token_count;
             for (term, count) in idx.term.document_frequencies() {
@@ -160,18 +163,19 @@ impl Bm25Corpus {
                 }
             }
         }
+        let tokenizer = engine.store.tokenizer();
         let avgdl = if n == 0 {
             0.0
         } else {
             total_tokens as f64 / n as f64
         };
-        Self {
+        Ok(Self {
             n,
             avgdl,
             df,
             tokenizer,
             last_query: std::cell::RefCell::new(None),
-        }
+        })
     }
 
     fn query_tokens(&self, query: &str) -> std::rc::Rc<Vec<String>> {
@@ -238,10 +242,7 @@ impl<'a> SqlEngine<'a> {
         store: &DocumentStore,
     ) -> Result<std::rc::Rc<Bm25Corpus>, MqdbError> {
         let engine = SqlEngine::new(store)?;
-        Ok(std::rc::Rc::new(Bm25Corpus::build(
-            engine.indexes.iter().map(|i| &**i),
-            store.tokenizer(),
-        )))
+        Ok(std::rc::Rc::new(Bm25Corpus::from_engine(&engine)?))
     }
 
     /// Tokenizer of `from`'s driving (first) table, an attached store's own
@@ -332,20 +333,14 @@ impl<'a> SqlEngine<'a> {
             return Ok(cached);
         }
         let corpus = match schema {
-            None => std::rc::Rc::new(Bm25Corpus::build(
-                self.indexes.iter().map(|i| &**i),
-                self.store.tokenizer(),
-            )),
+            None => std::rc::Rc::new(Bm25Corpus::from_engine(self)?),
             Some(schema) => {
                 let guard = self.store.attached.read().unwrap();
                 let other = guard
                     .get(schema)
                     .ok_or_else(|| MqdbError::SqlExec(format!("unknown database '{schema}'")))?;
                 let engine = SqlEngine::new(other)?;
-                std::rc::Rc::new(Bm25Corpus::build(
-                    engine.indexes.iter().map(|i| &**i),
-                    other.tokenizer(),
-                ))
+                std::rc::Rc::new(Bm25Corpus::from_engine(&engine)?)
             }
         };
         BM25_CACHE.with(|c| c.borrow_mut().insert(key, corpus.clone()));

@@ -5,7 +5,7 @@ use std::{io::IsTerminal, path::Path};
 use mq_db::{
     DocumentStore, QueryOutput, SqlEngine,
     block::BlockType,
-    sql::{ParsedStatement, Value},
+    sql::{ParsedStatement, StatementClass, Value},
 };
 
 use crate::{cli::*, open::*, render::*, repl::*};
@@ -233,14 +233,21 @@ pub(crate) fn sql(args: SqlArgs) -> anyhow::Result<()> {
     }
 
     let needs_blocks = write_back || !attach.is_empty() || parsed.needs_blocks();
+    // A plain read never needs the whole store in memory.
+    let lazy = needs_blocks && !write_back && parsed.class() == StatementClass::Read;
+    let open = |db: &Path| {
+        if lazy {
+            open_store_lazy(db)
+        } else {
+            open_store(db, needs_blocks)
+        }
+    };
     let mut store = if !files.is_empty() {
         store_from_files(&files)?
     } else {
         match db {
-            Some(db) => open_store(&db, needs_blocks)?,
-            None if Path::new(DEFAULT_DB).exists() => {
-                open_store(Path::new(DEFAULT_DB), needs_blocks)?
-            }
+            Some(db) => open(&db)?,
+            None if Path::new(DEFAULT_DB).exists() => open(Path::new(DEFAULT_DB))?,
             None => DocumentStore::new(),
         }
     };

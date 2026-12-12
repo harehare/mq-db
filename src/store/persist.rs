@@ -480,6 +480,7 @@ impl DocumentStore {
             tokenizer,
             storage: Mutex::new(Some(storage)),
             doc_indexes: vec![None; cap],
+            lazy: None,
             custom_tables: RwLock::new(custom_tables),
             views: RwLock::new(views),
             vector_indexes: RwLock::new(states_from_entries(vector_index_entries)),
@@ -497,7 +498,13 @@ impl DocumentStore {
     /// All block data is read from disk. Secondary indexes are **not** built
     /// here: [`crate::SqlEngine`] builds them lazily on construction.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, MqdbError> {
-        let mut storage = Storage::open_read_only(path.as_ref())?;
+        Self::load_catalog_with(path.as_ref(), false)
+    }
+
+    /// Shared body of [`load`](Self::load) and [`open_lazy`](Self::open_lazy):
+    /// with `lazy`, block data stays on disk and the read handle is kept.
+    pub(super) fn load_catalog_with(path: &Path, lazy: bool) -> Result<Self, MqdbError> {
+        let mut storage = Storage::open_read_only(path)?;
         let (
             entries,
             custom_table_entries,
@@ -511,12 +518,24 @@ impl DocumentStore {
         let mut max_doc_id = None;
 
         for entry in entries {
-            let blocks = storage.read_blocks(entry.first_block_page, entry.num_blocks)?;
             let zone_maps = decode_zone_map(&entry.zone_map_bytes)?;
             let document_id = entry.document_id;
             let path = entry.path.map(PathBuf::from);
-            let mut doc = Document::from_parts(document_id, path, blocks, zone_maps);
-            doc.index_start_page = entry.index_start_page;
+            let doc = if lazy {
+                Document::from_catalog_lazy(
+                    document_id,
+                    path,
+                    entry.num_blocks,
+                    zone_maps,
+                    entry.first_block_page,
+                    entry.index_start_page,
+                )
+            } else {
+                let blocks = storage.read_blocks(entry.first_block_page, entry.num_blocks)?;
+                let mut doc = Document::from_parts(document_id, path, blocks, zone_maps);
+                doc.index_start_page = entry.index_start_page;
+                doc
+            };
             documents.push(doc);
             max_doc_id =
                 Some(max_doc_id.map_or(document_id, |cur: DocumentId| cur.max(document_id)));
@@ -559,6 +578,7 @@ impl DocumentStore {
             custom_tables: RwLock::new(custom_tables),
             views: RwLock::new(views),
             vector_indexes: RwLock::new(vector_states),
+            lazy: lazy.then(|| super::lazy::LazySource::new(storage)),
             attached: RwLock::new(FxHashMap::default()),
             content_hashes: content_hashes.into_iter().collect(),
             tx_snapshot: Mutex::new(None),
@@ -608,6 +628,7 @@ impl DocumentStore {
             tokenizer,
             storage: Mutex::new(None),
             doc_indexes: vec![None; cap],
+            lazy: None,
             custom_tables: RwLock::new(FxHashMap::default()),
             views: RwLock::new(FxHashMap::default()),
             vector_indexes: RwLock::new(FxHashMap::default()),
