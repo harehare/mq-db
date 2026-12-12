@@ -311,6 +311,9 @@ pub(crate) enum KeyCommands {
         /// documents (PUT/DELETE /documents), metrics (/metrics and /version)
         #[arg(long, value_enum, value_delimiter = ',', required = true)]
         scopes: Vec<crate::serve::keys::Scope>,
+        /// How long the key works, such as 12h or 90d. It never expires if omitted
+        #[arg(long, value_name = "DURATION", value_parser = humantime::parse_duration)]
+        expires_in: Option<std::time::Duration>,
     },
 }
 

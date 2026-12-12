@@ -1127,6 +1127,46 @@ fn sighup_reloads_the_keys_and_a_bad_file_changes_nothing() {
 }
 
 #[test]
+fn a_key_expires_while_the_server_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let out = Command::new(BIN)
+        .args(["key", "new", "--id", "temp", "--scopes", "read"])
+        .args(["--expires-in", "5s"])
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let secret = v["secret"].as_str().unwrap();
+    assert!(v["entry"]["expires_at"].is_string(), "{v}");
+    let keys = dir.path().join("keys.json");
+    write_keys(&keys, &[&v["entry"]]);
+    let srv = start(&db, |c| {
+        c.args(["--port", "0"]).arg("--keys-file").arg(&keys);
+    });
+    let code = || {
+        send_as(
+            &srv.addr,
+            Some(secret),
+            "POST",
+            "/sql",
+            Some(serde_json::json!({"query": "SELECT 1"})),
+        )
+        .0
+    };
+    assert_eq!(code(), 200);
+    for _ in 0..100 {
+        if code() == 401 {
+            // The only key has expired; the server must not become open.
+            let anonymous = send_as(&srv.addr, None, "GET", "/metrics", None).0;
+            assert_eq!(anonymous, 401);
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("the key never expired");
+}
+
+#[test]
 fn a_keys_file_that_would_leave_the_server_open_stops_it_starting() {
     let dir = tempfile::tempdir().unwrap();
     let db = make_store(dir.path());

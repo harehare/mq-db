@@ -63,9 +63,19 @@ The secret is shown once and not stored. Put `entry` in the file (`{"keys": [ â€
 | `documents` | `PUT` and `DELETE /documents` |
 | `metrics` | `GET /metrics` and `/version` |
 
+### Expiry
+
+A key may have an `expires_at` time, in RFC 3339 and UTC. `mq-db key new --expires-in 90d` sets one.
+
+```json
+{ "id": "gateway", "sha256": "â€¦", "scopes": ["read"], "expires_at": "2027-03-01T00:00:00Z" }
+```
+
+It is checked on every request, so the key stops working at that time without a restart or `SIGHUP`, and gets `401` like an unknown key. The server logs a warning when it first refuses the key, or when it loads one that has already expired. `--api-key` and `--read-api-key` never expire.
+
 Scopes do not imply each other: a key that can `write` cannot `read` unless it also has `read`. A request missing a scope gets `403` naming it. Changes still need `--writable`. `--read-api-key` is a key with `read` and `metrics`.
 
-Rotate without a restart: add the new key to the file, `kill -HUP` the server, move callers over, then remove the old entry and `SIGHUP` again. The request log (`--log-format json`) carries each request's `key_id`, never the secret.
+Rotate without a restart: add the new key to the file, `kill -HUP` the server, move callers over, then remove the old entry and `SIGHUP` again. To end the overlap on a set date instead, give the old entry an `expires_at` when you add the new key. To revoke a key now, remove its entry and `SIGHUP`, then check the log: a file that fails the checks leaves the old keys working. The request log (`--log-format json`) carries each request's `key_id`, never the secret.
 
 ## Running under a supervisor
 

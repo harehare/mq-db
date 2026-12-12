@@ -259,7 +259,7 @@ mod serve_security_tests {
     fn security(api_key: Option<&str>, basic_auth: Option<&str>) -> ServeSecurity {
         let mut keys = KeySet::default();
         if let Some(k) = api_key {
-            keys = keys.with_secret("api-key", k, Scopes::all());
+            keys = keys.with_key("api-key", k, Scopes::all());
         }
         ServeSecurity {
             ready: Arc::new(AtomicBool::new(true)),
@@ -420,8 +420,8 @@ mod serve_security_tests {
     #[test]
     fn a_key_authenticates_with_its_own_scopes_only() {
         let keys = KeySet::default()
-            .with_secret("full", "full", Scopes::all())
-            .with_secret("look", "look", Scopes::of(&[Scope::Read, Scope::Metrics]));
+            .with_key("full", "full", Scopes::all())
+            .with_key("look", "look", Scopes::of(&[Scope::Read, Scope::Metrics]));
         let mut sec = security(None, None);
         sec.keys = RwLock::new(Arc::new(keys));
         let with = |header: &str, value: &str| {

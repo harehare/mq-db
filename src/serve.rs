@@ -137,10 +137,10 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
     // Keys given on the command line, which a reload of the keys file leaves alone.
     let mut fixed = keys::KeySet::default();
     if let Some(k) = &api_key {
-        fixed = fixed.with_secret("api-key", k, keys::Scopes::all());
+        fixed = fixed.with_key("api-key", k, keys::Scopes::all());
     }
     if let Some(k) = &read_api_key {
-        fixed = fixed.with_secret(
+        fixed = fixed.with_key(
             "read-api-key",
             k,
             keys::Scopes::of(&[keys::Scope::Read, keys::Scope::Metrics]),
