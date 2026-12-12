@@ -90,15 +90,18 @@ SQL WHERE predicate
 
 ## Storage Format
 
-Custom 8 KB page file with atomic writes.
+Custom 8 KB page file (v9) with shadow paging.
 
 ```
-Page 0   File Header   magic · version · page count
-Page 1   Catalog       doc_id → first_block_page · ZoneMaps
-Page 2+  Block Data    linked page chains · overflow pages
+Page 0    File Header    magic · version
+Page 1    Superblock A   generation · catalog root · committed pages
+Page 2    Superblock B   (alternates with A)
+Page 3+   Catalog · Block Data · Indexes · Tables   linked page chains
 ```
 
-Writes go to `<path>.tmp`, then atomically renamed to `<path>`.
+A commit appends new pages, then publishes them by writing the other superblock.
+`save`, `vacuum` and migration write `<path>.tmp` and atomically rename it to `<path>`.
+See the [storage format reference](../docs/books/src/reference/storage-format.md).
 
 ## Query Pipeline
 

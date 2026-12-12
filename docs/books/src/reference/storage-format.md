@@ -2,16 +2,28 @@
 
 ## Overview
 
-`mq-db` persists documents in a fixed-size page file. Every file is split into 8192-byte pages. Page 0 is the file header, page 1 is the catalog root, and all remaining pages hold document blocks, secondary indexes, custom-table rows, or overflow chunks.
+`mq-db` persists documents in a page file of 8192-byte pages. This page describes format **v9**. Page 0 is the file header, pages 1 and 2 are the two superblocks, and every later page holds catalog data, document blocks, secondary indexes, custom-table rows, or overflow chunks.
 
 ```text
-+-----------+-----------+-----------+-----------+-----------+
-| Page 0    | Page 1    | Page N    | Page N+1  | Page ...  |
-| FileHeader| Catalog   | BlockData | Overflow  | Free/Future|
-+-----------+-----------+-----------+-----------+-----------+
++-----------+-------------+-------------+--------------------------------------+
+| Page 0    | Page 1      | Page 2      | Page 3 ...                           |
+| FileHeader| Superblock A| Superblock B| Catalog / BlockData / Index / Tables |
++-----------+-------------+-------------+--------------------------------------+
 ```
 
+The file uses shadow paging: a commit appends new pages and then publishes them by writing one superblock. Pages reachable from a committed superblock are not overwritten.
+
 Multi-page values are stored as singly linked page chains using the `next_page` field in the page header.
+
+### Versions
+
+| Version | Change | Access by this release |
+| ------- | ------ | ---------------------- |
+| 4 to 7  | Catalog rewritten in place at page 1 | Read only |
+| 8       | Shadow paging with two superblocks and generations | Read only |
+| 9       | Segmented catalogs | Read and write |
+
+A store in an older format has to be [migrated](../start/backup.md#migrating-old-stores) before it can be written.
 
 ## Page Layout
 
@@ -21,7 +33,7 @@ Each page is exactly 8192 bytes.
 
 | Offset | Size | Field       | Type     | Description                                                         |
 | ------ | ---- | ----------- | -------- | -------------------------------------------------------------------- |
-| 0      | 4    | `page_type` | `u32 LE` | `0=Free`, `1=FileHeader`, `2=Catalog`, `3=BlockData`, `4=Overflow`, `5=Index`, `6=TableData` |
+| 0      | 4    | `page_type` | `u32 LE` | `0=Free`, `1=FileHeader`, `2=Catalog`, `3=BlockData`, `4=Overflow`, `5=Index`, `6=TableData`, `7=Superblock` (pages 1 and 2) or `TableDir` (any later page) |
 | 4      | 4    | `checksum`  | `u32 LE` | Wrapping sum of all page bytes except bytes `4..8`                  |
 | 8      | 4    | `page_id`   | `u32 LE` | Zero-based page index                                               |
 | 12     | 4    | `next_page` | `u32 LE` | `0` means end of chain; otherwise next page index                   |
@@ -41,19 +53,63 @@ Page 0 always has `page_type = 1` and `page_id = 0`.
 | Offset in body | Size | Field                | Type         | Value                          |
 | -------------- | ---- | --------------------- | ------------ | ------------------------------- |
 | 0               | 4    | `magic`               | `u32 LE`     | `0x4D514442` (`"MQDB"`)         |
-| 4               | 4    | `version`             | `u32 LE`     | `8` (readers also accept legacy `4`, `5`, `6`, `7`) |
+| 4               | 4    | `version`             | `u32 LE`     | `9` (readers also accept `4` to `8`) |
 | 8               | 4    | `page_size`           | `u32 LE`     | `8192`                          |
-| 12              | 4    | `num_pages`           | `u32 LE`     | Total pages currently in file   |
+| 12              | 4    | `num_pages`           | `u32 LE`     | Page count when the header was written |
 | 16              | 4    | `catalog_start_page`  | `u32 LE`     | Always `1`                      |
 | 20              | 8156 | `reserved`            | `[u8; 8156]` | All zero bytes                  |
 
+Since v8 a commit does not rewrite page 0. `num_pages` stays at its initial value: readers take the page count from the file length, and the selected superblock's `committed_pages` bounds the committed data. `catalog_start_page` only locates the catalog in v4 to v7 files.
+
+## Superblocks and Generations (pages 1 and 2)
+
+A superblock is the commit record. It has `page_type = 7`, `page_id` `1` (A) or `2` (B) and `next_page = 0`.
+
+| Offset in body | Size | Field             | Type     | Description |
+| -------------- | ---- | ----------------- | -------- | ----------- |
+| 0              | 4    | `magic`           | `u32 LE` | `0x4D515342` (`"MQSB"`) |
+| 4              | 8    | `generation`      | `u64 LE` | Commit number, starting at `1` |
+| 12             | 4    | `catalog_root`    | `u32 LE` | First page of this commit's catalog |
+| 16             | 4    | `committed_pages` | `u32 LE` | Pages in the file as of this commit |
+| 20             | 8156 | `reserved`        |          | All zero bytes |
+
+Each commit increments `generation`. Odd generations are written to superblock A and even ones to superblock B, so the previous commit's superblock is left untouched.
+
+A superblock is valid if its checksum, `page_type`, `page_id`, `next_page` and `magic` are correct, `generation` is not `0`, and `3 <= catalog_root < committed_pages <= pages in the file`. The valid superblock with the highest generation is the current state. A torn superblock write therefore leaves the store at the previous generation. A store with no valid superblock cannot be opened. This selection checks only the superblocks: damage to a catalog page is reported as an error and does not fall back to the older generation.
+
 ## Catalog Pages
 
-The catalog always starts at page 1. If the serialized catalog exceeds one page body, additional catalog pages are linked by `next_page`.
+The catalog starts at the current superblock's `catalog_root` (page 1 in v4 to v7). It is a chain of `Catalog` pages, and every commit appends a new root.
 
 ```text
-Page 1 (Catalog) --> Page 12 (Catalog) --> Page 18 (Catalog) --> 0
+superblock.catalog_root --> Catalog --> Catalog --> 0
 ```
+
+### Inline and segmented layouts
+
+With up to 64 documents the whole catalog is one chain, in the order given under [Catalog body format](#catalog-body-format).
+
+With more than 64 documents (v9), document entries are split into segments of 64, each in its own chain of `Catalog` pages. The root starts with a marker instead of the entry count:
+
+| Order | Field                 | Type       | Description |
+| ----- | --------------------- | ---------- | ----------- |
+| 1     | `marker`              | `u32 LE`   | `0xFFFFFFFF` |
+| 2     | `num_segments`        | `u32 LE`   | |
+| 3     | `segment_first_pages` | `u32 LE` each | In document order |
+| 4     | trailing sections     |            | Custom tables onward, as in the inline layout |
+
+Each segment holds:
+
+| Order | Field        | Type     | Description |
+| ----- | ------------ | -------- | ----------- |
+| 1     | `num_entries`| `u32 LE` | At most 64 |
+| 2     | entries      |          | Document entries, encoded as in the inline layout |
+| 3     | `num_hashes` | `u32 LE` | |
+| 4     | hashes       |          | `document_id: u32`, `hash: u64` for the documents in this segment |
+
+The root's content-hash section then holds only hashes that belong to no document entry.
+
+A commit reuses a segment whose bytes match the previous segment at the same position, and appends only the changed segments and the new root. Removing a document shifts the entries after it, so every later segment is rewritten.
 
 ### Catalog body format
 
@@ -216,7 +272,7 @@ Verification recomputes the checksum and compares it to the stored `checksum` fi
 
 ## Multi-Page Chains
 
-Large catalog payloads, document block streams, index blobs, and table-row batches are all stored as chains.
+Catalog payloads, document block streams, index blobs, and table-row batches are all stored as chains.
 
 ```text
 +---------+      +---------+      +---------+
@@ -227,18 +283,32 @@ Large catalog payloads, document block streams, index blobs, and table-row batch
 
 The body bytes of each page are concatenated in chain order to reconstruct the original serialized byte stream.
 
-## Atomic Write Procedure
+## Commit Procedure
 
-`DocumentStore::save()` writes atomically using a sibling temporary file:
+A writer updates the store file in place:
 
-1. Create `path.tmp` (a fresh page file with only the file header and an empty catalog page).
-2. Write every document's blocks as a block-data chain.
-3. Write every document's secondary index as an index chain.
-4. Write every custom table's rows as a table-data chain.
-5. Serialize and write the final catalog chain, referencing all pages written above.
-6. Rename `path.tmp` to `path`.
+1. Append the new block, index and table pages, then the new catalog segments and root.
+2. `fsync` the file.
+3. If the write-ahead log is enabled, append the commit record to it and make it durable.
+4. Write the superblock for the next generation into its slot.
+5. `fsync` the file.
 
-Because the final rename is atomic on the same filesystem, readers either observe the old file or the new complete file, never a partially written database image.
+A crash before step 4 completes leaves the previous superblock as the newest valid one. Pages appended by the unfinished commit are unreachable, although they still count toward the file size. With the write-ahead log enabled, a commit that reached the log is redone when the store is next opened for writing.
+
+Writers hold an exclusive lock. Readers take none, and see either the old or the new generation.
+
+Superseded pages are not reused, so the file grows until [`vacuum`](../start/cli.md#vacuum) rewrites it.
+
+## Full Rewrite
+
+`save()`, `vacuum` and migration build a new file instead of updating the old one:
+
+1. Create `path.tmp` with a file header, two superblocks and an empty catalog (generation `1`).
+2. Write every document's blocks and secondary index, every custom table and every vector index.
+3. Commit the final catalog (generation `2`).
+4. Rename `path.tmp` to `path` and `fsync` the directory.
+
+The rename is atomic, so readers see either the old file or the complete new one. Generations restart in the new file.
 
 
 ## Write-ahead log (`<db>.wal`)
@@ -246,11 +316,11 @@ Because the final rename is atomic on the same filesystem, readers either observ
 An optional sidecar, created by `mq-db wal enable`. It is a physical redo log: every page written to the store file is also appended here, and each commit ends with a commit record.
 
 ```
-header   "MQDBWAL1" | timeline u64 | base_generation u64 | page_size u32 | crc32
+header   "MQDBWAL2" | timeline u64 | base_generation u64 | base_digest u64 | page_size u32 | crc32
 record   kind u8 | len u32 | payload | crc32
   page   (1)  page_id u32 | 8192-byte page image
   commit (2)  generation u64 | unix_millis u64 | committed_pages u32 | catalog_root u32 |
               slot u32 | root_digest u64 | superblock page image
 ```
 
-The commit record is made durable before the store file's superblock is written. `root_digest` fingerprints the catalog root page, so a log is only continued for the file it was written for. Records after the last commit, or after the first record that fails its checksum, are ignored.
+The commit record is made durable before the store file's superblock is written. `base_digest` (the file the log starts from) and `root_digest` (the file after the commit) fingerprint the catalog, including every segment of a segmented one, so a log is only continued for the file it was written for. Records after the last commit, or after the first record that fails its checksum, are ignored.

@@ -6,7 +6,8 @@
 //! File layout (all integers little-endian):
 //!
 //! ```text
-//! header   "MQDBWAL1" | timeline u64 | base_generation u64 | page_size u32 | crc u32
+//! header   "MQDBWAL2" | timeline u64 | base_generation u64 | base_digest u64 |
+//!          page_size u32 | crc u32
 //! record   kind u8 | len u32 | payload | crc u32      (crc covers kind, len, payload)
 //!   page   (kind 1)    page_id u32 | page image
 //!   commit (kind 2)    generation u64 | unix_millis u64 | committed_pages u32 |
