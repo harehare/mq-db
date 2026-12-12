@@ -19,11 +19,13 @@ use super::rows::{
 use super::value::{Row, Value};
 use crate::MqdbError;
 use crate::indexes::IndexHint;
+use crate::stats;
 use sqlparser::ast::{Expr, JoinConstraint, JoinOperator, Statement, TableFactor};
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
 use std::ops::ControlFlow;
 use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 
 impl<'a> SqlEngine<'a> {
     pub(super) fn materialise_from_with_hint(
@@ -266,17 +268,35 @@ impl<'a> SqlEngine<'a> {
         zone_filter: Option<&Expr>,
         sink: &mut dyn FnMut(&Row) -> ControlFlow<()>,
     ) -> Result<(), MqdbError> {
+        self.scan_blocks_counted(columns, hint, zone_filter, true, sink)
+    }
+
+    /// [`scan_blocks`](Self::scan_blocks); `count` is false for a probe that
+    /// the real scan repeats, so zone map statistics see each scan once.
+    pub(super) fn scan_blocks_counted(
+        &self,
+        columns: &Arc<[String]>,
+        hint: &IndexHint,
+        zone_filter: Option<&Expr>,
+        count: bool,
+        sink: &mut dyn FnMut(&Row) -> ControlFlow<()>,
+    ) -> Result<(), MqdbError> {
         let mut builder = BlockRowBuilder::new(Arc::clone(columns));
         let mut row = builder.scratch();
         let mut global_idx: u32 = 0;
         for i in 0..self.store.documents().len() {
             let doc_len = self.store.doc_block_len(i) as u32;
             // Checked before `doc_view`, so a skipped document is never read.
-            if let Some(we) = zone_filter
-                && zone_map_skip(&self.store.documents()[i].zone_maps, we)
-            {
-                global_idx += doc_len;
-                continue;
+            if let Some(we) = zone_filter {
+                let skip = zone_map_skip(&self.store.documents()[i].zone_maps, we);
+                if count {
+                    stats::ZONE_MAP_CHECKED.fetch_add(1, Relaxed);
+                    stats::ZONE_MAP_PRUNED.fetch_add(u64::from(skip), Relaxed);
+                }
+                if skip {
+                    global_idx += doc_len;
+                    continue;
+                }
             }
             let view = self.doc_view(i)?;
             let (doc, blocks, doc_idx) = (view.doc(), view.blocks(), view.index());

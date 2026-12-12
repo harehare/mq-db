@@ -82,9 +82,14 @@ impl LazySource {
         }
     }
 
-    fn load(&self, doc: &Document, tokenizer: TokenizerKind) -> Result<Arc<LoadedDoc>, MqdbError> {
+    /// The document, and whether it was already cached.
+    fn load(
+        &self,
+        doc: &Document,
+        tokenizer: TokenizerKind,
+    ) -> Result<(Arc<LoadedDoc>, bool), MqdbError> {
         if let Some(hit) = self.cache.lock().unwrap().get(doc.id) {
-            return Ok(hit);
+            return Ok((hit, true));
         }
         let loaded = {
             let mut storage = self.storage.lock().unwrap();
@@ -100,7 +105,7 @@ impl LazySource {
             .lock()
             .unwrap()
             .insert(doc.id, Arc::clone(&loaded));
-        Ok(loaded)
+        Ok((loaded, false))
     }
 }
 
@@ -173,7 +178,7 @@ impl DocumentStore {
         for i in 0..self.documents.len() {
             let doc = &self.documents[i];
             if doc.blocks.is_empty() && doc.block_count > 0 {
-                let data = lazy.load(doc, self.tokenizer)?;
+                let (data, _) = lazy.load(doc, self.tokenizer)?;
                 let data = Arc::try_unwrap(data).unwrap_or_else(|a| LoadedDoc {
                     blocks: a.blocks.clone(),
                     index: a.index.clone(),
@@ -219,8 +224,9 @@ impl DocumentStore {
         }
     }
 
-    /// Blocks and index of a lazily loaded document `i`.
-    pub(crate) fn load_lazy_doc(&self, i: usize) -> Result<Arc<LoadedDoc>, MqdbError> {
+    /// Blocks and index of a lazily loaded document `i`, and whether they were
+    /// already cached.
+    pub(crate) fn load_lazy_doc(&self, i: usize) -> Result<(Arc<LoadedDoc>, bool), MqdbError> {
         let lazy = self
             .lazy
             .as_ref()

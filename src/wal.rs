@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::MqdbError;
 use crate::fsio;
+use crate::stats;
 use crate::storage::page::PAGE_SIZE;
 
 const MAGIC: &[u8; 8] = b"MQDBWAL2";
@@ -437,9 +438,11 @@ impl Writer {
                 &c.superblock[..],
             ],
         );
-        self.drain()?;
-        fsio::sync_data(&self.file)?;
-        Ok(())
+        stats::WAL_COMMIT.time(|| {
+            self.drain()?;
+            fsio::sync_data(&self.file)?;
+            Ok(())
+        })
     }
 
     /// Drops buffered page records that were never committed.

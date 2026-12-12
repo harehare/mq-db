@@ -8,13 +8,14 @@ use super::parsed::{Kind, ParsedStatement, StatementClass};
 use super::plan::expr_str_val;
 use super::rows::{ColumnNeeds, QUERY_NEEDS, ok_result};
 use crate::indexes::{DocumentIndex, TokenizerKind};
+use crate::stats;
 use crate::store::DatabaseAlias;
 use crate::store::lazy::DocView;
 use crate::{DocumentStore, MqdbError};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use sqlparser::ast::{ObjectType, Statement};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// SQL engine over a [`DocumentStore`]; secondary indexes are built once.
 pub struct SqlEngine<'a> {
@@ -28,6 +29,9 @@ pub struct SqlEngine<'a> {
     /// read can move the rows out; `true` once moved.
     pub(super) cte_single_use: std::cell::RefCell<FxHashMap<usize, bool>>,
     pub(super) view_stack: std::cell::RefCell<Vec<String>>,
+    /// Lazy documents the statement has read, so each counts once in the cache
+    /// statistics.
+    read_docs: std::cell::RefCell<FxHashSet<usize>>,
     /// Identifies this engine as a transaction owner; `ThreadId` can't, since
     /// engines may share a thread or a session may move between threads.
     pub(super) session_id: u64,
@@ -69,6 +73,7 @@ impl<'a> SqlEngine<'a> {
             cte_scopes: std::cell::RefCell::new(Vec::new()),
             cte_single_use: std::cell::RefCell::new(FxHashMap::default()),
             view_stack: std::cell::RefCell::new(Vec::new()),
+            read_docs: Default::default(),
             session_id,
             deny_files: false,
             limits: None,
@@ -115,10 +120,18 @@ impl<'a> SqlEngine<'a> {
         let doc = &self.store.documents()[i];
         match &self.indexes[i] {
             Some(index) => Ok(DocView::Resident { doc, index }),
-            None => Ok(DocView::Lazy {
-                doc,
-                data: self.store.load_lazy_doc(i)?,
-            }),
+            None => {
+                let (data, cached) = self.store.load_lazy_doc(i)?;
+                if self.read_docs.borrow_mut().insert(i) {
+                    let counter = if cached {
+                        &stats::DOC_CACHE_HITS
+                    } else {
+                        &stats::DOC_CACHE_MISSES
+                    };
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(DocView::Lazy { doc, data })
+            }
         }
     }
 
@@ -129,6 +142,7 @@ impl<'a> SqlEngine<'a> {
 
     /// [`execute`](Self::execute) for an already parsed statement.
     pub fn execute_parsed(&self, parsed: &ParsedStatement) -> Result<QueryOutput, MqdbError> {
+        self.read_docs.borrow_mut().clear();
         let _commit_scope = CommitScope::enter();
         let _cancel_scope = self
             .cancel

@@ -39,6 +39,7 @@ pub(crate) struct ServeState {
     /// Bounds how many `/sql` statements run at once; the rest wait.
     pub(crate) sql_slots: Arc<Semaphore>,
     pub(crate) max_intermediate_rows: Option<usize>,
+    pub(crate) metrics: Arc<mq_db::metrics::Metrics>,
 }
 
 #[derive(Deserialize)]
@@ -169,10 +170,12 @@ pub(crate) async fn serve_sql(
     // Dropped with this future: on client disconnect, or at a read's deadline.
     let cancel = CancelOnDrop::default();
     let flag = Arc::clone(&cancel.0);
+    let metrics = state.metrics;
     let task = tokio::task::spawn_blocking(move || {
         // Held until the work ends, not just until the client is answered.
         let _permit = permit;
-        match guard {
+        let started = Instant::now();
+        let out = match guard {
             StoreGuard::Read(guard) => SqlEngine::new(&guard).and_then(|e| {
                 e.deny_files()
                     .with_limits(limits)
@@ -192,7 +195,9 @@ pub(crate) async fn serve_sql(
                 }
                 out
             }
-        }
+        };
+        metrics.observe_query(parsed.type_label(), started.elapsed());
+        out
     });
     // A change is awaited, as only the engine knows whether it committed.
     let joined = before(deadline.filter(|_| class == StatementClass::Read), task)
@@ -473,6 +478,7 @@ mod tests {
             writable: true,
             sql_slots: Arc::new(Semaphore::new(1)),
             max_intermediate_rows: None,
+            metrics: Default::default(),
         };
         let held = Arc::clone(&store).read_owned().await;
         let request = serve_sql(
@@ -512,6 +518,7 @@ mod tests {
                 writable: true,
                 sql_slots: Arc::new(Semaphore::new(1)),
                 max_intermediate_rows: None,
+                metrics: Default::default(),
             };
             let held = Arc::clone(&store).write_owned().await;
             // The statement queues for the lock ahead of the document changes.
