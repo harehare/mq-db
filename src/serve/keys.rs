@@ -178,7 +178,7 @@ impl KeySet {
     }
 
     /// Adds a key given by its secret (for `--api-key` and `--read-api-key`).
-    pub(crate) fn with_secret(mut self, id: &str, secret: &str, scopes: Scopes) -> Self {
+    pub(crate) fn with_key(mut self, id: &str, secret: &str, scopes: Scopes) -> Self {
         self.entries.push(Entry {
             id: id.into(),
             hash: hash_secret(secret),
@@ -366,7 +366,7 @@ mod tests {
 
     #[test]
     fn keys_from_the_command_line_and_a_file_share_one_namespace() {
-        let base = KeySet::default().with_secret("api-key", "main", Scopes::all());
+        let base = KeySet::default().with_key("api-key", "main", Scopes::all());
         let err = base
             .clone()
             .with_file(&file(&[entry("api-key", "other", r#""read""#)]))
