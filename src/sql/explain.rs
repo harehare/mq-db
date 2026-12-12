@@ -223,17 +223,19 @@ impl<'a> SqlEngine<'a> {
                         Some(we) if is_plain_blocks => {
                             let candidates = candidate_hints_for_where(we);
                             let zone = single_unjoined_from.then_some(we);
-                            let hint = self.choose_best_hint(candidates.clone(), zone);
+                            let hint = self
+                                .choose_best_hint(candidates.clone(), zone)
+                                .unwrap_or(IndexHint::FullScan);
                             if candidates.len() <= 1 {
                                 out.push((
                                     format!("{label}:where"),
                                     format!("{} used", describe_hint(&hint)),
                                 ));
                             } else {
-                                let mut costed: Vec<(u64, &IndexHint)> = candidates
-                                    .iter()
-                                    .map(|h| (self.estimate_hint_cost(h, zone), h))
-                                    .collect();
+                                let mut costed: Vec<(u64, &IndexHint)> = Vec::new();
+                                for h in &candidates {
+                                    costed.push((self.estimate_hint_cost(h, zone).unwrap_or(0), h));
+                                }
                                 costed.sort_by_key(|(cost, _)| *cost);
                                 let others: Vec<String> = costed
                                     .iter()
@@ -245,7 +247,7 @@ impl<'a> SqlEngine<'a> {
                                     format!(
                                         "{} used (est. {} row(s); also considered: {})",
                                         describe_hint(&hint),
-                                        self.estimate_hint_cost(&hint, zone),
+                                        self.estimate_hint_cost(&hint, zone).unwrap_or(0),
                                         others.join(", ")
                                     ),
                                 ));
@@ -389,7 +391,10 @@ impl<'a> SqlEngine<'a> {
 
         let where_expr = select.selection.as_ref();
         let hint = where_expr
-            .map(|we| self.choose_best_hint(candidate_hints_for_where(we), where_expr))
+            .and_then(|we| {
+                self.choose_best_hint(candidate_hints_for_where(we), where_expr)
+                    .ok()
+            })
             .unwrap_or(IndexHint::FullScan);
 
         let (mut docs_total, mut docs_skipped, mut candidate_rows, mut total_rows) =

@@ -135,13 +135,6 @@ impl<'a> SqlEngine<'a> {
         }
     }
 
-    /// Every document's view, loading all of them (for corpus-wide statistics).
-    pub(super) fn all_doc_views(&self) -> Result<Vec<DocView<'_>>, MqdbError> {
-        (0..self.store.documents().len())
-            .map(|i| self.doc_view(i))
-            .collect()
-    }
-
     /// Execute a SQL statement against the store.
     pub fn execute(&self, sql: &str) -> Result<QueryOutput, MqdbError> {
         self.execute_parsed(&ParsedStatement::parse(sql)?)

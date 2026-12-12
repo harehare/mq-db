@@ -163,7 +163,9 @@ impl DocumentStore {
 
     /// Reads every lazily loaded document into memory and ends lazy mode.
     pub fn make_resident(&mut self) -> Result<(), MqdbError> {
-        let Some(lazy) = self.lazy.take() else {
+        // Keep the source until every document is loaded, so a failed read
+        // leaves the still-unloaded documents lazy rather than empty.
+        let Some(lazy) = self.lazy.as_ref() else {
             return Ok(());
         };
         for i in 0..self.documents.len() {
@@ -178,6 +180,7 @@ impl DocumentStore {
                 self.documents[i].blocks = data.blocks;
             }
         }
+        self.lazy = None;
         Ok(())
     }
 

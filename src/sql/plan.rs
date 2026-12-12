@@ -2,8 +2,10 @@
 
 use super::engine::SqlEngine;
 use super::fts::query_tokenizer;
+use super::limits;
 use super::output::QueryOutput;
 use super::rows::ident_value;
+use crate::MqdbError;
 use crate::block::BlockType;
 use crate::document::ZoneMaps;
 use crate::indexes::{IndexHint, tokenize};
@@ -388,25 +390,32 @@ impl<'a> SqlEngine<'a> {
     /// describer, so both report the same numbers.
     ///
     /// A document `zone_filter` rules out costs nothing and is never loaded.
-    pub(super) fn estimate_hint_cost(&self, hint: &IndexHint, zone_filter: Option<&Expr>) -> u64 {
+    ///
+    /// Errors only when the query is cancelled or past its deadline.
+    pub(super) fn estimate_hint_cost(
+        &self,
+        hint: &IndexHint,
+        zone_filter: Option<&Expr>,
+    ) -> Result<u64, MqdbError> {
         let docs = self.store.documents();
-        (0..docs.len())
-            .map(|i| {
-                if let Some(we) = zone_filter
-                    && zone_map_skip(&docs[i].zone_maps, we)
-                {
-                    return 0;
-                }
-                match self.doc_view(i) {
-                    Ok(view) => hint
-                        .resolve(view.index())
-                        .map(|v| v.len() as u64)
-                        .unwrap_or(view.blocks().len() as u64),
-                    // The scan itself reports a document that cannot be read.
-                    Err(_) => self.store.doc_block_len(i) as u64,
-                }
-            })
-            .sum()
+        let mut total = 0;
+        for (i, doc) in docs.iter().enumerate() {
+            if let Some(we) = zone_filter
+                && zone_map_skip(&doc.zone_maps, we)
+            {
+                continue;
+            }
+            limits::check()?;
+            total += match self.doc_view(i) {
+                Ok(view) => hint
+                    .resolve(view.index())
+                    .map(|v| v.len() as u64)
+                    .unwrap_or(view.blocks().len() as u64),
+                // The scan itself reports a document that cannot be read.
+                Err(_) => self.store.doc_block_len(i) as u64,
+            };
+        }
+        Ok(total)
     }
 
     /// Cheapest of several [`IndexHint`] candidates for the same WHERE
@@ -416,10 +425,18 @@ impl<'a> SqlEngine<'a> {
         &self,
         candidates: Vec<IndexHint>,
         zone_filter: Option<&Expr>,
-    ) -> IndexHint {
-        candidates
-            .into_iter()
-            .min_by_key(|h| self.estimate_hint_cost(h, zone_filter))
-            .unwrap_or(IndexHint::FullScan)
+    ) -> Result<IndexHint, MqdbError> {
+        // A sole candidate needs no pricing, and pricing would load documents.
+        if candidates.len() <= 1 {
+            return Ok(candidates.into_iter().next().unwrap_or(IndexHint::FullScan));
+        }
+        let mut best: Option<(u64, IndexHint)> = None;
+        for h in candidates {
+            let cost = self.estimate_hint_cost(&h, zone_filter)?;
+            if best.as_ref().is_none_or(|(c, _)| cost < *c) {
+                best = Some((cost, h));
+            }
+        }
+        Ok(best.map_or(IndexHint::FullScan, |(_, h)| h))
     }
 }

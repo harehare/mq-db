@@ -646,9 +646,10 @@ impl<'a> SqlEngine<'a> {
         // allow it for a single un-joined FROM table (no alias ambiguity).
         let zone_filter = where_expr.filter(|_| single_unjoined_from);
         let hint = if single_unjoined_from {
-            where_expr
-                .map(|we| self.choose_best_hint(candidate_hints_for_where(we), zone_filter))
-                .unwrap_or(IndexHint::FullScan)
+            match where_expr {
+                Some(we) => self.choose_best_hint(candidate_hints_for_where(we), zone_filter)?,
+                None => IndexHint::FullScan,
+            }
         } else {
             IndexHint::FullScan
         };

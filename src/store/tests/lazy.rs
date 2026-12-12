@@ -251,3 +251,31 @@ fn a_damaged_block_page_is_an_error_not_wrong_rows() {
         Ok(s) => assert!(run(&s, "SELECT id, content FROM blocks").is_err()),
     }
 }
+
+#[test]
+fn a_single_candidate_hint_is_not_priced_by_loading_documents() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = saved_store(&dir, 10);
+    let lazy = DocumentStore::open_lazy(&path).unwrap();
+    let got = rows(
+        &lazy,
+        "SELECT content FROM blocks WHERE block_type = 'heading' LIMIT 1",
+    );
+    assert_eq!(got.len(), 1);
+    // The streaming scan stops at the first match; planning reads nothing.
+    assert!(lazy.lazy_loaded_count() <= 2);
+}
+
+#[test]
+fn a_ranked_search_keeps_only_the_cache_in_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = saved_store(&dir, 10);
+    let lazy = DocumentStore::open_lazy(&path).unwrap();
+    lazy.set_doc_cache_capacity(2);
+    let got = rows(
+        &lazy,
+        "SELECT content, bm25(content, 'needle5') AS s FROM blocks ORDER BY s DESC LIMIT 3",
+    );
+    assert_eq!(got.len(), 3);
+    assert_eq!(lazy.lazy_loaded_count(), 2);
+}
