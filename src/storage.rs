@@ -774,6 +774,7 @@ impl Storage {
 
     /// Write one document's blocks to the page file. Returns the first_block_page.
     pub fn write_document(&mut self, doc: &Document) -> Result<u32, MqdbError> {
+        self.check_commit_certain()?;
         let mut bytes = Vec::new();
         for block in &doc.blocks {
             bytes.extend_from_slice(&encode_block(block));
@@ -966,6 +967,7 @@ impl Storage {
 
     /// Write raw index bytes as a chained page sequence. Returns the first page id.
     pub fn write_index(&mut self, bytes: &[u8]) -> Result<u32, MqdbError> {
+        self.check_commit_certain()?;
         let chunks: Vec<&[u8]> = if bytes.is_empty() {
             vec![&[]]
         } else {
@@ -1078,6 +1080,7 @@ impl Storage {
         bytes: &[u8],
         head_page_type: u32,
     ) -> Result<(u32, u32), MqdbError> {
+        self.check_commit_certain()?;
         let chunks: Vec<&[u8]> = bytes.chunks(TABLE_ROW_PAGE_CAPACITY).collect();
         let page_ids = self.reserve_page_ids(chunks.len())?;
 

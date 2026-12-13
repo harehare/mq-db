@@ -116,7 +116,14 @@ fn a_commit_that_reached_the_log_is_not_rolled_back() {
         "{failed}"
     );
     assert_eq!(store.custom_tables.read().unwrap()["t"].rows.len(), 2);
+    let lengths =
+        || ["s.mq-db", "s.mq-db.wal"].map(|f| std::fs::metadata(dir.path().join(f)).unwrap().len());
+    let before = lengths();
     assert!(store.execute_sql_mut("INSERT INTO t VALUES ('c')").is_err());
+    assert!(store.execute_sql_mut("CREATE TABLE u (x TEXT)").is_err());
+    assert!(store.execute_transaction(&batch).is_err());
+    assert!(store.append_str("# rejected").is_err());
+    assert_eq!(lengths(), before);
     assert!(store.vacuum(&db).is_err());
     drop(store);
 

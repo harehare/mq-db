@@ -151,6 +151,8 @@ impl DocumentStore {
     fn write_catalog(&self, publish: bool) -> Result<(), MqdbError> {
         let mut guard = self.storage.lock().unwrap();
         if let Some(storage) = guard.as_mut() {
+            // Also rejects changes that append no page, deferred ones included.
+            storage.check_commit_certain()?;
             let entries = self.catalog_entries();
             let custom = persist_unsaved_table_rows(storage, &self.custom_tables)?;
             let vector = persist_unsaved_vector_indexes(storage, &self.vector_indexes)?;
