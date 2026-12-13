@@ -108,6 +108,16 @@ impl ParsedStatement {
         }
     }
 
+    /// Whether this is `PRAGMA integrity_check`, which reads the store file
+    /// rather than the loaded store.
+    pub fn is_integrity_check(&self) -> bool {
+        matches!(&self.kind, Kind::Sql(stmt, _) if matches!(
+            &**stmt,
+            Statement::Pragma { name, value: None, .. }
+                if name.to_string().eq_ignore_ascii_case("integrity_check")
+        ))
+    }
+
     /// Anything that can change data, schema or the session (`DETACH`).
     pub fn modifies_data(&self) -> bool {
         self.class() != StatementClass::Read
@@ -116,6 +126,9 @@ impl ParsedStatement {
     /// Unrecognised statements are [`StatementClass::Schema`], so narrower keys
     /// refuse them until classified here.
     pub fn class(&self) -> StatementClass {
+        if self.is_integrity_check() {
+            return StatementClass::Read;
+        }
         match &self.kind {
             Kind::Meta(text) => {
                 if text
@@ -444,6 +457,9 @@ mod tests {
 
     #[rstest]
     #[case("SELECT * FROM blocks", StatementClass::Read)]
+    #[case("PRAGMA Integrity_Check;", StatementClass::Read)]
+    #[case("PRAGMA journal_mode", StatementClass::Schema)]
+    #[case("PRAGMA integrity_check = 1", StatementClass::Schema)]
     #[case("WITH x AS (SELECT 1 AS a) SELECT a FROM x", StatementClass::Read)]
     #[case("EXPLAIN SELECT * FROM blocks", StatementClass::Read)]
     #[case("SHOW TABLES", StatementClass::Read)]

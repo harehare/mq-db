@@ -11,7 +11,28 @@ mq-db restore --from backups/ --output restored.mq-db --to-time 2026-12-06T09:05
 
 ## Check
 
-`mq-db check` verifies a store without modifying it: the file format, the newest commit, every page the catalog reaches (checksums, page chains, decoding, stored indexes), and the log if there is one. It exits with status `1` when something is wrong. `--format json` prints the same facts as one object, including the formats this build can read (`readable_formats`) and whether the log matches the store.
+`mq-db check` verifies a store without modifying it and exits with status `1` when it finds a problem. It covers:
+
+- the file format and both superblocks;
+- the checksum of every page, and that each page the newest commit reaches is referenced once and lies within that commit;
+- that documents, tables and vector indexes decode, and that stored secondary indexes and zone maps match the document blocks;
+- the write-ahead log, if there is one: it must continue this store and have no gap between commits.
+
+Some findings are reported as warnings and do not fail the check, because an interrupted commit leaves them behind: a damaged superblock that the newest commit does not use, a damaged page nothing refers to, a partial page at the end of the file, and an unfinished record at the end of the log. A damaged superblock can also mean the newest commit itself was lost, so look into warnings on a file that was not interrupted.
+
+`--format json` prints the same facts as one object, including the formats this build can read (`readable_formats`) and whether the log matches the store.
+
+### From SQL
+
+`PRAGMA integrity_check` runs the same check on the store's file from `mq-db sql`, the REPL, the library and `POST /sql`. It returns `severity` and `message` columns: one row per finding (`error` or `warning`), or a single `ok` row. A check passed if no row is `error`.
+
+```bash
+mq-db sql --db store.mq-db "PRAGMA integrity_check"
+```
+
+It checks what is committed to disk, not the uncommitted changes of a transaction, and a store with no file is an error. The command exits with status `0` whatever it finds, so use `mq-db check` in scripts.
+
+Over HTTP the key needs both `read` and `metrics`. The check reads the whole file, so a server runs one at a time; `--timeout` applies, and writes are not blocked while it runs.
 
 ## Backup
 

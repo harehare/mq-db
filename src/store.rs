@@ -245,6 +245,7 @@ pub struct DocumentStore {
     tokenizer: TokenizerKind,
     /// Storage file kept for lazy loading; `None` for in-memory or `load()`ed stores.
     pub(crate) storage: Mutex<Option<Storage>>,
+    pub(crate) source: Option<PathBuf>,
     /// Index cache, parallel to `documents`; `None` = not built yet.
     pub(crate) doc_indexes: Vec<Option<DocumentIndex>>,
     /// Set by [`DocumentStore::open_lazy`]: documents with no blocks in
@@ -280,6 +281,7 @@ impl Default for DocumentStore {
             store_spans: true,
             tokenizer: TokenizerKind::Word,
             storage: Mutex::new(None),
+            source: None,
             doc_indexes: Vec::new(),
             lazy: None,
             custom_tables: RwLock::new(FxHashMap::default()),
@@ -361,6 +363,11 @@ pub(crate) fn read_files_parallel(files: &[PathBuf]) -> Vec<Result<String, MqdbE
 }
 
 impl DocumentStore {
+    /// The file this store was opened or loaded from, if any.
+    pub fn backing_path(&self) -> Option<&Path> {
+        self.source.as_deref()
+    }
+
     /// A fresh transaction-owner ID for
     /// [`SqlEngine::with_session`](crate::sql::SqlEngine::with_session).
     pub fn new_session_id() -> u64 {

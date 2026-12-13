@@ -231,6 +231,14 @@ impl<'a> SqlEngine<'a> {
                 options,
                 ..
             } => self.exec_copy(source, *to, target, options),
+            Statement::Pragma { .. } if parsed.is_integrity_check() => {
+                let path = self.store.backing_path().ok_or_else(|| {
+                    MqdbError::SqlExec(
+                        "PRAGMA integrity_check needs a store opened from a file".into(),
+                    )
+                })?;
+                super::pragma::report_rows(path)
+            }
             Statement::Vacuum(_) => Err(MqdbError::SqlExec(
                 "VACUUM is a CLI command, not a SQL statement here — run `mq-db vacuum --db <path>`".into(),
             )),
@@ -263,7 +271,7 @@ impl<'a> SqlEngine<'a> {
                 Ok(ok_result())
             }
             _ => Err(MqdbError::SqlExec(
-                "unsupported statement; supported: SELECT, COPY ... TO, CREATE TABLE, INSERT INTO, UPDATE, DELETE, DROP TABLE, CREATE VIEW, DROP VIEW, CREATE INDEX ... USING hnsw, DROP INDEX, ATTACH DATABASE, DETACH, DESC, SHOW TABLES, SHOW INDEXES, EXPLAIN, BEGIN, COMMIT, ROLLBACK".into(),
+                "unsupported statement; supported: SELECT, COPY ... TO, CREATE TABLE, INSERT INTO, UPDATE, DELETE, DROP TABLE, CREATE VIEW, DROP VIEW, CREATE INDEX ... USING hnsw, DROP INDEX, ATTACH DATABASE, DETACH, DESC, SHOW TABLES, SHOW INDEXES, EXPLAIN, BEGIN, COMMIT, ROLLBACK, PRAGMA integrity_check".into(),
             )),
         }
     }

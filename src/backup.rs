@@ -16,6 +16,7 @@ use crate::accesslog::format_timestamp;
 use crate::error::MqdbError;
 use crate::fsio;
 use crate::storage::Storage;
+use crate::storage::integrity;
 use crate::storage::page::{FILE_VERSION, PAGE_SIZE, SUPERBLOCK_VERSION, readable_versions};
 use crate::wal;
 
@@ -666,8 +667,16 @@ pub struct CheckReport {
     pub unreachable_tail_pages: Option<u32>,
     pub documents: Option<usize>,
     pub blocks: Option<usize>,
+    /// State of the two superblocks: `current`, `previous`, `unused` or `damaged`.
+    pub superblocks: Option<[&'static str; 2]>,
+    /// Pages the newest commit reaches, header and superblocks included.
+    pub reachable_pages: Option<u32>,
+    /// Pages nothing refers to; `vacuum` reclaims them.
+    pub unreachable_pages: Option<u32>,
     pub wal: Option<WalStatus>,
     pub problems: Vec<String>,
+    /// Oddities a crash can leave behind; they do not make the check fail.
+    pub warnings: Vec<String>,
 }
 
 /// Verifies header, commit, reachable pages, indexes and log without modifying.
@@ -690,8 +699,12 @@ fn check_with(path: &Path, require_current: bool) -> CheckReport {
         unreachable_tail_pages: None,
         documents: None,
         blocks: None,
+        superblocks: None,
+        reachable_pages: None,
+        unreachable_pages: None,
         wal: None,
         problems: Vec::new(),
+        warnings: Vec::new(),
     };
     match r.store_format {
         None => r.problems.push("not a readable mq-db store file".into()),
@@ -724,38 +737,52 @@ fn check_with(path: &Path, require_current: bool) -> CheckReport {
         None
     };
     if r.problems.is_empty() || commit.is_some() {
-        match crate::DocumentStore::verify(path) {
-            Ok((documents, blocks)) => {
-                r.documents = Some(documents);
-                r.blocks = Some(blocks);
+        match integrity::inspect(path) {
+            Ok(found) => {
+                if found.problems.is_empty() {
+                    r.documents = Some(found.documents);
+                    r.blocks = Some(found.blocks);
+                }
+                r.superblocks = found.superblocks;
+                r.reachable_pages = Some(found.reachable_pages);
+                r.unreachable_pages = Some(found.unreachable_pages);
+                r.problems.extend(found.problems);
+                r.warnings.extend(found.warnings);
             }
             Err(e) => r.problems.push(format!("cannot read the contents: {e}")),
         }
     }
-    let wal_path = wal::path_for(path);
-    if wal_path.exists() {
-        match (wal::read_header(&wal_path), wal::last_commit(&wal_path)) {
-            (Ok(h), Ok(last)) => {
-                let state = match (&last, commit) {
-                    (None, Some(c)) if c.generation == h.base_generation => "in_sync",
-                    (Some(l), Some(c)) if l.generation == c.generation => "in_sync",
-                    (Some(l), Some(c)) if l.generation == c.generation + 1 => "redo_pending",
-                    _ => "out_of_step",
-                };
-                r.wal = Some(WalStatus {
-                    timeline: format!("{:016x}", h.timeline),
-                    base_generation: h.base_generation,
-                    last_generation: last.map(|l| l.generation),
-                    state,
-                });
-            }
-            (Err(e), _) | (_, Err(e)) => r
-                .problems
-                .push(format!("the write-ahead log is unreadable: {e}")),
-        }
-    }
+    check_wal(path, &mut r);
     r.ok = r.problems.is_empty();
     r
+}
+
+fn check_wal(path: &Path, r: &mut CheckReport) {
+    let wal_path = wal::path_for(path);
+    if !wal_path.exists() {
+        return;
+    }
+    match integrity::inspect_wal(path, &wal_path) {
+        Ok(found) => {
+            if found.state == "out_of_step" {
+                r.problems.push(
+                    "the write-ahead log does not continue this store; a writable open would set it aside"
+                        .into(),
+                );
+            }
+            r.problems.extend(found.problems);
+            r.warnings.extend(found.warnings);
+            r.wal = Some(WalStatus {
+                timeline: format!("{:016x}", found.header.timeline),
+                base_generation: found.header.base_generation,
+                last_generation: found.last_generation,
+                state: found.state,
+            });
+        }
+        Err(e) => r
+            .problems
+            .push(format!("the write-ahead log is unreadable: {e}")),
+    }
 }
 
 #[cfg(test)]

@@ -23,7 +23,7 @@ use axum::{
 use futures_util::stream;
 use mq_db::{
     DocumentStore, SqlEngine,
-    sql::{ParsedStatement, StatementClass},
+    sql::{ParsedStatement, StatementClass, integrity_check},
 };
 use serde::Deserialize;
 
@@ -147,11 +147,46 @@ pub(crate) async fn serve_sql(
     }
     let deadline = timeout.map(|d| Instant::now() + d);
     let timed_out = || err(StatusCode::REQUEST_TIMEOUT, "Request timed out");
+    let check_permit = if parsed.is_integrity_check() {
+        require(&access, Scope::Metrics)?;
+        static SLOT: Semaphore = Semaphore::const_new(1);
+        let permit = before(deadline, SLOT.acquire())
+            .await
+            .ok_or_else(timed_out)?;
+        Some(permit.map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?)
+    } else {
+        None
+    };
     // Nothing has started while waiting, so a change may give up here too.
     let permit = before(deadline, state.sql_slots.acquire_owned())
         .await
         .ok_or_else(timed_out)?
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let limits = QueryLimits {
+        deadline,
+        max_intermediate_rows: state.max_intermediate_rows,
+    };
+    // Dropped with this future: on client disconnect, or at a read's deadline.
+    let cancel = CancelOnDrop::default();
+    let flag = Arc::clone(&cancel.0);
+    let metrics = state.metrics;
+    if let Some(check_permit) = check_permit {
+        let db = before(deadline, store.read())
+            .await
+            .ok_or_else(timed_out)?
+            .backing_path()
+            .map(std::path::Path::to_path_buf)
+            .ok_or_else(|| err(StatusCode::BAD_REQUEST, "the server has no store file"))?;
+        let task = tokio::task::spawn_blocking(move || {
+            let _permits = (permit, check_permit);
+            let started = Instant::now();
+            let out = integrity_check(&db, limits, flag);
+            metrics.observe_query(parsed.type_label(), started.elapsed());
+            out
+        });
+        let joined = before(deadline, task).await.ok_or_else(timed_out)?;
+        return respond(joined.map_err(panicked)?, &headers);
+    }
     // Changes take the exclusive guard so they don't interleave.
     let guard = if class == StatementClass::Read {
         before(deadline, store.read_owned())
@@ -163,14 +198,6 @@ pub(crate) async fn serve_sql(
             .map(StoreGuard::Write)
     }
     .ok_or_else(timed_out)?;
-    let limits = QueryLimits {
-        deadline,
-        max_intermediate_rows: state.max_intermediate_rows,
-    };
-    // Dropped with this future: on client disconnect, or at a read's deadline.
-    let cancel = CancelOnDrop::default();
-    let flag = Arc::clone(&cancel.0);
-    let metrics = state.metrics;
     let task = tokio::task::spawn_blocking(move || {
         // Held until the work ends, not just until the client is answered.
         let _permit = permit;
@@ -203,14 +230,21 @@ pub(crate) async fn serve_sql(
     let joined = before(deadline.filter(|_| class == StatementClass::Read), task)
         .await
         .ok_or_else(timed_out)?;
-    let out = joined.map_err(panicked)?.map_err(|e| {
+    respond(joined.map_err(panicked)?, &headers)
+}
+
+fn respond(
+    out: Result<mq_db::QueryOutput, mq_db::MqdbError>,
+    headers: &HeaderMap,
+) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
+    let out = out.map_err(|e| {
         if e.is_timeout() {
-            timed_out()
+            err(StatusCode::REQUEST_TIMEOUT, "Request timed out")
         } else {
             err(StatusCode::BAD_REQUEST, e)
         }
     })?;
-    if !accepts_ndjson(&headers) {
+    if !accepts_ndjson(headers) {
         return Ok(Json(out.to_json_value()).into_response());
     }
     // The query is done and the lock released, so a slow client blocks nobody.

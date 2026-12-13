@@ -5,7 +5,7 @@
 use std::sync::LazyLock;
 
 use libfuzzer_sys::fuzz_target;
-use mq_db::{DocumentStore, SqlEngine, storage::page};
+use mq_db::{DocumentStore, SqlEngine, backup, storage::page};
 
 static BASE: LazyLock<Vec<u8>> = LazyLock::new(|| {
     let mut store = DocumentStore::new();
@@ -44,8 +44,11 @@ fuzz_target!(|patches: Vec<(u32, Vec<u8>)>| {
     let path = dir.path().join("db.mq-db");
     std::fs::write(&path, db).unwrap();
 
-    let _ = DocumentStore::verify(&path);
-    if let Ok(store) = DocumentStore::load(&path)
+    let report = backup::check(&path);
+    let loaded = DocumentStore::load(&path);
+    // A file that passes the check must load.
+    assert!(!report.ok || loaded.is_ok(), "{report:?}");
+    if let Ok(store) = loaded
         && let Ok(engine) = SqlEngine::new(&store)
     {
         for sql in [

@@ -131,6 +131,10 @@ impl HnswIndex {
         self.keys.len()
     }
 
+    pub(crate) fn keys(&self) -> &[u32] {
+        &self.keys
+    }
+
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty()
     }

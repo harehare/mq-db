@@ -1,5 +1,6 @@
 pub mod catalog;
 pub mod codec;
+pub(crate) mod integrity;
 pub mod page;
 
 use std::{
@@ -279,7 +280,15 @@ fn newest_superblock(
 /// Fingerprint of the file's current catalog (0 if it has none): what
 /// a log header records to say which file its first commit builds on.
 fn file_fingerprint(page_file: &mut PageFile) -> u64 {
-    let Some((_, _, image)) = newest_superblock(page_file) else {
+    let db = newest_superblock(page_file);
+    superblock_fingerprint(&db, page_file)
+}
+
+fn superblock_fingerprint(
+    db: &Option<(u64, u32, Box<[u8; crate::storage::page::PAGE_SIZE]>)>,
+    page_file: &mut PageFile,
+) -> u64 {
+    let Some((_, _, image)) = db else {
         return 0;
     };
     let root = u32::from_le_bytes(
@@ -353,29 +362,7 @@ fn redo_pending_commit(
     page_file: &mut PageFile,
     allow_weak: bool,
 ) -> Result<Redo, MqdbError> {
-    use crate::wal;
-    let db_generation = db.as_ref().map_or(0, |(g, _, _)| *g);
-    let Some(c) = last else { return Ok(Redo::No) };
-    if c.generation != db_generation + 1 || db_generation == 0 {
-        return Ok(Redo::No);
-    }
-    // Redo only if the log provably continues this file.
-    let mut groups = wal::Groups::open(wal_path)?;
-    let mut redo = None;
-    // The first commit is vouched for by the header's base fingerprint.
-    let mut proven = header.base_generation == db_generation
-        && header.base_digest == file_fingerprint(page_file);
-    let mut weak = proven;
-    while let Some(g) = groups.next_group() {
-        if g.commit.generation == db_generation
-            && let Some((_, slot, image)) = db
-        {
-            proven = commit_matches_file(&g.commit, *slot, image, page_file);
-            weak = false;
-        }
-        redo = Some(g);
-    }
-    let (true, Some(g)) = (proven, redo) else {
+    let Some((g, weak)) = pending_commit(wal_path, header, last, db, page_file)? else {
         return Ok(Redo::No);
     };
     if weak && !allow_weak {
@@ -387,6 +374,38 @@ fn redo_pending_commit(
     page_file.redo_page(g.commit.slot, &g.commit.superblock)?;
     page_file.sync_all()?;
     Ok(Redo::Done)
+}
+
+fn pending_commit(
+    wal_path: &Path,
+    header: crate::wal::Header,
+    last: &Option<crate::wal::Commit>,
+    db: &Option<(u64, u32, Box<[u8; crate::storage::page::PAGE_SIZE]>)>,
+    page_file: &mut PageFile,
+) -> Result<Option<(crate::wal::Group, bool)>, MqdbError> {
+    use crate::wal;
+    let db_generation = db.as_ref().map_or(0, |(g, _, _)| *g);
+    let Some(c) = last else { return Ok(None) };
+    if c.generation != db_generation + 1 || db_generation == 0 {
+        return Ok(None);
+    }
+    // Redo only if the log provably continues this file.
+    let mut groups = wal::Groups::open(wal_path)?;
+    let mut redo = None;
+    // The first commit is vouched for by the header's base fingerprint.
+    let mut proven = header.base_generation == db_generation
+        && header.base_digest == superblock_fingerprint(db, page_file);
+    let mut weak = proven;
+    while let Some(g) = groups.next_group() {
+        if g.commit.generation == db_generation
+            && let Some((_, slot, image)) = db
+        {
+            proven = commit_matches_file(&g.commit, *slot, image, page_file);
+            weak = false;
+        }
+        redo = Some(g);
+    }
+    Ok(redo.filter(|_| proven).map(|g| (g, weak)))
 }
 
 /// For migration: applies a commit left only in an old-format store's log.

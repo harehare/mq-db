@@ -50,8 +50,9 @@ pub(crate) enum Commands {
     Repl(ReplArgs),
     /// Show store statistics
     Stats(StatsArgs),
-    /// Verify a store file (format, newest commit, every reachable page, log)
-    /// without modifying it; exits with status 1 if anything is wrong
+    /// Verify a store file (superblocks, page checksums and references, indexes
+    /// against documents, log) without modifying it; exits with status 1 if
+    /// anything is wrong
     Check(CheckArgs),
     /// Copy the store to a backup directory as one consistent base backup
     /// (safe while a server has it open) and archive its write-ahead log;
