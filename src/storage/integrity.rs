@@ -191,9 +191,16 @@ pub(crate) fn inspect(path: &Path) -> Result<Inspection, MqdbError> {
                         &mut storage,
                         &format!("the index of {name}"),
                         &mut out,
-                        |s| DocumentIndex::from_bytes(&s.read_index_bytes(entry.index_start_page)?),
+                        |s| {
+                            let bytes = s.read_index_bytes(entry.index_start_page)?;
+                            // Older layouts are never used: indexes are rebuilt from blocks.
+                            (version == FILE_VERSION)
+                                .then(|| DocumentIndex::from_bytes(&bytes))
+                                .transpose()
+                        },
                     )
                 })
+                .flatten()
                 .flatten();
             let Some(blocks) = blocks else { continue };
             out.blocks += blocks.len();
@@ -204,8 +211,7 @@ pub(crate) fn inspect(path: &Path) -> Result<Inspection, MqdbError> {
             if let Some(stored) = zone_map {
                 compare_zone_maps(&name, stored, ZoneMaps::build(&blocks), &mut out);
             }
-            if version == FILE_VERSION
-                && let Some(index) = index
+            if let Some(index) = index
                 && index.to_bytes() != DocumentIndex::build(&blocks, tokenizer).to_bytes()
             {
                 out.problems

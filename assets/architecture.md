@@ -90,7 +90,7 @@ SQL WHERE predicate
 
 ## Storage Format
 
-Custom 8 KB page file (v10) with shadow paging.
+Custom 8 KB page file (v11) with shadow paging.
 
 ```
 Page 0    File Header    magic · version

@@ -24,9 +24,10 @@ pub(crate) const PAGE_TYPE_TABLE_DIR: u32 = 7;
 const FILE_MAGIC: u32 = 0x4D51_4442;
 // v7: persisted tokenizer tag. v8: copy-on-write catalog with two superblocks.
 // v9: segmented catalogs. v10: table constraints, which a v9 writer would drop.
+// v11: hashed content keys in secondary indexes.
 // Each bump stops older builds misreading or rewriting the file.
-pub const FILE_VERSION: u32 = 10;
-const LEGACY_VERSIONS: &[u32] = &[4, 5, 6, 7, 8, 9];
+pub const FILE_VERSION: u32 = 11;
+const LEGACY_VERSIONS: &[u32] = &[4, 5, 6, 7, 8, 9, 10];
 /// First version whose commit record is a superblock rather than page 0/1.
 pub(crate) const SUPERBLOCK_VERSION: u32 = 8;
 const CATALOG_START_PAGE: u32 = 1;

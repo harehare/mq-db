@@ -101,8 +101,8 @@ impl BTreeIndex {
 /// Equality lookups on `content`, `lang` and heading `depth`.
 #[derive(Debug, Default, Clone)]
 pub struct HashIndex {
-    /// content (exact lowercase) → block indices
-    pub by_content: FxHashMap<String, Vec<u32>>,
+    /// [`content_key`](Self::content_key) → block indices; may collide
+    pub by_content: FxHashMap<u64, Vec<u32>>,
     /// lang tag → block indices (code blocks only)
     pub by_lang: FxHashMap<String, Vec<u32>>,
     /// heading depth → block indices
@@ -111,14 +111,14 @@ pub struct HashIndex {
 
 impl HashIndex {
     pub fn build(blocks: &[Block]) -> Self {
-        let mut by_content: FxHashMap<String, Vec<u32>> = FxHashMap::default();
+        let mut by_content: FxHashMap<u64, Vec<u32>> = FxHashMap::default();
         let mut by_lang: FxHashMap<String, Vec<u32>> = FxHashMap::default();
         let mut by_depth: FxHashMap<u8, Vec<u32>> = FxHashMap::default();
 
         for (idx, block) in blocks.iter().enumerate() {
             let i = idx as u32;
             by_content
-                .entry(block.content.to_lowercase())
+                .entry(Self::content_key(&block.content))
                 .or_default()
                 .push(i);
 
@@ -137,10 +137,20 @@ impl HashIndex {
         }
     }
 
-    /// Case-insensitive exact content match.
+    /// Persisted key: 64-bit FNV-1a of the lowercased content, so it must never change.
+    pub fn content_key(content: &str) -> u64 {
+        content
+            .to_lowercase()
+            .bytes()
+            .fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+            })
+    }
+
+    /// Case-insensitive content candidates; callers must recheck for collisions.
     pub fn by_content(&self, content: &str) -> &[u32] {
         self.by_content
-            .get(&content.to_lowercase())
+            .get(&Self::content_key(content))
             .map(Vec::as_slice)
             .unwrap_or(&[])
     }
@@ -449,14 +459,11 @@ impl DocumentIndex {
             out.extend_from_slice(&idx.to_le_bytes());
         }
 
-        let mut content_entries: Vec<(&String, &Vec<u32>)> = self.hash.by_content.iter().collect();
-        content_entries.sort_by_key(|(k, _)| k.as_str());
+        let mut content_entries: Vec<(&u64, &Vec<u32>)> = self.hash.by_content.iter().collect();
+        content_entries.sort_by_key(|&(&k, _)| k);
         out.extend_from_slice(&(content_entries.len() as u32).to_le_bytes());
         for (key, indices) in &content_entries {
-            let kb = key.as_bytes();
-            // u32 length: block content can exceed 64KB.
-            out.extend_from_slice(&(kb.len() as u32).to_le_bytes());
-            out.extend_from_slice(kb);
+            out.extend_from_slice(&key.to_le_bytes());
             out.extend_from_slice(&(indices.len() as u32).to_le_bytes());
             for &idx in indices.iter() {
                 out.extend_from_slice(&idx.to_le_bytes());
@@ -574,10 +581,10 @@ impl DocumentIndex {
         }
 
         let num_content = read_u32!() as usize;
-        let mut by_content: FxHashMap<String, Vec<u32>> = FxHashMap::default();
+        let mut by_content: FxHashMap<u64, Vec<u32>> = FxHashMap::default();
         for _ in 0..num_content {
-            let key_len = read_u32!() as usize;
-            let key = read_str!(key_len);
+            let low = u64::from(read_u32!());
+            let key = low | u64::from(read_u32!()) << 32;
             let count = read_u32!() as usize;
             let mut indices = Vec::with_capacity(count.min((data.len() - pos) / 4));
             for _ in 0..count {
@@ -1045,6 +1052,24 @@ mod tests {
         assert!(missing.is_empty());
 
         assert!(idx.term.intersect(&[]).is_empty());
+    }
+
+    #[rstest]
+    #[case::empty("", 0xcbf2_9ce4_8422_2325)]
+    #[case::ascii("a", 0xaf63_dc4c_8601_ec8c)]
+    #[case::case_folded("FooBar", 0x8594_4171_f739_67e8)]
+    fn test_content_key_is_stable(#[case] content: &str, #[case] key: u64) {
+        assert_eq!(HashIndex::content_key(content), key);
+    }
+
+    #[test]
+    fn test_content_lookup_survives_serialisation() {
+        let blocks = blocks_from("# Title\n\nSame Text\n\nsame text\n\n日本語の段落\n");
+        let idx = DocumentIndex::build(&blocks, TokenizerKind::Word);
+        let restored = DocumentIndex::from_bytes(&idx.to_bytes()).unwrap();
+        assert_eq!(restored.hash.by_content("SAME TEXT"), [1, 2]);
+        assert_eq!(restored.hash.by_content("日本語の段落"), [3]);
+        assert!(restored.hash.by_content("absent").is_empty());
     }
 
     #[test]

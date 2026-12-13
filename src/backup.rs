@@ -685,7 +685,7 @@ pub fn check(path: &Path) -> CheckReport {
     check_with(path, true)
 }
 
-/// `require_current: false` accepts older readable superblock formats (v8),
+/// `require_current: false` accepts older readable superblock formats (v8 and later),
 /// as in a restored snapshot.
 fn check_with(path: &Path, require_current: bool) -> CheckReport {
     let mut r = CheckReport {

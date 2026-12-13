@@ -126,9 +126,12 @@ fn inline_v8_store_reads_then_migrates_before_segmented_writes() {
     cleanup(&path);
 }
 
-#[test]
-fn migrating_v8_folds_in_a_commit_that_only_reached_the_log() {
-    let path = test_file_path("v8-pending-wal");
+#[rstest::rstest]
+#[case::v8(8)]
+#[case::v9(9)]
+#[case::v10(10)]
+fn migrating_folds_in_a_commit_that_only_reached_the_log(#[case] version: u32) {
+    let path = test_file_path(&format!("v{version}-pending-wal"));
     cleanup(&path);
     let mut store = DocumentStore::new();
     store.add_str("# A\n").unwrap();
@@ -146,9 +149,9 @@ fn migrating_v8_folds_in_a_commit_that_only_reached_the_log() {
     // one commit behind the log.
     std::fs::copy(&behind, &path).unwrap();
     std::fs::remove_file(&behind).unwrap();
-    patch_version(&path, 8);
+    patch_version(&path, version);
 
-    assert_eq!(DocumentStore::migrate(&path).unwrap(), 8);
+    assert_eq!(DocumentStore::migrate(&path).unwrap(), version);
     let paths = |p: &Path| {
         let mut v: Vec<_> = DocumentStore::load(p)
             .unwrap()
@@ -296,6 +299,32 @@ fn migrating_v8_refuses_a_log_that_only_matches_by_catalog_shape() {
     // Explicit confirmation replays it.
     DocumentStore::migrate_replaying_legacy_log(&path).unwrap();
     assert_eq!(note_body(&path), "tan");
+    cleanup(&path);
+}
+
+#[rstest::rstest]
+#[case::v9(9)]
+#[case::v10(10)]
+fn older_store_reads_but_is_not_written_until_migrated(#[case] version: u32) {
+    let path = test_file_path(&format!("v{version}-read-only"));
+    cleanup(&path);
+    let mut store = DocumentStore::new();
+    store.add_str("# A\n").unwrap();
+    store.save(&path).unwrap();
+    patch_version(&path, version);
+
+    assert!(DocumentStore::open(&path).is_err());
+    let before = std::fs::read(&path).unwrap();
+    let mut storage = Storage::open(&path).unwrap();
+    let err = storage
+        .flush_catalog(&[], &[], &[], &[], TokenizerKind::Word, &[])
+        .unwrap_err();
+    assert!(
+        err.to_string().contains(&format!("format v{version}")),
+        "{err}"
+    );
+    drop(storage);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
     cleanup(&path);
 }
 
