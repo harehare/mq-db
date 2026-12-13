@@ -412,3 +412,25 @@ fn a_cancelled_transaction_commits_nothing() {
             .is_err()
     );
 }
+
+#[test]
+fn a_bounded_transaction_cannot_read_files_through_a_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let csv = dir.path().join("secret.csv");
+    std::fs::write(&csv, "a\nsecret\n").unwrap();
+    let mut store = DocumentStore::new();
+    let view = format!(
+        "CREATE VIEW v AS SELECT * FROM read_csv('{}')",
+        csv.display()
+    );
+    store.execute_transaction(&parsed(&[&view])).unwrap();
+
+    let refused = store
+        .execute_transaction_bounded(
+            &parsed(&["SELECT * FROM v"]),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap_err();
+    assert!(refused.to_string().contains("file access"), "{refused}");
+}

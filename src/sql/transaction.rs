@@ -43,12 +43,23 @@ impl DocumentStore {
         &mut self,
         statements: &[ParsedStatement],
     ) -> Result<Vec<QueryOutput>, TransactionError> {
+        self.transact(statements, false)
+    }
+
+    fn transact(
+        &mut self,
+        statements: &[ParsedStatement],
+        deny_files: bool,
+    ) -> Result<Vec<QueryOutput>, TransactionError> {
         let at = |statement, error| TransactionError { statement, error };
         if let Some(i) = statements.iter().position(|s| !s.can_roll_back()) {
             let error = MqdbError::SqlExec("not allowed in a transaction".into());
             return Err(at(Some(i), error));
         }
-        let engine = SqlEngine::new(self).map_err(|e| at(None, e))?;
+        let mut engine = SqlEngine::new(self).map_err(|e| at(None, e))?;
+        if deny_files {
+            engine = engine.deny_files();
+        }
         let out = engine.apply_together(statements)?;
         // Already committed; a failed compaction isn't an error.
         if let Err(e) = self.auto_vacuum() {
@@ -58,7 +69,8 @@ impl DocumentStore {
     }
 
     /// [`execute_transaction`](Self::execute_transaction), aborted once `limits`
-    /// are exceeded or `cancel` becomes true.
+    /// are exceeded or `cancel` becomes true. Meant for remote SQL, so file
+    /// access is refused, including through stored views.
     pub fn execute_transaction_bounded(
         &mut self,
         statements: &[ParsedStatement],
@@ -67,7 +79,7 @@ impl DocumentStore {
     ) -> Result<Vec<QueryOutput>, TransactionError> {
         let _limit_scope = LimitScope::enter(limits);
         let _cancel_scope = CancelScope::enter(cancel);
-        self.execute_transaction(statements)
+        self.transact(statements, true)
     }
 }
 
