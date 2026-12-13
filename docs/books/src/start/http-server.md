@@ -58,6 +58,7 @@ The secret is shown once and not stored. Put `entry` in the file (`{"keys": [ �
 | Scope | Allows |
 |---|---|
 | `read` | `POST /sql` for queries that change nothing |
+| | `POST /sql/transaction` needs the scope of every statement in it |
 | `write` | `INSERT`, `UPDATE`, `DELETE` |
 | `schema` | `CREATE`, `DROP`, `ALTER` and every other statement (anything not recognised counts as schema) |
 | `documents` | `PUT` and `DELETE /documents` |
@@ -104,10 +105,25 @@ If both `--api-key` and `--basic-auth` are set, either credential grants access.
 | `DELETE` | `/documents?path=notes/a.md` | (none) | Remove the document with that path; `404` if there is none. `--writable` only |
 | `GET` | `/metrics` | (none) | Prometheus text format; requires the API key like the query endpoints. See below |
 | `POST` | `/sql` | `{"query":"SELECT …"}` | Execute a SQL query, returns JSON rows |
+| `POST` | `/sql/transaction` | `{"statements":["…","…"]}` | Apply several statements together or none of them. `--writable` only. Returns `{"results":[…]}` |
 
 `/sql` returns values with their JSON types (numbers, strings, booleans, `null`). It rejects with `403` any statement that reads or writes files on the server: `read_markdown()`, `read_csv()`, `read_json()`, `COPY ... TO 'file'` and `ATTACH`.
 
 `path` is only a name inside the store: it must be relative, with no `..`, `.`, empty parts, backslashes or control characters (otherwise `400`). Nothing is written to the server's file system, and the change is durable when the request returns. Writes are one at a time; queries wait for the short write to finish.
+
+### Transactions
+
+A `/sql` request is its own transaction, and `BEGIN` and `COMMIT` are refused. To change several things together, send the statements to `POST /sql/transaction`:
+
+```bash
+curl -s http://127.0.0.1:7878/sql/transaction \
+  -H 'Content-Type: application/json' \
+  -d '{"statements":["UPDATE accounts SET balance = 90 WHERE id = 1","UPDATE accounts SET balance = 110 WHERE id = 2"]}'
+```
+
+They run in order and see each other's changes. If all succeed, the changes are published at once and `results` holds one result per statement. If one fails, none is applied, and the response names it (`{"error": …, "statement": 2}`, counted from 1).
+
+A statement that matches no rows is not a failure, so the ones after it still run. A request holds 1 to 100 statements, and every other request waits while it runs. `ATTACH`, `DETACH`, `COPY`, `PRAGMA`, file functions and `PUT /documents` cannot be part of a transaction.
 
 ### Large results
 
@@ -131,7 +147,7 @@ The query finishes before the first line is sent, so errors keep their status co
 
 `trace_id` and `parent_span_id` come from the request's W3C `traceparent` header; they are left out when the header is missing or malformed. The SQL text, the request body and the client address are never logged. Server errors (5xx) are logged at `warn`.
 
-`--slow-query-ms <N>` (env `MQ_DB_SLOW_QUERY_MS`) additionally logs every `/sql` request that took at least N milliseconds, as a `warn` line with `"msg":"slow query"`, whatever `--log-format` is. Spans are not exported: the trace id is only carried into the log.
+`--slow-query-ms <N>` (env `MQ_DB_SLOW_QUERY_MS`) additionally logs every `/sql` and `/sql/transaction` request that took at least N milliseconds, as a `warn` line with `"msg":"slow query"`, whatever `--log-format` is. Spans are not exported: the trace id is only carried into the log.
 
 ## Metrics
 

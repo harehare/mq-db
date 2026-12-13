@@ -36,8 +36,8 @@ pub struct SqlEngine<'a> {
     /// engines may share a thread or a session may move between threads.
     pub(super) session_id: u64,
     deny_files: bool,
-    limits: Option<QueryLimits>,
-    cancel: Option<Arc<AtomicBool>>,
+    pub(super) limits: Option<QueryLimits>,
+    pub(super) cancel: Option<Arc<AtomicBool>>,
 }
 
 impl<'a> SqlEngine<'a> {

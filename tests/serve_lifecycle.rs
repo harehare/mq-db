@@ -1716,3 +1716,79 @@ fn integrity_check_over_http_needs_the_metrics_scope() {
     s.read_to_string(&mut out).unwrap();
     assert_eq!(&out[9..12], "403", "{out}");
 }
+
+fn post_transaction(addr: &str, key: Option<&str>, statements: &[&str]) -> (u16, String) {
+    let body = serde_json::json!({ "statements": statements }).to_string();
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let auth = key.map(|k| format!("Api-Key: {k}\r\n")).unwrap_or_default();
+    write!(
+        s,
+        "POST /sql/transaction HTTP/1.1\r\nHost: x\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    let code = out[9..12].parse().unwrap();
+    (code, out.split("\r\n\r\n").nth(1).unwrap_or("").to_owned())
+}
+
+#[test]
+fn a_transaction_over_http_is_all_or_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let srv = start(&db, |c| {
+        c.args(["--port", "0", "--writable"]);
+    });
+    let (code, body) = post_transaction(
+        &srv.addr,
+        None,
+        &["CREATE TABLE t (a TEXT)", "INSERT INTO t VALUES ('1')"],
+    );
+    assert_eq!(code, 200, "{body}");
+
+    let (code, body) = post_transaction(
+        &srv.addr,
+        None,
+        &["INSERT INTO t VALUES ('2')", "SELECT * FROM missing"],
+    );
+    assert_eq!(code, 400, "{body}");
+    assert!(body.contains("\"statement\":2"), "{body}");
+    let (_, rows) = post_sql(&srv.addr, "SELECT a FROM t");
+    assert_eq!(rows.to_string().matches('1').count(), 1, "{rows}");
+    assert!(!rows.to_string().contains('2'), "{rows}");
+
+    assert_eq!(post_transaction(&srv.addr, None, &[]).0, 400);
+    assert_eq!(post_transaction(&srv.addr, None, &["SELECT 1"; 101]).0, 400);
+}
+
+#[test]
+fn a_transaction_needs_every_statements_scope_and_a_writable_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let read_only = start(&db, |c| {
+        c.args(["--port", "0"]);
+    });
+    assert_eq!(
+        post_transaction(&read_only.addr, None, &["SELECT 1"]).0,
+        403
+    );
+    drop(read_only);
+
+    let (writer, entry) = new_key("writer", "read,write");
+    let keys = dir.path().join("keys.json");
+    write_keys(&keys, &[&entry]);
+    let srv = start(&db, |c| {
+        c.args(["--port", "0", "--writable"])
+            .arg("--keys-file")
+            .arg(&keys);
+    });
+    let (code, body) = post_transaction(
+        &srv.addr,
+        Some(&writer),
+        &["SELECT 1", "CREATE TABLE t (a TEXT)"],
+    );
+    assert_eq!(code, 403, "{body}");
+    assert!(body.contains("schema"), "{body}");
+}

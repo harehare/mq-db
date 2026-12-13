@@ -170,6 +170,23 @@ impl ParsedStatement {
         }
     }
 
+    pub(super) fn can_roll_back(&self) -> bool {
+        if self.is_transaction_control() || self.needs_write_back() {
+            return false;
+        }
+        match &self.kind {
+            Kind::Meta(text) => !text
+                .get(..6)
+                .is_some_and(|h| h.eq_ignore_ascii_case("DETACH")),
+            Kind::Sql(stmt, _) => !matches!(
+                **stmt,
+                Statement::AttachDatabase { .. }
+                    | Statement::Copy { .. }
+                    | Statement::Pragma { .. }
+            ),
+        }
+    }
+
     /// Whether the outcome depends on stored rows and so reveals data: a key
     /// without read access must be refused.
     pub fn reads_existing_data(&self) -> bool {

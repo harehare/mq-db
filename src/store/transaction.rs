@@ -4,6 +4,19 @@ use super::*;
 impl DocumentStore {
     /// Snapshots state for rollback. Errors if a transaction is already open.
     pub(crate) fn begin_transaction(&self, session: u64) -> Result<(), MqdbError> {
+        self.snapshot_for(session, self.documents.clone(), self.content_hashes.clone())
+    }
+
+    pub(crate) fn begin_table_transaction(&self, session: u64) -> Result<(), MqdbError> {
+        self.snapshot_for(session, Vec::new(), FxHashMap::default())
+    }
+
+    fn snapshot_for(
+        &self,
+        session: u64,
+        documents: Vec<Document>,
+        content_hashes: FxHashMap<DocumentId, u64>,
+    ) -> Result<(), MqdbError> {
         // Snapshot must not observe a writer's half-applied mutation.
         let _catalog_guard = self.catalog_commit.lock().unwrap();
         let mut guard = self.tx_snapshot.lock().unwrap();
@@ -13,11 +26,11 @@ impl DocumentStore {
             ));
         }
         *guard = Some(TxSnapshot {
-            documents: self.documents.clone(),
+            documents,
             custom_tables: self.custom_tables.read().unwrap().clone(),
             views: self.views.read().unwrap().clone(),
             vector_indexes: self.vector_indexes.read().unwrap().clone(),
-            content_hashes: self.content_hashes.clone(),
+            content_hashes,
             owner: session,
             external_write: false,
             flush_pending: false,

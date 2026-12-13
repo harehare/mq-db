@@ -147,7 +147,10 @@ pub(crate) async fn serve_security(
     let started = Instant::now();
     // A write can't be abandoned (we'd answer 408 while it still commits), so read
     // the body under a deadline first; `/sql` hands the time left to the engine.
-    let may_write = matches!(request.uri().path(), "/sql" | "/documents");
+    let may_write = matches!(
+        request.uri().path(),
+        "/sql" | "/sql/transaction" | "/documents"
+    );
     if may_write {
         let limit = security.body_read_timeout;
         let d = security.timeout.map_or(limit, |t| t.min(limit));

@@ -86,6 +86,7 @@ mod summarize;
 #[cfg(test)]
 mod tests;
 mod text_edit;
+mod transaction;
 mod value;
 mod vector_index;
 mod window;
@@ -97,5 +98,6 @@ pub use limits::QueryLimits;
 pub use output::{QueryOutput, html_escape};
 pub use parsed::{ParsedStatement, StatementClass};
 pub use pragma::integrity_check;
+pub use transaction::TransactionError;
 pub use value::Value;
 pub use write_back::statement_needs_write_back;
