@@ -231,6 +231,20 @@ pub(crate) fn sql(args: SqlArgs) -> anyhow::Result<()> {
         );
     }
 
+    if parsed.is_integrity_check() {
+        if !files.is_empty() {
+            anyhow::bail!("PRAGMA integrity_check checks a store file, not --files");
+        }
+        let db = db.unwrap_or_else(|| DEFAULT_DB.into());
+        if !db.exists() {
+            anyhow::bail!("Store file not found: {}", db.display());
+        }
+        let out = mq_db::sql::integrity_check(&db, Default::default(), Default::default())
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        print_output(&out, format);
+        return Ok(());
+    }
+
     let needs_blocks = write_back || !attach.is_empty() || parsed.needs_blocks();
     // A plain read never needs the whole store in memory.
     let lazy = needs_blocks && !write_back && parsed.class() == StatementClass::Read;
@@ -257,6 +271,12 @@ pub(crate) fn sql(args: SqlArgs) -> anyhow::Result<()> {
         SqlEngine::new(&store).and_then(|e| e.execute_parsed(&parsed))
     }
     .map_err(|e| anyhow::anyhow!("{}", e))?;
+    print_output(&out, format);
+
+    Ok(())
+}
+
+fn print_output(out: &mq_db::QueryOutput, format: OutputFormat) {
     match format {
         OutputFormat::Table => print!("{}", out.to_table()),
         OutputFormat::Json => print!("{}", out.to_json()),
@@ -265,8 +285,6 @@ pub(crate) fn sql(args: SqlArgs) -> anyhow::Result<()> {
         OutputFormat::Markdown => print!("{}", out.to_markdown_table()),
         OutputFormat::Html => print!("{}", out.to_html_table()),
     }
-
-    Ok(())
 }
 
 pub(crate) fn repl(args: ReplArgs) -> anyhow::Result<()> {

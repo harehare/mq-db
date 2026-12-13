@@ -313,10 +313,22 @@ impl Groups {
 
     /// The next complete group, or `None` at the end of the usable log.
     pub fn next_group(&mut self) -> Option<Group> {
+        self.next_group_polled(|| Ok(())).unwrap_or_default()
+    }
+
+    /// [`next_group`](Self::next_group) calling `poll` before each record, so a
+    /// large group can be abandoned.
+    pub(crate) fn next_group_polled(
+        &mut self,
+        mut poll: impl FnMut() -> Result<(), MqdbError>,
+    ) -> Result<Option<Group>, MqdbError> {
         let mut pages: Vec<(u32, PageImage)> = Vec::new();
         let mut consumed = 0u64;
         loop {
-            let (kind, p) = self.record()?;
+            poll()?;
+            let Some((kind, p)) = self.record() else {
+                return Ok(None);
+            };
             consumed += 5 + p.len() as u64 + 4;
             match kind {
                 KIND_PAGE if p.len() == 4 + PAGE_SIZE => {
@@ -338,11 +350,11 @@ impl Groups {
                         superblock: sb,
                     };
                     self.committed_end += consumed;
-                    return Some(Group { pages, commit });
+                    return Ok(Some(Group { pages, commit }));
                 }
                 _ => {
                     self.damaged = true;
-                    return None;
+                    return Ok(None);
                 }
             }
         }
@@ -490,6 +502,32 @@ mod tests {
     #[test]
     fn crc_matches_the_standard_check_value() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn polling_can_abandon_a_group() {
+        let (_d, p) = tmp();
+        create(
+            &p,
+            Header {
+                timeline: 7,
+                base_generation: 4,
+                base_digest: 0,
+            },
+        )
+        .unwrap();
+        write_groups(&p, &[(vec![(10, 1), (11, 2)], commit(5, 12))]);
+        let mut g = Groups::open(&p).unwrap();
+        let mut left = 2;
+        let out = g.next_group_polled(|| {
+            left -= 1;
+            if left == 0 {
+                Err(wal_err("stop"))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(out.is_err());
     }
 
     #[test]

@@ -100,8 +100,17 @@ pub(crate) fn check(args: CheckArgs) -> anyhow::Result<()> {
                 show(report.committed_pages.map(|v| v.to_string())),
                 show(report.physical_pages.map(|v| v.to_string()))
             );
+            if let Some([a, b]) = report.superblocks {
+                println!("  Superblocks   A {a}, B {b}");
+            }
+            if let Some(n) = report.unreachable_pages {
+                println!("  Unreachable   {n}");
+            }
             if let Some(w) = &report.wal {
                 println!("  Log           timeline {} ({})", w.timeline, w.state);
+            }
+            for w in &report.warnings {
+                println!("  WARNING  {w}");
             }
             if report.ok {
                 println!("\n  OK");

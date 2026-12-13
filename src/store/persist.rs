@@ -350,28 +350,14 @@ impl DocumentStore {
             .map(|s| s.generation())
     }
 
-    /// Reads and checks every reachable page without the write lock. Returns
-    /// `(documents, blocks)`.
+    /// Reads and checks every reachable page without the write lock, failing on
+    /// the first problem. Returns `(documents, blocks)`.
     pub fn verify(path: impl AsRef<Path>) -> Result<(usize, usize), MqdbError> {
-        let mut storage = Storage::open_read_only(path.as_ref())?;
-        let (entries, custom_tables, _hashes, _views, _tokenizer, vector_indexes) =
-            storage.load_catalog()?;
-        let mut blocks = 0usize;
-        for e in &entries {
-            blocks += storage.read_blocks(e.first_block_page, e.num_blocks)?.len();
-            decode_zone_map(&e.zone_map_bytes)?;
-            if e.index_start_page > 0 {
-                let bytes = storage.read_index_bytes(e.index_start_page)?;
-                crate::indexes::DocumentIndex::from_bytes(&bytes)?;
-            }
+        let found = crate::storage::integrity::inspect(path.as_ref())?;
+        match found.problems.into_iter().next() {
+            Some(problem) => Err(MqdbError::Storage(problem)),
+            None => Ok((found.documents, found.blocks)),
         }
-        for ct in &custom_tables {
-            storage.read_table_rows(ct.first_row_page, ct.num_rows, ct.columns.len())?;
-        }
-        for v in &vector_indexes {
-            crate::vector::HnswIndex::from_bytes(&storage.read_index_bytes(v.first_page)?)?;
-        }
-        Ok((entries.len(), blocks))
     }
 
     /// Opens a `.mq-db` file reading only the catalog and zone maps. See
@@ -446,6 +432,7 @@ impl DocumentStore {
             store_spans: true,
             tokenizer,
             storage: Mutex::new(Some(storage)),
+            source: Some(path.as_ref().to_path_buf()),
             doc_indexes: vec![None; cap],
             lazy: None,
             custom_tables: RwLock::new(custom_tables),
@@ -539,6 +526,7 @@ impl DocumentStore {
             store_spans: true,
             tokenizer,
             storage: Mutex::new(None),
+            source: Some(path.to_path_buf()),
             doc_indexes: vec![None; cap],
             custom_tables: RwLock::new(custom_tables),
             views: RwLock::new(views),
@@ -588,6 +576,7 @@ impl DocumentStore {
             store_spans: true,
             tokenizer,
             storage: Mutex::new(None),
+            source: Some(path.as_ref().to_path_buf()),
             doc_indexes: vec![None; cap],
             lazy: None,
             custom_tables: RwLock::new(FxHashMap::default()),

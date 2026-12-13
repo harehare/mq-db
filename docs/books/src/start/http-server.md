@@ -61,7 +61,7 @@ The secret is shown once and not stored. Put `entry` in the file (`{"keys": [ â€
 | `write` | `INSERT`, `UPDATE`, `DELETE` |
 | `schema` | `CREATE`, `DROP`, `ALTER` and every other statement (anything not recognised counts as schema) |
 | `documents` | `PUT` and `DELETE /documents` |
-| `metrics` | `GET /metrics` and `/version` |
+| `metrics` | `GET /metrics` and `/version`; with `read`, also `PRAGMA integrity_check` |
 
 ### Expiry
 

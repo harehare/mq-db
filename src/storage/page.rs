@@ -100,6 +100,8 @@ pub struct PageFile {
     pub version: u32,
     /// Redo log every page write is copied to, when the store has one.
     wal: Option<crate::wal::Writer>,
+    /// Ids of pages referenced, while the integrity check is collecting them.
+    pub(crate) read_log: Option<Vec<u32>>,
 }
 
 impl PageFile {
@@ -118,6 +120,7 @@ impl PageFile {
             header_dirty: false,
             version: FILE_VERSION,
             wal: None,
+            read_log: None,
         };
         page_file.write_file_header()?;
         Ok(page_file)
@@ -199,10 +202,27 @@ impl PageFile {
             header_dirty: false,
             version,
             wal: None,
+            read_log: None,
         })
     }
 
+    /// Takes in pages appended since the file was opened.
+    pub(crate) fn refresh_len(&mut self) -> Result<(), MqdbError> {
+        let pages = self.file.metadata()?.len() / PAGE_SIZE as u64;
+        self.num_pages = self.num_pages.max(u32::try_from(pages).unwrap_or(u32::MAX));
+        Ok(())
+    }
+
     pub fn read_page(&mut self, page_id: u32) -> Result<[u8; PAGE_SIZE], MqdbError> {
+        let page = self.probe_page(page_id)?;
+        if let Some(log) = &mut self.read_log {
+            log.push(page_id);
+        }
+        Ok(page)
+    }
+
+    /// [`read_page`](Self::read_page) for a look that is not a reference.
+    pub(crate) fn probe_page(&mut self, page_id: u32) -> Result<[u8; PAGE_SIZE], MqdbError> {
         if page_id >= self.num_pages {
             return Err(invalid_data(format!("page out of bounds: {page_id}")));
         }

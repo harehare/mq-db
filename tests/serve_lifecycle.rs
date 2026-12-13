@@ -1685,3 +1685,34 @@ fn max_body_bytes_bounds_the_request_body(
     });
     assert_eq!(put_doc(&srv.addr, "big.md", &"a".repeat(content)).0, status);
 }
+
+#[test]
+fn integrity_check_over_http_needs_the_metrics_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let srv = start(&db, |c| {
+        c.args(["--port", "0"]);
+    });
+    let (code, body) = post_sql(&srv.addr, "PRAGMA integrity_check");
+    assert_eq!(code, 200, "{body}");
+    assert!(body.to_string().contains("ok"), "{body}");
+
+    let (secret, entry) = new_key("reader", "read");
+    let keys = dir.path().join("keys.json");
+    write_keys(&keys, &[&entry]);
+    let srv = start(&db, |c| {
+        c.args(["--port", "0"]).arg("--keys-file").arg(&keys);
+    });
+    let body = r#"{"query":"PRAGMA integrity_check"}"#;
+    let mut s = TcpStream::connect(&srv.addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(
+        s,
+        "POST /sql HTTP/1.1\r\nHost: x\r\nApi-Key: {secret}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    assert_eq!(&out[9..12], "403", "{out}");
+}
