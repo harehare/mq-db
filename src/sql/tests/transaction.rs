@@ -327,9 +327,8 @@ fn a_transaction_applies_every_statement_or_none() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("s.mq-db");
     DocumentStore::new().save(&db).unwrap();
-    let store = DocumentStore::open(&db).unwrap();
-    let engine = SqlEngine::new(&store).unwrap();
-    engine
+    let mut store = DocumentStore::open(&db).unwrap();
+    store
         .execute_transaction(&parsed(&[
             "CREATE TABLE t (id TEXT, emb TEXT)",
             "INSERT INTO t VALUES ('1', '[1,0]')",
@@ -337,7 +336,7 @@ fn a_transaction_applies_every_statement_or_none() {
         ]))
         .unwrap();
 
-    let failed = engine
+    let failed = store
         .execute_transaction(&parsed(&[
             "INSERT INTO t VALUES ('2', '[0,1]')",
             "CREATE VIEW v AS SELECT * FROM t",
@@ -355,13 +354,19 @@ fn a_transaction_applies_every_statement_or_none() {
             .text_rows()
     };
     assert_eq!(ids(&store), [["1"]]);
-    assert!(engine.execute("SELECT * FROM v").is_err());
+    assert!(
+        SqlEngine::new(&store)
+            .unwrap()
+            .execute("SELECT * FROM v")
+            .is_err()
+    );
     assert!(store.find_vector_index("t", "emb").is_some());
     let reopened = DocumentStore::load(&db).unwrap();
     assert_eq!(ids(&reopened), [["1"]]);
     assert!(crate::backup::check(&db).ok);
 
     // Nothing is left open.
+    let engine = SqlEngine::new(&store).unwrap();
     engine.execute("BEGIN").unwrap();
 }
 
@@ -375,24 +380,29 @@ fn a_transaction_applies_every_statement_or_none() {
 #[case("COPY (SELECT 1) TO 'x.csv'")]
 #[case("UPDATE blocks SET content = 'x'")]
 fn a_transaction_refuses_what_it_cannot_undo(#[case] sql: &str) {
-    let store = DocumentStore::new();
-    let engine = SqlEngine::new(&store).unwrap();
-    let refused = engine
+    let mut store = DocumentStore::new();
+    let refused = store
         .execute_transaction(&parsed(&["CREATE TABLE t (a TEXT)", sql]))
         .unwrap_err();
     assert_eq!(refused.statement, Some(1));
-    assert!(engine.execute("SELECT * FROM t").is_err());
+    assert!(
+        SqlEngine::new(&store)
+            .unwrap()
+            .execute("SELECT * FROM t")
+            .is_err()
+    );
 }
 
 #[test]
 fn a_cancelled_transaction_commits_nothing() {
-    let store = DocumentStore::new();
-    let engine = SqlEngine::new(&store)
-        .unwrap()
-        .cancel_on(std::sync::Arc::new(true.into()));
+    let mut store = DocumentStore::new();
     assert!(
-        engine
-            .execute_transaction(&parsed(&["CREATE TABLE t (a TEXT)"]))
+        store
+            .execute_transaction_bounded(
+                &parsed(&["CREATE TABLE t (a TEXT)"]),
+                Default::default(),
+                std::sync::Arc::new(true.into()),
+            )
             .is_err()
     );
     assert!(

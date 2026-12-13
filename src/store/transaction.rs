@@ -38,15 +38,20 @@ impl DocumentStore {
         Ok(())
     }
 
-    /// Publishes deferred changes; on failure the transaction stays open.
+    /// Publishes deferred changes; on failure the transaction stays open,
+    /// except after [`MqdbError::CommitUncertain`].
     pub(crate) fn commit_transaction(&self) -> Result<(), MqdbError> {
         let _catalog_guard = self.catalog_commit.lock().unwrap();
         let pending = match self.tx_snapshot.lock().unwrap().as_ref() {
             Some(tx) => tx.flush_pending,
             None => return Err(MqdbError::SqlExec("no transaction is in progress".into())),
         };
-        if pending {
-            self.write_catalog(true)?;
+        if pending && let Err(e) = self.write_catalog(true) {
+            if matches!(e, MqdbError::CommitUncertain(_)) {
+                // Rolling back could contradict what recovery replays.
+                self.tx_snapshot.lock().unwrap().take();
+            }
+            return Err(e);
         }
         self.tx_snapshot.lock().unwrap().take();
         Ok(())

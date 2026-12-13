@@ -22,8 +22,8 @@ use axum::{
 };
 use futures_util::stream;
 use mq_db::{
-    DocumentStore, SqlEngine,
-    sql::{ParsedStatement, StatementClass, TransactionError, integrity_check},
+    DocumentStore, MqdbError, SqlEngine,
+    sql::{ParsedStatement, StatementClass, integrity_check},
 };
 use serde::Deserialize;
 
@@ -137,6 +137,15 @@ fn require_for_statement(
     Ok(())
 }
 
+/// The status of a failed statement; an unknown commit is not the client's fault.
+fn failure_status(e: &MqdbError) -> StatusCode {
+    if matches!(e, MqdbError::CommitUncertain(_)) {
+        StatusCode::INTERNAL_SERVER_ERROR
+    } else {
+        StatusCode::BAD_REQUEST
+    }
+}
+
 fn statement_err(
     status: StatusCode,
     statement: Option<usize>,
@@ -167,7 +176,7 @@ pub(crate) async fn serve_transaction(
     require_writable(&state)?;
     let mut statements = Vec::new();
     for (i, sql) in req.statements.iter().enumerate() {
-        let parsed = ParsedStatement::parse(sql)
+        let parsed = ParsedStatement::parse_single(sql)
             .map_err(|e| statement_err(StatusCode::BAD_REQUEST, Some(i), e))?;
         require_for_statement(&access, &parsed)?;
         if parsed.touches_files() {
@@ -195,20 +204,7 @@ pub(crate) async fn serve_transaction(
         let _permit = permit;
         let _abort = AbortOnPanic;
         let started = Instant::now();
-        let out = SqlEngine::new(&guard)
-            .map_err(|error| TransactionError {
-                statement: None,
-                error,
-            })
-            .and_then(|e| {
-                e.deny_files()
-                    .with_limits(limits)
-                    .cancel_on(flag)
-                    .execute_transaction(&statements)
-            });
-        if out.is_ok() {
-            let _ = guard.auto_vacuum();
-        }
+        let out = guard.execute_transaction_bounded(&statements, limits, flag);
         metrics.observe_query("transaction", started.elapsed());
         out
     });
@@ -220,7 +216,7 @@ pub(crate) async fn serve_transaction(
                 "Request timed out",
             )
         } else {
-            statement_err(StatusCode::BAD_REQUEST, e.statement, e.error)
+            statement_err(failure_status(&e.error), e.statement, e.error)
         }
     })?;
     let results: Vec<_> = results.iter().map(|o| o.to_json_value()).collect();
@@ -346,7 +342,7 @@ fn respond(
         if e.is_timeout() {
             err(StatusCode::REQUEST_TIMEOUT, "Request timed out")
         } else {
-            err(StatusCode::BAD_REQUEST, e)
+            err(failure_status(&e), e)
         }
     })?;
     if !accepts_ndjson(headers) {

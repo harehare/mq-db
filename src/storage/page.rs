@@ -328,26 +328,23 @@ impl PageFile {
         self.wal.as_ref().map(|w| w.header)
     }
 
-    /// Logs and syncs the commit before the superblock changes.
-    pub(crate) fn wal_commit(
+    /// The log record for a commit, or `None` without a redo log.
+    pub(crate) fn wal_record(
         &mut self,
         generation: u64,
         catalog_root: u32,
         slot: u32,
         superblock: &[u8; PAGE_SIZE],
-    ) -> Result<(), MqdbError> {
+    ) -> Result<Option<crate::wal::Commit>, MqdbError> {
         if self.wal.is_none() {
-            return Ok(());
+            return Ok(None);
         }
         let root_digest = crate::storage::catalog::catalog_fingerprint(self, catalog_root)?;
-        let Some(wal) = &mut self.wal else {
-            return Ok(());
-        };
         let millis = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        wal.commit(&crate::wal::Commit {
+        Ok(Some(crate::wal::Commit {
             generation,
             unix_millis: millis,
             committed_pages: self.num_pages,
@@ -355,7 +352,15 @@ impl PageFile {
             slot,
             root_digest,
             superblock: Box::new(*superblock),
-        })
+        }))
+    }
+
+    /// Logs and syncs the commit.
+    pub(crate) fn wal_commit(&mut self, record: &crate::wal::Commit) -> Result<(), MqdbError> {
+        match &mut self.wal {
+            Some(wal) => wal.commit(record),
+            None => Ok(()),
+        }
     }
 
     /// Durably flush appended data before publishing a new catalog root.

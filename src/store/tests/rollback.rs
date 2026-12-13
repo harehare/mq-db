@@ -89,3 +89,40 @@ fn rollback_appended_rows_ignores_unknown_table_and_zero_count() {
     store.rollback_appended_rows("missing", 3);
     store.rollback_appended_rows("missing", 0);
 }
+
+#[test]
+fn a_commit_that_reached_the_log_is_not_rolled_back() {
+    use crate::sql::ParsedStatement;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("s.mq-db");
+    DocumentStore::new().save(&db).unwrap();
+    let mut store = DocumentStore::open(&db).unwrap();
+    store.enable_wal().unwrap();
+    store.execute_sql_mut("CREATE TABLE t (x TEXT)").unwrap();
+    store
+        .storage
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .fail_superblock_write_for_test();
+
+    let batch = ["INSERT INTO t VALUES ('a')", "INSERT INTO t VALUES ('b')"]
+        .map(|s| ParsedStatement::parse_single(s).unwrap());
+    let failed = store.execute_transaction(&batch).unwrap_err();
+    assert!(
+        matches!(failed.error, MqdbError::CommitUncertain(_)),
+        "{failed}"
+    );
+    assert_eq!(store.custom_tables.read().unwrap()["t"].rows.len(), 2);
+    assert!(store.execute_sql_mut("INSERT INTO t VALUES ('c')").is_err());
+    assert!(store.vacuum(&db).is_err());
+    drop(store);
+
+    let reopened = DocumentStore::open(&db).unwrap();
+    assert_eq!(
+        reopened.custom_tables.read().unwrap()["t"].rows,
+        [["a"], ["b"]]
+    );
+}

@@ -78,6 +78,10 @@ pub struct Storage {
     generation: u64,
     /// Document segments of the committed catalog, reused by the next commit.
     catalog_segments: Vec<CatalogSegment>,
+    /// A commit may or may not be durable; publishing again could overwrite it.
+    commit_uncertain: bool,
+    #[cfg(test)]
+    fail_superblock_write: bool,
 }
 
 const PAGE_TYPE_SUPERBLOCK: u32 = 7;
@@ -522,6 +526,20 @@ impl Storage {
         self.page_file.version = FILE_VERSION;
     }
 
+    pub(crate) fn check_commit_certain(&self) -> Result<(), MqdbError> {
+        if self.commit_uncertain {
+            return Err(MqdbError::Storage(
+                "an earlier commit's outcome is unknown; reopen the store before writing".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_superblock_write_for_test(&mut self) {
+        self.fail_superblock_write = true;
+    }
+
     /// Reads which commit a store file is at without taking the write lock,
     /// so it can be used on a file another process is writing.
     pub fn peek_commit(path: &Path) -> Result<CommitState, MqdbError> {
@@ -641,6 +659,9 @@ impl Storage {
             catalog_root,
             generation,
             catalog_segments: Vec::new(),
+            commit_uncertain: false,
+            #[cfg(test)]
+            fail_superblock_write: false,
         })
     }
     /// Create a new empty database file. Writes file header + empty catalog.
@@ -677,6 +698,9 @@ impl Storage {
             catalog_root,
             generation: 1,
             catalog_segments: Vec::new(),
+            commit_uncertain: false,
+            #[cfg(test)]
+            fail_superblock_write: false,
         })
     }
 
@@ -856,6 +880,7 @@ impl Storage {
         tokenizer: TokenizerKind,
         vector_indexes: &[VectorIndexEntry],
     ) -> Result<(), MqdbError> {
+        self.check_commit_certain()?;
         if self.page_file.version == page::SUPERBLOCK_VERSION {
             return Err(invalid_data(
                 "store file is format v8; migrate it before writing",
@@ -896,15 +921,36 @@ impl Storage {
             SUPERBLOCK_A
         };
         let commit = superblock_page(slot, generation, catalog_root, self.page_file.num_pages);
-        // Write-ahead: the log has the commit durably before the store file does.
-        self.page_file
-            .wal_commit(generation, catalog_root, slot, &commit)?;
-        self.page_file.write_page_unlogged(slot, &commit)?;
-        self.page_file.sync_all()?;
+        let record = self
+            .page_file
+            .wal_record(generation, catalog_root, slot, &commit)?;
+        // From here a failure leaves the commit possibly durable.
+        if let Err(e) = self.write_commit(record, slot, &commit) {
+            self.commit_uncertain = true;
+            return Err(MqdbError::CommitUncertain(e.to_string()));
+        }
         self.catalog_root = catalog_root;
         self.generation = generation;
         self.catalog_segments = segments;
         Ok(())
+    }
+
+    fn write_commit(
+        &mut self,
+        record: Option<crate::wal::Commit>,
+        slot: u32,
+        superblock: &[u8; page::PAGE_SIZE],
+    ) -> Result<(), MqdbError> {
+        // Write-ahead: the log has the commit durably before the store file does.
+        if let Some(record) = record {
+            self.page_file.wal_commit(&record)?;
+        }
+        #[cfg(test)]
+        if self.fail_superblock_write {
+            return Err(std::io::Error::other("injected superblock write failure").into());
+        }
+        self.page_file.write_page_unlogged(slot, superblock)?;
+        self.page_file.sync_all()
     }
 
     /// Read the catalog.

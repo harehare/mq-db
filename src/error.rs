@@ -13,6 +13,11 @@ pub enum MqdbError {
     #[error("Storage error: {0}")]
     Storage(String),
 
+    /// The commit failed after it may have become durable; reopening the store
+    /// settles whether it applied.
+    #[error("commit outcome unknown, reopen the store: {0}")]
+    CommitUncertain(String),
+
     #[error("Document not found: id={0}")]
     DocumentNotFound(u32),
 

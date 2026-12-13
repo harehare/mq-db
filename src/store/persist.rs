@@ -228,6 +228,10 @@ impl DocumentStore {
         let path = path.as_ref();
         let pages_before = {
             let guard = self.storage.lock().unwrap();
+            if let Some(storage) = guard.as_ref() {
+                // A rewrite would publish over the unsettled commit.
+                storage.check_commit_certain()?;
+            }
             let Some(storage) = guard.as_ref() else {
                 return Err(MqdbError::Storage(
                     "vacuum requires a store opened from a file (DocumentStore::open) — \
@@ -320,7 +324,9 @@ impl DocumentStore {
             return Ok(None);
         }
         let (path, pages) = match self.storage.lock().unwrap().as_ref() {
-            Some(s) if s.wal_header().is_none() => (s.path().to_path_buf(), s.num_pages()),
+            Some(s) if s.wal_header().is_none() && s.check_commit_certain().is_ok() => {
+                (s.path().to_path_buf(), s.num_pages())
+            }
             _ => return Ok(None),
         };
         if !self.auto_vacuum.due(pages) {

@@ -10,6 +10,7 @@ use sqlparser::ast::{
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
+use sqlparser::tokenizer::{Token, Tokenizer};
 use std::ops::ControlFlow;
 
 /// A SQL statement ready to run with [`SqlEngine::execute_parsed`](super::SqlEngine::execute_parsed)
@@ -64,6 +65,22 @@ impl ParsedStatement {
             Statement::Explain { .. } => "explain",
             _ => "other",
         }
+    }
+
+    /// [`parse`](Self::parse), but refuses a second statement instead of
+    /// ignoring it.
+    pub fn parse_single(sql: &str) -> Result<Self, MqdbError> {
+        let tokens = Tokenizer::new(&GenericDialect {}, sql)
+            .tokenize()
+            .map_err(|e| MqdbError::SqlParse(e.to_string()))?;
+        if tokens
+            .iter()
+            .skip_while(|t| **t != Token::SemiColon)
+            .any(|t| !matches!(t, Token::SemiColon | Token::Whitespace(_)))
+        {
+            return Err(MqdbError::SqlParse("expected a single statement".into()));
+        }
+        Self::parse(sql)
     }
 
     /// Parses the first statement of `sql`.
@@ -456,6 +473,20 @@ mod tests {
             ParsedStatement::parse(sql).unwrap().touches_files(),
             expected
         );
+    }
+
+    #[rstest]
+    #[case("DELETE FROM t", true)]
+    #[case("DELETE FROM t; ; -- done", true)]
+    #[case("INSERT INTO t VALUES ('a;b') /* ; */", true)]
+    #[case("SHOW TABLES;", true)]
+    #[case("DELETE FROM t; DELETE FROM u", false)]
+    #[case("SHOW TABLES; DELETE FROM t", false)]
+    #[case("DESC t; DELETE FROM t", false)]
+    #[case("SUMMARIZE t; DELETE FROM t", false)]
+    #[case("DETACH x; DELETE FROM t", false)]
+    fn parse_single_refuses_a_second_statement(#[case] sql: &str, #[case] ok: bool) {
+        assert_eq!(ParsedStatement::parse_single(sql).is_ok(), ok, "{sql}");
     }
 
     #[test]
