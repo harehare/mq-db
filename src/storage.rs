@@ -389,23 +389,35 @@ fn pending_commit(
     if c.generation != db_generation + 1 || db_generation == 0 {
         return Ok(None);
     }
-    // Redo only if the log provably continues this file.
     let mut groups = wal::Groups::open(wal_path)?;
     let mut redo = None;
-    // The first commit is vouched for by the header's base fingerprint.
-    let mut proven = header.base_generation == db_generation
-        && header.base_digest == superblock_fingerprint(db, page_file);
-    let mut weak = proven;
+    let mut at_store = None;
     while let Some(g) = groups.next_group() {
-        if g.commit.generation == db_generation
-            && let Some((_, slot, image)) = db
-        {
-            proven = commit_matches_file(&g.commit, *slot, image, page_file);
-            weak = false;
+        if g.commit.generation == db_generation {
+            at_store = Some(g.commit.clone());
         }
         redo = Some(g);
     }
-    Ok(redo.filter(|_| proven).map(|g| (g, weak)))
+    // Redo only if the log provably continues this file.
+    let weak = log_continuation(header, at_store.as_ref(), db, page_file);
+    Ok(redo.zip(weak))
+}
+
+/// Whether a log continues the file, judged by its last commit at the file's
+/// generation, else by its header. `Some(true)` if only the header vouches.
+fn log_continuation(
+    header: crate::wal::Header,
+    at_store: Option<&crate::wal::Commit>,
+    db: &Option<(u64, u32, Box<[u8; crate::storage::page::PAGE_SIZE]>)>,
+    page_file: &mut PageFile,
+) -> Option<bool> {
+    let (generation, slot, image) = db.as_ref()?;
+    match at_store {
+        Some(c) => commit_matches_file(c, *slot, image, page_file).then_some(false),
+        None => (header.base_generation == *generation
+            && header.base_digest == superblock_fingerprint(db, page_file))
+        .then_some(true),
+    }
 }
 
 /// For migration: applies a commit left only in an old-format store's log.
@@ -513,7 +525,7 @@ impl Storage {
     /// Reads which commit a store file is at without taking the write lock,
     /// so it can be used on a file another process is writing.
     pub fn peek_commit(path: &Path) -> Result<CommitState, MqdbError> {
-        let mut page_file = PageFile::open(path)?;
+        let mut page_file = PageFile::open_read_only(path)?;
         let physical_pages = page_file.num_pages;
         let mut best: Option<CommitState> = None;
         for slot in [SUPERBLOCK_A, SUPERBLOCK_B] {
@@ -779,6 +791,21 @@ impl Storage {
             return Ok(Vec::new());
         }
 
+        let bytes = self.read_block_chain(first_page)?;
+        let mut blocks = Vec::with_capacity((num_blocks as usize).min(bytes.len()));
+        let mut offset = 0usize;
+        for _ in 0..num_blocks {
+            let (block, consumed) = decode_block(&bytes[offset..])?;
+            offset = offset
+                .checked_add(consumed)
+                .ok_or_else(|| invalid_data("block byte offset overflow"))?;
+            blocks.push(block);
+        }
+
+        Ok(blocks)
+    }
+
+    fn read_block_chain(&mut self, first_page: u32) -> Result<Vec<u8>, MqdbError> {
         let mut bytes = Vec::new();
         let mut page_id = first_page;
         let mut visited = HashSet::new();
@@ -816,17 +843,7 @@ impl Storage {
             first = false;
         }
 
-        let mut blocks = Vec::with_capacity((num_blocks as usize).min(bytes.len()));
-        let mut offset = 0usize;
-        for _ in 0..num_blocks {
-            let (block, consumed) = decode_block(&bytes[offset..])?;
-            offset = offset
-                .checked_add(consumed)
-                .ok_or_else(|| invalid_data("block byte offset overflow"))?;
-            blocks.push(block);
-        }
-
-        Ok(blocks)
+        Ok(bytes)
     }
 
     /// Save catalog (call after all write_document calls).
@@ -1161,7 +1178,7 @@ impl Storage {
         if first_page == 0 || num_rows == 0 {
             return Ok((Vec::new(), Vec::new()));
         }
-        let (head_type, _, _, _) = parse_page_header(&self.page_file.read_page(first_page)?);
+        let (head_type, _, _, _) = parse_page_header(&self.page_file.probe_page(first_page)?);
         if head_type != PAGE_TYPE_TABLE_DIR {
             let bytes = self.read_len_prefixed_chain(first_page, PAGE_TYPE_TABLE_DATA)?;
             return Ok((

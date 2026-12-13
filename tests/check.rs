@@ -189,6 +189,33 @@ fn pragma_reports_damage_and_needs_a_file() {
     assert!(engine.execute("PRAGMA integrity_check").is_err());
 }
 
+#[cfg(unix)]
+#[test]
+fn a_store_without_write_access_can_be_checked() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let db = store(dir.path());
+    std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let open = DocumentStore::open_lazy(&db).unwrap();
+    assert_eq!(pragma(&open), [["ok", "ok"]]);
+}
+
+#[test]
+fn a_log_one_commit_ahead_is_redo_pending() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = store(dir.path());
+    let mut s = DocumentStore::open(&db).unwrap();
+    s.enable_wal().unwrap();
+    s.upsert_document(Path::new("x.md"), "# X\n").unwrap();
+    let before = std::fs::read(&db).unwrap();
+    s.upsert_document(Path::new("y.md"), "# Y\n").unwrap();
+    drop(s);
+    std::fs::write(&db, before).unwrap();
+    let r = backup::check(&db);
+    assert!(r.ok, "{:?}", r.problems);
+    assert_eq!(r.wal.unwrap().state, "redo_pending");
+}
+
 #[test]
 fn a_check_beside_a_live_writer_finds_nothing() {
     let dir = tempfile::tempdir().unwrap();

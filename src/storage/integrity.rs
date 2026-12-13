@@ -46,15 +46,17 @@ impl Owners {
         let result = read(storage);
         let mut ids = storage.page_file.read_log.take().unwrap_or_default();
         ids.sort_unstable();
-        ids.dedup();
         for id in ids {
             if id >= self.committed {
                 out.problems
                     .push(format!("{name}: page {id} is past the committed end"));
             }
             if let Some(other) = self.pages.insert(id, name.to_string()) {
-                out.problems
-                    .push(format!("page {id} is used by both {other} and {name}"));
+                out.problems.push(if other == name {
+                    format!("page {id} is referenced twice by {name}")
+                } else {
+                    format!("page {id} is used by both {other} and {name}")
+                });
             }
         }
         result
@@ -174,6 +176,10 @@ pub(crate) fn inspect(path: &Path) -> Result<Inspection, MqdbError> {
                 out.problems.push(format!("{name} is catalogued twice"));
             }
             let blocks = owners.track(&mut storage, &name, &mut out, |s| {
+                // An empty document still owns a page, which `read_blocks` skips.
+                if entry.num_blocks == 0 && entry.first_block_page != 0 {
+                    s.read_block_chain(entry.first_block_page)?;
+                }
                 s.read_blocks(entry.first_block_page, entry.num_blocks)
             });
             let zone_map = decode_zone_map(&entry.zone_map_bytes)
@@ -212,9 +218,18 @@ pub(crate) fn inspect(path: &Path) -> Result<Inspection, MqdbError> {
             limits::check()?;
             let name = format!("table {}", table.name);
             table_rows.insert(table.name.as_str(), table);
-            owners.track(&mut storage, &name, &mut out, |s| {
+            let rows = owners.track(&mut storage, &name, &mut out, |s| {
                 s.read_table_rows(table.first_row_page, table.num_rows, table.columns.len())
             });
+            if let Some(rows) = rows
+                && rows.len() != table.num_rows as usize
+            {
+                out.problems.push(format!(
+                    "{name} records {} rows but holds {}",
+                    table.num_rows,
+                    rows.len()
+                ));
+            }
         }
         for entry in &vector_indexes {
             limits::check()?;
@@ -299,8 +314,7 @@ pub(crate) fn inspect_wal(path: &Path, wal_path: &Path) -> Result<WalInspection,
     let mut problems = Vec::new();
     let mut last: Option<wal::Commit> = None;
     let mut at_store: Option<wal::Commit> = None;
-    while let Some(group) = groups.next_group() {
-        limits::check()?;
+    while let Some(group) = groups.next_group_polled(limits::check)? {
         let c = group.commit;
         let previous = last
             .as_ref()
@@ -329,7 +343,7 @@ pub(crate) fn inspect_wal(path: &Path, wal_path: &Path) -> Result<WalInspection,
     if last_generation.is_some_and(|g| g > generation + 1)
         && Storage::peek_commit(path).is_ok_and(|c| c.generation > generation)
     {
-        last = at_store;
+        last = at_store.clone();
     }
     let _ = page_file.refresh_len();
     let mut warnings = Vec::new();
@@ -349,7 +363,10 @@ pub(crate) fn inspect_wal(path: &Path, wal_path: &Path) -> Result<WalInspection,
     };
     let state = if in_sync {
         "in_sync"
-    } else if pending_commit(wal_path, header, &last, &db, &mut page_file)?.is_some() {
+    } else if matches!((&last, &db), (Some(c), Some((g, ..))) if c.generation == g + 1)
+        // From the scan above: a second one could outlast the deadline.
+        && log_continuation(header, at_store.as_ref(), &db, &mut page_file).is_some()
+    {
         "redo_pending"
     } else {
         "out_of_step"
@@ -394,6 +411,79 @@ mod tests {
         assert_eq!(
             found.problems,
             [format!("page {first} is used by both table a and table b")]
+        );
+    }
+
+    fn table(name: &str, first_row_page: u32, num_rows: u32) -> CustomTableEntry {
+        CustomTableEntry {
+            name: name.into(),
+            columns: vec!["c".into()],
+            first_row_page,
+            last_row_page: first_row_page,
+            num_rows,
+        }
+    }
+
+    fn inspect_table(storage: &mut Storage, table: CustomTableEntry) -> Vec<String> {
+        storage
+            .flush_catalog(&[], &[table], &[], &[], TokenizerKind::Word, &[])
+            .unwrap();
+        inspect(&storage.path).unwrap().problems
+    }
+
+    #[test]
+    fn rows_without_a_first_page_are_a_problem() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut storage = Storage::create(&dir.path().join("s.mq-db")).unwrap();
+        assert_eq!(
+            inspect_table(&mut storage, table("t", 0, 100)),
+            ["table t records 100 rows but holds 0"]
+        );
+    }
+
+    #[test]
+    fn a_segment_listed_twice_is_a_problem() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut storage = Storage::create(&dir.path().join("s.mq-db")).unwrap();
+        let (segment, _) = storage.write_table_rows(&[vec!["a".to_string()]]).unwrap();
+        let entry = [segment.to_le_bytes(), 1u32.to_le_bytes()].concat();
+        let (directory, _) = storage
+            .write_len_prefixed_chain(&entry.repeat(2), PAGE_TYPE_TABLE_DIR)
+            .unwrap();
+        assert_eq!(
+            inspect_table(&mut storage, table("t", directory, 2)),
+            [format!("page {segment} is referenced twice by table t")]
+        );
+    }
+
+    #[test]
+    fn the_page_of_an_empty_document_is_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("s.mq-db");
+        let mut store = crate::DocumentStore::new();
+        store.upsert_document(Path::new("empty.md"), "").unwrap();
+        store.save(&db).unwrap();
+
+        let (entries, ..) = Storage::open_read_only(&db)
+            .unwrap()
+            .load_catalog()
+            .unwrap();
+        assert_eq!(entries[0].num_blocks, 0);
+        let page = entries[0].first_block_page;
+        let healthy = inspect(&db).unwrap();
+        assert!(healthy.problems.is_empty(), "{:?}", healthy.problems);
+        // Only the catalog `Storage::create` wrote.
+        assert_eq!(healthy.unreachable_pages, 1);
+
+        let mut bytes = std::fs::read(&db).unwrap();
+        bytes[page as usize * PAGE_SIZE + 100] ^= 0xff;
+        std::fs::write(&db, bytes).unwrap();
+        assert_eq!(
+            inspect(&db).unwrap().problems,
+            [format!(
+                "document {}: Storage error: checksum mismatch for page {page}",
+                entries[0].document_id
+            )]
         );
     }
 }
