@@ -165,7 +165,7 @@ pub(crate) async fn serve_transaction(
         ));
     }
     require_writable(&state)?;
-    let mut statements = Vec::with_capacity(count);
+    let mut statements = Vec::new();
     for (i, sql) in req.statements.iter().enumerate() {
         let parsed = ParsedStatement::parse(sql)
             .map_err(|e| statement_err(StatusCode::BAD_REQUEST, Some(i), e))?;
