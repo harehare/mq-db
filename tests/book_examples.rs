@@ -109,6 +109,7 @@ fn run(sql: &str) -> String {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "the book assumes `/` in document paths")]
 fn book_examples_match_their_output() {
     let update = std::env::var_os("UPDATE_BOOK").is_some();
     let mut pages = Vec::new();

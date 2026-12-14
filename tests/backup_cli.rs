@@ -102,12 +102,20 @@ fn documents(db: &Path) -> Vec<String> {
         .collect()
 }
 
+#[cfg(unix)]
 fn stop(mut s: Server) {
-    Command::new("kill")
+    let st = Command::new("kill")
         .args(["-TERM", &s.child.id().to_string()])
         .status()
         .unwrap();
+    assert!(st.success());
     assert_eq!(s.child.wait().unwrap().code(), Some(0));
+}
+
+/// No SIGTERM here, so dropping the server kills it.
+#[cfg(not(unix))]
+fn stop(s: Server) {
+    drop(s);
 }
 
 fn make_store(dir: &Path) -> PathBuf {

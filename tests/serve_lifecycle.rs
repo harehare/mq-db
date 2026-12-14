@@ -95,10 +95,23 @@ fn post_sql(addr: &str, sql: &str) -> (u16, serde_json::Value) {
 }
 
 fn stop(srv: &mut Server) {
-    term(&srv.child);
-    assert_eq!(srv.child.wait().unwrap().code(), Some(0));
+    stop_child(&mut srv.child);
 }
 
+#[cfg(unix)]
+fn stop_child(child: &mut Child) {
+    term(child);
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+}
+
+/// No SIGTERM here, so kill: a graceful stop is only tested on Unix.
+#[cfg(not(unix))]
+fn stop_child(child: &mut Child) {
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+#[cfg(unix)]
 fn term(child: &Child) {
     let st = Command::new("kill")
         .args(["-TERM", &child.id().to_string()])
@@ -145,6 +158,7 @@ fn every_serve_option_can_come_from_the_environment() {
     assert_eq!(get(&srv.addr, "/health/live", None).0, 200);
 }
 
+#[cfg(unix)]
 #[test]
 fn sigterm_stops_cleanly_with_status_zero() {
     let dir = tempfile::tempdir().unwrap();
@@ -164,6 +178,7 @@ fn sigterm_stops_cleanly_with_status_zero() {
     assert_eq!(st.code(), Some(0));
 }
 
+#[cfg(unix)]
 #[test]
 fn a_running_request_finishes_before_the_process_exits() {
     let dir = tempfile::tempdir().unwrap();
@@ -192,6 +207,7 @@ fn a_running_request_finishes_before_the_process_exits() {
     assert_eq!(st.code(), Some(0));
 }
 
+#[cfg(unix)]
 #[test]
 fn requests_that_outlast_the_grace_period_make_it_exit_with_one() {
     let dir = tempfile::tempdir().unwrap();
@@ -656,7 +672,7 @@ fn run_logged(
         .unwrap()
         .to_owned();
     drive(&addr);
-    term(&child);
+    stop_child(&mut child);
     let o = child.wait_with_output().unwrap();
     String::from_utf8_lossy(&o.stderr)
         .lines()
@@ -798,6 +814,7 @@ fn slow_queries_are_logged_even_without_log_format() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_tls_server_that_ran_longer_than_the_grace_period_still_stops_with_zero() {
     let dir = tempfile::tempdir().unwrap();
@@ -1551,7 +1568,7 @@ fn while_the_store_loads_it_is_live_but_not_ready() {
     assert_eq!(post_sql(&srv.addr, "SELECT 1").0, 200);
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(unix, debug_assertions))]
 #[test]
 fn sigterm_while_loading_stops_at_once() {
     let dir = tempfile::tempdir().unwrap();
