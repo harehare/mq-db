@@ -102,7 +102,7 @@ pub(crate) fn sync_data(file: &File) -> io::Result<()> {
 }
 
 /// Makes creations, renames and removals in `dir` durable. A no-op on Windows,
-/// where `File::open` cannot open a directory.
+/// where `File::open` cannot open a directory; [`rename`] writes through instead.
 pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     if cfg!(windows) {
         return Ok(());
@@ -124,10 +124,65 @@ pub(crate) fn sync_dir_handle(handle: &File, _dir: &Path) -> io::Result<()> {
     stats::FSYNC.time(|| handle.sync_all())
 }
 
+#[cfg(not(windows))]
+fn replace(from: &Path, to: &Path) -> io::Result<()> {
+    std::fs::rename(from, to)
+}
+
+/// Returns only once the move is on disk, as far as the drive honours it.
+#[cfg(windows)]
+fn replace(from: &Path, to: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+
+    let (old, new) = (wide(from)?, wide(to)?);
+    let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+    // SAFETY: both are NUL-terminated and outlive the call.
+    if unsafe { MoveFileExW(old.as_ptr(), new.as_ptr(), flags) } != 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+        // std can still replace a read-only or open target, without write-through.
+        return std::fs::rename(from, to);
+    }
+    Err(error)
+}
+
+/// `path` as a NUL-terminated verbatim string, which has no `MAX_PATH` limit.
+#[cfg(windows)]
+fn wide(path: &Path) -> io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const SEP: u16 = b'\\' as u16;
+    const QUERY: u16 = b'?' as u16;
+    const DOT: u16 = b'.' as u16;
+
+    let full: Vec<u16> = std::path::absolute(path)?
+        .as_os_str()
+        .encode_wide()
+        .collect();
+    if full.contains(&0) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let (prefix, skip) = match full.as_slice() {
+        [SEP, SEP, QUERY | DOT, SEP, ..] => ("", 0),
+        [SEP, SEP, ..] => (r"\\?\UNC\", 2),
+        _ => (r"\\?\", 0),
+    };
+    Ok(prefix
+        .encode_utf16()
+        .chain(full[skip..].iter().copied())
+        .chain([0])
+        .collect())
+}
+
 pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(test)]
     let resolved = (trace::resolve(from), trace::resolve(to));
-    std::fs::rename(from, to)?;
+    replace(from, to)?;
     #[cfg(test)]
     record(|| Op::Rename {
         from: resolved.0,
@@ -153,4 +208,24 @@ pub(crate) fn remove_file(path: &Path) -> io::Result<()> {
     #[cfg(test)]
     record(|| Op::Remove { path: resolved });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rename_replaces_a_file_at_a_long_path() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("a".repeat(150)).join("b".repeat(150));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (from, to) = (dir.join("from"), dir.join("to"));
+        std::fs::write(&from, "new").unwrap();
+        std::fs::write(&to, "old").unwrap();
+
+        rename(&from, &to).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "new");
+        assert!(!from.exists());
+    }
 }
