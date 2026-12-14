@@ -1502,6 +1502,22 @@ fn healthz_and_readyz_need_no_key() {
     assert_eq!(get(&srv.addr, "/readyz", None).0, 200);
 }
 
+#[test]
+fn health_probes_are_not_rate_limited() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let srv = start(&db, |c| {
+        c.args(["--port", "0", "--rate-limit", "1"]);
+    });
+    let limited = (0..5).any(|_| get(&srv.addr, "/version", None).0 == 429);
+    assert!(limited);
+    for path in ["/health/live", "/health/ready", "/healthz", "/readyz"] {
+        for _ in 0..3 {
+            assert_eq!(get(&srv.addr, path, None).0, 200, "{path}");
+        }
+    }
+}
+
 /// A server whose store takes `delay_ms` to load. The port is fixed because
 /// the listening line only appears once it is ready.
 #[cfg(debug_assertions)]

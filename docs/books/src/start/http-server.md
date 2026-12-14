@@ -29,7 +29,7 @@ mq-db serve --db store.mq-db --host 0.0.0.0 \
 | `--max-connections <N>` | Keep at most this many connections open (default 512); further ones, health checks included, are closed immediately. Keep it below the process's open-file limit (env `MQ_DB_MAX_CONNECTIONS`) |
 | `--max-concurrent-queries <N>` | Run at most this many `/sql` statements at once (default: unlimited). Others wait; the wait counts toward `--timeout` (env `MQ_DB_MAX_CONCURRENT_QUERIES`) |
 | `--max-intermediate-rows <N>` | Fail a statement with `400` if a join, `UNNEST` or recursive CTE would produce more rows than this (default: unlimited; env `MQ_DB_MAX_INTERMEDIATE_ROWS`) |
-| `--rate-limit <N>` | Max requests per second per client IP; excess requests get `429` |
+| `--rate-limit <N>` | Max requests per second per client IP; excess requests get `429`. Health probes are exempt. Behind a reverse proxy every client shares the proxy's IP, so this caps the server as a whole; limit individual clients at the proxy |
 | `--api-key <KEY>` | Require `Api-Key: <KEY>` or `Authorization: Bearer <KEY>` (env `MQ_DB_API_KEY`) |
 | `--read-api-key <KEY>` | A second key that can only read: it may query but never change data (SQL writes, `PUT`/`DELETE /documents` get `403`). Must differ from `--api-key` and needs it (env `MQ_DB_READ_API_KEY`) |
 | `--keys-file <PATH>` | JSON file of keys, each with its own scopes (below). Reloaded on `SIGHUP`; a file that fails the checks leaves the working keys in place (env `MQ_DB_KEYS_FILE`) |

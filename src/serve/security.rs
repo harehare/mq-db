@@ -114,7 +114,13 @@ pub(crate) async fn serve_security(
     request: Request,
     next: Next,
 ) -> Response {
-    if let Some(limiter) = &security.rate_limiter
+    let probe = matches!(
+        request.uri().path(),
+        "/health/live" | "/health/ready" | "/healthz" | "/readyz"
+    );
+    // A 429 on a probe would get a busy but healthy server restarted or unrouted.
+    if !probe
+        && let Some(limiter) = &security.rate_limiter
         && !limiter.allow(addr.ip())
     {
         return (
@@ -124,11 +130,6 @@ pub(crate) async fn serve_security(
         )
             .into_response();
     }
-
-    let probe = matches!(
-        request.uri().path(),
-        "/health/live" | "/health/ready" | "/healthz" | "/readyz"
-    );
     if !probe && !security.ready.load(Ordering::SeqCst) {
         return (StatusCode::SERVICE_UNAVAILABLE, "Starting").into_response();
     }
