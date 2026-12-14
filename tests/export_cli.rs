@@ -21,7 +21,10 @@ fn export_refuses_to_overwrite_input_db() {
     let before = std::fs::read(&db).unwrap();
 
     let link = dir.path().join("link.mq-db");
+    #[cfg(unix)]
     std::os::unix::fs::symlink(&db, &link).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(&db, &link).unwrap();
     let hard = dir.path().join("hard.mq-db");
     std::fs::hard_link(&db, &hard).unwrap();
 

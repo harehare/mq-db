@@ -7,6 +7,7 @@ use std::path::Path;
 use crate::stats;
 
 #[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) mod trace;
 
 #[cfg(test)]
@@ -100,8 +101,12 @@ pub(crate) fn sync_data(file: &File) -> io::Result<()> {
     stats::FSYNC.time(|| file.sync_data())
 }
 
-/// Makes creations, renames and removals in `dir` durable.
+/// Makes creations, renames and removals in `dir` durable. A no-op on Windows,
+/// where `File::open` cannot open a directory.
 pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
+    if cfg!(windows) {
+        return Ok(());
+    }
     sync_dir_handle(&File::open(dir)?, dir)
 }
 

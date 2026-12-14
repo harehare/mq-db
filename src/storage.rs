@@ -129,6 +129,15 @@ fn inode_key(_path: &Path) -> Option<String> {
     None
 }
 
+/// True if both paths exist and name the same file, including through links.
+#[doc(hidden)]
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    match (inode_key(a), inode_key(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y),
+    }
+}
+
 fn normalized_path_identity(path: &Path) -> Result<PathBuf, MqdbError> {
     if let Ok(canonical) = path.canonicalize() {
         return Ok(canonical);

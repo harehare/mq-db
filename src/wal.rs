@@ -179,6 +179,7 @@ fn sync_dir(path: &Path) -> Result<(), MqdbError> {
 
 /// Options for a file only the owner may read or write (`0600` on Unix).
 pub(crate) fn private_options() -> OpenOptions {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut o = OpenOptions::new();
     #[cfg(unix)]
     {

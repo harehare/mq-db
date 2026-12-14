@@ -130,8 +130,16 @@ fn writable_open_is_exclusive_across_storage_handles() {
     cleanup(&path);
 }
 
+#[cfg(any(unix, windows))]
+fn symlink_file(target: &std::path::Path, link: &std::path::Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(target, link).unwrap();
+}
+
 #[test]
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn writable_open_is_exclusive_through_a_symlink_alias() {
     let path = test_file_path("symlink-lock-target");
     cleanup(&path);
@@ -139,7 +147,7 @@ fn writable_open_is_exclusive_through_a_symlink_alias() {
     let _ = std::fs::remove_file(&alias);
 
     let storage = Storage::create(&path).unwrap();
-    std::os::unix::fs::symlink(&path, &alias).unwrap();
+    symlink_file(&path, &alias);
     let err = Storage::open(&alias)
         .err()
         .expect("second writer through the symlink must fail");
@@ -151,7 +159,6 @@ fn writable_open_is_exclusive_through_a_symlink_alias() {
 }
 
 #[test]
-#[cfg(unix)]
 fn writable_open_is_exclusive_through_a_hard_link_alias() {
     let path = test_file_path("hardlink-lock-target");
     cleanup(&path);
@@ -171,7 +178,6 @@ fn writable_open_is_exclusive_through_a_hard_link_alias() {
 }
 
 #[test]
-#[cfg(unix)]
 fn writable_open_is_exclusive_through_a_hard_link_in_another_directory() {
     let path = test_file_path("hardlink-cross-dir-target");
     cleanup(&path);
