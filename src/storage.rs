@@ -457,7 +457,7 @@ pub(crate) fn recover_legacy_commit(path: &Path, replay_unproven: bool) -> Resul
     )? == Redo::Ambiguous
     {
         return Err(invalid_data(format!(
-            "the write-ahead log {} cannot be matched to this v8 store: it may hold a commit a crash left unapplied, or belong to a file that replaced the store. The log was left untouched; migrate with log replay confirmed to apply it, or move the log aside to discard it",
+            "the write-ahead log {} cannot be matched to this older store: it may hold a commit a crash left unapplied, or belong to a file that replaced the store. The log was left untouched; migrate with log replay confirmed to apply it, or move the log aside to discard it",
             wal_path.display()
         )));
     }
@@ -612,7 +612,7 @@ impl Storage {
                 });
             }
         }
-        best.ok_or_else(|| invalid_data("no valid v8 superblock found"))
+        best.ok_or_else(|| invalid_data("no valid superblock found"))
     }
 }
 
@@ -693,7 +693,7 @@ impl Storage {
             {
                 (root, generation)
             } else if page_file.version >= page::SUPERBLOCK_VERSION {
-                return Err(invalid_data("no valid v8 superblock found"));
+                return Err(invalid_data("no valid superblock found"));
             } else {
                 (1, 0)
             }
@@ -932,10 +932,13 @@ impl Storage {
         vector_indexes: &[VectorIndexEntry],
     ) -> Result<(), MqdbError> {
         self.check_commit_certain()?;
-        if self.page_file.version == page::SUPERBLOCK_VERSION {
-            return Err(invalid_data(
-                "store file is format v8; migrate it before writing",
-            ));
+        if self.page_file.version >= page::SUPERBLOCK_VERSION
+            && self.page_file.version != FILE_VERSION
+        {
+            return Err(invalid_data(format!(
+                "store file is format v{}; migrate it before writing",
+                self.page_file.version
+            )));
         }
         if self.page_file.version != FILE_VERSION {
             write_catalog(

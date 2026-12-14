@@ -394,3 +394,26 @@ fn open_rejects_unaligned_legacy_file() {
     assert!(err.to_string().contains("not aligned"));
     cleanup(&path);
 }
+
+/// A v9 writer drops constraints, so a constrained store must not stay v9.
+#[test]
+fn migrating_v9_keeps_constraints_and_moves_past_older_writers() {
+    let path = test_file_path("v9-constraints");
+    cleanup(&path);
+    let store = DocumentStore::new();
+    crate::sql::SqlEngine::new(&store)
+        .unwrap()
+        .execute("CREATE TABLE users (id TEXT PRIMARY KEY)")
+        .unwrap();
+    store.save(&path).unwrap();
+    patch_version(&path, 9);
+    assert!(DocumentStore::open(&path).is_err());
+
+    assert_eq!(DocumentStore::migrate(&path).unwrap(), 9);
+    assert!(DocumentStore::file_version(&path).unwrap() > 9);
+    let s = DocumentStore::open(&path).unwrap();
+    let engine = crate::sql::SqlEngine::new(&s).unwrap();
+    engine.execute("INSERT INTO users VALUES ('1')").unwrap();
+    assert!(engine.execute("INSERT INTO users VALUES ('1')").is_err());
+    cleanup(&path);
+}
