@@ -151,6 +151,8 @@ impl DocumentStore {
                     first_row_page,
                     last_row_page,
                     num_rows: state.rows.len() as u32,
+                    not_null: state.not_null.clone(),
+                    unique: state.unique.clone(),
                 });
             }
             drop(ct_guard);
@@ -222,9 +224,19 @@ impl DocumentStore {
         Ok(replacement)
     }
 
+    /// Whether an uncertain commit has closed the store until it is reopened.
+    pub fn needs_reopen(&self) -> bool {
+        self.storage
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(Storage::is_commit_uncertain)
+    }
+
     /// After [`MqdbError::CommitUncertain`], loads the store again from its file,
-    /// running log recovery, and returns `true`. Otherwise does nothing. On
-    /// failure reads and writes stay refused, and this can be called again.
+    /// running log recovery, makes the commit it finds durable, and returns
+    /// `true`. Otherwise does nothing. On failure reads and writes stay refused,
+    /// and this can be called again.
     ///
     /// The writer lock is briefly released, and any open transaction is dropped.
     pub fn reopen_if_uncertain(&mut self) -> Result<bool, MqdbError> {
@@ -236,6 +248,9 @@ impl DocumentStore {
             _ => return Ok(false),
         };
         let mut fresh = Self::open(&path)?;
+        if let Some(storage) = fresh.storage.get_mut().unwrap().as_mut() {
+            storage.settle_commit()?;
+        }
         fresh.load_all_blocks()?;
         fresh.load_all_indexes()?;
         fresh.store_spans = self.store_spans;
@@ -444,8 +459,8 @@ impl DocumentStore {
                     first_row_page: ct.first_row_page,
                     last_row_page: ct.last_row_page,
                     segments,
-                    not_null: vec![],
-                    unique: vec![],
+                    not_null: ct.not_null,
+                    unique: ct.unique,
                 },
             );
         }
@@ -535,8 +550,8 @@ impl DocumentStore {
                     first_row_page: ct.first_row_page,
                     last_row_page: ct.last_row_page,
                     segments,
-                    not_null: vec![],
-                    unique: vec![],
+                    not_null: ct.not_null,
+                    unique: ct.unique,
                 },
             );
         }

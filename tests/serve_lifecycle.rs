@@ -1822,3 +1822,35 @@ fn the_server_recovers_from_an_uncertain_commit(#[case] wal: bool, #[case] survi
     assert_eq!(post_sql(&srv.addr, "INSERT INTO t VALUES ('c')").0, 200);
     stop(&mut srv);
 }
+
+#[test]
+fn readiness_fails_until_recovery_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let fail = dir.path().join("fail-commit");
+    let fail_recovery = dir.path().join("fail-recovery");
+    let mut srv = start(&db, |c| {
+        c.args(["--port", "0", "--writable"])
+            .env("MQ_DB_TEST_FAIL_COMMIT", &fail)
+            .env("MQ_DB_TEST_FAIL_RECOVERY", &fail_recovery);
+    });
+    assert_eq!(post_sql(&srv.addr, "CREATE TABLE t (x TEXT)").0, 200);
+
+    std::fs::write(&fail, "").unwrap();
+    std::fs::write(&fail_recovery, "").unwrap();
+    assert_eq!(post_sql(&srv.addr, "INSERT INTO t VALUES ('a')").0, 500);
+    let (code, body) = get(&srv.addr, "/readyz", None);
+    assert_eq!(code, 503, "{body}");
+    assert!(body.contains("recovering"), "{body}");
+    assert_eq!(post_sql(&srv.addr, "SELECT x FROM t").0, 503);
+
+    // No SQL traffic from here: the server has to retry on its own.
+    std::fs::remove_file(&fail_recovery).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while get(&srv.addr, "/readyz", None).0 != 200 {
+        assert!(Instant::now() < deadline, "never recovered");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(post_sql(&srv.addr, "SELECT x FROM t").0, 200);
+    stop(&mut srv);
+}

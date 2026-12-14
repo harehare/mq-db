@@ -98,7 +98,7 @@ If both `--api-key` and `--basic-auth` are set, either credential grants access.
 | --- | --- | --- | --- |
 | `GET` | `/health` | (none) | `{"status":"ok","documents":<n>}` |
 | `GET` | `/health/live` | (none) | `{"status":"live"}` while the process answers. No authentication |
-| `GET` | `/health/ready` | (none) | `200 {"status":"ready"}`, or `503` with `"starting"` while the store loads (including recovery) and `"draining"` once shutdown has begun. No authentication |
+| `GET` | `/health/ready` | (none) | `200 {"status":"ready"}`, or `503` with `"starting"` while the store loads (including recovery) `"recovering"` while the store is reopened after an unknown commit outcome, and `"draining"` once shutdown has begun. No authentication |
 | `GET` | `/healthz`, `/readyz` | (none) | Aliases of `/health/live` and `/health/ready` |
 | `GET` | `/version` | (none) | `{"version","store_format","store_bytes","documents"}` |
 | `PUT` | `/documents` | `{"path":"notes/a.md","content":"# …"}` | Add a Markdown document, or replace the one with that path (same `document_id`). `--writable` only. Returns `{"path","document_id","created"}` |
@@ -123,7 +123,7 @@ curl -s http://127.0.0.1:7878/sql/transaction \
 
 They run in order and see each other's changes. If all succeed, the changes are published at once and `results` holds one result per statement. If one fails, none is applied, and the response names it (`{"error": …, "statement": 2}`, counted from 1).
 
-A statement that matches no rows is not a failure, so the ones after it still run. Each array entry must be a single statement. If the commit fails after it may have reached the disk, the answer is `500` with "commit outcome unknown". The server then reopens the store before serving anything else, which settles whether it applied, so read the data back before retrying. If reopening fails, SQL is refused with `503` and later requests try again. A request holds 1 to 100 statements, and every other request waits while it runs. `ATTACH`, `DETACH`, `COPY`, `PRAGMA`, file functions and `PUT /documents` cannot be part of a transaction.
+A statement that matches no rows is not a failure, so the ones after it still run. Each array entry must be a single statement. If the commit fails after it may have reached the disk, the answer is `500` with "commit outcome unknown". The server then reopens the store before serving anything else, which settles whether it applied, so read the data back before retrying. Reopening also rewrites and syncs the commit it finds, so what you read back survives a power loss. If reopening fails, SQL is refused with `503`, readiness fails, and the server keeps retrying. A request holds 1 to 100 statements, and every other request waits while it runs. `ATTACH`, `DETACH`, `COPY`, `PRAGMA`, file functions and `PUT /documents` cannot be part of a transaction.
 
 ### Large results
 

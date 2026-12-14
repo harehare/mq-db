@@ -208,3 +208,101 @@ fn reopening_clears_an_uncertain_commit_and_can_be_retried() {
         "the writer lock is held again"
     );
 }
+
+#[test]
+fn reopening_rewrites_a_commit_whose_sync_failed() {
+    use crate::fsio::trace::{self, Op};
+    use crate::storage::{FAIL_SETTLE, page::PAGE_SIZE};
+
+    for wal in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("s.mq-db");
+        DocumentStore::new().save(&db).unwrap();
+        let mut store = DocumentStore::open(&db).unwrap();
+        if wal {
+            store.enable_wal().unwrap();
+        }
+        store.execute_sql_mut("CREATE TABLE t (x TEXT)").unwrap();
+        store
+            .storage
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .fail_superblock_sync_for_test();
+        let failed = store.execute_sql_mut("INSERT INTO t VALUES ('a')");
+        assert!(matches!(failed, Err(MqdbError::CommitUncertain(_))));
+
+        FAIL_SETTLE.set(true);
+        assert!(store.reopen_if_uncertain().is_err());
+        assert!(store.needs_reopen());
+        FAIL_SETTLE.set(false);
+
+        trace::start();
+        assert!(store.reopen_if_uncertain().unwrap());
+        let ops = trace::stop();
+        let written = ops
+            .iter()
+            .position(|op| {
+                matches!(op, Op::Write { offset, data, .. }
+                    if data.len() == PAGE_SIZE
+                        && [1, 2].contains(&(*offset / PAGE_SIZE as u64)))
+            })
+            .expect("superblock rewritten");
+        let Op::Write { ino, .. } = ops[written] else {
+            unreachable!()
+        };
+        assert!(
+            ops[written..]
+                .iter()
+                .any(|op| matches!(op, Op::Sync { ino: synced } if *synced == ino)),
+            "superblock synced"
+        );
+        assert_eq!(store.custom_tables.read().unwrap()["t"].rows, [["a"]]);
+    }
+}
+
+#[test]
+fn constraints_survive_reopening_whether_or_not_the_commit_applied() {
+    for applied in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("s.mq-db");
+        DocumentStore::new().save(&db).unwrap();
+        let mut store = DocumentStore::open(&db).unwrap();
+        for sql in [
+            "CREATE TABLE users (id TEXT PRIMARY KEY, a TEXT, b TEXT, UNIQUE (a, b))",
+            "INSERT INTO users VALUES ('alice', '1', '2')",
+            "CREATE TABLE other (x TEXT)",
+        ] {
+            store.execute_sql_mut(sql).unwrap();
+        }
+        {
+            let mut guard = store.storage.lock().unwrap();
+            let storage = guard.as_mut().unwrap();
+            if applied {
+                storage.fail_superblock_sync_for_test();
+            } else {
+                storage.fail_superblock_write_for_test();
+            }
+        }
+        assert!(
+            store
+                .execute_sql_mut("CREATE TABLE u (y TEXT NOT NULL)")
+                .is_err()
+        );
+        assert!(store.reopen_if_uncertain().unwrap());
+
+        for sql in [
+            "INSERT INTO users VALUES ('alice', '3', '4')",
+            "INSERT INTO users VALUES ('bob', '1', '2')",
+            "INSERT INTO users VALUES (NULL, '5', '6')",
+        ] {
+            assert!(store.execute_sql_mut(sql).is_err(), "{sql}");
+        }
+        let tables = store.custom_tables.read().unwrap();
+        assert_eq!(tables.contains_key("u"), applied);
+        if applied {
+            assert_eq!(tables["u"].not_null, [0]);
+        }
+    }
+}

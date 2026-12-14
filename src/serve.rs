@@ -111,6 +111,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
     let store: SharedStore = Arc::new(tokio::sync::RwLock::new(DocumentStore::new()));
     let ready = Arc::new(AtomicBool::new(false));
     let metrics = Arc::new(mq_db::metrics::Metrics::new());
+    let recovering = Arc::new(AtomicBool::new(false));
     let state = ServeState {
         metrics: metrics.clone(),
         store: store.clone(),
@@ -119,6 +120,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
             max_concurrent_queries.map_or(Semaphore::MAX_PERMITS, |n| n.get().into()),
         )),
         max_intermediate_rows: max_intermediate_rows.map(Into::into),
+        recovering: recovering.clone(),
     };
     let addr: SocketAddr = format!("{}:{}", host, port)
         .parse()
@@ -169,7 +171,9 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         db: db.clone(),
         draining: Arc::new(AtomicBool::new(false)),
         ready: ready.clone(),
+        recovering: recovering.clone(),
     };
+    tokio::spawn(retry_recovery(store.clone(), recovering));
     let draining = health.draining.clone();
     let app = Router::new()
         .route("/sql", post(serve_sql))

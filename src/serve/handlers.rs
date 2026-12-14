@@ -40,6 +40,8 @@ pub(crate) struct ServeState {
     pub(crate) sql_slots: Arc<Semaphore>,
     pub(crate) max_intermediate_rows: Option<usize>,
     pub(crate) metrics: Arc<mq_db::metrics::Metrics>,
+    /// The store is being reopened, or could not be.
+    pub(crate) recovering: Arc<AtomicBool>,
 }
 
 #[derive(Deserialize)]
@@ -70,11 +72,34 @@ impl Drop for AbortOnPanic {
 }
 
 /// Reloads a store left unusable by an uncertain commit; a no-op otherwise.
-fn recover(store: &mut DocumentStore) {
+fn recover(store: &mut DocumentStore, recovering: &AtomicBool) {
+    if !store.needs_reopen() {
+        return;
+    }
+    recovering.store(true, Ordering::SeqCst);
     match store.reopen_if_uncertain() {
-        Ok(false) => {}
-        Ok(true) => eprintln!("mq-db: reopened the store after an uncertain commit"),
+        Ok(_) => {
+            recovering.store(false, Ordering::SeqCst);
+            eprintln!("mq-db: reopened the store after an uncertain commit");
+        }
         Err(e) => eprintln!("mq-db: cannot reopen the store after an uncertain commit: {e}"),
+    }
+}
+
+/// Retries a failed reopen, as an unready server may get no more requests.
+pub(crate) async fn retry_recovery(store: SharedStore, recovering: Arc<AtomicBool>) {
+    const FIRST: Duration = Duration::from_secs(1);
+    const MAX: Duration = Duration::from_secs(10);
+    let mut delay = FIRST;
+    loop {
+        tokio::time::sleep(delay).await;
+        if !recovering.load(Ordering::SeqCst) {
+            delay = FIRST;
+            continue;
+        }
+        let change = |_: &mut DocumentStore| Ok::<_, ()>(());
+        let _ = change_store(store.clone(), Arc::clone(&recovering), change).await;
+        delay = (delay * 2).min(MAX);
     }
 }
 
@@ -209,12 +234,13 @@ pub(crate) async fn serve_transaction(
     let cancel = CancelOnDrop::default();
     let flag = Arc::clone(&cancel.0);
     let metrics = state.metrics;
+    let recovering = state.recovering;
     let task = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let _abort = AbortOnPanic;
         let started = Instant::now();
         let out = guard.execute_transaction_bounded(&statements, limits, flag);
-        recover(&mut guard);
+        recover(&mut guard, &recovering);
         metrics.observe_query("transaction", started.elapsed());
         out
     });
@@ -298,7 +324,6 @@ pub(crate) async fn serve_sql(
         let joined = before(deadline, task).await.ok_or_else(timed_out)?;
         return respond(joined.map_err(panicked)?, &headers);
     }
-    let retry = Arc::clone(&store);
     // Changes take the exclusive guard so they don't interleave.
     let guard = if class == StatementClass::Read {
         before(deadline, store.read_owned())
@@ -310,6 +335,7 @@ pub(crate) async fn serve_sql(
             .map(StoreGuard::Write)
     }
     .ok_or_else(timed_out)?;
+    let recovering = state.recovering;
     let task = tokio::task::spawn_blocking(move || {
         // Held until the work ends, not just until the client is answered.
         let _permit = permit;
@@ -329,7 +355,7 @@ pub(crate) async fn serve_sql(
                         .cancel_on(flag)
                         .execute_parsed(&parsed)
                 });
-                recover(&mut guard);
+                recover(&mut guard, &recovering);
                 if out.is_ok() {
                     let _ = guard.auto_vacuum();
                 }
@@ -344,10 +370,6 @@ pub(crate) async fn serve_sql(
         .await
         .ok_or_else(timed_out)?;
     let out = joined.map_err(panicked)?;
-    // An earlier reopen failed, and reads alone would never try again.
-    if class == StatementClass::Read && matches!(out, Err(MqdbError::ReopenRequired)) {
-        tokio::spawn(change_store(retry, |_| Ok::<_, ()>(())));
-    }
     respond(out, &headers)
 }
 
@@ -390,6 +412,7 @@ pub(crate) struct HealthState {
     pub(crate) db: PathBuf,
     pub(crate) draining: Arc<AtomicBool>,
     pub(crate) ready: Arc<AtomicBool>,
+    pub(crate) recovering: Arc<AtomicBool>,
 }
 
 /// Liveness: the process answers. No authentication.
@@ -397,7 +420,7 @@ pub(crate) async fn serve_live() -> Json<serde_json::Value> {
     Json(serde_json::json!({ "status": "live" }))
 }
 
-/// Readiness: the store is loaded and we are not shutting down. No
+/// Readiness: the store is loaded and usable, and we are not shutting down. No
 /// authentication.
 pub(crate) async fn serve_ready(
     State(h): State<HealthState>,
@@ -406,6 +429,8 @@ pub(crate) async fn serve_ready(
         (StatusCode::SERVICE_UNAVAILABLE, "draining")
     } else if !h.ready.load(Ordering::SeqCst) {
         (StatusCode::SERVICE_UNAVAILABLE, "starting")
+    } else if h.recovering.load(Ordering::SeqCst) {
+        (StatusCode::SERVICE_UNAVAILABLE, "recovering")
     } else {
         (StatusCode::OK, "ready")
     };
@@ -560,13 +585,14 @@ pub(crate) fn require(
 /// blocking thread waiting for it could starve the job that holds it.
 async fn change_store<T: Send + 'static, E: Send + 'static>(
     store: SharedStore,
+    recovering: Arc<AtomicBool>,
     change: impl FnOnce(&mut DocumentStore) -> Result<T, E> + Send + 'static,
 ) -> Result<Result<T, E>, tokio::task::JoinError> {
     let mut guard = store.write_owned().await;
     tokio::task::spawn_blocking(move || {
         let _abort = AbortOnPanic;
         let out = change(&mut guard);
-        recover(&mut guard);
+        recover(&mut guard, &recovering);
         if out.is_ok() {
             let _ = guard.auto_vacuum();
         }
@@ -584,10 +610,12 @@ pub(crate) async fn serve_put_document(
     require_writable(&state)?;
     let path = valid_document_path(&req.path).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     let content = req.content;
-    let (id, created) = change_store(state.store, move |s| s.upsert_document(&path, &content))
-        .await
-        .map_err(panicked)?
-        .map_err(|e| err(failure_status(&e), e))?;
+    let (id, created) = change_store(state.store, state.recovering, move |s| {
+        s.upsert_document(&path, &content)
+    })
+    .await
+    .map_err(panicked)?
+    .map_err(|e| err(failure_status(&e), e))?;
     Ok(Json(
         serde_json::json!({ "path": req.path, "document_id": id, "created": created }),
     ))
@@ -601,13 +629,15 @@ pub(crate) async fn serve_delete_document(
     require(&access, Scope::Documents)?;
     require_writable(&state)?;
     let path = valid_document_path(&q.path).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
-    let removed = change_store(state.store, move |s| s.remove_document(&path))
-        .await
-        .map_err(panicked)?
-        .map_err(|e| match e {
-            MqdbError::ReopenRequired => err(StatusCode::SERVICE_UNAVAILABLE, e),
-            e => err(StatusCode::INTERNAL_SERVER_ERROR, e),
-        })?;
+    let removed = change_store(state.store, state.recovering, move |s| {
+        s.remove_document(&path)
+    })
+    .await
+    .map_err(panicked)?
+    .map_err(|e| match e {
+        MqdbError::ReopenRequired => err(StatusCode::SERVICE_UNAVAILABLE, e),
+        e => err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    })?;
     if removed {
         Ok(Json(serde_json::json!({ "path": q.path, "deleted": true })))
     } else {
@@ -635,6 +665,7 @@ mod tests {
             sql_slots: Arc::new(Semaphore::new(1)),
             max_intermediate_rows: None,
             metrics: Default::default(),
+            recovering: Default::default(),
         };
         let held = Arc::clone(&store).read_owned().await;
         let request = serve_sql(
@@ -675,6 +706,7 @@ mod tests {
                 sql_slots: Arc::new(Semaphore::new(1)),
                 max_intermediate_rows: None,
                 metrics: Default::default(),
+                recovering: Default::default(),
             };
             let held = Arc::clone(&store).write_owned().await;
             // The statement queues for the lock ahead of the document changes.

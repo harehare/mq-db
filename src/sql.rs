@@ -35,8 +35,8 @@
 //! combine two `SELECT`s; `BEGIN`/`COMMIT`/`ROLLBACK` wrap a run of statements (custom tables and
 //! views always roll back; `--write-back` block edits already committed to the source Markdown
 //! file cannot be undone and are called out in the `ROLLBACK` result). `CREATE TABLE` accepts
-//! `NOT NULL`/`UNIQUE`/`PRIMARY KEY` column and table constraints, enforced on `INSERT` (session-only,
-//! not persisted across reload).
+//! `NOT NULL`/`UNIQUE`/`PRIMARY KEY` column and table constraints, enforced on `INSERT` and `UPDATE` and
+//! stored with the table.
 //!
 //! # Example
 //!

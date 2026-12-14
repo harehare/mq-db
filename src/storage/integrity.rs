@@ -396,6 +396,8 @@ mod tests {
             first_row_page: first,
             last_row_page: first,
             num_rows: 1,
+            not_null: vec![],
+            unique: vec![],
         };
         storage
             .flush_catalog(
@@ -421,6 +423,8 @@ mod tests {
             first_row_page,
             last_row_page: first_row_page,
             num_rows,
+            not_null: vec![],
+            unique: vec![],
         }
     }
 

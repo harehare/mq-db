@@ -82,6 +82,8 @@ pub struct Storage {
     commit_uncertain: bool,
     #[cfg(test)]
     fail_superblock_write: bool,
+    #[cfg(test)]
+    fail_superblock_sync: bool,
 }
 
 const PAGE_TYPE_SUPERBLOCK: u32 = 7;
@@ -259,6 +261,11 @@ fn decode_superblock(
         return None;
     }
     Some((generation, catalog_root))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_SETTLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn invalid_data(message: impl Into<String>) -> MqdbError {
@@ -549,6 +556,36 @@ impl Storage {
         self.fail_superblock_write = true;
     }
 
+    /// Fails the next commit between its superblock write and sync.
+    #[cfg(test)]
+    pub(crate) fn fail_superblock_sync_for_test(&mut self) {
+        self.fail_superblock_sync = true;
+    }
+
+    /// Rewrites and syncs the log and the commit this handle opened at. After a
+    /// failed sync they may exist only in the page cache, marked clean, so a
+    /// sync alone would not write them.
+    pub(crate) fn settle_commit(&mut self) -> Result<(), MqdbError> {
+        let wal_path = crate::wal::path_for(&self.path);
+        if wal_path.exists() {
+            crate::wal::rewrite(&wal_path)?;
+        }
+        let (_, slot, image) = newest_superblock(&mut self.page_file)
+            .filter(|(generation, ..)| *generation == self.generation)
+            .ok_or_else(|| invalid_data("the commit record changed during recovery"))?;
+        self.page_file.write_page_unlogged(slot, &image)?;
+        // Lets server tests fail recovery while the named file exists.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("MQ_DB_TEST_FAIL_RECOVERY").is_some_and(|f| Path::new(&f).exists()) {
+            return Err(std::io::Error::other("injected recovery failure").into());
+        }
+        #[cfg(test)]
+        if FAIL_SETTLE.get() {
+            return Err(std::io::Error::other("injected recovery failure").into());
+        }
+        self.page_file.sync_all()
+    }
+
     /// Reads which commit a store file is at without taking the write lock,
     /// so it can be used on a file another process is writing.
     pub fn peek_commit(path: &Path) -> Result<CommitState, MqdbError> {
@@ -671,6 +708,8 @@ impl Storage {
             commit_uncertain: false,
             #[cfg(test)]
             fail_superblock_write: false,
+            #[cfg(test)]
+            fail_superblock_sync: false,
         })
     }
     /// Create a new empty database file. Writes file header + empty catalog.
@@ -710,6 +749,8 @@ impl Storage {
             commit_uncertain: false,
             #[cfg(test)]
             fail_superblock_write: false,
+            #[cfg(test)]
+            fail_superblock_sync: false,
         })
     }
 
@@ -967,6 +1008,10 @@ impl Storage {
             return Err(std::io::Error::other("injected superblock write failure").into());
         }
         self.page_file.write_page_unlogged(slot, superblock)?;
+        #[cfg(test)]
+        if self.fail_superblock_sync {
+            return Err(std::io::Error::other("injected superblock sync failure").into());
+        }
         self.page_file.sync_all()
     }
 
