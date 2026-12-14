@@ -225,7 +225,7 @@ fn migrating_a_logged_v8_store_keeps_logging_on_a_new_timeline() {
     cleanup(&path);
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn migrating_through_a_symlink_keeps_the_link_and_the_log() {
     let dir = tempfile::tempdir().unwrap();
@@ -236,7 +236,10 @@ fn migrating_through_a_symlink_keeps_the_link_and_the_log() {
     store.save(&path).unwrap();
     DocumentStore::open(&path).unwrap().enable_wal().unwrap();
     patch_version(&path, 8);
+    #[cfg(unix)]
     std::os::unix::fs::symlink(&path, &alias).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(&path, &alias).unwrap();
 
     assert_eq!(DocumentStore::migrate(&alias).unwrap(), 8);
     assert!(std::fs::symlink_metadata(&alias).unwrap().is_symlink());

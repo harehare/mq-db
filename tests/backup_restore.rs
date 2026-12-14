@@ -388,6 +388,7 @@ fn a_read_only_backup_still_replays_its_archived_commits() {
     assert_eq!(snapshot(&out), h[1].1);
 }
 
+#[cfg(unix)]
 fn walk_files(dir: &Path) -> Vec<PathBuf> {
     let mut v = Vec::new();
     for e in std::fs::read_dir(dir).unwrap().flatten() {
@@ -400,6 +401,7 @@ fn walk_files(dir: &Path) -> Vec<PathBuf> {
     v
 }
 
+#[cfg(unix)]
 fn walk_dirs(dir: &Path) -> Vec<PathBuf> {
     let mut v = vec![dir.to_path_buf()];
     for e in std::fs::read_dir(dir).unwrap().flatten() {
@@ -411,11 +413,14 @@ fn walk_dirs(dir: &Path) -> Vec<PathBuf> {
 }
 
 #[test]
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn a_store_served_through_a_symlink_is_logged_beside_its_target() {
     let e = env();
     let alias = e.root.join("alias.mq-db");
+    #[cfg(unix)]
     std::os::unix::fs::symlink(&e.db, &alias).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(&e.db, &alias).unwrap();
     {
         let s = DocumentStore::open(&e.db).unwrap();
         s.enable_wal().unwrap();
