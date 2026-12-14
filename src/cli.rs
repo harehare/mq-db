@@ -25,7 +25,7 @@ pub(crate) struct Cli {
     #[arg(long, global = true)]
     pub(crate) yes: bool,
 
-    /// When migrating a v8 store, also replay a write-ahead log that only its
+    /// When migrating an older store, also replay a write-ahead log that only its
     /// header ties to the store (a commit a crash left unapplied). Implies
     /// migrating without asking; use only if the log belongs to this store.
     #[arg(long, global = true, conflicts_with = "no_migrate")]

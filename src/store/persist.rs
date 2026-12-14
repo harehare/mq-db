@@ -649,8 +649,8 @@ impl DocumentStore {
         Self::migrate_inner(path.as_ref(), false)
     }
 
-    /// Like [`Self::migrate`], but also replays a v8 log that only its
-    /// header fingerprint ties to the store. Use it once the caller has
+    /// Like [`Self::migrate`], but also replays an older-format log that
+    /// only its header fingerprint ties to the store. Use it once the caller has
     /// confirmed the log belongs to this store.
     pub fn migrate_replaying_legacy_log(path: impl AsRef<Path>) -> Result<u32, MqdbError> {
         Self::migrate_inner(path.as_ref(), true)
@@ -666,7 +666,7 @@ impl DocumentStore {
             return Ok(old_version);
         }
         let had_wal = crate::wal::path_for(path).exists();
-        // A crash can leave one v8 commit only in the log; fold it in first.
+        // A crash can leave one commit only in the log; fold it in first.
         crate::storage::recover_legacy_commit(path, replay_unproven)?;
         let store = Self::load(path)?;
         let replacement = store.save_inner(path, true)?;

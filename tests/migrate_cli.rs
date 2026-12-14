@@ -1,4 +1,4 @@
-//! `--replay-legacy-wal`: the explicit opt-in for a v8 log that only its header ties to the store.
+//! `--replay-legacy-wal`: the explicit opt-in for an older-format log that only its header ties to the store.
 
 use std::path::Path;
 use std::process::Command;

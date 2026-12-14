@@ -358,8 +358,8 @@ enum Redo {
     /// The log does not continue this file.
     No,
     Done,
-    /// Only the header fingerprint ties the log to the file, which for v8 ignores
-    /// table rows. Nothing was applied.
+    /// Only the header fingerprint, which ignores table rows, ties the log to the
+    /// file. Nothing was applied.
     Ambiguous,
 }
 
@@ -444,17 +444,22 @@ pub(crate) fn recover_legacy_commit(path: &Path, replay_unproven: bool) -> Resul
     if page_file.version < crate::storage::page::SUPERBLOCK_VERSION {
         return Ok(());
     }
-    // Since v9 the header fingerprint covers table rows, so it is proof enough.
-    let allow_weak = replay_unproven || page_file.version > page::SUPERBLOCK_VERSION;
     let header = wal::read_header(&wal_path)?;
     let last = wal::repair(&wal_path)?;
     let db = newest_superblock(&mut page_file);
-    if redo_pending_commit(&wal_path, header, &last, &db, &mut page_file, allow_weak)?
-        == Redo::Ambiguous
+    if redo_pending_commit(
+        &wal_path,
+        header,
+        &last,
+        &db,
+        &mut page_file,
+        replay_unproven,
+    )? == Redo::Ambiguous
     {
         return Err(invalid_data(format!(
-            "the write-ahead log {} cannot be matched to this older store: it may hold a commit a crash left unapplied, or belong to a file that replaced the store. The log was left untouched; migrate with log replay confirmed to apply it, or move the log aside to discard it",
-            wal_path.display()
+            "the write-ahead log {} cannot be matched to this v{} store: it may hold a commit a crash left unapplied, or belong to a file that replaced the store. The log was left untouched; migrate with log replay confirmed to apply it, or move the log aside to discard it",
+            wal_path.display(),
+            page_file.version
         )));
     }
     Ok(())
