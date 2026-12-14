@@ -121,6 +121,8 @@ fn persist_unsaved_table_rows(
             first_row_page: state.first_row_page,
             last_row_page: state.last_row_page,
             num_rows: state.rows.len() as u32,
+            not_null: state.not_null.clone(),
+            unique: state.unique.clone(),
         })
         .collect())
 }

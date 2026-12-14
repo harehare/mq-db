@@ -78,6 +78,12 @@ pub struct Storage {
     generation: u64,
     /// Document segments of the committed catalog, reused by the next commit.
     catalog_segments: Vec<CatalogSegment>,
+    /// A commit may or may not be durable; publishing again could overwrite it.
+    commit_uncertain: bool,
+    #[cfg(test)]
+    fail_superblock_write: bool,
+    #[cfg(test)]
+    fail_superblock_sync: bool,
 }
 
 const PAGE_TYPE_SUPERBLOCK: u32 = 7;
@@ -255,6 +261,11 @@ fn decode_superblock(
         return None;
     }
     Some((generation, catalog_root))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_SETTLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn invalid_data(message: impl Into<String>) -> MqdbError {
@@ -446,7 +457,7 @@ pub(crate) fn recover_legacy_commit(path: &Path, replay_unproven: bool) -> Resul
     )? == Redo::Ambiguous
     {
         return Err(invalid_data(format!(
-            "the write-ahead log {} cannot be matched to this v8 store: it may hold a commit a crash left unapplied, or belong to a file that replaced the store. The log was left untouched; migrate with log replay confirmed to apply it, or move the log aside to discard it",
+            "the write-ahead log {} cannot be matched to this older store: it may hold a commit a crash left unapplied, or belong to a file that replaced the store. The log was left untouched; migrate with log replay confirmed to apply it, or move the log aside to discard it",
             wal_path.display()
         )));
     }
@@ -522,6 +533,69 @@ impl Storage {
         self.page_file.version = FILE_VERSION;
     }
 
+    pub(crate) fn check_commit_certain(&self) -> Result<(), MqdbError> {
+        if self.commit_uncertain {
+            return Err(MqdbError::ReopenRequired);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_commit_uncertain(&self) -> bool {
+        self.commit_uncertain
+    }
+
+    /// Gives up the writer lock so the file can be opened again. Only for a
+    /// handle that can no longer write.
+    pub(crate) fn release_lock(&mut self) {
+        debug_assert!(self.commit_uncertain);
+        self._lock = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_superblock_write_for_test(&mut self) {
+        self.fail_superblock_write = true;
+    }
+
+    /// Fails the next commit between its superblock write and sync.
+    #[cfg(test)]
+    pub(crate) fn fail_superblock_sync_for_test(&mut self) {
+        self.fail_superblock_sync = true;
+    }
+
+    /// Rewrites and syncs the log and the commit this handle opened at. After a
+    /// failed sync they may exist only in the page cache, marked clean, so a
+    /// sync alone would not write them.
+    pub(crate) fn settle_commit(&mut self) -> Result<(), MqdbError> {
+        let wal_path = crate::wal::path_for(&self.path);
+        if wal_path.exists() {
+            crate::wal::rewrite(&wal_path)?;
+        }
+        let (_, slot, image) = newest_superblock(&mut self.page_file)
+            .filter(|(generation, ..)| *generation == self.generation)
+            .ok_or_else(|| invalid_data("the commit record changed during recovery"))?;
+        self.page_file.write_page_unlogged(slot, &image)?;
+        // Lets server tests stall recovery while the named file exists.
+        #[cfg(debug_assertions)]
+        if let Some(f) = std::env::var_os("MQ_DB_TEST_HANG_RECOVERY")
+            && Path::new(&f).exists()
+        {
+            std::fs::write(Path::new(&f).with_extension("entered"), "")?;
+            while Path::new(&f).exists() {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        // Lets server tests fail recovery while the named file exists.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("MQ_DB_TEST_FAIL_RECOVERY").is_some_and(|f| Path::new(&f).exists()) {
+            return Err(std::io::Error::other("injected recovery failure").into());
+        }
+        #[cfg(test)]
+        if FAIL_SETTLE.get() {
+            return Err(std::io::Error::other("injected recovery failure").into());
+        }
+        self.page_file.sync_all()
+    }
+
     /// Reads which commit a store file is at without taking the write lock,
     /// so it can be used on a file another process is writing.
     pub fn peek_commit(path: &Path) -> Result<CommitState, MqdbError> {
@@ -548,7 +622,7 @@ impl Storage {
                 });
             }
         }
-        best.ok_or_else(|| invalid_data("no valid v8 superblock found"))
+        best.ok_or_else(|| invalid_data("no valid superblock found"))
     }
 }
 
@@ -629,7 +703,7 @@ impl Storage {
             {
                 (root, generation)
             } else if page_file.version >= page::SUPERBLOCK_VERSION {
-                return Err(invalid_data("no valid v8 superblock found"));
+                return Err(invalid_data("no valid superblock found"));
             } else {
                 (1, 0)
             }
@@ -641,6 +715,11 @@ impl Storage {
             catalog_root,
             generation,
             catalog_segments: Vec::new(),
+            commit_uncertain: false,
+            #[cfg(test)]
+            fail_superblock_write: false,
+            #[cfg(test)]
+            fail_superblock_sync: false,
         })
     }
     /// Create a new empty database file. Writes file header + empty catalog.
@@ -677,6 +756,11 @@ impl Storage {
             catalog_root,
             generation: 1,
             catalog_segments: Vec::new(),
+            commit_uncertain: false,
+            #[cfg(test)]
+            fail_superblock_write: false,
+            #[cfg(test)]
+            fail_superblock_sync: false,
         })
     }
 
@@ -750,6 +834,7 @@ impl Storage {
 
     /// Write one document's blocks to the page file. Returns the first_block_page.
     pub fn write_document(&mut self, doc: &Document) -> Result<u32, MqdbError> {
+        self.check_commit_certain()?;
         let mut bytes = Vec::new();
         for block in &doc.blocks {
             bytes.extend_from_slice(&encode_block(block));
@@ -856,10 +941,14 @@ impl Storage {
         tokenizer: TokenizerKind,
         vector_indexes: &[VectorIndexEntry],
     ) -> Result<(), MqdbError> {
-        if self.page_file.version == page::SUPERBLOCK_VERSION {
-            return Err(invalid_data(
-                "store file is format v8; migrate it before writing",
-            ));
+        self.check_commit_certain()?;
+        if self.page_file.version >= page::SUPERBLOCK_VERSION
+            && self.page_file.version != FILE_VERSION
+        {
+            return Err(invalid_data(format!(
+                "store file is format v{}; migrate it before writing",
+                self.page_file.version
+            )));
         }
         if self.page_file.version != FILE_VERSION {
             write_catalog(
@@ -896,15 +985,47 @@ impl Storage {
             SUPERBLOCK_A
         };
         let commit = superblock_page(slot, generation, catalog_root, self.page_file.num_pages);
-        // Write-ahead: the log has the commit durably before the store file does.
-        self.page_file
-            .wal_commit(generation, catalog_root, slot, &commit)?;
-        self.page_file.write_page_unlogged(slot, &commit)?;
-        self.page_file.sync_all()?;
+        let record = self
+            .page_file
+            .wal_record(generation, catalog_root, slot, &commit)?;
+        // From here a failure leaves the commit possibly durable.
+        if let Err(e) = self.write_commit(record, slot, &commit) {
+            self.commit_uncertain = true;
+            return Err(MqdbError::CommitUncertain(e.to_string()));
+        }
         self.catalog_root = catalog_root;
         self.generation = generation;
         self.catalog_segments = segments;
         Ok(())
+    }
+
+    fn write_commit(
+        &mut self,
+        record: Option<crate::wal::Commit>,
+        slot: u32,
+        superblock: &[u8; page::PAGE_SIZE],
+    ) -> Result<(), MqdbError> {
+        // Write-ahead: the log has the commit durably before the store file does.
+        if let Some(record) = record {
+            self.page_file.wal_commit(&record)?;
+        }
+        // Lets server tests fail one commit: the named file is consumed.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("MQ_DB_TEST_FAIL_COMMIT")
+            .is_some_and(|f| std::fs::remove_file(f).is_ok())
+        {
+            return Err(std::io::Error::other("injected commit failure").into());
+        }
+        #[cfg(test)]
+        if self.fail_superblock_write {
+            return Err(std::io::Error::other("injected superblock write failure").into());
+        }
+        self.page_file.write_page_unlogged(slot, superblock)?;
+        #[cfg(test)]
+        if self.fail_superblock_sync {
+            return Err(std::io::Error::other("injected superblock sync failure").into());
+        }
+        self.page_file.sync_all()
     }
 
     /// Read the catalog.
@@ -920,6 +1041,7 @@ impl Storage {
 
     /// Write raw index bytes as a chained page sequence. Returns the first page id.
     pub fn write_index(&mut self, bytes: &[u8]) -> Result<u32, MqdbError> {
+        self.check_commit_certain()?;
         let chunks: Vec<&[u8]> = if bytes.is_empty() {
             vec![&[]]
         } else {
@@ -1032,6 +1154,7 @@ impl Storage {
         bytes: &[u8],
         head_page_type: u32,
     ) -> Result<(u32, u32), MqdbError> {
+        self.check_commit_certain()?;
         let chunks: Vec<&[u8]> = bytes.chunks(TABLE_ROW_PAGE_CAPACITY).collect();
         let page_ids = self.reserve_page_ids(chunks.len())?;
 

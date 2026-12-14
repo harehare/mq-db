@@ -2,8 +2,28 @@ use super::vector_indexes::persist_unsaved_vector_indexes;
 use super::*;
 
 impl DocumentStore {
+    pub(crate) fn check_commit_certain(&self) -> Result<(), MqdbError> {
+        match self.storage.lock().unwrap().as_ref() {
+            Some(storage) => storage.check_commit_certain(),
+            None => Ok(()),
+        }
+    }
+
     /// Snapshots state for rollback. Errors if a transaction is already open.
     pub(crate) fn begin_transaction(&self, session: u64) -> Result<(), MqdbError> {
+        self.snapshot_for(session, self.documents.clone(), self.content_hashes.clone())
+    }
+
+    pub(crate) fn begin_table_transaction(&self, session: u64) -> Result<(), MqdbError> {
+        self.snapshot_for(session, Vec::new(), FxHashMap::default())
+    }
+
+    fn snapshot_for(
+        &self,
+        session: u64,
+        documents: Vec<Document>,
+        content_hashes: FxHashMap<DocumentId, u64>,
+    ) -> Result<(), MqdbError> {
         // Snapshot must not observe a writer's half-applied mutation.
         let _catalog_guard = self.catalog_commit.lock().unwrap();
         let mut guard = self.tx_snapshot.lock().unwrap();
@@ -13,11 +33,11 @@ impl DocumentStore {
             ));
         }
         *guard = Some(TxSnapshot {
-            documents: self.documents.clone(),
+            documents,
             custom_tables: self.custom_tables.read().unwrap().clone(),
             views: self.views.read().unwrap().clone(),
             vector_indexes: self.vector_indexes.read().unwrap().clone(),
-            content_hashes: self.content_hashes.clone(),
+            content_hashes,
             owner: session,
             external_write: false,
             flush_pending: false,
@@ -25,15 +45,20 @@ impl DocumentStore {
         Ok(())
     }
 
-    /// Publishes deferred changes; on failure the transaction stays open.
+    /// Publishes deferred changes; on failure the transaction stays open,
+    /// except after [`MqdbError::CommitUncertain`].
     pub(crate) fn commit_transaction(&self) -> Result<(), MqdbError> {
         let _catalog_guard = self.catalog_commit.lock().unwrap();
         let pending = match self.tx_snapshot.lock().unwrap().as_ref() {
             Some(tx) => tx.flush_pending,
             None => return Err(MqdbError::SqlExec("no transaction is in progress".into())),
         };
-        if pending {
-            self.write_catalog(true)?;
+        if pending && let Err(e) = self.write_catalog(true) {
+            if matches!(e, MqdbError::CommitUncertain(_)) {
+                // Rolling back could contradict what recovery replays.
+                self.tx_snapshot.lock().unwrap().take();
+            }
+            return Err(e);
         }
         self.tx_snapshot.lock().unwrap().take();
         Ok(())
@@ -133,6 +158,8 @@ impl DocumentStore {
     fn write_catalog(&self, publish: bool) -> Result<(), MqdbError> {
         let mut guard = self.storage.lock().unwrap();
         if let Some(storage) = guard.as_mut() {
+            // Also rejects changes that append no page, deferred ones included.
+            storage.check_commit_certain()?;
             let entries = self.catalog_entries();
             let custom = persist_unsaved_table_rows(storage, &self.custom_tables)?;
             let vector = persist_unsaved_vector_indexes(storage, &self.vector_indexes)?;
@@ -212,6 +239,8 @@ impl DocumentStore {
                 first_row_page: state.first_row_page,
                 last_row_page: state.last_row_page,
                 num_rows: state.rows.len() as u32,
+                not_null: state.not_null.clone(),
+                unique: state.unique.clone(),
             })
             .collect();
         drop(ct_guard);

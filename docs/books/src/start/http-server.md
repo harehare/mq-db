@@ -38,7 +38,7 @@ mq-db serve --db store.mq-db --host 0.0.0.0 \
 | `--attach <PATH:ALIAS>` | Mount another `.mq-db` store as `alias.<table>` at startup (repeatable; env `MQ_DB_ATTACH`, comma-separated) |
 | `--doc-cache <N>` | Most documents a read-only server keeps in memory (env `MQ_DB_DOC_CACHE`, default `4096`). Documents are read from the store file when a query first needs them, so do not overwrite the file in place while serving. If the store holds more documents than this, every full scan reads from the file again; raise it to trade memory for speed |
 | `--writable` | Allow `CREATE`/`DROP TABLE`, `INSERT`, `UPDATE`, `DELETE` on your own tables and keep the changes across restarts (env `MQ_DB_WRITABLE`). Without it the server is read-only and refuses these with `403`. A writable server holds the store's write lock, so no other process can write the same file |
-| `--shutdown-timeout <SECS>` | On `SIGTERM`/`SIGINT`, stop accepting connections and wait this long (default 30) for running requests; exit `1` if they do not finish |
+| `--shutdown-timeout <SECS>` | On `SIGTERM`/`SIGINT`, stop accepting connections and wait this long (default 30) for running requests and store recovery; exit `1` if they do not finish |
 
 Every option can also be set with an environment variable: `MQ_DB_DB`, `MQ_DB_HOST`, `MQ_DB_PORT`, `MQ_DB_TIMEOUT`, `MQ_DB_HEADER_READ_TIMEOUT`, `MQ_DB_BODY_READ_TIMEOUT`, `MQ_DB_MAX_BODY_BYTES`, `MQ_DB_MAX_CONNECTIONS`, `MQ_DB_MAX_CONCURRENT_QUERIES`, `MQ_DB_MAX_INTERMEDIATE_ROWS`, `MQ_DB_RATE_LIMIT`, `MQ_DB_SHUTDOWN_TIMEOUT`, `MQ_DB_TLS_CERT`, `MQ_DB_TLS_KEY`, `MQ_DB_API_KEY`, `MQ_DB_READ_API_KEY`, `MQ_DB_KEYS_FILE`, `MQ_DB_BASIC_AUTH`.
 
@@ -58,6 +58,7 @@ The secret is shown once and not stored. Put `entry` in the file (`{"keys": [ �
 | Scope | Allows |
 |---|---|
 | `read` | `POST /sql` for queries that change nothing |
+| | `POST /sql/transaction` needs the scope of every statement in it |
 | `write` | `INSERT`, `UPDATE`, `DELETE` |
 | `schema` | `CREATE`, `DROP`, `ALTER` and every other statement (anything not recognised counts as schema) |
 | `documents` | `PUT` and `DELETE /documents` |
@@ -97,17 +98,32 @@ If both `--api-key` and `--basic-auth` are set, either credential grants access.
 | --- | --- | --- | --- |
 | `GET` | `/health` | (none) | `{"status":"ok","documents":<n>}` |
 | `GET` | `/health/live` | (none) | `{"status":"live"}` while the process answers. No authentication |
-| `GET` | `/health/ready` | (none) | `200 {"status":"ready"}`, or `503` with `"starting"` while the store loads (including recovery) and `"draining"` once shutdown has begun. No authentication |
+| `GET` | `/health/ready` | (none) | `200 {"status":"ready"}`, or `503` with `"starting"` while the store loads (including recovery) `"recovering"` while the store is reopened after an unknown commit outcome, and `"draining"` once shutdown has begun. No authentication |
 | `GET` | `/healthz`, `/readyz` | (none) | Aliases of `/health/live` and `/health/ready` |
 | `GET` | `/version` | (none) | `{"version","store_format","store_bytes","documents"}` |
 | `PUT` | `/documents` | `{"path":"notes/a.md","content":"# …"}` | Add a Markdown document, or replace the one with that path (same `document_id`). `--writable` only. Returns `{"path","document_id","created"}` |
 | `DELETE` | `/documents?path=notes/a.md` | (none) | Remove the document with that path; `404` if there is none. `--writable` only |
 | `GET` | `/metrics` | (none) | Prometheus text format; requires the API key like the query endpoints. See below |
 | `POST` | `/sql` | `{"query":"SELECT …"}` | Execute a SQL query, returns JSON rows |
+| `POST` | `/sql/transaction` | `{"statements":["…","…"]}` | Apply several statements together or none of them. `--writable` only. Returns `{"results":[…]}` |
 
 `/sql` returns values with their JSON types (numbers, strings, booleans, `null`). It rejects with `403` any statement that reads or writes files on the server: `read_markdown()`, `read_csv()`, `read_json()`, `COPY ... TO 'file'` and `ATTACH`.
 
 `path` is only a name inside the store: it must be relative, with no `..`, `.`, empty parts, backslashes or control characters (otherwise `400`). Nothing is written to the server's file system, and the change is durable when the request returns. Writes are one at a time; queries wait for the short write to finish.
+
+### Transactions
+
+A `/sql` request is its own transaction, and `BEGIN` and `COMMIT` are refused. To change several things together, send the statements to `POST /sql/transaction`:
+
+```bash
+curl -s http://127.0.0.1:7878/sql/transaction \
+  -H 'Content-Type: application/json' \
+  -d '{"statements":["UPDATE accounts SET balance = 90 WHERE id = 1","UPDATE accounts SET balance = 110 WHERE id = 2"]}'
+```
+
+They run in order and see each other's changes. If all succeed, the changes are published at once and `results` holds one result per statement. If one fails, none is applied, and the response names it (`{"error": …, "statement": 2}`, counted from 1).
+
+A statement that matches no rows is not a failure, so the ones after it still run. Each array entry must be a single statement. If the commit fails after it may have reached the disk, the answer is `500` with "commit outcome unknown". The server then reopens the store before serving anything else, which settles whether it applied, so read the data back before retrying. Reopening also rewrites and syncs the commit it finds, so what you read back survives a power loss. If reopening fails, SQL is refused with `503`, readiness fails, and the server keeps retrying. A request holds 1 to 100 statements, and every other request waits while it runs. `ATTACH`, `DETACH`, `COPY`, `PRAGMA`, file functions and `PUT /documents` cannot be part of a transaction.
 
 ### Large results
 
@@ -131,7 +147,7 @@ The query finishes before the first line is sent, so errors keep their status co
 
 `trace_id` and `parent_span_id` come from the request's W3C `traceparent` header; they are left out when the header is missing or malformed. The SQL text, the request body and the client address are never logged. Server errors (5xx) are logged at `warn`.
 
-`--slow-query-ms <N>` (env `MQ_DB_SLOW_QUERY_MS`) additionally logs every `/sql` request that took at least N milliseconds, as a `warn` line with `"msg":"slow query"`, whatever `--log-format` is. Spans are not exported: the trace id is only carried into the log.
+`--slow-query-ms <N>` (env `MQ_DB_SLOW_QUERY_MS`) additionally logs every `/sql` and `/sql/transaction` request that took at least N milliseconds, as a `warn` line with `"msg":"slow query"`, whatever `--log-format` is. Spans are not exported: the trace id is only carried into the log.
 
 ## Metrics
 

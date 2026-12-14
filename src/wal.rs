@@ -389,6 +389,26 @@ pub fn last_commit(path: &Path) -> Result<Option<Commit>, MqdbError> {
 }
 
 /// Appends records. `commit` syncs, making the group durable.
+/// Writes the log's own bytes back and syncs, so that data left only in the
+/// page cache by a failed sync reaches the disk.
+pub(crate) fn rewrite(path: &Path) -> Result<(), MqdbError> {
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut offset = 0u64;
+    loop {
+        file.seek(SeekFrom::Start(offset))?;
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        file.seek(SeekFrom::Start(offset))?;
+        fsio::write_all(&file, &buf[..n])?;
+        offset += n as u64;
+    }
+    fsio::sync_all(&file)?;
+    Ok(())
+}
+
 pub struct Writer {
     file: File,
     buf: Vec<u8>,

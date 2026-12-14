@@ -151,6 +151,8 @@ impl DocumentStore {
                     first_row_page,
                     last_row_page,
                     num_rows: state.rows.len() as u32,
+                    not_null: state.not_null.clone(),
+                    unique: state.unique.clone(),
                 });
             }
             drop(ct_guard);
@@ -222,12 +224,53 @@ impl DocumentStore {
         Ok(replacement)
     }
 
+    /// Whether an uncertain commit has closed the store until it is reopened.
+    pub fn needs_reopen(&self) -> bool {
+        self.storage
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(Storage::is_commit_uncertain)
+    }
+
+    /// After [`MqdbError::CommitUncertain`], loads the store again from its file,
+    /// running log recovery, makes the commit it finds durable, and returns
+    /// `true`. Otherwise does nothing. On failure reads and writes stay refused,
+    /// and this can be called again.
+    ///
+    /// The writer lock is briefly released, and any open transaction is dropped.
+    pub fn reopen_if_uncertain(&mut self) -> Result<bool, MqdbError> {
+        let path = match self.storage.get_mut().unwrap().as_mut() {
+            Some(storage) if storage.is_commit_uncertain() => {
+                storage.release_lock();
+                storage.path().to_path_buf()
+            }
+            _ => return Ok(false),
+        };
+        let mut fresh = Self::open(&path)?;
+        if let Some(storage) = fresh.storage.get_mut().unwrap().as_mut() {
+            storage.settle_commit()?;
+        }
+        fresh.load_all_blocks()?;
+        fresh.load_all_indexes()?;
+        fresh.store_spans = self.store_spans;
+        fresh.write_session = self.write_session;
+        fresh.set_auto_vacuum(self.auto_vacuum);
+        fresh.attached = std::mem::take(&mut self.attached);
+        *self = fresh;
+        Ok(true)
+    }
+
     /// Rewrites the backing file at `path`, reclaiming dead pages. Requires a
     /// store from [`open`](Self::open).
     pub fn vacuum(&mut self, path: impl AsRef<Path>) -> Result<VacuumReport, MqdbError> {
         let path = path.as_ref();
         let pages_before = {
             let guard = self.storage.lock().unwrap();
+            if let Some(storage) = guard.as_ref() {
+                // A rewrite would publish over the unsettled commit.
+                storage.check_commit_certain()?;
+            }
             let Some(storage) = guard.as_ref() else {
                 return Err(MqdbError::Storage(
                     "vacuum requires a store opened from a file (DocumentStore::open) — \
@@ -320,7 +363,9 @@ impl DocumentStore {
             return Ok(None);
         }
         let (path, pages) = match self.storage.lock().unwrap().as_ref() {
-            Some(s) if s.wal_header().is_none() => (s.path().to_path_buf(), s.num_pages()),
+            Some(s) if s.wal_header().is_none() && s.check_commit_certain().is_ok() => {
+                (s.path().to_path_buf(), s.num_pages())
+            }
             _ => return Ok(None),
         };
         if !self.auto_vacuum.due(pages) {
@@ -414,8 +459,8 @@ impl DocumentStore {
                     first_row_page: ct.first_row_page,
                     last_row_page: ct.last_row_page,
                     segments,
-                    not_null: vec![],
-                    unique: vec![],
+                    not_null: ct.not_null,
+                    unique: ct.unique,
                 },
             );
         }
@@ -505,8 +550,8 @@ impl DocumentStore {
                     first_row_page: ct.first_row_page,
                     last_row_page: ct.last_row_page,
                     segments,
-                    not_null: vec![],
-                    unique: vec![],
+                    not_null: ct.not_null,
+                    unique: ct.unique,
                 },
             );
         }

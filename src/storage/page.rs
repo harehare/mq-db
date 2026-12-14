@@ -23,9 +23,10 @@ pub(crate) const PAGE_TYPE_TABLE_DIR: u32 = 7;
 
 const FILE_MAGIC: u32 = 0x4D51_4442;
 // v7: persisted tokenizer tag. v8: copy-on-write catalog with two superblocks.
-// v9: segmented catalogs. Each bump stops older readers misreading the file.
-pub const FILE_VERSION: u32 = 9;
-const LEGACY_VERSIONS: &[u32] = &[4, 5, 6, 7, 8];
+// v9: segmented catalogs. v10: table constraints, which a v9 writer would drop.
+// Each bump stops older builds misreading or rewriting the file.
+pub const FILE_VERSION: u32 = 10;
+const LEGACY_VERSIONS: &[u32] = &[4, 5, 6, 7, 8, 9];
 /// First version whose commit record is a superblock rather than page 0/1.
 pub(crate) const SUPERBLOCK_VERSION: u32 = 8;
 const CATALOG_START_PAGE: u32 = 1;
@@ -328,26 +329,23 @@ impl PageFile {
         self.wal.as_ref().map(|w| w.header)
     }
 
-    /// Logs and syncs the commit before the superblock changes.
-    pub(crate) fn wal_commit(
+    /// The log record for a commit, or `None` without a redo log.
+    pub(crate) fn wal_record(
         &mut self,
         generation: u64,
         catalog_root: u32,
         slot: u32,
         superblock: &[u8; PAGE_SIZE],
-    ) -> Result<(), MqdbError> {
+    ) -> Result<Option<crate::wal::Commit>, MqdbError> {
         if self.wal.is_none() {
-            return Ok(());
+            return Ok(None);
         }
         let root_digest = crate::storage::catalog::catalog_fingerprint(self, catalog_root)?;
-        let Some(wal) = &mut self.wal else {
-            return Ok(());
-        };
         let millis = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        wal.commit(&crate::wal::Commit {
+        Ok(Some(crate::wal::Commit {
             generation,
             unix_millis: millis,
             committed_pages: self.num_pages,
@@ -355,7 +353,15 @@ impl PageFile {
             slot,
             root_digest,
             superblock: Box::new(*superblock),
-        })
+        }))
+    }
+
+    /// Logs and syncs the commit.
+    pub(crate) fn wal_commit(&mut self, record: &crate::wal::Commit) -> Result<(), MqdbError> {
+        match &mut self.wal {
+            Some(wal) => wal.commit(record),
+            None => Ok(()),
+        }
     }
 
     /// Durably flush appended data before publishing a new catalog root.

@@ -30,6 +30,10 @@ pub struct CustomTableEntry {
     /// Last page of the row chain; new rows are appended after this page.
     pub last_row_page: u32,
     pub num_rows: u32,
+    /// Columns declared `NOT NULL`, by position.
+    pub not_null: Vec<usize>,
+    /// `UNIQUE` column groups, by position.
+    pub unique: Vec<Vec<usize>>,
 }
 
 /// A persisted `CREATE VIEW`.
@@ -245,8 +249,13 @@ fn serialize_tail(
     // Store's tokenizer choice, one tag byte, absent in older blobs.
     out.push(tokenizer.to_u8());
 
-    // Written only if present, so other stores stay byte-identical to older ones.
-    if !vector_indexes.is_empty() {
+    // Trailing sections, written only if present, so other stores stay
+    // byte-identical to older ones. Constraints follow the vector indexes.
+    let constrained: Vec<&CustomTableEntry> = custom_tables
+        .iter()
+        .filter(|t| !t.not_null.is_empty() || !t.unique.is_empty())
+        .collect();
+    if !vector_indexes.is_empty() || !constrained.is_empty() {
         out.extend_from_slice(&as_u32(vector_indexes.len(), "vector index count").to_le_bytes());
         for vi in vector_indexes {
             for text in [&vi.name, &vi.table, &vi.column] {
@@ -259,6 +268,38 @@ fn serialize_tail(
             out.extend_from_slice(&vi.table_rows.to_le_bytes());
         }
     }
+    if !constrained.is_empty() {
+        out.extend_from_slice(&as_u32(constrained.len(), "constrained table count").to_le_bytes());
+        for ct in constrained {
+            out.extend_from_slice(&as_u16(ct.name.len(), "table name length").to_le_bytes());
+            out.extend_from_slice(ct.name.as_bytes());
+            encode_columns(out, &ct.not_null);
+            out.extend_from_slice(&as_u16(ct.unique.len(), "unique group count").to_le_bytes());
+            for group in &ct.unique {
+                encode_columns(out, group);
+            }
+        }
+    }
+}
+
+fn encode_columns(out: &mut Vec<u8>, columns: &[usize]) {
+    out.extend_from_slice(&as_u16(columns.len(), "constraint column count").to_le_bytes());
+    for &column in columns {
+        out.extend_from_slice(&as_u16(column, "constraint column").to_le_bytes());
+    }
+}
+
+fn decode_columns(decoder: &mut Decoder<'_>, width: usize) -> Result<Vec<usize>, MqdbError> {
+    let count = decoder.read_u16()?;
+    let mut columns = Vec::new();
+    for _ in 0..count {
+        let column = usize::from(decoder.read_u16()?);
+        if column >= width {
+            return Err(invalid_data("constraint column out of range"));
+        }
+        columns.push(column);
+    }
+    Ok(columns)
 }
 
 pub fn write_catalog(
@@ -553,7 +594,7 @@ pub fn read_catalog_segments(
         }
     }
 
-    let custom_tables = if decoder.remaining() >= 4 {
+    let mut custom_tables = if decoder.remaining() >= 4 {
         let count = usize::try_from(decoder.read_u32()?)
             .map_err(|_| invalid_data("custom table count exceeds usize range"))?;
         let mut tables = Vec::with_capacity(count.min(decoder.remaining()));
@@ -573,6 +614,8 @@ pub fn read_catalog_segments(
                 first_row_page,
                 last_row_page,
                 num_rows,
+                not_null: vec![],
+                unique: vec![],
             });
         }
         tables
@@ -638,6 +681,25 @@ pub fn read_catalog_segments(
                 first_page,
                 table_rows,
             });
+        }
+    }
+
+    // Absent sections read as zero from the page padding.
+    if decoder.remaining() >= 4 {
+        let count = decoder.read_u32()?;
+        for _ in 0..count {
+            let name = decoder.read_string_u16()?;
+            let table = custom_tables
+                .iter_mut()
+                .find(|t| t.name == name)
+                .ok_or_else(|| invalid_data("constraints name an unknown table"))?;
+            let width = table.columns.len();
+            table.not_null = decode_columns(&mut decoder, width)?;
+            let groups = decoder.read_u16()?;
+            for _ in 0..groups {
+                let group = decode_columns(&mut decoder, width)?;
+                table.unique.push(group);
+            }
         }
     }
 

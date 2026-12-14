@@ -258,6 +258,7 @@ fn render_stats(o: &mut String, s: &crate::stats::Snapshot) {
 pub fn route_label(path: &str) -> &'static str {
     match path {
         "/sql" => "sql",
+        "/sql/transaction" => "sql_transaction",
         "/documents" => "documents",
         "/health" | "/health/live" | "/health/ready" | "/healthz" | "/readyz" => "health",
         "/version" => "version",
@@ -397,6 +398,7 @@ mod tests {
     #[test]
     fn unknown_paths_share_one_label() {
         assert_eq!(route_label("/sql"), "sql");
+        assert_eq!(route_label("/sql/transaction"), "sql_transaction");
         assert_eq!(route_label("/health/ready"), "health");
         assert_eq!(route_label("/../../etc/passwd"), "other");
         assert_eq!(route_label("/sql/1234"), "other");

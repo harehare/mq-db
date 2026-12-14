@@ -1,4 +1,5 @@
 use super::*;
+use crate::sql::ParsedStatement;
 
 #[test]
 fn rollback_does_not_delete_a_table_committed_by_another_session_mid_transaction() {
@@ -312,4 +313,124 @@ fn another_sessions_commit_is_durable_while_a_transaction_is_open() {
     engine_b.execute("CREATE TABLE audit (id TEXT)").unwrap();
     assert!(on_disk_tables(&path).contains(&"audit".to_string()));
     engine_a.execute("ROLLBACK").unwrap_err();
+}
+
+fn parsed(statements: &[&str]) -> Vec<ParsedStatement> {
+    statements
+        .iter()
+        .map(|s| ParsedStatement::parse(s).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_transaction_applies_every_statement_or_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("s.mq-db");
+    DocumentStore::new().save(&db).unwrap();
+    let mut store = DocumentStore::open(&db).unwrap();
+    store
+        .execute_transaction(&parsed(&[
+            "CREATE TABLE t (id TEXT, emb TEXT)",
+            "INSERT INTO t VALUES ('1', '[1,0]')",
+            "CREATE INDEX i ON t USING hnsw (emb)",
+        ]))
+        .unwrap();
+
+    let failed = store
+        .execute_transaction(&parsed(&[
+            "INSERT INTO t VALUES ('2', '[0,1]')",
+            "CREATE VIEW v AS SELECT * FROM t",
+            "DELETE FROM t WHERE id = '1'",
+            "SELECT * FROM missing",
+        ]))
+        .unwrap_err();
+    assert_eq!(failed.statement, Some(3), "{failed}");
+
+    let ids = |s: &DocumentStore| {
+        SqlEngine::new(s)
+            .unwrap()
+            .execute("SELECT id FROM t")
+            .unwrap()
+            .text_rows()
+    };
+    assert_eq!(ids(&store), [["1"]]);
+    assert!(
+        SqlEngine::new(&store)
+            .unwrap()
+            .execute("SELECT * FROM v")
+            .is_err()
+    );
+    assert!(store.find_vector_index("t", "emb").is_some());
+    let reopened = DocumentStore::load(&db).unwrap();
+    assert_eq!(ids(&reopened), [["1"]]);
+    assert!(crate::backup::check(&db).ok);
+
+    // Nothing is left open.
+    let engine = SqlEngine::new(&store).unwrap();
+    engine.execute("BEGIN").unwrap();
+}
+
+#[rstest::rstest]
+#[case("BEGIN")]
+#[case("COMMIT")]
+#[case("ROLLBACK")]
+#[case("ATTACH DATABASE 'x.mq-db' AS x")]
+#[case("DETACH x")]
+#[case("PRAGMA integrity_check")]
+#[case("COPY (SELECT 1) TO 'x.csv'")]
+#[case("UPDATE blocks SET content = 'x'")]
+fn a_transaction_refuses_what_it_cannot_undo(#[case] sql: &str) {
+    let mut store = DocumentStore::new();
+    let refused = store
+        .execute_transaction(&parsed(&["CREATE TABLE t (a TEXT)", sql]))
+        .unwrap_err();
+    assert_eq!(refused.statement, Some(1));
+    assert!(
+        SqlEngine::new(&store)
+            .unwrap()
+            .execute("SELECT * FROM t")
+            .is_err()
+    );
+}
+
+#[test]
+fn a_cancelled_transaction_commits_nothing() {
+    let mut store = DocumentStore::new();
+    assert!(
+        store
+            .execute_transaction_bounded(
+                &parsed(&["CREATE TABLE t (a TEXT)"]),
+                Default::default(),
+                std::sync::Arc::new(true.into()),
+            )
+            .is_err()
+    );
+    assert!(
+        SqlEngine::new(&store)
+            .unwrap()
+            .execute("SELECT * FROM t")
+            .is_err()
+    );
+}
+
+#[test]
+fn a_bounded_transaction_cannot_read_files_through_a_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let csv = dir.path().join("secret.csv");
+    std::fs::write(&csv, "a\nsecret\n").unwrap();
+    let mut store = DocumentStore::new();
+    let view = format!(
+        "CREATE VIEW v AS SELECT * FROM read_csv('{}')",
+        csv.display()
+    );
+    store.execute_transaction(&parsed(&[&view])).unwrap();
+
+    let refused = store
+        .execute_transaction_bounded(
+            &parsed(&["SELECT * FROM v"]),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap_err();
+    assert!(refused.to_string().contains("file access"), "{refused}");
 }

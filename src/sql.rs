@@ -35,8 +35,8 @@
 //! combine two `SELECT`s; `BEGIN`/`COMMIT`/`ROLLBACK` wrap a run of statements (custom tables and
 //! views always roll back; `--write-back` block edits already committed to the source Markdown
 //! file cannot be undone and are called out in the `ROLLBACK` result). `CREATE TABLE` accepts
-//! `NOT NULL`/`UNIQUE`/`PRIMARY KEY` column and table constraints, enforced on `INSERT` (session-only,
-//! not persisted across reload).
+//! `NOT NULL`/`UNIQUE`/`PRIMARY KEY` column and table constraints, enforced on `INSERT` and `UPDATE` and
+//! stored with the table.
 //!
 //! # Example
 //!
@@ -86,6 +86,7 @@ mod summarize;
 #[cfg(test)]
 mod tests;
 mod text_edit;
+mod transaction;
 mod value;
 mod vector_index;
 mod window;
@@ -97,5 +98,6 @@ pub use limits::QueryLimits;
 pub use output::{QueryOutput, html_escape};
 pub use parsed::{ParsedStatement, StatementClass};
 pub use pragma::integrity_check;
+pub use transaction::TransactionError;
 pub use value::Value;
 pub use write_back::statement_needs_write_back;

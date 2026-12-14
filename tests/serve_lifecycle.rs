@@ -1732,3 +1732,179 @@ fn integrity_check_over_http_needs_the_metrics_scope() {
     s.read_to_string(&mut out).unwrap();
     assert_eq!(&out[9..12], "403", "{out}");
 }
+
+fn post_transaction(addr: &str, key: Option<&str>, statements: &[&str]) -> (u16, String) {
+    let body = serde_json::json!({ "statements": statements }).to_string();
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let auth = key.map(|k| format!("Api-Key: {k}\r\n")).unwrap_or_default();
+    write!(
+        s,
+        "POST /sql/transaction HTTP/1.1\r\nHost: x\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    let code = out[9..12].parse().unwrap();
+    (code, out.split("\r\n\r\n").nth(1).unwrap_or("").to_owned())
+}
+
+#[test]
+fn a_transaction_over_http_is_all_or_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let srv = start(&db, |c| {
+        c.args(["--port", "0", "--writable"]);
+    });
+    let (code, body) = post_transaction(
+        &srv.addr,
+        None,
+        &["CREATE TABLE t (a TEXT)", "INSERT INTO t VALUES ('1')"],
+    );
+    assert_eq!(code, 200, "{body}");
+
+    let (code, body) = post_transaction(
+        &srv.addr,
+        None,
+        &["INSERT INTO t VALUES ('2')", "SELECT * FROM missing"],
+    );
+    assert_eq!(code, 400, "{body}");
+    assert!(body.contains("\"statement\":2"), "{body}");
+    let (_, rows) = post_sql(&srv.addr, "SELECT a FROM t");
+    assert_eq!(rows.to_string().matches('1').count(), 1, "{rows}");
+    assert!(!rows.to_string().contains('2'), "{rows}");
+
+    assert_eq!(post_transaction(&srv.addr, None, &[]).0, 400);
+    assert_eq!(post_transaction(&srv.addr, None, &["SELECT 1"; 101]).0, 400);
+}
+
+#[test]
+fn a_transaction_needs_every_statements_scope_and_a_writable_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let read_only = start(&db, |c| {
+        c.args(["--port", "0"]);
+    });
+    assert_eq!(
+        post_transaction(&read_only.addr, None, &["SELECT 1"]).0,
+        403
+    );
+    drop(read_only);
+
+    let (writer, entry) = new_key("writer", "read,write");
+    let keys = dir.path().join("keys.json");
+    write_keys(&keys, &[&entry]);
+    let srv = start(&db, |c| {
+        c.args(["--port", "0", "--writable"])
+            .arg("--keys-file")
+            .arg(&keys);
+    });
+    let (code, body) = post_transaction(
+        &srv.addr,
+        Some(&writer),
+        &["SELECT 1", "CREATE TABLE t (a TEXT)"],
+    );
+    assert_eq!(code, 403, "{body}");
+    assert!(body.contains("schema"), "{body}");
+}
+
+#[rstest::rstest]
+#[case::without_log(false, 0)]
+#[case::with_log(true, 2)]
+fn the_server_recovers_from_an_uncertain_commit(#[case] wal: bool, #[case] survivors: usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    if wal {
+        mq_db::DocumentStore::open(&db)
+            .unwrap()
+            .enable_wal()
+            .unwrap();
+    }
+    let fail = dir.path().join("fail-commit");
+    let mut srv = start(&db, |c| {
+        c.args(["--port", "0", "--writable"])
+            .env("MQ_DB_TEST_FAIL_COMMIT", &fail);
+    });
+    assert_eq!(post_sql(&srv.addr, "CREATE TABLE t (x TEXT)").0, 200);
+
+    std::fs::write(&fail, "").unwrap();
+    let (code, body) = post_sql(&srv.addr, "INSERT INTO t VALUES ('a'), ('b')");
+    assert_eq!(code, 500, "{body}");
+
+    let (code, rows) = post_sql(&srv.addr, "SELECT x FROM t");
+    assert_eq!(code, 200, "{rows}");
+    assert_eq!(rows.as_array().unwrap().len(), survivors, "{rows}");
+    assert_eq!(post_sql(&srv.addr, "INSERT INTO t VALUES ('c')").0, 200);
+    stop(&mut srv);
+}
+
+#[test]
+fn readiness_fails_until_recovery_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let fail = dir.path().join("fail-commit");
+    let fail_recovery = dir.path().join("fail-recovery");
+    let mut srv = start(&db, |c| {
+        c.args(["--port", "0", "--writable"])
+            .env("MQ_DB_TEST_FAIL_COMMIT", &fail)
+            .env("MQ_DB_TEST_FAIL_RECOVERY", &fail_recovery);
+    });
+    assert_eq!(post_sql(&srv.addr, "CREATE TABLE t (x TEXT)").0, 200);
+
+    std::fs::write(&fail, "").unwrap();
+    std::fs::write(&fail_recovery, "").unwrap();
+    assert_eq!(post_sql(&srv.addr, "INSERT INTO t VALUES ('a')").0, 500);
+    let (code, body) = get(&srv.addr, "/readyz", None);
+    assert_eq!(code, 503, "{body}");
+    assert!(body.contains("recovering"), "{body}");
+    assert_eq!(post_sql(&srv.addr, "SELECT x FROM t").0, 503);
+
+    // No SQL traffic from here: the server has to retry on its own.
+    std::fs::remove_file(&fail_recovery).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while get(&srv.addr, "/readyz", None).0 != 200 {
+        assert!(Instant::now() < deadline, "never recovered");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(post_sql(&srv.addr, "SELECT x FROM t").0, 200);
+    stop(&mut srv);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stalled_recovery_retry_does_not_outlast_the_grace_period() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let fail = dir.path().join("fail-commit");
+    let fail_recovery = dir.path().join("fail-recovery");
+    let hang = dir.path().join("hang-recovery");
+    let mut srv = start(&db, |c| {
+        c.args(["--port", "0", "--writable", "--shutdown-timeout", "1"])
+            .env("MQ_DB_TEST_FAIL_COMMIT", &fail)
+            .env("MQ_DB_TEST_FAIL_RECOVERY", &fail_recovery)
+            .env("MQ_DB_TEST_HANG_RECOVERY", &hang);
+    });
+    assert_eq!(post_sql(&srv.addr, "CREATE TABLE t (x TEXT)").0, 200);
+    std::fs::write(&fail, "").unwrap();
+    std::fs::write(&fail_recovery, "").unwrap();
+    assert_eq!(post_sql(&srv.addr, "INSERT INTO t VALUES ('a')").0, 500);
+
+    // Only the background retry runs from here.
+    std::fs::write(&hang, "").unwrap();
+    let t = Instant::now();
+    while !hang.with_extension("entered").exists() {
+        assert!(t.elapsed() < Duration::from_secs(30), "never retried");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    term(&srv.child);
+    let t = Instant::now();
+    let st = loop {
+        if let Some(st) = srv.child.try_wait().unwrap() {
+            break st;
+        }
+        assert!(t.elapsed() < Duration::from_secs(10), "did not give up");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(st.code(), Some(1));
+}

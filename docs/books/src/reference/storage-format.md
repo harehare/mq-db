@@ -2,7 +2,7 @@
 
 ## Overview
 
-`mq-db` persists documents in a page file of 8192-byte pages. This page describes format **v9**. Page 0 is the file header, pages 1 and 2 are the two superblocks, and every later page holds catalog data, document blocks, secondary indexes, custom-table rows, or overflow chunks.
+`mq-db` persists documents in a page file of 8192-byte pages. This page describes format **v10**. Page 0 is the file header, pages 1 and 2 are the two superblocks, and every later page holds catalog data, document blocks, secondary indexes, custom-table rows, or overflow chunks.
 
 ```text
 +-----------+-------------+-------------+--------------------------------------+
@@ -21,7 +21,8 @@ Multi-page values are stored as singly linked page chains using the `next_page` 
 | ------- | ------ | ---------------------- |
 | 4 to 7  | Catalog rewritten in place at page 1 | Read only |
 | 8       | Shadow paging with two superblocks and generations | Read only |
-| 9       | Segmented catalogs | Read and write |
+| 9       | Segmented catalogs | Read only |
+| 10      | Table constraints | Read and write |
 
 A store in an older format has to be [migrated](../start/backup.md#migrating-old-stores) before it can be written.
 
@@ -53,7 +54,7 @@ Page 0 always has `page_type = 1` and `page_id = 0`.
 | Offset in body | Size | Field                | Type         | Value                          |
 | -------------- | ---- | --------------------- | ------------ | ------------------------------- |
 | 0               | 4    | `magic`               | `u32 LE`     | `0x4D514442` (`"MQDB"`)         |
-| 4               | 4    | `version`             | `u32 LE`     | `9` (readers also accept `4` to `8`) |
+| 4               | 4    | `version`             | `u32 LE`     | `10` (readers also accept `4` to `9`) |
 | 8               | 4    | `page_size`           | `u32 LE`     | `8192`                          |
 | 12              | 4    | `num_pages`           | `u32 LE`     | Page count when the header was written |
 | 16              | 4    | `catalog_start_page`  | `u32 LE`     | Always `1`                      |
@@ -89,7 +90,7 @@ superblock.catalog_root --> Catalog --> Catalog --> 0
 
 With up to 64 documents the whole catalog is one chain, in the order given under [Catalog body format](#catalog-body-format).
 
-With more than 64 documents (v9), document entries are split into segments of 64, each in its own chain of `Catalog` pages. The root starts with a marker instead of the entry count:
+With more than 64 documents (v9 and later), document entries are split into segments of 64, each in its own chain of `Catalog` pages. The root starts with a marker instead of the entry count:
 
 | Order | Field                 | Type       | Description |
 | ----- | --------------------- | ---------- | ----------- |
@@ -122,9 +123,10 @@ The catalog holds document entries, custom tables, content hashes, view definiti
 | Content hashes   | `num_hashes: u32`, then per entry: `document_id: u32`, `hash: u64`                                |
 | Views            | `num_views: u32`, then per view: `name_len: u16` + `name`, `sql_len: u16` + `sql`                |
 | Tokenizer        | `tokenizer: u8` (`0=Word`, `1=Bigram`, `2=Trigram`)                                               |
-| Vector indexes   | `num_indexes: u32`, then per index: `name`, `table`, `column` (each `len: u16` + bytes), `first_page: u32`, `table_rows: u32`. Only written when at least one index exists. |
+| Vector indexes   | `num_indexes: u32`, then per index: `name`, `table`, `column` (each `len: u16` + bytes), `first_page: u32`, `table_rows: u32`. Only written when at least one index or constraint exists. |
+| Constraints      | `num_tables: u32`, then per table: `name` (`len: u16` + bytes), the `NOT NULL` columns, `num_unique_groups: u16` and each group's columns. A column list is `len: u16` + `u16` positions. Only written when a table has a constraint. |
 
-`index_start_page` is `0` when no secondary index is persisted for that document. Every trailing section (custom tables onward) is optional: a catalog blob written by an older `mq-db` version simply ends early, and readers default the missing sections to empty (tokenizer defaults to `Word`). A reader that predates a section stops before it, so adding one needs no version bump: the vector-index section is ignored by older versions, which also drop it the next time they write the catalog.
+`index_start_page` is `0` when no secondary index is persisted for that document. Every trailing section (custom tables onward) is optional: a catalog blob written by an older `mq-db` version simply ends early, and readers default the missing sections to empty (tokenizer defaults to `Word`). A reader that predates a section stops before it, and drops it the next time it writes the catalog. A section that can be rebuilt, such as the vector indexes, can be added without a version bump; one that must survive, such as constraints, needs one.
 
 ### Vector index blob
 

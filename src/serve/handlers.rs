@@ -22,7 +22,7 @@ use axum::{
 };
 use futures_util::stream;
 use mq_db::{
-    DocumentStore, SqlEngine,
+    DocumentStore, MqdbError, SqlEngine,
     sql::{ParsedStatement, StatementClass, integrity_check},
 };
 use serde::Deserialize;
@@ -40,6 +40,8 @@ pub(crate) struct ServeState {
     pub(crate) sql_slots: Arc<Semaphore>,
     pub(crate) max_intermediate_rows: Option<usize>,
     pub(crate) metrics: Arc<mq_db::metrics::Metrics>,
+    /// The store is being reopened, or could not be.
+    pub(crate) recovering: Arc<AtomicBool>,
 }
 
 #[derive(Deserialize)]
@@ -69,8 +71,40 @@ impl Drop for AbortOnPanic {
     }
 }
 
+/// Reloads a store left unusable by an uncertain commit; a no-op otherwise.
+fn recover(store: &mut DocumentStore, recovering: &AtomicBool) {
+    if !store.needs_reopen() {
+        return;
+    }
+    recovering.store(true, Ordering::SeqCst);
+    match store.reopen_if_uncertain() {
+        Ok(_) => {
+            recovering.store(false, Ordering::SeqCst);
+            eprintln!("mq-db: reopened the store after an uncertain commit");
+        }
+        Err(e) => eprintln!("mq-db: cannot reopen the store after an uncertain commit: {e}"),
+    }
+}
+
+/// Retries a failed reopen, as an unready server may get no more requests.
+pub(crate) async fn retry_recovery(store: SharedStore, recovering: Arc<AtomicBool>) {
+    const FIRST: Duration = Duration::from_secs(1);
+    const MAX: Duration = Duration::from_secs(10);
+    let mut delay = FIRST;
+    loop {
+        tokio::time::sleep(delay).await;
+        if !recovering.load(Ordering::SeqCst) {
+            delay = FIRST;
+            continue;
+        }
+        let change = |_: &mut DocumentStore| Ok::<_, ()>(());
+        let _ = change_store(store.clone(), Arc::clone(&recovering), change).await;
+        delay = (delay * 2).min(MAX);
+    }
+}
+
 /// `None` if `deadline` passes before `future` finishes.
-async fn before<F: Future>(deadline: Option<Instant>, future: F) -> Option<F::Output> {
+pub(crate) async fn before<F: Future>(deadline: Option<Instant>, future: F) -> Option<F::Output> {
     match deadline {
         Some(d) => tokio::time::timeout_at(d.into(), future).await.ok(),
         None => Some(future.await),
@@ -109,6 +143,122 @@ fn accepts_ndjson(headers: &HeaderMap) -> bool {
         })
 }
 
+const FILES_REFUSED: &str =
+    "reading or writing files (read_csv/read_json/read_markdown/COPY) is disabled over HTTP";
+
+const MAX_TRANSACTION_STATEMENTS: usize = 100;
+
+#[derive(Deserialize)]
+pub(crate) struct TransactionRequest {
+    pub(crate) statements: Vec<String>,
+}
+
+fn require_for_statement(
+    access: &Access,
+    parsed: &ParsedStatement,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    require(
+        access,
+        match parsed.class() {
+            StatementClass::Read => Scope::Read,
+            StatementClass::Write => Scope::Write,
+            StatementClass::Schema => Scope::Schema,
+        },
+    )?;
+    if parsed.reads_existing_data() {
+        require(access, Scope::Read)?;
+    }
+    Ok(())
+}
+
+/// The status of a failed statement; an unknown commit is not the client's fault.
+fn failure_status(e: &MqdbError) -> StatusCode {
+    match e {
+        MqdbError::CommitUncertain(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        MqdbError::ReopenRequired => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::BAD_REQUEST,
+    }
+}
+
+fn statement_err(
+    status: StatusCode,
+    statement: Option<usize>,
+    e: impl std::fmt::Display,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let (status, Json(mut body)) = err(status, e);
+    if let Some(i) = statement {
+        body["statement"] = (i + 1).into();
+    }
+    (status, Json(body))
+}
+
+pub(crate) async fn serve_transaction(
+    State(state): State<ServeState>,
+    Extension(access): Extension<Access>,
+    Extension(RequestTimeout(timeout)): Extension<RequestTimeout>,
+    Json(req): Json<TransactionRequest>,
+) -> ApiResult {
+    let count = req.statements.len();
+    if !(1..=MAX_TRANSACTION_STATEMENTS).contains(&count) {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "a transaction takes 1 to {MAX_TRANSACTION_STATEMENTS} statements, not {count}"
+            ),
+        ));
+    }
+    require_writable(&state)?;
+    let mut statements = Vec::new();
+    for (i, sql) in req.statements.iter().enumerate() {
+        let parsed = ParsedStatement::parse_single(sql)
+            .map_err(|e| statement_err(StatusCode::BAD_REQUEST, Some(i), e))?;
+        require_for_statement(&access, &parsed)?;
+        if parsed.touches_files() {
+            return Err(statement_err(StatusCode::FORBIDDEN, Some(i), FILES_REFUSED));
+        }
+        statements.push(parsed);
+    }
+    let deadline = timeout.map(|d| Instant::now() + d);
+    let timed_out = || err(StatusCode::REQUEST_TIMEOUT, "Request timed out");
+    let permit = before(deadline, state.sql_slots.acquire_owned())
+        .await
+        .ok_or_else(timed_out)?
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let mut guard = before(deadline, state.store.write_owned())
+        .await
+        .ok_or_else(timed_out)?;
+    let limits = QueryLimits {
+        deadline,
+        max_intermediate_rows: state.max_intermediate_rows,
+    };
+    let cancel = CancelOnDrop::default();
+    let flag = Arc::clone(&cancel.0);
+    let metrics = state.metrics;
+    let recovering = state.recovering;
+    let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let _abort = AbortOnPanic;
+        let started = Instant::now();
+        let out = guard.execute_transaction_bounded(&statements, limits, flag);
+        recover(&mut guard, &recovering);
+        metrics.observe_query("transaction", started.elapsed());
+        out
+    });
+    let results = task.await.map_err(panicked)?.map_err(|e| {
+        if e.error.is_timeout() {
+            statement_err(
+                StatusCode::REQUEST_TIMEOUT,
+                e.statement,
+                "Request timed out",
+            )
+        } else {
+            statement_err(failure_status(&e.error), e.statement, e.error)
+        }
+    })?;
+    let results: Vec<_> = results.iter().map(|o| o.to_json_value()).collect();
+    Ok(Json(serde_json::json!({ "results": results })))
+}
+
 pub(crate) async fn serve_sql(
     State(state): State<ServeState>,
     Extension(access): Extension<Access>,
@@ -118,32 +268,19 @@ pub(crate) async fn serve_sql(
 ) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
     let parsed = ParsedStatement::parse(&req.query).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     let class = parsed.class();
-    require(
-        &access,
-        match class {
-            StatementClass::Read => Scope::Read,
-            StatementClass::Write => Scope::Write,
-            StatementClass::Schema => Scope::Schema,
-        },
-    )?;
-    if parsed.reads_existing_data() {
-        require(&access, Scope::Read)?;
-    }
+    require_for_statement(&access, &parsed)?;
     if class != StatementClass::Read {
         require_writable(&state)?;
     }
     if parsed.is_transaction_control() {
         return Err(err(
             StatusCode::BAD_REQUEST,
-            "transactions are not supported over HTTP: each request is its own transaction",
+            "BEGIN, COMMIT and the like are not supported over HTTP; send the statements together to POST /sql/transaction",
         ));
     }
     let store = state.store;
     if parsed.touches_files() {
-        return Err(err(
-            StatusCode::FORBIDDEN,
-            "reading or writing files (read_csv/read_json/read_markdown/COPY) is disabled over HTTP",
-        ));
+        return Err(err(StatusCode::FORBIDDEN, FILES_REFUSED));
     }
     let deadline = timeout.map(|d| Instant::now() + d);
     let timed_out = || err(StatusCode::REQUEST_TIMEOUT, "Request timed out");
@@ -198,6 +335,7 @@ pub(crate) async fn serve_sql(
             .map(StoreGuard::Write)
     }
     .ok_or_else(timed_out)?;
+    let recovering = state.recovering;
     let task = tokio::task::spawn_blocking(move || {
         // Held until the work ends, not just until the client is answered.
         let _permit = permit;
@@ -217,6 +355,7 @@ pub(crate) async fn serve_sql(
                         .cancel_on(flag)
                         .execute_parsed(&parsed)
                 });
+                recover(&mut guard, &recovering);
                 if out.is_ok() {
                     let _ = guard.auto_vacuum();
                 }
@@ -230,7 +369,8 @@ pub(crate) async fn serve_sql(
     let joined = before(deadline.filter(|_| class == StatementClass::Read), task)
         .await
         .ok_or_else(timed_out)?;
-    respond(joined.map_err(panicked)?, &headers)
+    let out = joined.map_err(panicked)?;
+    respond(out, &headers)
 }
 
 fn respond(
@@ -241,7 +381,7 @@ fn respond(
         if e.is_timeout() {
             err(StatusCode::REQUEST_TIMEOUT, "Request timed out")
         } else {
-            err(StatusCode::BAD_REQUEST, e)
+            err(failure_status(&e), e)
         }
     })?;
     if !accepts_ndjson(headers) {
@@ -272,6 +412,7 @@ pub(crate) struct HealthState {
     pub(crate) db: PathBuf,
     pub(crate) draining: Arc<AtomicBool>,
     pub(crate) ready: Arc<AtomicBool>,
+    pub(crate) recovering: Arc<AtomicBool>,
 }
 
 /// Liveness: the process answers. No authentication.
@@ -279,7 +420,7 @@ pub(crate) async fn serve_live() -> Json<serde_json::Value> {
     Json(serde_json::json!({ "status": "live" }))
 }
 
-/// Readiness: the store is loaded and we are not shutting down. No
+/// Readiness: the store is loaded and usable, and we are not shutting down. No
 /// authentication.
 pub(crate) async fn serve_ready(
     State(h): State<HealthState>,
@@ -288,6 +429,8 @@ pub(crate) async fn serve_ready(
         (StatusCode::SERVICE_UNAVAILABLE, "draining")
     } else if !h.ready.load(Ordering::SeqCst) {
         (StatusCode::SERVICE_UNAVAILABLE, "starting")
+    } else if h.recovering.load(Ordering::SeqCst) {
+        (StatusCode::SERVICE_UNAVAILABLE, "recovering")
     } else {
         (StatusCode::OK, "ready")
     };
@@ -318,7 +461,7 @@ pub(crate) async fn serve_metrics_layer(
         .extensions()
         .get::<KeyId>()
         .map(|k| k.0.to_string());
-    let slow = route == "sql" && obs.slow.is_some_and(|t| took >= t);
+    let slow = route.starts_with("sql") && obs.slow.is_some_and(|t| took >= t);
     if obs.log_requests || slow {
         let entry = mq_db::accesslog::Entry {
             route,
@@ -442,12 +585,14 @@ pub(crate) fn require(
 /// blocking thread waiting for it could starve the job that holds it.
 async fn change_store<T: Send + 'static, E: Send + 'static>(
     store: SharedStore,
+    recovering: Arc<AtomicBool>,
     change: impl FnOnce(&mut DocumentStore) -> Result<T, E> + Send + 'static,
 ) -> Result<Result<T, E>, tokio::task::JoinError> {
     let mut guard = store.write_owned().await;
     tokio::task::spawn_blocking(move || {
         let _abort = AbortOnPanic;
         let out = change(&mut guard);
+        recover(&mut guard, &recovering);
         if out.is_ok() {
             let _ = guard.auto_vacuum();
         }
@@ -465,10 +610,12 @@ pub(crate) async fn serve_put_document(
     require_writable(&state)?;
     let path = valid_document_path(&req.path).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     let content = req.content;
-    let (id, created) = change_store(state.store, move |s| s.upsert_document(&path, &content))
-        .await
-        .map_err(panicked)?
-        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let (id, created) = change_store(state.store, state.recovering, move |s| {
+        s.upsert_document(&path, &content)
+    })
+    .await
+    .map_err(panicked)?
+    .map_err(|e| err(failure_status(&e), e))?;
     Ok(Json(
         serde_json::json!({ "path": req.path, "document_id": id, "created": created }),
     ))
@@ -482,10 +629,15 @@ pub(crate) async fn serve_delete_document(
     require(&access, Scope::Documents)?;
     require_writable(&state)?;
     let path = valid_document_path(&q.path).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
-    let removed = change_store(state.store, move |s| s.remove_document(&path))
-        .await
-        .map_err(panicked)?
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let removed = change_store(state.store, state.recovering, move |s| {
+        s.remove_document(&path)
+    })
+    .await
+    .map_err(panicked)?
+    .map_err(|e| match e {
+        MqdbError::ReopenRequired => err(StatusCode::SERVICE_UNAVAILABLE, e),
+        e => err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    })?;
     if removed {
         Ok(Json(serde_json::json!({ "path": q.path, "deleted": true })))
     } else {
@@ -513,6 +665,7 @@ mod tests {
             sql_slots: Arc::new(Semaphore::new(1)),
             max_intermediate_rows: None,
             metrics: Default::default(),
+            recovering: Default::default(),
         };
         let held = Arc::clone(&store).read_owned().await;
         let request = serve_sql(
@@ -553,6 +706,7 @@ mod tests {
                 sql_slots: Arc::new(Semaphore::new(1)),
                 max_intermediate_rows: None,
                 metrics: Default::default(),
+                recovering: Default::default(),
             };
             let held = Arc::clone(&store).write_owned().await;
             // The statement queues for the lock ahead of the document changes.

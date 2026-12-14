@@ -111,6 +111,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
     let store: SharedStore = Arc::new(tokio::sync::RwLock::new(DocumentStore::new()));
     let ready = Arc::new(AtomicBool::new(false));
     let metrics = Arc::new(mq_db::metrics::Metrics::new());
+    let recovering = Arc::new(AtomicBool::new(false));
     let state = ServeState {
         metrics: metrics.clone(),
         store: store.clone(),
@@ -119,6 +120,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
             max_concurrent_queries.map_or(Semaphore::MAX_PERMITS, |n| n.get().into()),
         )),
         max_intermediate_rows: max_intermediate_rows.map(Into::into),
+        recovering: recovering.clone(),
     };
     let addr: SocketAddr = format!("{}:{}", host, port)
         .parse()
@@ -169,10 +171,13 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         db: db.clone(),
         draining: Arc::new(AtomicBool::new(false)),
         ready: ready.clone(),
+        recovering: recovering.clone(),
     };
+    let retries = tokio::spawn(retry_recovery(store.clone(), recovering)).abort_handle();
     let draining = health.draining.clone();
     let app = Router::new()
         .route("/sql", post(serve_sql))
+        .route("/sql/transaction", post(serve_transaction))
         .route("/health", get(serve_health))
         .route(
             "/documents",
@@ -242,6 +247,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("Cannot bind {}: {}", addr, e))?;
     listener.set_nonblocking(true)?;
     let local = listener.local_addr()?;
+    let idle = store.clone();
     let startup = start_up(
         tokio::task::spawn_blocking(load),
         store,
@@ -258,6 +264,8 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         signal.await;
         *marker.lock().unwrap() = Some(Instant::now());
         draining.store(true, Ordering::SeqCst);
+        // A started attempt keeps running, holding the store lock.
+        retries.abort();
         h.graceful_shutdown(Some(grace));
     });
     let head = Duration::from_secs(header_read_timeout.get());
@@ -293,13 +301,17 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         e = startup => Err(e),
     };
     let at = *signalled_at.lock().unwrap();
-    let outcome = r.map(|_| at.is_some_and(|t| t.elapsed() >= grace));
-    if outcome? {
-        eprintln!(
-            "mq-db: running requests did not finish within {}s; exiting",
-            shutdown_timeout
-        );
-        std::process::exit(1);
+    r?;
+    if let Some(at) = at {
+        // Blocking work can outlive its request; it holds the store lock until done,
+        // and the runtime would wait for it without a limit.
+        if at.elapsed() >= grace || before(Some(at + grace), idle.write()).await.is_none() {
+            eprintln!(
+                "mq-db: running work did not finish within {}s; exiting",
+                shutdown_timeout
+            );
+            std::process::exit(1);
+        }
     }
     // Don't wait for the load; recovery is redone next start.
     if !ready.load(Ordering::SeqCst) {

@@ -308,7 +308,7 @@ fn check_passes_a_healthy_store_and_reports_a_damaged_one() {
     let e = env();
     let ok = backup::check(&e.db);
     assert!(ok.ok, "{:?}", ok.problems);
-    assert_eq!((ok.documents, ok.store_format), (Some(1), Some(9)));
+    assert_eq!((ok.documents, ok.store_format), (Some(1), Some(10)));
     assert!(ok.readable_formats.contains(&8) && ok.readable_formats.contains(&4));
     assert!(ok.wal.is_none());
 
