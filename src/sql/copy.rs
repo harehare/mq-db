@@ -132,8 +132,9 @@ impl SqlEngine<'_> {
             text.split_once('\n')
                 .map_or(String::new(), |(_, rest)| rest.to_string())
         };
+        let target = self.store.writable_path(std::path::Path::new(path))?;
         limits::commit_point()?;
-        std::fs::write(path, text)
+        std::fs::write(target, text)
             .map_err(|e| MqdbError::SqlExec(format!("COPY: cannot write {path}: {e}")))?;
         Ok(QueryOutput {
             columns: vec!["rows".to_string()],

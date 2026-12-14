@@ -443,6 +443,7 @@ impl DocumentStore {
             tx_snapshot: Mutex::new(None),
             catalog_commit: Mutex::new(()),
             write_session: DocumentStore::new_session_id(),
+            write_roots: None,
             auto_vacuum,
         })
     }
@@ -537,6 +538,7 @@ impl DocumentStore {
             tx_snapshot: Mutex::new(None),
             catalog_commit: Mutex::new(()),
             write_session: DocumentStore::new_session_id(),
+            write_roots: None,
             auto_vacuum: AutoVacuum::default(),
         })
     }
@@ -587,6 +589,7 @@ impl DocumentStore {
             tx_snapshot: Mutex::new(None),
             catalog_commit: Mutex::new(()),
             write_session: DocumentStore::new_session_id(),
+            write_roots: None,
             auto_vacuum: AutoVacuum::default(),
         })
     }

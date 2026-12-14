@@ -214,6 +214,7 @@ pub(crate) fn sql(args: SqlArgs) -> anyhow::Result<()> {
         format,
         write_back,
         attach,
+        allow_roots,
     } = args;
     let sql = if let Some(f) = file {
         std::fs::read_to_string(&f)
@@ -265,6 +266,7 @@ pub(crate) fn sql(args: SqlArgs) -> anyhow::Result<()> {
         }
     };
     attach_all(&store, &attach)?;
+    restrict_writes(&mut store, &allow_roots)?;
     let out = if write_back {
         store.execute_parsed_mut(&parsed)
     } else {
@@ -273,6 +275,15 @@ pub(crate) fn sql(args: SqlArgs) -> anyhow::Result<()> {
     .map_err(|e| anyhow::anyhow!("{}", e))?;
     print_output(&out, format);
 
+    Ok(())
+}
+
+fn restrict_writes(store: &mut DocumentStore, roots: &[std::path::PathBuf]) -> anyhow::Result<()> {
+    if !roots.is_empty() {
+        store
+            .restrict_writes_to(roots)
+            .map_err(|e| anyhow::anyhow!("--allow-root: {e}"))?;
+    }
     Ok(())
 }
 
@@ -293,9 +304,11 @@ pub(crate) fn repl(args: ReplArgs) -> anyhow::Result<()> {
         write_back,
         auto_vacuum,
         attach,
+        allow_roots,
     } = args;
     let mut store = open_store_for_sql(&db)?;
     attach_all(&store, &attach)?;
+    restrict_writes(&mut store, &allow_roots)?;
     if auto_vacuum {
         store.set_auto_vacuum(mq_db::AutoVacuum::enabled());
     }
@@ -429,8 +442,8 @@ pub(crate) fn show(args: ShowArgs) -> anyhow::Result<()> {
 }
 
 pub(crate) fn tui(args: TuiArgs) -> anyhow::Result<()> {
-    let TuiArgs { db } = args;
-    let store = if db.exists() {
+    let TuiArgs { db, allow_roots } = args;
+    let mut store = if db.exists() {
         load_store_for_queries(&db)?
     } else {
         eprintln!(
@@ -439,6 +452,7 @@ pub(crate) fn tui(args: TuiArgs) -> anyhow::Result<()> {
         );
         DocumentStore::new()
     };
+    restrict_writes(&mut store, &allow_roots)?;
     mq_db::tui::run(store).map_err(|e| anyhow::anyhow!("{}", e))?;
 
     Ok(())

@@ -82,6 +82,7 @@ Without `--db` or `--files`, `sql` uses `./store.mq-db` if it exists, and otherw
 | `-f, --file <PATH>` | Read SQL from a file |
 | `--attach <PATH:ALIAS>` | Mount another `.mq-db` store as `alias.<table>` (repeatable) |
 | `--write-back` | Allow `INSERT`/`UPDATE`/`DELETE` on `blocks` to write back to the source file, see [Write-Back](../reference/write-back.md) |
+| `--allow-root DIR` | Only let SQL write files under `DIR` (repeatable), see [Restricting Writes](../reference/external-files.md#restricting-writes) |
 
 ## `repl`
 

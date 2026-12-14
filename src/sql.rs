@@ -90,6 +90,7 @@ mod value;
 mod vector_index;
 mod window;
 mod write_back;
+mod write_roots;
 
 pub use analysis::statement_needs_blocks;
 pub use engine::SqlEngine;
