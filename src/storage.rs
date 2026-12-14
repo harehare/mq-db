@@ -574,6 +574,16 @@ impl Storage {
             .filter(|(generation, ..)| *generation == self.generation)
             .ok_or_else(|| invalid_data("the commit record changed during recovery"))?;
         self.page_file.write_page_unlogged(slot, &image)?;
+        // Lets server tests stall recovery while the named file exists.
+        #[cfg(debug_assertions)]
+        if let Some(f) = std::env::var_os("MQ_DB_TEST_HANG_RECOVERY")
+            && Path::new(&f).exists()
+        {
+            std::fs::write(Path::new(&f).with_extension("entered"), "")?;
+            while Path::new(&f).exists() {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
         // Lets server tests fail recovery while the named file exists.
         #[cfg(debug_assertions)]
         if std::env::var_os("MQ_DB_TEST_FAIL_RECOVERY").is_some_and(|f| Path::new(&f).exists()) {

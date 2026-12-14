@@ -1854,3 +1854,41 @@ fn readiness_fails_until_recovery_succeeds() {
     assert_eq!(post_sql(&srv.addr, "SELECT x FROM t").0, 200);
     stop(&mut srv);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_stalled_recovery_retry_does_not_outlast_the_grace_period() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let fail = dir.path().join("fail-commit");
+    let fail_recovery = dir.path().join("fail-recovery");
+    let hang = dir.path().join("hang-recovery");
+    let mut srv = start(&db, |c| {
+        c.args(["--port", "0", "--writable", "--shutdown-timeout", "1"])
+            .env("MQ_DB_TEST_FAIL_COMMIT", &fail)
+            .env("MQ_DB_TEST_FAIL_RECOVERY", &fail_recovery)
+            .env("MQ_DB_TEST_HANG_RECOVERY", &hang);
+    });
+    assert_eq!(post_sql(&srv.addr, "CREATE TABLE t (x TEXT)").0, 200);
+    std::fs::write(&fail, "").unwrap();
+    std::fs::write(&fail_recovery, "").unwrap();
+    assert_eq!(post_sql(&srv.addr, "INSERT INTO t VALUES ('a')").0, 500);
+
+    // Only the background retry runs from here.
+    std::fs::write(&hang, "").unwrap();
+    let t = Instant::now();
+    while !hang.with_extension("entered").exists() {
+        assert!(t.elapsed() < Duration::from_secs(30), "never retried");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    term(&srv.child);
+    let t = Instant::now();
+    let st = loop {
+        if let Some(st) = srv.child.try_wait().unwrap() {
+            break st;
+        }
+        assert!(t.elapsed() < Duration::from_secs(10), "did not give up");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(st.code(), Some(1));
+}

@@ -104,7 +104,7 @@ pub(crate) async fn retry_recovery(store: SharedStore, recovering: Arc<AtomicBoo
 }
 
 /// `None` if `deadline` passes before `future` finishes.
-async fn before<F: Future>(deadline: Option<Instant>, future: F) -> Option<F::Output> {
+pub(crate) async fn before<F: Future>(deadline: Option<Instant>, future: F) -> Option<F::Output> {
     match deadline {
         Some(d) => tokio::time::timeout_at(d.into(), future).await.ok(),
         None => Some(future.await),

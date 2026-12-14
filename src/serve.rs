@@ -173,7 +173,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         ready: ready.clone(),
         recovering: recovering.clone(),
     };
-    tokio::spawn(retry_recovery(store.clone(), recovering));
+    let retries = tokio::spawn(retry_recovery(store.clone(), recovering)).abort_handle();
     let draining = health.draining.clone();
     let app = Router::new()
         .route("/sql", post(serve_sql))
@@ -247,6 +247,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("Cannot bind {}: {}", addr, e))?;
     listener.set_nonblocking(true)?;
     let local = listener.local_addr()?;
+    let idle = store.clone();
     let startup = start_up(
         tokio::task::spawn_blocking(load),
         store,
@@ -263,6 +264,8 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         signal.await;
         *marker.lock().unwrap() = Some(Instant::now());
         draining.store(true, Ordering::SeqCst);
+        // A started attempt keeps running, holding the store lock.
+        retries.abort();
         h.graceful_shutdown(Some(grace));
     });
     let head = Duration::from_secs(header_read_timeout.get());
@@ -298,13 +301,17 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         e = startup => Err(e),
     };
     let at = *signalled_at.lock().unwrap();
-    let outcome = r.map(|_| at.is_some_and(|t| t.elapsed() >= grace));
-    if outcome? {
-        eprintln!(
-            "mq-db: running requests did not finish within {}s; exiting",
-            shutdown_timeout
-        );
-        std::process::exit(1);
+    r?;
+    if let Some(at) = at {
+        // Blocking work can outlive its request; it holds the store lock until done,
+        // and the runtime would wait for it without a limit.
+        if at.elapsed() >= grace || before(Some(at + grace), idle.write()).await.is_none() {
+            eprintln!(
+                "mq-db: running work did not finish within {}s; exiting",
+                shutdown_timeout
+            );
+            std::process::exit(1);
+        }
     }
     // Don't wait for the load; recovery is redone next start.
     if !ready.load(Ordering::SeqCst) {
