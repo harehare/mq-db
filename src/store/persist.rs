@@ -222,6 +222,30 @@ impl DocumentStore {
         Ok(replacement)
     }
 
+    /// After [`MqdbError::CommitUncertain`], loads the store again from its file,
+    /// running log recovery, and returns `true`. Otherwise does nothing. On
+    /// failure reads and writes stay refused, and this can be called again.
+    ///
+    /// The writer lock is briefly released, and any open transaction is dropped.
+    pub fn reopen_if_uncertain(&mut self) -> Result<bool, MqdbError> {
+        let path = match self.storage.get_mut().unwrap().as_mut() {
+            Some(storage) if storage.is_commit_uncertain() => {
+                storage.release_lock();
+                storage.path().to_path_buf()
+            }
+            _ => return Ok(false),
+        };
+        let mut fresh = Self::open(&path)?;
+        fresh.load_all_blocks()?;
+        fresh.load_all_indexes()?;
+        fresh.store_spans = self.store_spans;
+        fresh.write_session = self.write_session;
+        fresh.set_auto_vacuum(self.auto_vacuum);
+        fresh.attached = std::mem::take(&mut self.attached);
+        *self = fresh;
+        Ok(true)
+    }
+
     /// Rewrites the backing file at `path`, reclaiming dead pages. Requires a
     /// store from [`open`](Self::open).
     pub fn vacuum(&mut self, path: impl AsRef<Path>) -> Result<VacuumReport, MqdbError> {

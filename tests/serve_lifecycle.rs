@@ -1792,3 +1792,33 @@ fn a_transaction_needs_every_statements_scope_and_a_writable_server() {
     assert_eq!(code, 403, "{body}");
     assert!(body.contains("schema"), "{body}");
 }
+
+#[rstest::rstest]
+#[case::without_log(false, 0)]
+#[case::with_log(true, 2)]
+fn the_server_recovers_from_an_uncertain_commit(#[case] wal: bool, #[case] survivors: usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    if wal {
+        mq_db::DocumentStore::open(&db)
+            .unwrap()
+            .enable_wal()
+            .unwrap();
+    }
+    let fail = dir.path().join("fail-commit");
+    let mut srv = start(&db, |c| {
+        c.args(["--port", "0", "--writable"])
+            .env("MQ_DB_TEST_FAIL_COMMIT", &fail);
+    });
+    assert_eq!(post_sql(&srv.addr, "CREATE TABLE t (x TEXT)").0, 200);
+
+    std::fs::write(&fail, "").unwrap();
+    let (code, body) = post_sql(&srv.addr, "INSERT INTO t VALUES ('a'), ('b')");
+    assert_eq!(code, 500, "{body}");
+
+    let (code, rows) = post_sql(&srv.addr, "SELECT x FROM t");
+    assert_eq!(code, 200, "{rows}");
+    assert_eq!(rows.as_array().unwrap().len(), survivors, "{rows}");
+    assert_eq!(post_sql(&srv.addr, "INSERT INTO t VALUES ('c')").0, 200);
+    stop(&mut srv);
+}

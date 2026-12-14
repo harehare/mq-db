@@ -18,6 +18,11 @@ pub enum MqdbError {
     #[error("commit outcome unknown, reopen the store: {0}")]
     CommitUncertain(String),
 
+    /// Refused because an earlier commit's outcome is unknown: memory may no
+    /// longer match the file.
+    #[error("an earlier commit's outcome is unknown; reopen the store")]
+    ReopenRequired,
+
     #[error("Document not found: id={0}")]
     DocumentNotFound(u32),
 

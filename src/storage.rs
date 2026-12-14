@@ -528,11 +528,20 @@ impl Storage {
 
     pub(crate) fn check_commit_certain(&self) -> Result<(), MqdbError> {
         if self.commit_uncertain {
-            return Err(MqdbError::Storage(
-                "an earlier commit's outcome is unknown; reopen the store before writing".into(),
-            ));
+            return Err(MqdbError::ReopenRequired);
         }
         Ok(())
+    }
+
+    pub(crate) fn is_commit_uncertain(&self) -> bool {
+        self.commit_uncertain
+    }
+
+    /// Gives up the writer lock so the file can be opened again. Only for a
+    /// handle that can no longer write.
+    pub(crate) fn release_lock(&mut self) {
+        debug_assert!(self.commit_uncertain);
+        self._lock = None;
     }
 
     #[cfg(test)]
@@ -945,6 +954,13 @@ impl Storage {
         // Write-ahead: the log has the commit durably before the store file does.
         if let Some(record) = record {
             self.page_file.wal_commit(&record)?;
+        }
+        // Lets server tests fail one commit: the named file is consumed.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("MQ_DB_TEST_FAIL_COMMIT")
+            .is_some_and(|f| std::fs::remove_file(f).is_ok())
+        {
+            return Err(std::io::Error::other("injected commit failure").into());
         }
         #[cfg(test)]
         if self.fail_superblock_write {

@@ -69,6 +69,15 @@ impl Drop for AbortOnPanic {
     }
 }
 
+/// Reloads a store left unusable by an uncertain commit; a no-op otherwise.
+fn recover(store: &mut DocumentStore) {
+    match store.reopen_if_uncertain() {
+        Ok(false) => {}
+        Ok(true) => eprintln!("mq-db: reopened the store after an uncertain commit"),
+        Err(e) => eprintln!("mq-db: cannot reopen the store after an uncertain commit: {e}"),
+    }
+}
+
 /// `None` if `deadline` passes before `future` finishes.
 async fn before<F: Future>(deadline: Option<Instant>, future: F) -> Option<F::Output> {
     match deadline {
@@ -139,10 +148,10 @@ fn require_for_statement(
 
 /// The status of a failed statement; an unknown commit is not the client's fault.
 fn failure_status(e: &MqdbError) -> StatusCode {
-    if matches!(e, MqdbError::CommitUncertain(_)) {
-        StatusCode::INTERNAL_SERVER_ERROR
-    } else {
-        StatusCode::BAD_REQUEST
+    match e {
+        MqdbError::CommitUncertain(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        MqdbError::ReopenRequired => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::BAD_REQUEST,
     }
 }
 
@@ -205,6 +214,7 @@ pub(crate) async fn serve_transaction(
         let _abort = AbortOnPanic;
         let started = Instant::now();
         let out = guard.execute_transaction_bounded(&statements, limits, flag);
+        recover(&mut guard);
         metrics.observe_query("transaction", started.elapsed());
         out
     });
@@ -288,6 +298,7 @@ pub(crate) async fn serve_sql(
         let joined = before(deadline, task).await.ok_or_else(timed_out)?;
         return respond(joined.map_err(panicked)?, &headers);
     }
+    let retry = Arc::clone(&store);
     // Changes take the exclusive guard so they don't interleave.
     let guard = if class == StatementClass::Read {
         before(deadline, store.read_owned())
@@ -318,6 +329,7 @@ pub(crate) async fn serve_sql(
                         .cancel_on(flag)
                         .execute_parsed(&parsed)
                 });
+                recover(&mut guard);
                 if out.is_ok() {
                     let _ = guard.auto_vacuum();
                 }
@@ -331,7 +343,12 @@ pub(crate) async fn serve_sql(
     let joined = before(deadline.filter(|_| class == StatementClass::Read), task)
         .await
         .ok_or_else(timed_out)?;
-    respond(joined.map_err(panicked)?, &headers)
+    let out = joined.map_err(panicked)?;
+    // An earlier reopen failed, and reads alone would never try again.
+    if class == StatementClass::Read && matches!(out, Err(MqdbError::ReopenRequired)) {
+        tokio::spawn(change_store(retry, |_| Ok::<_, ()>(())));
+    }
+    respond(out, &headers)
 }
 
 fn respond(
@@ -549,6 +566,7 @@ async fn change_store<T: Send + 'static, E: Send + 'static>(
     tokio::task::spawn_blocking(move || {
         let _abort = AbortOnPanic;
         let out = change(&mut guard);
+        recover(&mut guard);
         if out.is_ok() {
             let _ = guard.auto_vacuum();
         }
@@ -569,7 +587,7 @@ pub(crate) async fn serve_put_document(
     let (id, created) = change_store(state.store, move |s| s.upsert_document(&path, &content))
         .await
         .map_err(panicked)?
-        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+        .map_err(|e| err(failure_status(&e), e))?;
     Ok(Json(
         serde_json::json!({ "path": req.path, "document_id": id, "created": created }),
     ))
@@ -586,7 +604,10 @@ pub(crate) async fn serve_delete_document(
     let removed = change_store(state.store, move |s| s.remove_document(&path))
         .await
         .map_err(panicked)?
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        .map_err(|e| match e {
+            MqdbError::ReopenRequired => err(StatusCode::SERVICE_UNAVAILABLE, e),
+            e => err(StatusCode::INTERNAL_SERVER_ERROR, e),
+        })?;
     if removed {
         Ok(Json(serde_json::json!({ "path": q.path, "deleted": true })))
     } else {

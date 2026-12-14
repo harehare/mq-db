@@ -2,6 +2,13 @@ use super::vector_indexes::persist_unsaved_vector_indexes;
 use super::*;
 
 impl DocumentStore {
+    pub(crate) fn check_commit_certain(&self) -> Result<(), MqdbError> {
+        match self.storage.lock().unwrap().as_ref() {
+            Some(storage) => storage.check_commit_certain(),
+            None => Ok(()),
+        }
+    }
+
     /// Snapshots state for rollback. Errors if a transaction is already open.
     pub(crate) fn begin_transaction(&self, session: u64) -> Result<(), MqdbError> {
         self.snapshot_for(session, self.documents.clone(), self.content_hashes.clone())

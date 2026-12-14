@@ -123,7 +123,7 @@ curl -s http://127.0.0.1:7878/sql/transaction \
 
 They run in order and see each other's changes. If all succeed, the changes are published at once and `results` holds one result per statement. If one fails, none is applied, and the response names it (`{"error": …, "statement": 2}`, counted from 1).
 
-A statement that matches no rows is not a failure, so the ones after it still run. Each array entry must be a single statement. If the commit fails after it may have reached the disk, the answer is `500` with "commit outcome unknown": writes are refused until the server is restarted, which settles whether it applied. A request holds 1 to 100 statements, and every other request waits while it runs. `ATTACH`, `DETACH`, `COPY`, `PRAGMA`, file functions and `PUT /documents` cannot be part of a transaction.
+A statement that matches no rows is not a failure, so the ones after it still run. Each array entry must be a single statement. If the commit fails after it may have reached the disk, the answer is `500` with "commit outcome unknown". The server then reopens the store before serving anything else, which settles whether it applied, so read the data back before retrying. If reopening fails, SQL is refused with `503` and later requests try again. A request holds 1 to 100 statements, and every other request waits while it runs. `ATTACH`, `DETACH`, `COPY`, `PRAGMA`, file functions and `PUT /documents` cannot be part of a transaction.
 
 ### Large results
 

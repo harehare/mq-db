@@ -165,6 +165,8 @@ impl<'a> SqlEngine<'a> {
                 QUERY_TOKENIZER.with(|c| c.set(self.0));
             }
         }
+        // Reads too: memory may hold rows that a reopen would not.
+        self.store.check_commit_certain()?;
         let _limit_scope = self.limits.map(LimitScope::enter);
         let _tokenizer_guard = TokenizerRestore(QUERY_TOKENIZER.with(std::cell::Cell::get));
         QUERY_TOKENIZER.with(|c| c.set(self.store.tokenizer()));

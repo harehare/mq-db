@@ -133,3 +133,78 @@ fn a_commit_that_reached_the_log_is_not_rolled_back() {
         [["a"], ["b"]]
     );
 }
+
+#[test]
+fn reads_are_refused_after_an_uncertain_commit() {
+    use crate::sql::{ParsedStatement, SqlEngine};
+
+    let inserts = ["INSERT INTO t VALUES ('a')", "INSERT INTO t VALUES ('b')"];
+    for batched in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("s.mq-db");
+        DocumentStore::new().save(&db).unwrap();
+        let mut store = DocumentStore::open(&db).unwrap();
+        store.execute_sql_mut("CREATE TABLE t (x TEXT)").unwrap();
+        store
+            .storage
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .fail_superblock_write_for_test();
+
+        let failed = if batched {
+            let batch = inserts.map(|s| ParsedStatement::parse_single(s).unwrap());
+            store.execute_transaction(&batch).unwrap_err().error
+        } else {
+            store.execute_sql_mut(inserts[0]).unwrap_err()
+        };
+        assert!(matches!(failed, MqdbError::CommitUncertain(_)), "{failed}");
+
+        let read = SqlEngine::new(&store).unwrap().execute("SELECT * FROM t");
+        assert!(matches!(read, Err(MqdbError::ReopenRequired)), "{read:?}");
+        drop(store);
+
+        let reopened = DocumentStore::open(&db).unwrap();
+        let read = SqlEngine::new(&reopened)
+            .unwrap()
+            .execute("SELECT * FROM t")
+            .unwrap();
+        assert!(read.rows.is_empty(), "{:?}", read.rows);
+    }
+}
+
+#[test]
+fn reopening_clears_an_uncertain_commit_and_can_be_retried() {
+    use crate::sql::SqlEngine;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("s.mq-db");
+    let moved = dir.path().join("moved");
+    DocumentStore::new().save(&db).unwrap();
+    let mut store = DocumentStore::open(&db).unwrap();
+    store.execute_sql_mut("CREATE TABLE t (x TEXT)").unwrap();
+    assert!(!store.reopen_if_uncertain().unwrap());
+    store
+        .storage
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .fail_superblock_write_for_test();
+    assert!(store.execute_sql_mut("INSERT INTO t VALUES ('a')").is_err());
+
+    std::fs::rename(&db, &moved).unwrap();
+    assert!(store.reopen_if_uncertain().is_err());
+    let read = SqlEngine::new(&store).unwrap().execute("SELECT * FROM t");
+    assert!(matches!(read, Err(MqdbError::ReopenRequired)), "{read:?}");
+    std::fs::rename(&moved, &db).unwrap();
+
+    assert!(store.reopen_if_uncertain().unwrap());
+    store.execute_sql_mut("INSERT INTO t VALUES ('b')").unwrap();
+    assert_eq!(store.custom_tables.read().unwrap()["t"].rows, [["b"]]);
+    assert!(
+        DocumentStore::open(&db).is_err(),
+        "the writer lock is held again"
+    );
+}

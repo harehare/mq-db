@@ -939,6 +939,8 @@ impl DocumentStore {
         parsed: &ParsedStatement,
     ) -> Result<QueryOutput, MqdbError> {
         let _commit_scope = CommitScope::enter();
+        // Before write-back touches any Markdown file.
+        self.check_commit_certain()?;
         // Mutations read and replace `documents` in place.
         self.make_resident()?;
         let out = self.execute_parsed_mut_inner(parsed)?;
