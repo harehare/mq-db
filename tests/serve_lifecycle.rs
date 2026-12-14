@@ -1346,7 +1346,7 @@ fn a_slow_upload_is_cut_off_at_the_request_timeout() {
         c.args(["--port", "0", "--timeout", "1"]);
     });
     let body = serde_json::json!({ "query": "SELECT 1" }).to_string();
-    let (head, tail) = body.split_at(5);
+    let head = &body[..5];
     let mut s = TcpStream::connect(&srv.addr).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     write!(
@@ -1355,8 +1355,8 @@ fn a_slow_upload_is_cut_off_at_the_request_timeout() {
         body.len()
     )
     .unwrap();
-    std::thread::sleep(Duration::from_millis(2500));
-    let _ = write!(s, "{tail}");
+    // Never send the rest: writing after the server closes resets the
+    // connection on Windows and discards the 408.
     let mut out = String::new();
     let _ = s.read_to_string(&mut out);
     assert!(out.starts_with("HTTP/1.1 408"), "{out}");
