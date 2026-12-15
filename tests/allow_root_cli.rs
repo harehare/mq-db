@@ -112,3 +112,27 @@ fn missing_root_is_an_error() {
     let out = mq_db(tmp.path(), &["sql", "SELECT 1", "--allow-root", "nope"]);
     assert!(!out.status.success());
 }
+
+#[cfg(unix)]
+#[test]
+fn write_back_updates_hard_linked_file_without_touching_the_other_link() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    std::fs::create_dir(dir.join("in")).unwrap();
+    std::fs::create_dir(dir.join("backup")).unwrap();
+    std::fs::write(dir.join("in/a.md"), "# A\n").unwrap();
+    std::fs::hard_link(dir.join("in/a.md"), dir.join("backup/a.md")).unwrap();
+    assert!(mq_db(dir, &["index", "in/a.md"]).status.success());
+
+    let update = "UPDATE blocks SET content = 'New' WHERE block_type = 'heading'";
+    let args = ["sql", update, "--write-back", "--allow-root", "in"];
+    assert!(mq_db(dir, &args).status.success());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("in/a.md")).unwrap(),
+        "# New\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("backup/a.md")).unwrap(),
+        "# A\n"
+    );
+}

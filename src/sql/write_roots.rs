@@ -29,7 +29,8 @@ impl DocumentStore {
     }
 
     /// The path to write instead of `path`, or an error if it is not allowed.
-    pub(super) fn writable_path(&self, path: &Path) -> Result<PathBuf, MqdbError> {
+    /// `in_place` writes overwrite the file itself, so hard-linked files are refused.
+    pub(super) fn writable_path(&self, path: &Path, in_place: bool) -> Result<PathBuf, MqdbError> {
         let Some(roots) = &self.write_roots else {
             return Ok(path.to_path_buf());
         };
@@ -57,8 +58,13 @@ impl DocumentStore {
             return Err(refuse("outside the allowed write directories"));
         }
         // Writing in place would also change the other names of a hard-linked file.
-        if link_count(&resolved).is_some_and(|n| n > 1) {
-            return Err(refuse("it has several hard links"));
+        // An existing file whose link count is unknown is refused too.
+        if in_place && resolved.exists() {
+            match link_count(&resolved) {
+                Some(1) => {}
+                Some(_) => return Err(refuse("it has several hard links")),
+                None => return Err(refuse("its hard links cannot be checked")),
+            }
         }
         Ok(resolved)
     }
@@ -106,8 +112,12 @@ mod tests {
 
         let mut store = DocumentStore::default();
         store.restrict_writes_to([root.path()]).unwrap();
-        assert!(store.writable_path(&root.path().join("alias.txt")).is_err());
-        assert!(store.writable_path(&root.path().join("plain.txt")).is_ok());
+        let alias = root.path().join("alias.txt");
+        let plain = root.path().join("plain.txt");
+        assert!(store.writable_path(&alias, true).is_err());
+        assert!(store.writable_path(&plain, true).is_ok());
+        // Atomic replacement leaves the other links untouched.
+        assert!(store.writable_path(&alias, false).is_ok());
         assert_eq!(std::fs::read_to_string(&secret).unwrap(), "keep");
     }
 }
