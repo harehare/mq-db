@@ -56,6 +56,58 @@ impl DocumentStore {
         if !roots.iter().any(|root| resolved.starts_with(root)) {
             return Err(refuse("outside the allowed write directories"));
         }
+        // Writing in place would also change the other names of a hard-linked file.
+        if link_count(&resolved).is_some_and(|n| n > 1) {
+            return Err(refuse("it has several hard links"));
+        }
         Ok(resolved)
+    }
+}
+
+#[cfg(unix)]
+fn link_count(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Some(std::fs::metadata(path).ok()?.nlink())
+}
+
+#[cfg(windows)]
+fn link_count(path: &Path) -> Option<u64> {
+    // MetadataExt::number_of_links needs unstable windows_by_handle.
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+
+    let file = std::fs::File::open(path).ok()?;
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return None;
+    }
+    Some(info.nNumberOfLinks as u64)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn link_count(_path: &Path) -> Option<u64> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::DocumentStore;
+
+    #[test]
+    fn hard_linked_files_are_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, "keep").unwrap();
+        std::fs::hard_link(&secret, root.path().join("alias.txt")).unwrap();
+        std::fs::write(root.path().join("plain.txt"), "x").unwrap();
+
+        let mut store = DocumentStore::default();
+        store.restrict_writes_to([root.path()]).unwrap();
+        assert!(store.writable_path(&root.path().join("alias.txt")).is_err());
+        assert!(store.writable_path(&root.path().join("plain.txt")).is_ok());
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "keep");
     }
 }
