@@ -45,6 +45,17 @@ CREATE TABLE people AS SELECT * FROM read_csv('people.csv');
 
 `read_csv` parses RFC 4180 (quoted fields, embedded commas/quotes/newlines); the first row is the header. `read_json` expects one JSON object per line (JSON Lines): the column set is the union of every line's keys, in first-seen order. In both, integers, decimals and booleans are typed as such, and a short or missing cell becomes `NULL`. Parquet is not supported; an unknown table function (including `read_parquet`) is rejected with an error.
 
+## Restricting Writes
+
+Pass `--allow-root DIR` to `mq-db sql`, `repl` or `tui` to limit which files SQL can write. It is repeatable and covers both `COPY ... TO` and [write-back](write-back.md):
+
+```bash
+mq-db sql "COPY documents TO 'out/documents.csv'" --allow-root out
+mq-db repl --write-back --allow-root docs
+```
+
+Paths are compared after resolving `..` and symlinks, so a link inside an allowed directory that points outside it is refused. Without the option any path can be written. It does not limit reads (`read_*()`, `ATTACH`) or writes to the store file and its log, and it is not a sandbox against other programs that change the directories while a statement runs.
+
 ## `COPY ... TO`
 
 Writes the result of a query, or a whole table, to a file. The result of `COPY` is the number of rows written:

@@ -270,6 +270,8 @@ pub struct DocumentStore {
     pub(crate) catalog_commit: Mutex<()>,
     /// Fixed session for [`execute_sql_mut`](DocumentStore::execute_sql_mut).
     pub(crate) write_session: u64,
+    /// Directories SQL may write files under; `None` = anywhere.
+    pub(crate) write_roots: Option<Vec<PathBuf>>,
     pub(crate) auto_vacuum: AutoVacuum,
 }
 
@@ -294,6 +296,7 @@ impl Default for DocumentStore {
             tx_snapshot: Mutex::new(None),
             catalog_commit: Mutex::new(()),
             write_session: DocumentStore::new_session_id(),
+            write_roots: None,
             auto_vacuum: AutoVacuum::default(),
         }
     }

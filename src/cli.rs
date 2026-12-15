@@ -199,6 +199,11 @@ pub(crate) struct SqlArgs {
         value_delimiter = ','
     )]
     pub(crate) attach: Vec<String>,
+
+    /// Only let SQL write files under this directory (`COPY ... TO` and
+    /// write-back). Repeatable. Without it, any path can be written.
+    #[arg(long = "allow-root", value_name = "DIR")]
+    pub(crate) allow_roots: Vec<PathBuf>,
 }
 
 #[derive(Args)]
@@ -223,6 +228,11 @@ pub(crate) struct ReplArgs {
     /// Format: PATH:ALIAS. Repeatable.
     #[arg(long, value_name = "PATH:ALIAS")]
     pub(crate) attach: Vec<String>,
+
+    /// Only let SQL write files under this directory (`COPY ... TO` and
+    /// write-back). Repeatable. Without it, any path can be written.
+    #[arg(long = "allow-root", value_name = "DIR")]
+    pub(crate) allow_roots: Vec<PathBuf>,
 }
 
 #[derive(Args)]
@@ -389,6 +399,11 @@ pub(crate) struct TuiArgs {
     /// Path to .mq-db store file
     #[arg(short, long, default_value = "store.mq-db")]
     pub(crate) db: PathBuf,
+
+    /// Only let SQL write files under this directory (`COPY ... TO` and
+    /// write-back). Repeatable. Without it, any path can be written.
+    #[arg(long = "allow-root", value_name = "DIR")]
+    pub(crate) allow_roots: Vec<PathBuf>,
 }
 
 #[derive(Args)]

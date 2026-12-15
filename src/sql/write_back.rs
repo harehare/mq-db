@@ -462,6 +462,7 @@ struct Patch {
 fn commit_patches(store: &mut DocumentStore, patches: &[Patch]) -> Result<(), MqdbError> {
     let mut seen = FxHashSet::default();
     for p in patches {
+        store.writable_path(&p.path, false)?;
         let target = std::fs::canonicalize(&p.path)?;
         if !seen.insert(target.clone()) {
             return Err(MqdbError::SqlExec(format!(
