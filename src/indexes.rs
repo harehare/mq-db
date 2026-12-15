@@ -1073,6 +1073,59 @@ mod tests {
     }
 
     #[test]
+    fn test_content_key_ignores_case_including_non_ascii() {
+        assert_eq!(HashIndex::content_key("ÄÖÜ"), HashIndex::content_key("äöü"));
+        assert_eq!(
+            HashIndex::content_key("İ"),
+            HashIndex::content_key("i\u{307}")
+        );
+        assert_ne!(HashIndex::content_key("a"), HashIndex::content_key("b"));
+    }
+
+    #[test]
+    fn test_colliding_keys_share_a_bucket_and_survive_serialisation() {
+        let blocks = blocks_from("# Title\n\nAlpha\n\nBeta\n");
+        let mut idx = DocumentIndex::build(&blocks, TokenizerKind::Word);
+        let alpha = HashIndex::content_key("alpha");
+        let beta = HashIndex::content_key("beta");
+        let beta_blocks = idx.hash.by_content.remove(&beta).unwrap();
+        idx.hash
+            .by_content
+            .get_mut(&alpha)
+            .unwrap()
+            .extend(beta_blocks);
+
+        let restored = DocumentIndex::from_bytes(&idx.to_bytes()).unwrap();
+        let candidates = restored.hash.by_content("alpha");
+        assert_eq!(candidates, [1, 2]);
+        assert!(restored.hash.by_content("beta").is_empty());
+        let matched: Vec<_> = candidates
+            .iter()
+            .filter(|&&i| blocks[i as usize].content.eq_ignore_ascii_case("alpha"))
+            .collect();
+        assert_eq!(matched, [&1]);
+    }
+
+    #[test]
+    fn test_large_content_lookup_survives_serialisation() {
+        let big = "x".repeat(200_000);
+        let blocks = blocks_from(&format!("# Title\n\n{big}\n"));
+        let idx = DocumentIndex::build(&blocks, TokenizerKind::Word);
+        let restored = DocumentIndex::from_bytes(&idx.to_bytes()).unwrap();
+        assert_eq!(restored.hash.by_content(&big.to_uppercase()), [1]);
+    }
+
+    #[test]
+    fn test_truncated_content_index_is_an_error_not_a_panic() {
+        let blocks = blocks_from("# Title\n\nSame Text\n\nother\n");
+        let bytes = DocumentIndex::build(&blocks, TokenizerKind::Word).to_bytes();
+        for len in 0..bytes.len() {
+            let _ = DocumentIndex::from_bytes(&bytes[..len]);
+        }
+        assert!(DocumentIndex::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+    }
+
+    #[test]
     fn test_document_index_to_bytes_from_bytes_roundtrip_includes_term_index() {
         let blocks =
             blocks_from("# Title\n\nSome prose here.\n\n```rust\nfn main() { let x = 1; }\n```\n");
