@@ -5,8 +5,8 @@ use super::rows::ColumnNeeds;
 use super::write_back::statement_writes_markdown;
 use crate::MqdbError;
 use sqlparser::ast::{
-    Expr, JoinConstraint, JoinOperator, Query, SelectItem, SetExpr, Statement, TableFactor, Visit,
-    Visitor,
+    Expr, JoinConstraint, JoinOperator, Query, SelectItem, SetExpr, Statement, TableFactor, Value,
+    Visit, VisitMut, Visitor, VisitorMut,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
@@ -114,6 +114,38 @@ impl ParsedStatement {
         Ok(Self {
             kind: Kind::Sql(Box::new(stmt), facts),
         })
+    }
+
+    /// Replaces each `$1`, `$2`, ... with the matching entry of `params`, as a
+    /// typed value in the AST, never as SQL text. The count must match exactly.
+    pub fn bind(mut self, params: &[serde_json::Value]) -> Result<Self, MqdbError> {
+        let Kind::Sql(stmt, facts) = &mut self.kind else {
+            return if params.is_empty() {
+                Ok(self)
+            } else {
+                Err(MqdbError::SqlParse(
+                    "params are not supported for this statement".into(),
+                ))
+            };
+        };
+        let mut binder = Binder {
+            params,
+            used: vec![false; params.len()],
+            error: None,
+        };
+        let _ = VisitMut::visit(&mut **stmt, &mut binder);
+        if let Some(e) = binder.error {
+            return Err(MqdbError::SqlParse(e));
+        }
+        if let Some(i) = binder.used.iter().position(|u| !u) {
+            return Err(MqdbError::SqlParse(format!(
+                "params has {} values but ${} is never used",
+                params.len(),
+                i + 1
+            )));
+        }
+        *facts = StatementFacts::of(stmt);
+        Ok(self)
     }
 
     /// Whether running this needs block data loaded. `false` only for a
@@ -266,6 +298,57 @@ impl StatementFacts {
                 || matches!(stmt, Statement::AttachDatabase { .. })
                 || v.calls_file_reader,
         }
+    }
+}
+
+struct Binder<'a> {
+    params: &'a [serde_json::Value],
+    used: Vec<bool>,
+    error: Option<String>,
+}
+
+impl Binder<'_> {
+    fn value(&mut self, token: &str) -> Result<Value, String> {
+        let index = token
+            .strip_prefix('$')
+            .and_then(|n| n.parse::<usize>().ok())
+            .filter(|n| *n >= 1)
+            .ok_or_else(|| format!("unsupported placeholder `{token}`; use $1, $2, ..."))?;
+        let param = self.params.get(index - 1).ok_or_else(|| {
+            format!(
+                "${index} has no value: params has {} entries",
+                self.params.len()
+            )
+        })?;
+        self.used[index - 1] = true;
+        match param {
+            serde_json::Value::Null => Ok(Value::Null),
+            serde_json::Value::Bool(b) => Ok(Value::Boolean(*b)),
+            serde_json::Value::Number(n) => Ok(Value::Number(n.to_string(), false)),
+            serde_json::Value::String(s) => Ok(Value::SingleQuotedString(s.clone())),
+            _ => Err(format!(
+                "${index} must be a string, number, boolean or null"
+            )),
+        }
+    }
+}
+
+impl VisitorMut for Binder<'_> {
+    type Break = ();
+
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        if let Expr::Value(v) = expr
+            && let Value::Placeholder(token) = &v.value
+        {
+            match self.value(&token.clone()) {
+                Ok(value) => v.value = value,
+                Err(e) => {
+                    self.error = Some(e);
+                    return ControlFlow::Break(());
+                }
+            }
+        }
+        ControlFlow::Continue(())
     }
 }
 
@@ -487,6 +570,59 @@ mod tests {
     #[case("DETACH x; DELETE FROM t", false)]
     fn parse_single_refuses_a_second_statement(#[case] sql: &str, #[case] ok: bool) {
         assert_eq!(ParsedStatement::parse_single(sql).is_ok(), ok, "{sql}");
+    }
+
+    fn bound(sql: &str, params: &[serde_json::Value]) -> Result<String, MqdbError> {
+        match ParsedStatement::parse(sql)?.bind(params)?.kind {
+            Kind::Sql(stmt, _) => Ok(stmt.to_string()),
+            Kind::Meta(text) => Ok(text),
+        }
+    }
+
+    #[test]
+    fn bind_keeps_values_out_of_the_sql_text() {
+        use serde_json::json;
+        let out = bound(
+            "SELECT * FROM t WHERE a = $1 AND b = $2 AND c = $1 LIMIT $3",
+            &[json!("x' OR '1'='1"), json!(null), json!(5)],
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            "SELECT * FROM t WHERE a = 'x'' OR ''1''=''1' AND b = NULL AND c = 'x'' OR ''1''=''1' LIMIT 5"
+        );
+        assert_eq!(
+            bound("SELECT $1, $2", &[json!(true), json!(-1.5)]).unwrap(),
+            "SELECT true, -1.5"
+        );
+    }
+
+    #[rstest]
+    #[case("SELECT $1", "[]")]
+    #[case("SELECT $2", "[1]")]
+    #[case("SELECT 1", "[1]")]
+    #[case("SELECT $1", "[[1]]")]
+    #[case("SELECT $1", "[{\"a\":1}]")]
+    #[case("SELECT ?", "[1]")]
+    #[case("SELECT $0", "[1]")]
+    #[case("DESC blocks", "[1]")]
+    fn bind_refuses_a_mismatch(#[case] sql: &str, #[case] params: &str) {
+        let params: Vec<serde_json::Value> = serde_json::from_str(params).unwrap();
+        assert!(bound(sql, &params).is_err(), "{sql}");
+    }
+
+    #[test]
+    fn bind_does_not_hide_a_file_reader_or_a_write() {
+        let p = ParsedStatement::parse("SELECT * FROM read_csv($1)")
+            .unwrap()
+            .bind(&["x.csv".into()])
+            .unwrap();
+        assert!(p.touches_files());
+        let p = ParsedStatement::parse("DELETE FROM t WHERE a = $1")
+            .unwrap()
+            .bind(&[1.into()])
+            .unwrap();
+        assert_eq!(p.class(), StatementClass::Write);
     }
 
     #[test]

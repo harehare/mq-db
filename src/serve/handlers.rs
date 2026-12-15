@@ -45,8 +45,12 @@ pub(crate) struct ServeState {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct SqlRequest {
     pub(crate) query: String,
+    /// Values for `$1`, `$2`, ... in `query`.
+    #[serde(default)]
+    pub(crate) params: Vec<serde_json::Value>,
 }
 
 /// Cancels the running statement once the request is gone.
@@ -149,8 +153,17 @@ const FILES_REFUSED: &str =
 const MAX_TRANSACTION_STATEMENTS: usize = 100;
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct TransactionRequest {
-    pub(crate) statements: Vec<String>,
+    pub(crate) statements: Vec<TransactionStatement>,
+}
+
+/// Plain SQL text, or `{query, params}`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(crate) enum TransactionStatement {
+    Sql(String),
+    Bound(SqlRequest),
 }
 
 fn require_for_statement(
@@ -209,8 +222,13 @@ pub(crate) async fn serve_transaction(
     }
     require_writable(&state)?;
     let mut statements = Vec::new();
-    for (i, sql) in req.statements.iter().enumerate() {
+    for (i, statement) in req.statements.iter().enumerate() {
+        let (sql, params): (&str, &[serde_json::Value]) = match statement {
+            TransactionStatement::Sql(sql) => (sql, &[]),
+            TransactionStatement::Bound(r) => (&r.query, &r.params),
+        };
         let parsed = ParsedStatement::parse_single(sql)
+            .and_then(|p| p.bind(params))
             .map_err(|e| statement_err(StatusCode::BAD_REQUEST, Some(i), e))?;
         require_for_statement(&access, &parsed)?;
         if parsed.touches_files() {
@@ -266,7 +284,9 @@ pub(crate) async fn serve_sql(
     headers: HeaderMap,
     Json(req): Json<SqlRequest>,
 ) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
-    let parsed = ParsedStatement::parse(&req.query).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let parsed = ParsedStatement::parse(&req.query)
+        .and_then(|p| p.bind(&req.params))
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     let class = parsed.class();
     require_for_statement(&access, &parsed)?;
     if class != StatementClass::Read {
@@ -675,6 +695,7 @@ mod tests {
             HeaderMap::new(),
             Json(SqlRequest {
                 query: "CREATE TABLE t (a TEXT)".into(),
+                params: Vec::new(),
             }),
         );
         // Bounded, so that waiting for the lock regardless fails the test.
@@ -717,6 +738,7 @@ mod tests {
                 HeaderMap::new(),
                 Json(SqlRequest {
                     query: "CREATE TABLE t (a TEXT)".into(),
+                    params: Vec::new(),
                 }),
             ));
             tokio::task::yield_now().await;

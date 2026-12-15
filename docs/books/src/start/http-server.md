@@ -104,12 +104,24 @@ If both `--api-key` and `--basic-auth` are set, either credential grants access.
 | `PUT` | `/documents` | `{"path":"notes/a.md","content":"# …"}` | Add a Markdown document, or replace the one with that path (same `document_id`). `--writable` only. Returns `{"path","document_id","created"}` |
 | `DELETE` | `/documents?path=notes/a.md` | (none) | Remove the document with that path; `404` if there is none. `--writable` only |
 | `GET` | `/metrics` | (none) | Prometheus text format; requires the API key like the query endpoints. See below |
-| `POST` | `/sql` | `{"query":"SELECT …"}` | Execute a SQL query, returns JSON rows |
-| `POST` | `/sql/transaction` | `{"statements":["…","…"]}` | Apply several statements together or none of them. `--writable` only. Returns `{"results":[…]}` |
+| `POST` | `/sql` | `{"query":"SELECT …","params":[…]}` | Execute a SQL query, returns JSON rows. `params` is optional (see below) |
+| `POST` | `/sql/transaction` | `{"statements":["…",{"query":"…","params":[…]}]}` | Apply several statements together or none of them. `--writable` only. Returns `{"results":[…]}` |
 
 `/sql` returns values with their JSON types (numbers, strings, booleans, `null`). It rejects with `403` any statement that reads or writes files on the server: `read_markdown()`, `read_csv()`, `read_json()`, `COPY ... TO 'file'` and `ATTACH`.
 
 `path` is only a name inside the store: it must be relative, with no `..`, `.`, empty parts, backslashes or control characters (otherwise `400`). Nothing is written to the server's file system, and the change is durable when the request returns. Writes are one at a time; queries wait for the short write to finish.
+
+### Parameters
+
+Put `$1`, `$2`, … in `query` and send the values in `params`, instead of building the SQL by string concatenation:
+
+```sh
+curl -s http://127.0.0.1:7878/sql \
+  -H 'Content-Type: application/json' \
+  -d '{"query":"SELECT path FROM documents WHERE path = $1","params":["notes/a.md"]}'
+```
+
+A value is a string, number, boolean or `null`, and is never read as SQL. A placeholder stands for a value, so it cannot name a table or column. The number of `params` must match the placeholders used (`400` otherwise), and unknown request keys are refused, so a misspelt `params` is not silently ignored.
 
 ### Transactions
 
