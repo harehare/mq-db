@@ -68,10 +68,7 @@ pub(crate) fn spawn_reload(files: TlsFiles, config: axum_server::tls_rustls::Rus
             match tokio::task::spawn_blocking(move || load(&f)).await {
                 Ok(Ok(new)) => {
                     config.reload_from_config(new);
-                    eprintln!(
-                        "mq-db: reloaded the TLS certificate from {}",
-                        files.cert.display()
-                    );
+                    eprintln!("mq-db: reloaded the TLS certificate");
                 }
                 Ok(Err(e)) => eprintln!("mq-db: keeping the previous TLS certificate: {e:#}"),
                 Err(e) => eprintln!("mq-db: keeping the previous TLS certificate: {e}"),
