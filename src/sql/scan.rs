@@ -408,11 +408,25 @@ impl<'a> SqlEngine<'a> {
         zone_filter: Option<&Expr>,
         sink: &mut dyn FnMut(&Row) -> ControlFlow<()>,
     ) -> Result<bool, MqdbError> {
+        self.scan_table_counted(table_name, alias, hint, zone_filter, true, sink)
+    }
+
+    /// [`scan_table`](Self::scan_table); `count` is false for a schema probe
+    /// that isn't profiled as a scan.
+    pub(super) fn scan_table_counted(
+        &self,
+        table_name: &str,
+        alias: Option<&str>,
+        hint: &IndexHint,
+        zone_filter: Option<&Expr>,
+        count: bool,
+        sink: &mut dyn FnMut(&Row) -> ControlFlow<()>,
+    ) -> Result<bool, MqdbError> {
         let prefix = alias.unwrap_or(table_name);
         match table_name {
             "blocks" => {
                 let columns = qualified_block_columns(prefix);
-                self.scan_blocks(&columns, hint, zone_filter, sink)?;
+                self.scan_blocks_counted(&columns, hint, zone_filter, count, sink)?;
             }
             "links" => {
                 let mut global_idx: u32 = 0;

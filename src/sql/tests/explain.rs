@@ -248,3 +248,31 @@ fn plain_query_after_analyze_collects_nothing() {
     let out = engine.execute("EXPLAIN SELECT * FROM blocks").unwrap();
     assert!(analyze_rows(&out, "actual").is_empty());
 }
+
+#[test]
+fn explain_analyze_limited_join_reports_one_scan() {
+    let store = make_store();
+    let engine = SqlEngine::new(&store).unwrap();
+    let out = engine
+        .execute(
+            "EXPLAIN ANALYZE SELECT b.content FROM blocks b
+             JOIN documents d ON d.id = b.document_id LIMIT 1",
+        )
+        .unwrap();
+    let scans = analyze_rows(&out, "actual:scan");
+    assert_eq!(scans.len(), 1, "{:?}", out.text_rows());
+}
+
+#[test]
+fn explain_analyze_window_query_reports_project_rows() {
+    let store = make_store();
+    let engine = SqlEngine::new(&store).unwrap();
+    let out = engine
+        .execute(
+            "EXPLAIN ANALYZE SELECT content, row_number() OVER (ORDER BY pre) FROM blocks LIMIT 2",
+        )
+        .unwrap();
+    let project = analyze_rows(&out, "actual:project");
+    assert_eq!(project.len(), 1, "{:?}", out.text_rows());
+    assert!(project[0].starts_with("rows=2"), "{}", project[0]);
+}

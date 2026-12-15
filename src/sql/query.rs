@@ -734,7 +734,7 @@ impl<'a> SqlEngine<'a> {
             }
         }
 
-        if select.selection.is_some() {
+        if !where_fully_indexed && select.selection.is_some() {
             filter_timer.finish("filter", rows.len() as u64, || {
                 format!("{rows_before_filter} in")
             });
@@ -751,18 +751,24 @@ impl<'a> SqlEngine<'a> {
             }
             let (select, order_by, rows, known_columns) =
                 window::apply(select, order_by, rows, known_columns)?;
-            return self.project_and_aggregate(
-                &select,
-                rows,
-                &order_by,
-                limit,
-                offset,
-                &known_columns,
-            );
+            return self.timed_project(&select, rows, &order_by, limit, offset, &known_columns);
         }
+        self.timed_project(select, rows, order_by, limit, offset, &known_columns)
+    }
+
+    /// [`project_and_aggregate`](Self::project_and_aggregate), profiled as `project`.
+    fn timed_project(
+        &self,
+        select: &Select,
+        rows: Vec<Row>,
+        order_by: &Option<sqlparser::ast::OrderBy>,
+        limit: Option<&Expr>,
+        offset: Option<&Expr>,
+        known_columns: &[String],
+    ) -> Result<QueryOutput, MqdbError> {
         let timer = profile::Timer::start();
         let out =
-            self.project_and_aggregate(select, rows, order_by, limit, offset, &known_columns)?;
+            self.project_and_aggregate(select, rows, order_by, limit, offset, known_columns)?;
         timer.finish("project", out.rows.len() as u64, String::new);
         Ok(out)
     }
@@ -1084,10 +1090,17 @@ impl<'a> SqlEngine<'a> {
         // Each join's keys are found against the columns joined so far.
         let alias = alias.as_ref().map(|a| a.name.value.as_str());
         let mut left_cols: Option<Arc<[String]>> = None;
-        self.scan_table(&table, alias, &IndexHint::FullScan, None, &mut |row| {
-            left_cols = Some(Arc::clone(&row.columns));
-            ControlFlow::Break(())
-        })?;
+        self.scan_table_counted(
+            &table,
+            alias,
+            &IndexHint::FullScan,
+            None,
+            false,
+            &mut |row| {
+                left_cols = Some(Arc::clone(&row.columns));
+                ControlFlow::Break(())
+            },
+        )?;
         let Some(mut columns) = left_cols else {
             return Ok(None);
         };
