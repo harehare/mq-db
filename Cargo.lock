@@ -1924,6 +1924,8 @@ dependencies = [
  "rstest",
  "rusqlite",
  "rustc-hash",
+ "rustls",
+ "rustls-pki-types",
  "saphyr",
  "serde",
  "serde_json",

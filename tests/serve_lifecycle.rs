@@ -43,6 +43,7 @@ fn start(db: &std::path::Path, configure: impl FnOnce(&mut Command)) -> Server {
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     configure(&mut cmd);
+    let cmd_has_tls = cmd.get_args().any(|a| a == "--tls-cert");
     cmd.env("MQ_DB_DB", db);
     let mut child = cmd.spawn().unwrap();
     let mut line = String::new();
@@ -51,7 +52,7 @@ fn start(db: &std::path::Path, configure: impl FnOnce(&mut Command)) -> Server {
         .unwrap();
     let v: serde_json::Value = serde_json::from_str(&line).expect("first stdout line is JSON");
     assert_eq!(v["event"], "listening");
-    assert_eq!(v["tls"], false);
+    assert_eq!(v["tls"], cmd_has_tls);
     Server {
         child,
         addr: v["addr"].as_str().unwrap().to_owned(),
@@ -1971,4 +1972,174 @@ fn params_are_bound_as_values_not_sql_text() {
         &serde_json::json!({ "query": "SELECT * FROM read_csv($1)", "params": ["a.csv"] }),
     );
     assert_eq!(code, 403);
+}
+
+#[cfg(unix)]
+fn gen_cert(
+    dir: &std::path::Path,
+    name: &str,
+    cn: &str,
+) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    let (cert, key) = (
+        dir.join(format!("{name}.crt")),
+        dir.join(format!("{name}.key")),
+    );
+    let made = Command::new("openssl")
+        .args([
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj",
+        ])
+        .arg(format!("/CN={cn}"))
+        .arg("-keyout")
+        .arg(&key)
+        .arg("-out")
+        .arg(&cert)
+        .output()
+        .ok()?;
+    assert!(made.status.success());
+    Some((cert, key))
+}
+
+#[cfg(unix)]
+fn served_cn(addr: &str, extra: &[&std::ffi::OsStr]) -> String {
+    let mut c = Command::new("sh");
+    c.arg("-c")
+        .arg(r#"openssl s_client -connect "$0" "$@" </dev/null 2>/dev/null | openssl x509 -noout -subject"#)
+        .arg(addr)
+        .args(extra);
+    String::from_utf8_lossy(&c.output().unwrap().stdout).into_owned()
+}
+
+#[cfg(unix)]
+#[test]
+fn sighup_reloads_the_tls_certificate_and_keeps_the_old_one_on_a_bad_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((cert, key)) = gen_cert(dir.path(), "a", "before") else {
+        eprintln!("skipped: openssl is not installed");
+        return;
+    };
+    let (cert2, key2) = gen_cert(dir.path(), "b", "after").unwrap();
+    let db = make_store(dir.path());
+    let server = start(&db, |c| {
+        c.args(["--port", "0", "--tls-cert"])
+            .arg(&cert)
+            .arg("--tls-key")
+            .arg(&key);
+    });
+    let hup = || {
+        Command::new("kill")
+            .args(["-HUP", &server.child.id().to_string()])
+            .status()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    assert!(served_cn(&server.addr, &[]).contains("before"));
+    // A broken pair is rejected; the working certificate stays.
+    std::fs::write(&cert, "garbage").unwrap();
+    hup();
+    assert!(served_cn(&server.addr, &[]).contains("before"));
+    std::fs::copy(&cert2, &cert).unwrap();
+    std::fs::copy(&key2, &key).unwrap();
+    hup();
+    assert!(served_cn(&server.addr, &[]).contains("after"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_client_ca_makes_the_server_refuse_clients_without_a_certificate() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((cert, key)) = gen_cert(dir.path(), "s", "server") else {
+        eprintln!("skipped: openssl is not installed");
+        return;
+    };
+    let (ca, cakey) = gen_cert(dir.path(), "ca", "test-ca").unwrap();
+    let (ccert, ckey) = (dir.path().join("c.crt"), dir.path().join("c.key"));
+    let csr = dir.path().join("c.csr");
+    let sh = |args: &[&std::ffi::OsStr]| {
+        let o = Command::new("openssl").args(args).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    };
+    sh(&[
+        "req".as_ref(),
+        "-new".as_ref(),
+        "-newkey".as_ref(),
+        "rsa:2048".as_ref(),
+        "-nodes".as_ref(),
+        "-subj".as_ref(),
+        "/CN=client".as_ref(),
+        "-keyout".as_ref(),
+        ckey.as_os_str(),
+        "-out".as_ref(),
+        csr.as_os_str(),
+    ]);
+    sh(&[
+        "x509".as_ref(),
+        "-req".as_ref(),
+        "-in".as_ref(),
+        csr.as_os_str(),
+        "-CA".as_ref(),
+        ca.as_os_str(),
+        "-CAkey".as_ref(),
+        cakey.as_os_str(),
+        "-CAcreateserial".as_ref(),
+        "-days".as_ref(),
+        "1".as_ref(),
+        "-out".as_ref(),
+        ccert.as_os_str(),
+    ]);
+    let db = make_store(dir.path());
+    let server = start(&db, |c| {
+        c.args(["--port", "0", "--tls-cert"])
+            .arg(&cert)
+            .arg("--tls-key")
+            .arg(&key)
+            .arg("--tls-client-ca")
+            .arg(&ca);
+    });
+    let probe = |extra: &[&std::ffi::OsStr]| {
+        let mut c = Command::new("sh");
+        c.arg("-c")
+            .arg(r#"printf 'GET /health/live HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n' | openssl s_client -connect "$0" -quiet "$@" 2>/dev/null"#)
+            .arg(&server.addr)
+            .args(extra);
+        String::from_utf8_lossy(&c.output().unwrap().stdout).into_owned()
+    };
+    assert!(!probe(&[]).contains("200 OK"));
+    let with = probe(&[
+        "-cert".as_ref(),
+        ccert.as_os_str(),
+        "-key".as_ref(),
+        ckey.as_os_str(),
+    ]);
+    assert!(with.contains("200 OK"), "{with}");
+}
+
+#[test]
+fn binding_beyond_loopback_without_tls_warns() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let run = |host: &str| {
+        let mut child = Command::new(BIN)
+            .args(["serve", "--port", "0", "--host", host])
+            .env("MQ_DB_DB", &db)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let _ = child.kill();
+        let mut err = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut err)
+            .unwrap();
+        let _ = child.wait();
+        err
+    };
+    assert!(run("0.0.0.0").contains("without TLS"));
+    assert!(!run("127.0.0.1").contains("without TLS"));
 }

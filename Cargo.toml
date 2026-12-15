@@ -23,6 +23,8 @@ crossterm = "0.29"
 axum = "0.8"
 futures-util = { version = "0.3", default-features = false }
 axum-server = { version = "0.9", features = ["tls-rustls"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws-lc-rs"] }
+rustls-pki-types = { version = "1", features = ["std"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync"] }
 mimalloc = {version = "0.1.48", optional = true}
 rustc-hash = "2"
