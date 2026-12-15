@@ -6,8 +6,8 @@ use super::limits;
 use super::output::QueryOutput;
 use super::plan::{
     candidate_hints_for_where, expr_col_name, expr_int_val, expr_str_val, flatten_and_conjuncts,
-    zone_map_skip,
 };
+use super::profile;
 use super::result_ops::{limit_expr_of, offset_expr_of, unwrap_nested};
 use super::value::Value;
 use crate::MqdbError;
@@ -18,7 +18,7 @@ use sqlparser::ast::{
     Query, Select, SetExpr, Statement,
 };
 
-fn describe_hint(hint: &IndexHint) -> String {
+pub(super) fn describe_hint(hint: &IndexHint) -> String {
     match hint {
         IndexHint::BlockType(types) => format!(
             "BitmapIndex(block_type IN ({}))",
@@ -36,6 +36,10 @@ fn describe_hint(hint: &IndexHint) -> String {
         IndexHint::TermMatch(terms) => format!("TermIndex(match: {})", terms.join(", ")),
         IndexHint::FullScan => "full scan".to_string(),
     }
+}
+
+fn fmt_ms(d: std::time::Duration) -> String {
+    format!("{:.3}ms", d.as_secs_f64() * 1000.0)
 }
 
 fn zone_map_candidate_fields(where_expr: &Expr) -> Vec<&'static str> {
@@ -121,15 +125,31 @@ impl<'a> SqlEngine<'a> {
         self.describe_query(query, "query", &mut Vec::new(), &mut rows)?;
 
         if analyze {
+            let session = profile::Session::start();
             let start = std::time::Instant::now();
             let out = self.exec_query(query)?;
-            let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-            rows.push(("actual:elapsed".to_string(), format!("{elapsed_ms:.3}ms")));
+            let elapsed = start.elapsed();
+            let stats = session.take();
+            rows.push(("actual:elapsed".to_string(), fmt_ms(elapsed)));
             rows.push((
                 "actual:rows".to_string(),
                 format!("{} row(s) returned", out.rows.len()),
             ));
-            self.explain_analyze_scan_stats(query, &mut rows)?;
+            for (i, st) in stats.iter().enumerate() {
+                rows.push((
+                    format!("actual:{}[{i}]", st.op),
+                    format!(
+                        "rows={} time={}{}",
+                        st.rows,
+                        fmt_ms(st.elapsed),
+                        if st.detail.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({})", st.detail)
+                        }
+                    ),
+                ));
+            }
         }
         limits::check()?;
 
@@ -371,69 +391,6 @@ impl<'a> SqlEngine<'a> {
         if let Some(off) = offset {
             out.push((format!("{label}:offset"), format!("{off}")));
         }
-        Ok(())
-    }
-
-    fn explain_analyze_scan_stats(
-        &self,
-        query: &Query,
-        out: &mut Vec<(String, String)>,
-    ) -> Result<(), MqdbError> {
-        let SetExpr::Select(select) = query.body.as_ref() else {
-            return Ok(());
-        };
-        if select.from.len() != 1 || !select.from[0].joins.is_empty() {
-            return Ok(());
-        }
-        let Some(table_name) = table_factor_ident(&select.from[0].relation) else {
-            return Ok(());
-        };
-        let shadowed_by_cte = query.with.as_ref().is_some_and(|w| {
-            w.cte_tables
-                .iter()
-                .any(|c| c.alias.name.value.eq_ignore_ascii_case("blocks"))
-        });
-        if table_name != "blocks" || shadowed_by_cte {
-            return Ok(());
-        }
-
-        let where_expr = select.selection.as_ref();
-        let hint = match where_expr {
-            Some(we) => self.choose_best_hint(candidate_hints_for_where(we), where_expr)?,
-            None => IndexHint::FullScan,
-        };
-
-        let (mut docs_total, mut docs_skipped, mut candidate_rows, mut total_rows) =
-            (0u32, 0u32, 0u32, 0u32);
-        for i in 0..self.store.documents().len() {
-            limits::check()?;
-            docs_total += 1;
-            let len = self.store.doc_block_len(i) as u32;
-            total_rows += len;
-            if let Some(we) = where_expr
-                && zone_map_skip(&self.store.documents()[i].zone_maps, we)
-            {
-                docs_skipped += 1;
-                continue;
-            }
-            candidate_rows += match self.doc_view(i) {
-                Ok(view) => hint
-                    .resolve(view.index())
-                    .map(|v| v.len() as u32)
-                    .unwrap_or(len),
-                Err(_) => len,
-            };
-        }
-        out.push((
-            "actual".to_string(),
-            format!("{docs_skipped}/{docs_total} document(s) skipped by zone map"),
-        ));
-        out.push((
-            "actual".to_string(),
-            format!(
-                "{candidate_rows} candidate row(s) from index/scan (of {total_rows} total blocks)"
-            ),
-        ));
         Ok(())
     }
 }

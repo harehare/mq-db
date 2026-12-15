@@ -19,6 +19,7 @@ use super::join::HashProbe;
 use super::limits;
 use super::output::QueryOutput;
 use super::plan::{candidate_hints_for_where, find_equi_join_exprs, from_names_unshadowed_blocks};
+use super::profile;
 use super::result_ops::{
     SortDir, TopK, apply_limit_offset, combine_set_operation, limit_expr_of, limit_offset_counts,
     offset_expr_of, reorder, sorted_order, unwrap_nested,
@@ -587,8 +588,21 @@ impl<'a> SqlEngine<'a> {
         limit: Option<&Expr>,
         offset: Option<&Expr>,
     ) -> Result<QueryOutput, MqdbError> {
+        let timer = profile::Timer::start();
+        let out = self.exec_select_inner(select, order_by, limit, offset)?;
+        timer.finish("select", out.rows.len() as u64, String::new);
+        Ok(out)
+    }
+
+    fn exec_select_inner(
+        &self,
+        select: &Select,
+        order_by: &Option<sqlparser::ast::OrderBy>,
+        limit: Option<&Expr>,
+        offset: Option<&Expr>,
+    ) -> Result<QueryOutput, MqdbError> {
         if let Some(resolved) = self.resolve_projection_subqueries(select)? {
-            return self.exec_select(&resolved, order_by, limit, offset);
+            return self.exec_select_inner(&resolved, order_by, limit, offset);
         }
         // FROM's tokenizer is the default; aliases of other tables override it.
         let _tokenizer_scope = TokenizerScope::set(self.tokenizer_for_from(&select.from));
@@ -646,7 +660,9 @@ impl<'a> SqlEngine<'a> {
         let from = capped_from
             .as_ref()
             .map_or(&select.from[..], std::slice::from_ref);
+        let timer = profile::Timer::start();
         let mut rows = self.materialise_from_with_hint(from, &hint, zone_filter)?;
+        timer.finish("materialise", rows.len() as u64, String::new);
         limits::check()?;
 
         // Skipped when empty (no FROM, or no rows and no declared schema).
@@ -669,6 +685,8 @@ impl<'a> SqlEngine<'a> {
             && single_unjoined_from
             && matches!(where_expr.map(unwrap_nested), Some(Expr::Function(_)))
             && from_names_unshadowed_blocks(&select.from[0], &self.cte_scopes.borrow());
+        let filter_timer = profile::Timer::start();
+        let rows_before_filter = rows.len();
         if !where_fully_indexed && let Some(where_expr) = &select.selection {
             let schema_sample;
             let sample = match rows.first() {
@@ -716,6 +734,12 @@ impl<'a> SqlEngine<'a> {
             }
         }
 
+        if select.selection.is_some() {
+            filter_timer.finish("filter", rows.len() as u64, || {
+                format!("{rows_before_filter} in")
+            });
+        }
+
         // 3. WINDOW / QUALIFY, then PROJECT / GROUP / ORDER / LIMIT
         if windowed {
             if has_aggregate(&select.projection) || !group_by_of(select).is_empty() {
@@ -736,7 +760,11 @@ impl<'a> SqlEngine<'a> {
                 &known_columns,
             );
         }
-        self.project_and_aggregate(select, rows, order_by, limit, offset, &known_columns)
+        let timer = profile::Timer::start();
+        let out =
+            self.project_and_aggregate(select, rows, order_by, limit, offset, &known_columns)?;
+        timer.finish("project", out.rows.len() as u64, String::new);
+        Ok(out)
     }
 
     /// `select` with each uncorrelated subquery in its SELECT list replaced by

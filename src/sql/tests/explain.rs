@@ -198,3 +198,53 @@ fn explain_propagates_deadline_error_while_pricing(#[case] prefix: &str) {
         .unwrap_err();
     assert!(err.to_string().contains("time limit"), "{err}");
 }
+
+fn analyze_rows(out: &QueryOutput, prefix: &str) -> Vec<String> {
+    out.text_rows()
+        .into_iter()
+        .filter(|r| r[0].starts_with(prefix))
+        .map(|r| r[1].clone())
+        .collect()
+}
+
+#[test]
+fn explain_analyze_reports_scan_rows_index_and_timing() {
+    let store = make_store();
+    let engine = SqlEngine::new(&store).unwrap();
+    let out = engine
+        .execute("EXPLAIN ANALYZE SELECT content FROM blocks WHERE block_type = 'heading'")
+        .unwrap();
+    let scan = analyze_rows(&out, "actual:scan");
+    assert_eq!(scan.len(), 1, "{:?}", out.text_rows());
+    assert!(scan[0].contains("BitmapIndex"), "{}", scan[0]);
+    assert!(scan[0].contains("skipped by zone map"), "{}", scan[0]);
+    assert!(scan[0].contains("time="), "{}", scan[0]);
+    assert_eq!(analyze_rows(&out, "actual:select").len(), 1);
+}
+
+#[test]
+fn explain_analyze_filter_reports_rows_in_and_out() {
+    let store = make_store();
+    let engine = SqlEngine::new(&store).unwrap();
+    let out = engine
+        .execute(
+            "EXPLAIN ANALYZE SELECT b.content FROM blocks b
+             JOIN blocks n ON n.document_id = b.document_id WHERE b.block_type = 'heading'",
+        )
+        .unwrap();
+    let filter = analyze_rows(&out, "actual:filter");
+    assert_eq!(filter.len(), 1, "{:?}", out.text_rows());
+    assert!(filter[0].contains(" in"), "{}", filter[0]);
+    assert!(!analyze_rows(&out, "actual:project").is_empty());
+}
+
+#[test]
+fn plain_query_after_analyze_collects_nothing() {
+    let store = make_store();
+    let engine = SqlEngine::new(&store).unwrap();
+    engine
+        .execute("EXPLAIN ANALYZE SELECT * FROM blocks")
+        .unwrap();
+    let out = engine.execute("EXPLAIN SELECT * FROM blocks").unwrap();
+    assert!(analyze_rows(&out, "actual").is_empty());
+}

@@ -75,6 +75,7 @@ mod parsed;
 mod pattern;
 mod plan;
 mod pragma;
+mod profile;
 mod query;
 mod result_ops;
 mod rewrite;
