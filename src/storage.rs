@@ -367,8 +367,8 @@ enum Redo {
     /// The log does not continue this file.
     No,
     Done,
-    /// Only the header fingerprint ties the log to the file, which for v8 ignores
-    /// table rows. Nothing was applied.
+    /// Only the header fingerprint, which ignores table rows, ties the log to the
+    /// file. Nothing was applied.
     Ambiguous,
 }
 
@@ -466,8 +466,9 @@ pub(crate) fn recover_legacy_commit(path: &Path, replay_unproven: bool) -> Resul
     )? == Redo::Ambiguous
     {
         return Err(invalid_data(format!(
-            "the write-ahead log {} cannot be matched to this older store: it may hold a commit a crash left unapplied, or belong to a file that replaced the store. The log was left untouched; migrate with log replay confirmed to apply it, or move the log aside to discard it",
-            wal_path.display()
+            "the write-ahead log {} cannot be matched to this v{} store: it may hold a commit a crash left unapplied, or belong to a file that replaced the store. The log was left untouched; migrate with log replay confirmed to apply it, or move the log aside to discard it",
+            wal_path.display(),
+            page_file.version
         )));
     }
     Ok(())
@@ -951,15 +952,13 @@ impl Storage {
         vector_indexes: &[VectorIndexEntry],
     ) -> Result<(), MqdbError> {
         self.check_commit_certain()?;
-        if self.page_file.version >= page::SUPERBLOCK_VERSION
-            && self.page_file.version != FILE_VERSION
-        {
+        let version = self.page_file.version;
+        if version >= page::SUPERBLOCK_VERSION && version != FILE_VERSION {
             return Err(invalid_data(format!(
-                "store file is format v{}; migrate it before writing",
-                self.page_file.version
+                "store file is format v{version}; migrate it before writing"
             )));
         }
-        if self.page_file.version != FILE_VERSION {
+        if version != FILE_VERSION {
             write_catalog(
                 &mut self.page_file,
                 entries,

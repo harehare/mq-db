@@ -60,3 +60,5 @@ Restore picks the base backup that reaches furthest without passing the target, 
 ## Migrating old stores
 
 Commands that open a store written in an older file format offer to migrate it when run on a terminal. `--yes` migrates without asking (the original is kept as `<db>.v<N>.bak`); `--no-migrate` never migrates and never asks. Neither is needed for read-only use: the older formats stay readable.
+
+A crash can leave a commit only in the write-ahead log, and migration applies it first. If only the log's header ties it to the store, which cannot tell a replaced store with the same table layout apart, migration stops and leaves both files as they were. Rerun with `--replay-legacy-wal` if the log belongs to this store, or move the log aside to discard it.

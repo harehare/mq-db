@@ -126,9 +126,12 @@ fn inline_v8_store_reads_then_migrates_before_segmented_writes() {
     cleanup(&path);
 }
 
-#[test]
-fn migrating_v8_folds_in_a_commit_that_only_reached_the_log() {
-    let path = test_file_path("v8-pending-wal");
+#[rstest::rstest]
+#[case::v8(8)]
+#[case::v9(9)]
+#[case::v10(10)]
+fn migrating_folds_in_a_commit_that_only_reached_the_log(#[case] version: u32) {
+    let path = test_file_path(&format!("v{version}-pending-wal"));
     cleanup(&path);
     let mut store = DocumentStore::new();
     store.add_str("# A\n").unwrap();
@@ -146,9 +149,9 @@ fn migrating_v8_folds_in_a_commit_that_only_reached_the_log() {
     // one commit behind the log.
     std::fs::copy(&behind, &path).unwrap();
     std::fs::remove_file(&behind).unwrap();
-    patch_version(&path, 8);
+    patch_version(&path, version);
 
-    assert_eq!(DocumentStore::migrate(&path).unwrap(), 8);
+    assert_eq!(DocumentStore::migrate(&path).unwrap(), version);
     let paths = |p: &Path| {
         let mut v: Vec<_> = DocumentStore::load(p)
             .unwrap()
@@ -267,9 +270,12 @@ fn migrating_an_unlogged_v8_store_stays_unlogged() {
     cleanup(&path);
 }
 
-#[test]
-fn migrating_v8_refuses_a_log_that_only_matches_by_catalog_shape() {
-    let path = test_file_path("v8-stale-wal");
+#[rstest::rstest]
+#[case::v8(8)]
+#[case::v9(9)]
+#[case::v10(10)]
+fn migrating_refuses_a_log_that_only_matches_by_catalog_shape(#[case] version: u32) {
+    let path = test_file_path(&format!("v{version}-stale-wal"));
     cleanup(&path);
     let build = |text: &str| {
         let mut s = DocumentStore::new();
@@ -286,19 +292,77 @@ fn migrating_v8_refuses_a_log_that_only_matches_by_catalog_shape() {
     drop(live);
     // Replaced by a same-shaped store; the log stays behind.
     build("sky").save(&path).unwrap();
-    patch_version(&path, 8);
+    patch_version(&path, version);
     let wal = crate::wal::path_for(&path);
     let log_before = std::fs::read(&wal).unwrap();
 
     let err = DocumentStore::migrate(&path).unwrap_err().to_string();
     assert!(err.contains("write-ahead log"), "{err}");
-    assert_eq!(DocumentStore::file_version(&path).unwrap(), 8);
+    assert_eq!(DocumentStore::file_version(&path).unwrap(), version);
     assert_eq!(std::fs::read(&wal).unwrap(), log_before, "log preserved");
     assert_eq!(note_body(&path), "sky");
 
     // Explicit confirmation replays it.
     DocumentStore::migrate_replaying_legacy_log(&path).unwrap();
     assert_eq!(note_body(&path), "tan");
+    cleanup(&path);
+}
+
+#[rstest::rstest]
+#[case::v8(8)]
+#[case::v9(9)]
+#[case::v10(10)]
+fn migrating_needs_opt_in_for_a_pending_first_logged_commit(#[case] version: u32) {
+    let path = test_file_path(&format!("v{version}-first-commit-wal"));
+    cleanup(&path);
+    let mut s = DocumentStore::new();
+    s.register_table("notes", vec!["body".into()], vec![vec!["red".to_string()]]);
+    s.save(&path).unwrap();
+    let live = DocumentStore::open(&path).unwrap();
+    live.enable_wal().unwrap();
+    let behind = path.with_extension("behind");
+    std::fs::copy(&path, &behind).unwrap();
+    crate::SqlEngine::new(&live)
+        .unwrap()
+        .execute("UPDATE notes SET body = 'tan'")
+        .unwrap();
+    drop(live);
+    std::fs::copy(&behind, &path).unwrap();
+    std::fs::remove_file(&behind).unwrap();
+    patch_version(&path, version);
+
+    let err = DocumentStore::migrate(&path).unwrap_err().to_string();
+    assert!(err.contains(&format!("v{version} store")), "{err}");
+    assert_eq!(note_body(&path), "red");
+
+    DocumentStore::migrate_replaying_legacy_log(&path).unwrap();
+    assert_eq!(note_body(&path), "tan");
+    cleanup(&path);
+}
+
+#[rstest::rstest]
+#[case::v9(9)]
+#[case::v10(10)]
+fn older_store_reads_but_is_not_written_until_migrated(#[case] version: u32) {
+    let path = test_file_path(&format!("v{version}-read-only"));
+    cleanup(&path);
+    let mut store = DocumentStore::new();
+    store.add_str("# A\n").unwrap();
+    store.save(&path).unwrap();
+    patch_version(&path, version);
+
+    assert!(DocumentStore::open(&path).is_err());
+    let before = std::fs::read(&path).unwrap();
+    let mut storage = Storage::open(&path).unwrap();
+    let err = storage
+        .flush_catalog(&[], &[], &[], &[], TokenizerKind::Word, &[])
+        .unwrap_err();
+    assert!(
+        err.to_string().contains(&format!("format v{version}")),
+        "{err}"
+    );
+    drop(storage);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
     cleanup(&path);
 }
 

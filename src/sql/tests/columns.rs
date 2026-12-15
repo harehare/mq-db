@@ -382,3 +382,37 @@ fn json_output_uses_value_types_not_text_shape() {
         serde_json::json!([{"code": "007", "n": 7, "z": null, "t": "true"}])
     );
 }
+
+#[test]
+fn test_sql_content_equality_matches_a_full_scan() {
+    let mut store = DocumentStore::new();
+    store
+        .add_str("# Title\n\nSame Text\n\nsame text\n\n日本語の段落\n\nÄrger\n")
+        .unwrap();
+    store
+        .add_str("# Other\n\nSAME TEXT\n\nunrelated\n")
+        .unwrap();
+    let engine = SqlEngine::new(&store).unwrap();
+    for needle in [
+        "same text",
+        "SAME TEXT",
+        "日本語の段落",
+        "ärger",
+        "absent",
+        "",
+    ] {
+        let indexed = engine
+            .execute(&format!(
+                "SELECT document_id, pre FROM blocks WHERE content = '{needle}' ORDER BY document_id, pre"
+            ))
+            .unwrap()
+            .text_rows();
+        let scanned = engine
+            .execute(&format!(
+                "SELECT document_id, pre FROM blocks WHERE content || '' = '{needle}' ORDER BY document_id, pre"
+            ))
+            .unwrap()
+            .text_rows();
+        assert_eq!(indexed, scanned, "needle {needle:?}");
+    }
+}

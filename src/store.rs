@@ -544,7 +544,9 @@ impl DocumentStore {
 
         if index_start_page > 0 {
             let mut guard = self.storage.lock().unwrap();
-            if let Some(storage) = guard.as_mut() {
+            if let Some(storage) = guard.as_mut()
+                && storage.file_version() == FILE_VERSION
+            {
                 let bytes = storage.read_index_bytes(index_start_page)?;
                 return DocumentIndex::from_bytes(&bytes);
             }
