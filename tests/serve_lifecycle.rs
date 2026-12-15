@@ -74,12 +74,16 @@ fn get(addr: &str, path: &str, key: Option<&str>) -> (u16, String) {
 }
 
 fn post_sql(addr: &str, sql: &str) -> (u16, serde_json::Value) {
-    let body = serde_json::json!({ "query": sql }).to_string();
+    post_json(addr, "/sql", &serde_json::json!({ "query": sql }))
+}
+
+fn post_json(addr: &str, route: &str, body: &serde_json::Value) -> (u16, serde_json::Value) {
+    let body = body.to_string();
     let mut s = TcpStream::connect(addr).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     write!(
         s,
-        "POST /sql HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "POST {route} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
         body
     )
@@ -1924,4 +1928,47 @@ fn a_stalled_recovery_retry_does_not_outlast_the_grace_period() {
         std::thread::sleep(Duration::from_millis(20));
     };
     assert_eq!(st.code(), Some(1));
+}
+
+#[test]
+fn params_are_bound_as_values_not_sql_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let srv = start(&db, |c| {
+        c.args(["--port", "0", "--writable"]);
+    });
+    let evil = "x'); DROP TABLE t; --";
+    let (code, body) = post_json(
+        &srv.addr,
+        "/sql/transaction",
+        &serde_json::json!({ "statements": [
+            "CREATE TABLE t (a TEXT, n INTEGER)",
+            { "query": "INSERT INTO t VALUES ($1, $2)", "params": [evil, 7] },
+        ]}),
+    );
+    assert_eq!(code, 200, "{body}");
+    let (code, rows) = post_json(
+        &srv.addr,
+        "/sql",
+        &serde_json::json!({ "query": "SELECT n FROM t WHERE a = $1", "params": [evil] }),
+    );
+    assert_eq!(code, 200, "{rows}");
+    assert_eq!(rows.to_string().matches('7').count(), 1, "{rows}");
+
+    for bad in [
+        serde_json::json!({ "query": "SELECT $1", "params": [] }),
+        serde_json::json!({ "query": "SELECT 1", "params": [1] }),
+        serde_json::json!({ "query": "SELECT $1", "params": [[1]] }),
+    ] {
+        assert_eq!(post_json(&srv.addr, "/sql", &bad).0, 400, "{bad}");
+    }
+    // A misspelt key is refused rather than ignored.
+    let typo = serde_json::json!({ "query": "SELECT 1", "param": [1] });
+    assert_eq!(post_json(&srv.addr, "/sql", &typo).0, 422);
+    let (code, _) = post_json(
+        &srv.addr,
+        "/sql",
+        &serde_json::json!({ "query": "SELECT * FROM read_csv($1)", "params": ["a.csv"] }),
+    );
+    assert_eq!(code, 403);
 }
