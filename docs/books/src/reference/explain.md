@@ -24,4 +24,16 @@ Add `ANALYZE` to also run the query and report actual row counts, document-skip 
 mq-db sql "EXPLAIN ANALYZE SELECT * FROM blocks WHERE match(content, 'error handling')" --db store.mq-db
 ```
 
+`ANALYZE` appends one `actual:<operator>[n]` row per executed operator, with its actual row count and wall-clock time (inclusive of nested work):
+
+| Operator | Meaning |
+|---|---|
+| `scan` | `blocks` scan: rows emitted, index used, and documents skipped by zone map (when eligible) |
+| `materialise` | FROM / JOIN materialisation: rows produced |
+| `filter` | row-by-row `WHERE` recheck: rows in and rows kept |
+| `project` | projection / aggregation / ORDER BY / LIMIT: rows out |
+| `select` | the whole `SELECT`, including subqueries |
+
+Streaming plans fuse filter and projection into the scan, so they report only `scan` and `select`.
+
 `WITH` CTEs are described separately (`cte:<name>:...` steps) before the outer query; `JOIN`s report whether they resolve to a hash join (equi-join `ON`) or a nested loop. Only `SELECT` queries are supported; `EXPLAIN` on other statements is rejected.

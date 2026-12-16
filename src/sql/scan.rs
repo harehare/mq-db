@@ -11,6 +11,7 @@ use super::limits;
 use super::output::QueryOutput;
 use super::parsed::StatementFacts;
 use super::plan::{find_equi_join_exprs, zone_map_skip};
+use super::profile;
 use super::rewrite::fold_constants;
 use super::rows::{
     BlockRowBuilder, QUERY_NEEDS, block_anchors, doc_to_row, ident_value, link_rows,
@@ -281,10 +282,48 @@ impl<'a> SqlEngine<'a> {
         count: bool,
         sink: &mut dyn FnMut(&Row) -> ControlFlow<()>,
     ) -> Result<(), MqdbError> {
+        // A probe the real scan repeats isn't reported.
+        let timer = if count {
+            profile::Timer::start()
+        } else {
+            profile::Timer::disabled()
+        };
+        let (mut docs, mut pruned, mut emitted) = (0u64, 0u64, 0u64);
+        let result = self.scan_blocks_inner(
+            columns,
+            hint,
+            zone_filter,
+            count,
+            sink,
+            (&mut docs, &mut pruned, &mut emitted),
+        );
+        timer.finish("scan", emitted, || {
+            let mut d = super::explain::describe_hint(hint);
+            if zone_filter.is_some() {
+                d.push_str(&format!(
+                    "; {pruned}/{docs} document(s) skipped by zone map"
+                ));
+            }
+            d
+        });
+        result
+    }
+
+    fn scan_blocks_inner(
+        &self,
+        columns: &Arc<[String]>,
+        hint: &IndexHint,
+        zone_filter: Option<&Expr>,
+        count: bool,
+        sink: &mut dyn FnMut(&Row) -> ControlFlow<()>,
+        counts: (&mut u64, &mut u64, &mut u64),
+    ) -> Result<(), MqdbError> {
+        let (docs, pruned, emitted) = counts;
         let mut builder = BlockRowBuilder::new(Arc::clone(columns));
         let mut row = builder.scratch();
         let mut global_idx: u32 = 0;
         for i in 0..self.store.documents().len() {
+            *docs += 1;
             let doc_len = self.store.doc_block_len(i) as u32;
             // Checked before `doc_view`, so a skipped document is never read.
             if let Some(we) = zone_filter {
@@ -294,6 +333,7 @@ impl<'a> SqlEngine<'a> {
                     stats::ZONE_MAP_PRUNED.fetch_add(u64::from(skip), Relaxed);
                 }
                 if skip {
+                    *pruned += 1;
                     global_idx += doc_len;
                     continue;
                 }
@@ -320,6 +360,7 @@ impl<'a> SqlEngine<'a> {
                     global_idx + local_i,
                     anchor_at(local_i as usize),
                 );
+                *emitted += 1;
                 sink(&row)
             };
             let flow = match hint.resolve(doc_idx) {
@@ -367,11 +408,25 @@ impl<'a> SqlEngine<'a> {
         zone_filter: Option<&Expr>,
         sink: &mut dyn FnMut(&Row) -> ControlFlow<()>,
     ) -> Result<bool, MqdbError> {
+        self.scan_table_counted(table_name, alias, hint, zone_filter, true, sink)
+    }
+
+    /// [`scan_table`](Self::scan_table); `count` is false for a schema probe
+    /// that isn't profiled as a scan.
+    pub(super) fn scan_table_counted(
+        &self,
+        table_name: &str,
+        alias: Option<&str>,
+        hint: &IndexHint,
+        zone_filter: Option<&Expr>,
+        count: bool,
+        sink: &mut dyn FnMut(&Row) -> ControlFlow<()>,
+    ) -> Result<bool, MqdbError> {
         let prefix = alias.unwrap_or(table_name);
         match table_name {
             "blocks" => {
                 let columns = qualified_block_columns(prefix);
-                self.scan_blocks(&columns, hint, zone_filter, sink)?;
+                self.scan_blocks_counted(&columns, hint, zone_filter, count, sink)?;
             }
             "links" => {
                 let mut global_idx: u32 = 0;
