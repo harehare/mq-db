@@ -34,8 +34,8 @@ mq-db serve --db store.mq-db --host 0.0.0.0 \
 | `--read-api-key <KEY>` | A second key that can only read: it may query but never change data (SQL writes, `PUT`/`DELETE /documents` get `403`). Must differ from `--api-key` and needs it (env `MQ_DB_READ_API_KEY`) |
 | `--keys-file <PATH>` | JSON file of keys, each with its own scopes (below). Reloaded on `SIGHUP`; a file that fails the checks leaves the working keys in place (env `MQ_DB_KEYS_FILE`) |
 | `--basic-auth <USER:PASS>` | Require HTTP Basic auth (env `MQ_DB_BASIC_AUTH`) |
-| `--tls-cert` / `--tls-key` | PEM certificate/key pair to serve over HTTPS instead of plain HTTP. Reloaded on SIGHUP (Unix); a pair that fails to load leaves the working one in place |
-| `--tls-client-ca` | PEM file of CA certificates. Clients must present a certificate signed by one of them (mutual TLS). Requires `--tls-cert`; reloaded on SIGHUP |
+| `--tls-cert` / `--tls-key` | PEM certificate/key pair to serve over HTTPS instead of plain HTTP. Reloaded on SIGHUP (Unix); a pair that fails to load (including an invalid intermediate or more than one key) leaves the working one in place |
+| `--tls-client-ca` | PEM file of CA certificates. Clients must present a certificate signed by one of them (mutual TLS). Requires `--tls-cert`; reloaded on SIGHUP, and removing a CA closes all open connections |
 | `--attach <PATH:ALIAS>` | Mount another `.mq-db` store as `alias.<table>` at startup (repeatable; env `MQ_DB_ATTACH`, comma-separated) |
 | `--doc-cache <N>` | Most documents a read-only server keeps in memory (env `MQ_DB_DOC_CACHE`, default `4096`). Documents are read from the store file when a query first needs them, so do not overwrite the file in place while serving. If the store holds more documents than this, every full scan reads from the file again; raise it to trade memory for speed |
 | `--writable` | Allow `CREATE`/`DROP TABLE`, `INSERT`, `UPDATE`, `DELETE` on your own tables and keep the changes across restarts (env `MQ_DB_WRITABLE`). Without it the server is read-only and refuses these with `403`. A writable server holds the store's write lock, so no other process can write the same file |

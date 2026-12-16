@@ -1999,6 +1999,50 @@ fn gen_cert(
     Some((cert, key))
 }
 
+/// A certificate for "client", signed by `ca`.
+#[cfg(unix)]
+fn gen_client_cert(
+    dir: &std::path::Path,
+    ca: &std::path::Path,
+    cakey: &std::path::Path,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let (cert, key) = (dir.join("c.crt"), dir.join("c.key"));
+    let csr = dir.join("c.csr");
+    let sh = |args: &[&std::ffi::OsStr]| {
+        let o = Command::new("openssl").args(args).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    };
+    sh(&[
+        "req".as_ref(),
+        "-new".as_ref(),
+        "-newkey".as_ref(),
+        "rsa:2048".as_ref(),
+        "-nodes".as_ref(),
+        "-subj".as_ref(),
+        "/CN=client".as_ref(),
+        "-keyout".as_ref(),
+        key.as_os_str(),
+        "-out".as_ref(),
+        csr.as_os_str(),
+    ]);
+    sh(&[
+        "x509".as_ref(),
+        "-req".as_ref(),
+        "-in".as_ref(),
+        csr.as_os_str(),
+        "-CA".as_ref(),
+        ca.as_os_str(),
+        "-CAkey".as_ref(),
+        cakey.as_os_str(),
+        "-CAcreateserial".as_ref(),
+        "-days".as_ref(),
+        "1".as_ref(),
+        "-out".as_ref(),
+        cert.as_os_str(),
+    ]);
+    (cert, key)
+}
+
 #[cfg(unix)]
 fn served_cn(addr: &str, extra: &[&std::ffi::OsStr]) -> String {
     let mut c = Command::new("sh");
@@ -2052,40 +2096,7 @@ fn a_client_ca_makes_the_server_refuse_clients_without_a_certificate() {
         return;
     };
     let (ca, cakey) = gen_cert(dir.path(), "ca", "test-ca").unwrap();
-    let (ccert, ckey) = (dir.path().join("c.crt"), dir.path().join("c.key"));
-    let csr = dir.path().join("c.csr");
-    let sh = |args: &[&std::ffi::OsStr]| {
-        let o = Command::new("openssl").args(args).output().unwrap();
-        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-    };
-    sh(&[
-        "req".as_ref(),
-        "-new".as_ref(),
-        "-newkey".as_ref(),
-        "rsa:2048".as_ref(),
-        "-nodes".as_ref(),
-        "-subj".as_ref(),
-        "/CN=client".as_ref(),
-        "-keyout".as_ref(),
-        ckey.as_os_str(),
-        "-out".as_ref(),
-        csr.as_os_str(),
-    ]);
-    sh(&[
-        "x509".as_ref(),
-        "-req".as_ref(),
-        "-in".as_ref(),
-        csr.as_os_str(),
-        "-CA".as_ref(),
-        ca.as_os_str(),
-        "-CAkey".as_ref(),
-        cakey.as_os_str(),
-        "-CAcreateserial".as_ref(),
-        "-days".as_ref(),
-        "1".as_ref(),
-        "-out".as_ref(),
-        ccert.as_os_str(),
-    ]);
+    let (ccert, ckey) = gen_client_cert(dir.path(), &ca, &cakey);
     let db = make_store(dir.path());
     let server = start(&db, |c| {
         c.args(["--port", "0", "--tls-cert"])
@@ -2111,6 +2122,128 @@ fn a_client_ca_makes_the_server_refuse_clients_without_a_certificate() {
         ckey.as_os_str(),
     ]);
     assert!(with.contains("200 OK"), "{with}");
+}
+
+#[cfg(unix)]
+#[test]
+fn sighup_rejects_a_broken_intermediate_and_a_file_with_two_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((cert, key)) = gen_cert(dir.path(), "a", "before") else {
+        eprintln!("skipped: openssl is not installed");
+        return;
+    };
+    let (cert2, key2) = gen_cert(dir.path(), "b", "after").unwrap();
+    let db = make_store(dir.path());
+    let server = start(&db, |c| {
+        c.args(["--port", "0", "--tls-cert"])
+            .arg(&cert)
+            .arg("--tls-key")
+            .arg(&key);
+    });
+    let hup = || {
+        Command::new("kill")
+            .args(["-HUP", &server.child.id().to_string()])
+            .status()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    let read = |p: &std::path::Path| std::fs::read_to_string(p).unwrap();
+    let (leaf, leaf_key) = (read(&cert2), read(&key2));
+    // Valid PEM, but the payload is not a certificate.
+    let junk = "-----BEGIN CERTIFICATE-----\naGVsbG8=\n-----END CERTIFICATE-----\n";
+    std::fs::write(&cert, format!("{leaf}{junk}")).unwrap();
+    std::fs::write(&key, &leaf_key).unwrap();
+    hup();
+    assert!(served_cn(&server.addr, &[]).contains("before"));
+    // The first key matches the leaf, the second does not.
+    std::fs::write(&cert, &leaf).unwrap();
+    std::fs::write(
+        &key,
+        format!("{leaf_key}{}", read(&dir.path().join("a.key"))),
+    )
+    .unwrap();
+    hup();
+    assert!(served_cn(&server.addr, &[]).contains("before"));
+    std::fs::write(&key, &leaf_key).unwrap();
+    hup();
+    assert!(served_cn(&server.addr, &[]).contains("after"));
+}
+
+#[cfg(unix)]
+#[test]
+fn removing_a_client_ca_closes_the_connections_it_authenticated() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((cert, key)) = gen_cert(dir.path(), "s", "server") else {
+        eprintln!("skipped: openssl is not installed");
+        return;
+    };
+    let (ca, cakey) = gen_cert(dir.path(), "ca", "test-ca").unwrap();
+    let (other, _) = gen_cert(dir.path(), "other", "other-ca").unwrap();
+    let (ccert, ckey) = gen_client_cert(dir.path(), &ca, &cakey);
+    let trusted = dir.path().join("trusted.crt");
+    std::fs::copy(&ca, &trusted).unwrap();
+    let db = make_store(dir.path());
+    let server = start(&db, |c| {
+        c.args(["--port", "0", "--tls-cert"])
+            .arg(&cert)
+            .arg("--tls-key")
+            .arg(&key)
+            .arg("--tls-client-ca")
+            .arg(&trusted);
+    });
+    let hup = || {
+        Command::new("kill")
+            .args(["-HUP", &server.child.id().to_string()])
+            .status()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    let mut client = Command::new("openssl")
+        .args(["s_client", "-quiet", "-connect", &server.addr, "-cert"])
+        .arg(&ccert)
+        .arg("-key")
+        .arg(&ckey)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut input = client.stdin.take().unwrap();
+    let mut output = BufReader::new(client.stdout.take().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        while output.read_line(&mut line).is_ok_and(|n| n > 0) {
+            if line.contains("HTTP/1.1") {
+                tx.send(line.clone()).unwrap();
+            }
+            line.clear();
+        }
+    });
+    let mut get = || {
+        let request = b"GET /health/live HTTP/1.1\r\nHost: x\r\n\r\n";
+        std::io::Write::write_all(&mut input, request).unwrap();
+    };
+    let wait = Duration::from_secs(5);
+    get();
+    assert!(rx.recv_timeout(wait).unwrap().contains("200"));
+
+    // Adding a CA keeps the connection.
+    let both = [&ca, &other].map(|p| std::fs::read_to_string(p).unwrap());
+    std::fs::write(&trusted, both.concat()).unwrap();
+    hup();
+    get();
+    assert!(rx.recv_timeout(wait).unwrap().contains("200"));
+
+    std::fs::copy(&other, &trusted).unwrap();
+    hup();
+    // The reader ends, without another response, when the server closes.
+    assert_eq!(
+        rx.recv_timeout(wait),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    );
+    let _ = client.kill();
+    let _ = client.wait();
 }
 
 #[test]
