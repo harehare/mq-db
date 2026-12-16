@@ -159,15 +159,18 @@ The query finishes before the first line is sent, so errors keep their status co
 
 `trace_id` and `parent_span_id` come from the request's W3C `traceparent` header; they are left out when the header is missing or malformed. The SQL text, the request body and the client address are never logged. Server errors (5xx) are logged at `warn`.
 
+A request refused by authentication (`401`) or for a missing scope (`403`) also has `reason`: `missing_credentials`, `invalid_credentials`, `expired_key` or `insufficient_scope`, the last with `missing_scope`. The response does not say why a `401` was refused, and the credential is never logged.
+
 `--slow-query-ms <N>` (env `MQ_DB_SLOW_QUERY_MS`) additionally logs every `/sql` and `/sql/transaction` request that took at least N milliseconds, as a `warn` line with `"msg":"slow query"`, whatever `--log-format` is. Spans are not exported: the trace id is only carried into the log.
 
 ## Metrics
 
-`GET /metrics` exposes request and store metrics. Labels are a fixed set (route, HTTP status and statement type); SQL text, paths and client addresses are never used as labels.
+`GET /metrics` exposes request and store metrics. Labels are a fixed set (route, HTTP status, statement type and auth failure reason); SQL text, paths and client addresses are never used as labels.
 
 | Metric | Type | Description |
 | --- | --- | --- |
 | `mqdb_requests_total{route,status}` | counter | Requests by route (`sql`, `documents`, `health`, `version`, `metrics`, `other`) and status, including those refused by auth or the rate limiter |
+| `mqdb_auth_failures_total{reason}` | counter | Requests refused by authentication or for a missing scope; `reason` as in the request log. Requests the rate limiter refuses first are not counted |
 | `mqdb_request_duration_seconds{route}` | histogram | Latency by route |
 | `mqdb_query_duration_seconds{type,quantile}` | summary | SQL execution time by statement type (`select`, `insert`, `update`, `delete`, `create`, `drop`, `explain`, `show`, `other`), failed statements included. p50 and p95 cover the last 1024 of each type |
 | `mqdb_zone_map_documents_checked_total`, `mqdb_zone_map_documents_pruned_total` | counter | Documents that scans with a `WHERE` clause tested against zone maps, and those skipped without being read. Only equality on `lang`, `depth` or a heading's `content` can skip |

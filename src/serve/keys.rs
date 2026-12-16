@@ -3,12 +3,13 @@
 use std::{
     path::Path,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, SystemTime},
 };
 
+use mq_db::metrics::AuthFailure;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -76,13 +77,20 @@ impl Scopes {
 pub(crate) struct Access {
     pub(crate) key_id: Arc<str>,
     pub(crate) scopes: Scopes,
+    /// The first scope a handler refused, shared with the security layer.
+    pub(crate) denied: Arc<OnceLock<Scope>>,
 }
 
 impl Access {
     pub(crate) fn full(key_id: &str) -> Self {
+        Access::new(key_id.into(), Scopes::all())
+    }
+
+    fn new(key_id: Arc<str>, scopes: Scopes) -> Self {
         Access {
-            key_id: key_id.into(),
-            scopes: Scopes::all(),
+            key_id,
+            scopes,
+            denied: Arc::default(),
         }
     }
 
@@ -254,13 +262,13 @@ impl KeySet {
         self.with_file(&text)
     }
 
-    /// The access for `secret`, unless its key has expired.
-    pub(crate) fn authenticate(&self, secret: &str) -> Option<Access> {
+    /// The access for `secret`, unless it is unknown or its key has expired.
+    pub(crate) fn authenticate(&self, secret: &str) -> Result<Access, AuthFailure> {
         self.authenticate_at(secret, SystemTime::now())
     }
 
     /// Checks every key to avoid timing leaks.
-    fn authenticate_at(&self, secret: &str, now: SystemTime) -> Option<Access> {
+    fn authenticate_at(&self, secret: &str, now: SystemTime) -> Result<Access, AuthFailure> {
         let hash = hash_secret(secret);
         let mut found = None;
         for e in &self.entries {
@@ -274,17 +282,14 @@ impl KeySet {
                 found = Some(e);
             }
         }
-        let e = found?;
+        let e = found.ok_or(AuthFailure::InvalidCredentials)?;
         if e.expired(now) {
             if !e.reported.swap(true, Ordering::Relaxed) {
                 eprintln!("mq-db: refused key \"{}\": it has expired", e.id);
             }
-            return None;
+            return Err(AuthFailure::ExpiredKey);
         }
-        Some(Access {
-            key_id: e.id.clone(),
-            scopes: e.scopes,
-        })
+        Ok(Access::new(e.id.clone(), e.scopes))
     }
 }
 
@@ -324,9 +329,9 @@ mod tests {
         assert!(!w.has(Scope::Schema) && !w.has(Scope::Documents) && !w.has(Scope::Metrics));
         let m = set.authenticate("sm").unwrap();
         assert!(m.has(Scope::Metrics) && !m.has(Scope::Read));
-        assert!(set.authenticate("sw ").is_none());
-        assert!(set.authenticate("").is_none());
-        assert!(set.authenticate(&hex(&hash_secret("sw"))).is_none()); // the hash is not the secret
+        assert!(set.authenticate("sw ").is_err());
+        assert!(set.authenticate("").is_err());
+        assert!(set.authenticate(&hex(&hash_secret("sw"))).is_err()); // the hash is not the secret
     }
 
     #[test]
@@ -394,14 +399,14 @@ mod tests {
         let set = KeySet::default().with_file(&text).unwrap();
         let end = humantime::parse_rfc3339(at).unwrap();
         let before = end - Duration::from_secs(1);
-        assert!(set.authenticate_at("s", before).is_some());
-        assert!(set.authenticate_at("s", end).is_none());
+        assert!(set.authenticate_at("s", before).is_ok());
+        assert!(set.authenticate_at("s", end).is_err());
 
         // An expired key still counts, so the server does not become open.
         let past = text.replace(at, "2000-01-01T00:00:00Z");
         let set = KeySet::default().with_file(&past).unwrap();
         assert!(!set.is_empty());
-        assert!(set.authenticate("s").is_none());
+        assert!(set.authenticate("s").is_err());
 
         for bad in ["2100-01-01", "2100-01-01T00:00:00+09:00", "soon"] {
             let err = KeySet::default()

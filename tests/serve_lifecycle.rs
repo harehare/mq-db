@@ -747,6 +747,53 @@ fn a_failing_statement_is_logged_without_its_sql() {
     );
 }
 
+#[test]
+fn auth_failures_are_logged_with_their_reason_and_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let (reader, e_reader) = new_key("reader", "read");
+    let (old, mut e_old) = new_key("old", "read");
+    e_old["expires_at"] = "2020-01-01T00:00:00Z".into();
+    let keys = dir.path().join("keys.json");
+    write_keys(&keys, &[&e_reader, &e_old]);
+    let args = [
+        "--log-format",
+        "json",
+        "--api-key",
+        "root-key-0123456789",
+        "--keys-file",
+        keys.to_str().unwrap(),
+    ];
+    let mut metrics = String::new();
+    let lines = run_logged(&db, &args, |addr| {
+        let status = |key, path| send_as(addr, key, "GET", path, None).0;
+        assert_eq!(status(None, "/version"), 401);
+        assert_eq!(status(Some("not-a-key"), "/version"), 401);
+        assert_eq!(status(Some(old.as_str()), "/version"), 401);
+        assert_eq!(status(Some(reader.as_str()), "/version"), 403);
+        metrics = metrics_text(addr, Some("root-key-0123456789")).1;
+    });
+    let refused: Vec<_> = lines
+        .iter()
+        .filter(|l| l["route"] == "version")
+        .map(|l| (l["reason"].as_str(), l["missing_scope"].as_str()))
+        .collect();
+    assert_eq!(
+        refused,
+        [
+            (Some("missing_credentials"), None),
+            (Some("invalid_credentials"), None),
+            (Some("expired_key"), None),
+            (Some("insufficient_scope"), Some("metrics")),
+        ]
+    );
+    for reason in refused.iter().filter_map(|r| r.0) {
+        let name = format!("mqdb_auth_failures_total{{reason=\"{reason}\"}}");
+        assert_eq!(series(&metrics, &name), 1.0, "{reason}");
+    }
+    assert!(!format!("{lines:?}").contains("not-a-key"));
+}
+
 fn help(args: &[&str], env: &[(&str, &str)]) -> String {
     let out = Command::new(BIN)
         .args(args)

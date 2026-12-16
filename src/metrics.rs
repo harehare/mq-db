@@ -32,8 +32,41 @@ struct Queries {
     count: u64,
 }
 
+/// Why a request was refused by authentication or authorization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthFailure {
+    MissingCredentials,
+    InvalidCredentials,
+    ExpiredKey,
+    /// The key lacks the named scope.
+    InsufficientScope(&'static str),
+}
+
+const AUTH_REASONS: [&str; 4] = [
+    "missing_credentials",
+    "invalid_credentials",
+    "expired_key",
+    "insufficient_scope",
+];
+
+impl AuthFailure {
+    fn index(self) -> usize {
+        match self {
+            Self::MissingCredentials => 0,
+            Self::InvalidCredentials => 1,
+            Self::ExpiredKey => 2,
+            Self::InsufficientScope(_) => 3,
+        }
+    }
+
+    pub fn reason(self) -> &'static str {
+        AUTH_REASONS[self.index()]
+    }
+}
+
 #[derive(Default)]
 struct Inner {
+    auth_failures: [u64; AUTH_REASONS.len()],
     queries: BTreeMap<&'static str, Queries>,
     requests: BTreeMap<(&'static str, u16), u64>,
     latency: BTreeMap<&'static str, Latency>,
@@ -78,6 +111,11 @@ impl Metrics {
         l.buckets[i] += 1;
         l.sum += secs;
         l.count += 1;
+    }
+
+    pub fn auth_failure(&self, failure: AuthFailure) {
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        g.auth_failures[failure.index()] += 1;
     }
 
     /// Records the execution time of one SQL statement, failed ones included.
@@ -139,6 +177,14 @@ impl Metrics {
                 o,
                 "mqdb_requests_total{{route=\"{route}\",status=\"{status}\"}} {n}"
             );
+        }
+        let _ = writeln!(
+            o,
+            "# HELP mqdb_auth_failures_total Requests refused by authentication or for a missing scope."
+        );
+        let _ = writeln!(o, "# TYPE mqdb_auth_failures_total counter");
+        for (reason, n) in AUTH_REASONS.iter().zip(g.auth_failures) {
+            let _ = writeln!(o, "mqdb_auth_failures_total{{reason=\"{reason}\"}} {n}");
         }
         let _ = writeln!(
             o,
