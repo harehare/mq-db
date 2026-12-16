@@ -10,12 +10,8 @@ use std::{
 
 use anyhow::Context as _;
 use axum_server::accept::Accept;
-use rustls::{
-    RootCertStore, ServerConfig,
-    crypto::aws_lc_rs,
-    server::{ParsedCertificate, WebPkiClientVerifier},
-};
-use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use rustls::{RootCertStore, ServerConfig, crypto::aws_lc_rs, server::WebPkiClientVerifier};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, TrustAnchor, pem::PemObject};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::watch,
@@ -57,28 +53,30 @@ pub(crate) struct Loaded {
     pub(crate) config: Arc<ServerConfig>,
     /// Empty without `--tls-client-ca`.
     #[cfg_attr(not(unix), allow(dead_code))]
-    pub(crate) client_cas: Vec<CertificateDer<'static>>,
+    pub(crate) client_anchors: Vec<TrustAnchor<'static>>,
 }
 
 pub(crate) fn load(files: &TlsFiles) -> anyhow::Result<Loaded> {
     let chain = certs(&files.cert)?;
     // rustls only parses the leaf; a broken intermediate would fail clients later.
-    for c in &chain {
-        ParsedCertificate::try_from(c)
+    // Parsed as trust anchors because a bundled root may be X.509 v1.
+    for c in chain.iter().skip(1) {
+        RootCertStore::empty()
+            .add(c.clone())
             .with_context(|| format!("invalid certificate in {}", files.cert.display()))?;
     }
     let key = private_key(&files.key)?;
     let provider = Arc::new(aws_lc_rs::default_provider());
     let builder = ServerConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()?;
-    let mut client_cas = Vec::new();
+    let mut client_anchors = Vec::new();
     let builder = match &files.client_ca {
         Some(ca) => {
             let mut roots = RootCertStore::empty();
-            client_cas = certs(ca)?;
-            for c in client_cas.iter().cloned() {
+            for c in certs(ca)? {
                 roots.add(c).context("invalid client CA certificate")?;
             }
+            client_anchors = roots.roots.clone();
             let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
                 .build()
                 .context("invalid client CA")?;
@@ -92,7 +90,7 @@ pub(crate) fn load(files: &TlsFiles) -> anyhow::Result<Loaded> {
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(Loaded {
         config: Arc::new(config),
-        client_cas,
+        client_anchors,
     })
 }
 
@@ -199,7 +197,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Revocable<S> {
 pub(crate) fn spawn_reload(
     files: TlsFiles,
     config: axum_server::tls_rustls::RustlsConfig,
-    mut client_cas: Vec<CertificateDer<'static>>,
+    mut client_anchors: Vec<TrustAnchor<'static>>,
     revoke: Arc<watch::Sender<()>>,
 ) {
     use tokio::signal::unix::{SignalKind, signal};
@@ -214,11 +212,15 @@ pub(crate) fn spawn_reload(
                 Ok(Ok(new)) => {
                     // New handshakes must see the new CAs before old connections close.
                     config.reload_from_config(new.config);
-                    if client_cas.iter().any(|ca| !new.client_cas.contains(ca)) {
+                    // Anchors, not bytes: renewing a CA with the same key removes nothing.
+                    if client_anchors
+                        .iter()
+                        .any(|a| !new.client_anchors.contains(a))
+                    {
                         revoke.send_replace(());
                         eprintln!("mq-db: a client CA was removed; closing open connections");
                     }
-                    client_cas = new.client_cas;
+                    client_anchors = new.client_anchors;
                     eprintln!("mq-db: reloaded the TLS certificate");
                 }
                 Ok(Err(e)) => eprintln!("mq-db: keeping the previous TLS certificate: {e:#}"),

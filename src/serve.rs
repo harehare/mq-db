@@ -268,7 +268,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         tls::spawn_reload(
             files.clone(),
             config.clone(),
-            loaded.client_cas.clone(),
+            loaded.client_anchors.clone(),
             revoke.clone(),
         );
     }

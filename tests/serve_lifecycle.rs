@@ -2170,6 +2170,41 @@ fn sighup_rejects_a_broken_intermediate_and_a_file_with_two_keys() {
 }
 
 #[cfg(unix)]
+const V1_ROOT: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBEjCBuQIJAPybN+Z/+KrAMAkGByqGSM49BAEwEjEQMA4GA1UEAwwHdjEtcm9v
+dDAeFw0yNjEyMTYxMzM2MjVaFw0yNjEyMTcxMzM2MjVaMBIxEDAOBgNVBAMMB3Yx
+LXJvb3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATK7zn3WebHLngw/LBDlO37
+o9HOi+OTTpQlHT7nGTtTClADwm/LKrrlXtCho5+qGGOyQSX8F8HJXIJPqwbpgmxU
+MAkGByqGSM49BAEDSQAwRgIhAIcLuEhG+E65ojnsX/Cr2Po4vnIMT2BPkdpShhcI
+YnS1AiEAhXo5Bnh1D2biX0vtiU7Ri/f99mvKl/iiN1N+E/TrXJg=
+-----END CERTIFICATE-----
+";
+
+#[cfg(unix)]
+#[test]
+fn a_bundle_ending_in_an_x509_v1_root_is_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((cert, key)) = gen_cert(dir.path(), "s", "server") else {
+        eprintln!("skipped: openssl is not installed");
+        return;
+    };
+    // A fixture: OpenSSL 3.5 cannot write v1.
+    let root = dir.path().join("v1.crt");
+    std::fs::write(&root, V1_ROOT).unwrap();
+    let bundle = [&cert, &root].map(|p| std::fs::read_to_string(p).unwrap());
+    std::fs::write(&cert, bundle.concat()).unwrap();
+    let db = make_store(dir.path());
+    let server = start(&db, |c| {
+        c.args(["--port", "0", "--tls-cert"])
+            .arg(&cert)
+            .arg("--tls-key")
+            .arg(&key);
+    });
+    assert!(served_cn(&server.addr, &[]).contains("server"));
+}
+
+#[cfg(unix)]
 #[test]
 fn removing_a_client_ca_closes_the_connections_it_authenticated() {
     let dir = tempfile::tempdir().unwrap();
@@ -2225,6 +2260,23 @@ fn removing_a_client_ca_closes_the_connections_it_authenticated() {
         std::io::Write::write_all(&mut input, request).unwrap();
     };
     let wait = Duration::from_secs(5);
+    get();
+    assert!(rx.recv_timeout(wait).unwrap().contains("200"));
+
+    // Renewing the CA with the same key and subject keeps the connection.
+    let renewed = Command::new("openssl")
+        .args(["req", "-x509", "-days", "2", "-subj", "/CN=test-ca", "-key"])
+        .arg(&cakey)
+        .arg("-out")
+        .arg(&trusted)
+        .output()
+        .unwrap();
+    assert!(renewed.status.success());
+    assert_ne!(
+        std::fs::read(&ca).unwrap(),
+        std::fs::read(&trusted).unwrap()
+    );
+    hup();
     get();
     assert!(rx.recv_timeout(wait).unwrap().contains("200"));
 
