@@ -156,7 +156,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
     };
     let security = Arc::new(ServeSecurity {
         keys: std::sync::RwLock::new(Arc::new(initial)),
-        basic_auth,
+        basic_auth: basic_auth.as_deref().map(keys::hash_secret),
         rate_limiter: rate_limit.map(RateLimiter::new),
         timeout: timeout.map(Duration::from_secs),
         body_read_timeout: Duration::from_secs(body_read_timeout.get()),

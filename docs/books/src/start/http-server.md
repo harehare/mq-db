@@ -90,7 +90,7 @@ With `--port 0` the OS picks a free port. The first line on stdout is then a JSO
 
 The port is bound before the store is loaded, so liveness answers during a long recovery while every other request gets `503`. The listening line is printed once the server is ready.
 
-If both `--api-key` and `--basic-auth` are set, either credential grants access. Keys are compared in constant time. Keys are stored and checked as plain SHA-256, which is safe only for long random values: use `mq-db key new` to make them. A `--api-key` or `--read-api-key` shorter than 16 characters prints a warning at startup. `--tls-cert` and `--tls-key` must be provided together.
+If both `--api-key` and `--basic-auth` are set, either credential grants access. Keys and Basic credentials are compared as SHA-256 hashes in constant time. Keys are stored and checked as plain SHA-256, which is safe only for long random values: use `mq-db key new` to make them. A `--api-key` or `--read-api-key` shorter than 16 characters prints a warning at startup. `--tls-cert` and `--tls-key` must be provided together.
 
 ## Endpoints
 

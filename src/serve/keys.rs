@@ -138,6 +138,11 @@ pub(crate) fn hash_secret(secret: &str) -> [u8; 32] {
     Sha256::digest(secret.as_bytes()).into()
 }
 
+/// Compares hashes without stopping at the first difference.
+pub(crate) fn same_hash(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
 pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -264,13 +269,7 @@ impl KeySet {
         let hash = hash_secret(secret);
         let mut found = None;
         for e in &self.entries {
-            let same = e
-                .hash
-                .iter()
-                .zip(hash.iter())
-                .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-                == 0;
-            if same && found.is_none() {
+            if same_hash(&e.hash, &hash) && found.is_none() {
                 found = Some(e);
             }
         }

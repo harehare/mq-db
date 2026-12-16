@@ -19,7 +19,7 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 
-use super::keys::{Access, KeySet};
+use super::keys::{Access, KeySet, hash_secret, same_hash};
 
 const RATE_WINDOW: Duration = Duration::from_secs(1);
 const RATE_SHARDS: usize = 16;
@@ -27,7 +27,8 @@ const RATE_SHARDS: usize = 16;
 pub(crate) struct ServeSecurity {
     /// The keys accepted now; replaced as a whole when the keys file is reloaded.
     pub(crate) keys: RwLock<Arc<KeySet>>,
-    pub(crate) basic_auth: Option<String>,
+    /// SHA-256 of the expected `user:password`.
+    pub(crate) basic_auth: Option<[u8; 32]>,
     pub(crate) rate_limiter: Option<RateLimiter>,
     pub(crate) timeout: Option<Duration>,
     /// Longest a client may take to send a request body.
@@ -181,15 +182,6 @@ pub(crate) async fn serve_security(
     response
 }
 
-/// Compares secrets without stopping at the first difference.
-fn same(a: &str, b: &str) -> bool {
-    a.len() == b.len()
-        && a.bytes()
-            .zip(b.bytes())
-            .fold(0u8, |acc, (x, y)| acc | (x ^ y))
-            == 0
-}
-
 /// What the request is allowed to do, or `None` if it is not authenticated.
 pub(crate) fn authenticate(security: &ServeSecurity, request: &Request) -> Option<Access> {
     let keys = security.keys();
@@ -223,7 +215,7 @@ pub(crate) fn authenticate(security: &ServeSecurity, request: &Request) -> Optio
         .and_then(|bytes| String::from_utf8(bytes).ok());
     provided
         .as_deref()
-        .is_some_and(|p| same(p, expected))
+        .is_some_and(|p| same_hash(&hash_secret(p), expected))
         .then(|| Access::full("basic"))
 }
 
@@ -268,7 +260,7 @@ mod serve_security_tests {
         ServeSecurity {
             ready: Arc::new(AtomicBool::new(true)),
             keys: RwLock::new(Arc::new(keys)),
-            basic_auth: basic_auth.map(str::to_owned),
+            basic_auth: basic_auth.map(hash_secret),
             rate_limiter: None,
             timeout: None,
             body_read_timeout: Duration::from_secs(30),
@@ -325,6 +317,8 @@ mod serve_security_tests {
     #[case("admin", "pass", true)]
     #[case("admin", "wrong", false)]
     #[case("other", "pass", false)]
+    #[case("admin", "pas", false)]
+    #[case("admin", "password", false)]
     fn basic_auth(#[case] user: &str, #[case] pass: &str, #[case] expected: bool) {
         let sec = security(None, Some("admin:pass"));
         let req = HttpRequest::builder()
@@ -457,14 +451,5 @@ mod serve_security_tests {
         let req = HttpRequest::builder().body(Body::empty()).unwrap();
         let access = authenticate(&sec, &req).unwrap();
         assert!(access.has(Scope::Schema) && access.has(Scope::Metrics));
-    }
-
-    #[test]
-    fn secrets_are_compared_whole() {
-        assert!(same("abc", "abc"));
-        assert!(!same("abc", "abd"));
-        assert!(!same("abc", "ab"));
-        assert!(!same("", "a"));
-        assert!(same("", ""));
     }
 }
