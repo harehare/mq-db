@@ -125,6 +125,21 @@ fn bench(c: &mut Criterion) {
             "SELECT d.path, count(*) FROM blocks b JOIN documents d ON d.id = b.document_id \
              GROUP BY d.path LIMIT 3",
         ),
+        (
+            "sql_join_filtered",
+            "SELECT d.path, b.content FROM blocks b JOIN documents d ON d.id = b.document_id \
+             WHERE b.block_type = 'code' AND b.lang = 'rust'",
+        ),
+        (
+            "sql_join_key_constant",
+            "SELECT b.content FROM blocks b JOIN documents d ON d.id = b.document_id \
+             WHERE d.id = 7 AND b.block_type = 'heading'",
+        ),
+        (
+            "sql_join_filtered_both",
+            "SELECT b.content FROM documents d JOIN blocks b ON b.document_id = d.id \
+             WHERE d.title = 'Doc 7' AND b.block_type = 'heading'",
+        ),
     ];
     for (name, sql) in queries {
         c.bench_function(name, |b| b.iter(|| black_box(engine.execute(sql).unwrap())));

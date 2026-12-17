@@ -23,7 +23,7 @@ Result Rows
 
 Built once per document and stored in the `.mq-db` file. Checked before any block is read.
 
-**Via SQL**: `SqlEngine` derives a skip automatically from the `WHERE` clause, for a single, non-`JOIN`ed `SELECT ... FROM blocks`:
+**Via SQL**: `SqlEngine` derives a skip automatically from the `WHERE` clause, for a single, non-`JOIN`ed `SELECT ... FROM blocks` (for joins, see [Joins](#joins)):
 
 | `WHERE` conjunct | Skips documents where… |
 | --- | --- |
@@ -65,3 +65,22 @@ SQL predicate pushdown picks an `IndexHint` based on the shape of the `WHERE` pr
 | `lang = '...'` | `HashIndex` |
 | `depth = N` | `HashIndex` |
 | anything else | Full scan |
+
+### Joins
+
+In a `JOIN` (or comma join), each `WHERE` conjunct that names only one table is applied to that table before joining, using the indexes and zone maps above for `blocks`. The whole `WHERE` and `ON` still run after the join. This applies when:
+
+- every table is `blocks`, `documents`, `links` or a custom table (not a CTE, view or subquery), and the joins are `INNER`, `LEFT` or `CROSS` (not `RIGHT`, `FULL`, `USING` or `NATURAL`)
+- the table is not on the right side of a `LEFT JOIN`
+- the conjunct uses only comparisons, `AND`/`OR`/`NOT`, `IN (...)`, `BETWEEN`, `LIKE` and `IS NULL`
+
+An `ON` conjunct that names only the joined table is applied the same way, including for the right side of a `LEFT JOIN`. In an inner join, one that names an earlier table is too.
+
+An integer constant also crosses a join key: with `d.id = 1` and `ON d.id = b.document_id`, `b.document_id = 1` is applied to `blocks`. This covers the integer columns of `blocks`, `documents` and `links` (`id`, `document_id`, `block_id`, `pre`, `post`, `depth`, `block_count`, `max_heading_depth`).
+
+```sql
+-- blocks is narrowed by the bitmap index before the join
+SELECT d.path, b.content
+FROM blocks b JOIN documents d ON d.id = b.document_id
+WHERE b.block_type = 'code' AND b.lang = 'rust';
+```

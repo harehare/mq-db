@@ -20,6 +20,7 @@ use super::limits;
 use super::output::QueryOutput;
 use super::plan::{candidate_hints_for_where, find_equi_join_exprs, from_names_unshadowed_blocks};
 use super::profile;
+use super::pushdown::Pushdown;
 use super::result_ops::{
     SortDir, TopK, apply_limit_offset, combine_set_operation, limit_expr_of, limit_offset_counts,
     offset_expr_of, reorder, sorted_order, unwrap_nested,
@@ -636,6 +637,7 @@ impl<'a> SqlEngine<'a> {
         } else {
             IndexHint::FullScan
         };
+        let pushdown = self.plan_pushdown(&select.from, where_expr);
         let windowed = window::has_window_or_qualify(select, order_by);
         if !windowed
             && let Some(prefix) = self.streamable_blocks_prefix(select)
@@ -652,7 +654,8 @@ impl<'a> SqlEngine<'a> {
             return Ok(out);
         }
         if !windowed
-            && let Some(out) = self.select_limited_streaming(select, order_by, limit, offset)?
+            && let Some(out) =
+                self.select_limited_streaming(select, pushdown.as_ref(), order_by, limit, offset)?
         {
             return Ok(out);
         }
@@ -661,14 +664,18 @@ impl<'a> SqlEngine<'a> {
             .as_ref()
             .map_or(&select.from[..], std::slice::from_ref);
         let timer = profile::Timer::start();
-        let mut rows = self.materialise_from_with_hint(from, &hint, zone_filter)?;
+        let mut rows =
+            self.materialise_from_with_hint(from, &hint, zone_filter, pushdown.as_ref())?;
         timer.finish("materialise", rows.len() as u64, String::new);
         limits::check()?;
 
         // Skipped when empty (no FROM, or no rows and no declared schema).
         let known_columns: Vec<String> = match rows.first() {
             Some(r) => r.columns.to_vec(),
-            None => self.declared_columns(&select.from),
+            None => match &pushdown {
+                Some(p) => p.columns.clone(),
+                None => self.declared_columns(&select.from),
+            },
         };
         if !known_columns.is_empty() {
             if let Some(where_expr) = &select.selection {
@@ -1033,6 +1040,7 @@ impl<'a> SqlEngine<'a> {
     fn select_limited_streaming(
         &self,
         select: &Select,
+        pushdown: Option<&Pushdown>,
         order_by: &Option<sqlparser::ast::OrderBy>,
         limit: Option<&Expr>,
         offset: Option<&Expr>,
@@ -1104,8 +1112,15 @@ impl<'a> SqlEngine<'a> {
         let Some(mut columns) = left_cols else {
             return Ok(None);
         };
+        // Only narrows the base scan: `emit` applies the whole WHERE.
+        let base = pushdown.and_then(|p| p.tables.first());
+        let base_hint = match base {
+            Some(t) => self.pushed_hint(t)?,
+            None => IndexHint::FullScan,
+        };
+        let base_filter = base.and_then(|t| t.filter.as_ref());
         let mut probes = Vec::with_capacity(joins.len());
-        for (relation, on, outer) in &joins {
+        for (i, (relation, on, outer)) in joins.iter().enumerate() {
             // A CTE's rows can only be taken once, so leave them to the fallback.
             if table_factor_ident(relation).is_some_and(|n| {
                 self.cte_scopes
@@ -1115,14 +1130,19 @@ impl<'a> SqlEngine<'a> {
             }) {
                 return Ok(None);
             }
-            let right = self.materialise_from_with_hint(
-                &[TableWithJoins {
-                    relation: (*relation).clone(),
-                    joins: Vec::new(),
-                }],
-                &IndexHint::FullScan,
-                None,
-            )?;
+            let pushed = pushdown.and_then(|p| p.tables.get(i + 1));
+            let right = match pushed.and_then(|t| Some((t, t.filter.as_ref()?))) {
+                Some((table, filter)) => self.pushed_rows(table, filter)?,
+                None => self.materialise_from_with_hint(
+                    &[TableWithJoins {
+                        relation: (*relation).clone(),
+                        joins: Vec::new(),
+                    }],
+                    &IndexHint::FullScan,
+                    None,
+                    None,
+                )?,
+            };
             let Some(first) = right.first() else {
                 return Ok(None);
             };
@@ -1187,7 +1207,7 @@ impl<'a> SqlEngine<'a> {
                 ControlFlow::Continue(())
             }
         };
-        self.scan_table(&table, alias, &IndexHint::FullScan, None, &mut |row| {
+        self.scan_table(&table, alias, &base_hint, base_filter, &mut |row| {
             if limits::stop() {
                 return ControlFlow::Break(());
             }
