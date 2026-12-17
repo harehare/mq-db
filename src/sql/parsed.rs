@@ -1,7 +1,7 @@
 //! A statement parsed once and analysed from its AST.
 
 use super::copy::writes_files;
-use super::rows::ColumnNeeds;
+use super::rows::{ColumnNeeds, ReferencedColumns};
 use super::write_back::statement_writes_markdown;
 use crate::MqdbError;
 use sqlparser::ast::{
@@ -12,6 +12,7 @@ use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, Tokenizer};
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
 /// A SQL statement ready to run with [`SqlEngine::execute_parsed`](super::SqlEngine::execute_parsed)
 /// or [`DocumentStore::execute_parsed_mut`](crate::DocumentStore::execute_parsed_mut).
@@ -28,9 +29,10 @@ pub(super) enum Kind {
     Sql(Box<Statement>, StatementFacts),
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) struct StatementFacts {
     pub(super) needs: ColumnNeeds,
+    pub(super) referenced: Option<ReferencedColumns>,
     pub(super) uses_bm25: bool,
     reads_only_documents: bool,
     touches_files: bool,
@@ -283,13 +285,16 @@ impl StatementFacts {
     pub(super) fn of(stmt: &Statement) -> Self {
         let mut v = FactsVisitor::default();
         let _ = stmt.visit(&mut v);
+        let is_query = matches!(stmt, Statement::Query(_));
         let is_plain_query = matches!(stmt, Statement::Query(q) if q.with.is_none());
+        let named = is_query && !v.all_columns && !v.uses_bm25;
         Self {
             needs: if v.all_columns {
                 ColumnNeeds::ALL
             } else {
                 v.needs
             },
+            referenced: named.then(|| Arc::new(v.columns)),
             uses_bm25: v.uses_bm25,
             reads_only_documents: is_plain_query
                 && !v.uses_bm25
@@ -353,6 +358,16 @@ impl VisitorMut for Binder<'_> {
 }
 
 #[cfg(test)]
+impl ParsedStatement {
+    pub(super) fn referenced_columns(&self) -> Option<ReferencedColumns> {
+        match &self.kind {
+            Kind::Sql(_, facts) => facts.referenced.clone(),
+            Kind::Meta(_) => None,
+        }
+    }
+}
+
+#[cfg(test)]
 pub(super) fn column_needs_of(sql: &str) -> ColumnNeeds {
     match ParsedStatement::parse(sql).unwrap().kind {
         Kind::Sql(_, facts) => facts.needs,
@@ -363,6 +378,7 @@ pub(super) fn column_needs_of(sql: &str) -> ColumnNeeds {
 struct FactsVisitor {
     needs: ColumnNeeds,
     all_columns: bool,
+    columns: rustc_hash::FxHashSet<Box<str>>,
     uses_bm25: bool,
     relations: Vec<String>,
     /// A `read_csv(..)`-style table function call, not a table of that name.
@@ -374,6 +390,7 @@ impl Default for FactsVisitor {
         Self {
             needs: ColumnNeeds::NONE,
             all_columns: false,
+            columns: Default::default(),
             uses_bm25: false,
             relations: Vec::new(),
             calls_file_reader: false,
@@ -383,6 +400,7 @@ impl Default for FactsVisitor {
 
 impl FactsVisitor {
     fn note_column(&mut self, name: &str) {
+        self.columns.insert(name.to_ascii_lowercase().into());
         match name.to_ascii_lowercase().as_str() {
             "content" => self.needs.content = true,
             "content_hash" => self.needs.content_hash = true,

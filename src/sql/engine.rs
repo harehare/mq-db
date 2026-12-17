@@ -6,7 +6,7 @@ use super::limits::{LimitScope, QueryLimits};
 use super::output::QueryOutput;
 use super::parsed::{Kind, ParsedStatement, StatementClass};
 use super::plan::expr_str_val;
-use super::rows::{ColumnNeeds, QUERY_NEEDS, ok_result};
+use super::rows::{ColumnNeeds, QUERY_COLUMNS, QUERY_NEEDS, ReferencedColumns, ok_result};
 use crate::indexes::{DocumentIndex, TokenizerKind};
 use crate::stats;
 use crate::store::DatabaseAlias;
@@ -196,6 +196,15 @@ impl<'a> SqlEngine<'a> {
         let prev_needs = QUERY_NEEDS.with(std::cell::Cell::get);
         QUERY_NEEDS.with(|c| c.set(facts.needs));
         let _needs_guard = ColumnNeedsScope(prev_needs);
+
+        struct QueryColumnsScope(Option<ReferencedColumns>);
+        impl Drop for QueryColumnsScope {
+            fn drop(&mut self) {
+                QUERY_COLUMNS.with(|c| *c.borrow_mut() = self.0.take());
+            }
+        }
+        let _columns_guard =
+            QueryColumnsScope(QUERY_COLUMNS.with(|c| c.replace(facts.referenced.clone())));
 
         match stmt {
             Statement::Query(q) => self.exec_query(q),
