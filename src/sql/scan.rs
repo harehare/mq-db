@@ -717,7 +717,8 @@ pub(super) fn prune_to_referenced(rows: &mut [Row]) {
         .columns
         .iter()
         .zip(&keep)
-        .filter_map(|(c, &k)| k.then(|| c.clone()))
+        .filter(|&(_, &k)| k)
+        .map(|(c, _)| c.clone())
         .collect();
     for row in rows {
         let mut i = 0;
