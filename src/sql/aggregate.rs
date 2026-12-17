@@ -319,12 +319,12 @@ impl Acc {
     }
 
     fn needs_arg(&self) -> bool {
-        !matches!(self, Acc::Count(_) | Acc::Null)
+        !matches!(self, Acc::Null)
     }
 
     fn push(&mut self, v: Value) {
         match self {
-            Acc::Count(n) => *n += 1,
+            Acc::Count(n) => *n += i64::from(!v.is_null()),
             Acc::CountDistinct(seen) => {
                 if !matches!(v, Value::Null) && !seen.contains(&v) {
                     seen.push(v);
