@@ -72,7 +72,7 @@ In a `JOIN` (or comma join), each `WHERE` conjunct that names only one table is 
 
 - every table is `blocks`, `documents`, `links` or a custom table (not a CTE, view or subquery), and the joins are `INNER`, `LEFT` or `CROSS` (not `RIGHT`, `FULL`, `USING` or `NATURAL`)
 - the table is not on the right side of a `LEFT JOIN`
-- the conjunct uses only comparisons, `AND`/`OR`/`NOT`, `IN (...)`, `BETWEEN`, `LIKE` and `IS NULL`
+- the conjunct uses only comparisons, `AND`/`OR`/`NOT`, `IN (...)`, `BETWEEN`, `LIKE`, `IS NULL`, `+ - *`, `||` and `lower`/`upper`/`length`/`abs`/`trim` (no subqueries, `/`, or other functions)
 
 An `ON` conjunct that names only the joined table is applied the same way, including for the right side of a `LEFT JOIN`. In an inner join, one that names an earlier table is too.
 

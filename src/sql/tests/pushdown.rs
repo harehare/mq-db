@@ -605,8 +605,14 @@ fn views_and_ctes_are_not_prefiltered(#[case] sql: &str, #[case] reference: &str
     "SELECT * FROM l a LEFT JOIN r b ON a.k = b.k WHERE a.v = 'b' AND b.w = 'z'",
     &["a: a.v = 'b' (full scan)"]
 )]
-#[case("SELECT * FROM l a JOIN r b ON a.k = b.k WHERE upper(a.v) = 'B'", &[])]
-#[case("SELECT * FROM l a JOIN r b ON a.k = b.k WHERE a.n + 1 = 11", &[])]
+#[case(
+    "SELECT * FROM l a JOIN r b ON a.k = b.k WHERE upper(a.v) = 'B'",
+    &["a: upper(a.v) = 'B' (full scan)"]
+)]
+#[case(
+    "SELECT * FROM l a JOIN r b ON a.k = b.k WHERE a.n + 1 = 11",
+    &["a: a.n + 1 = 11 (full scan)"]
+)]
 #[case("SELECT * FROM l a JOIN r b ON a.k = b.k WHERE a.k IN (SELECT k FROM s)", &[])]
 #[case("SELECT * FROM l a JOIN r b ON a.k = b.k WHERE 1 = 1", &[])]
 #[case("SELECT * FROM l a JOIN r b ON a.k = b.k WHERE a.nope = 1", &[])]
@@ -1047,4 +1053,67 @@ fn an_emptied_inner_join_still_has_columns() {
         .unwrap();
     assert!(out.rows.is_empty());
     assert_eq!(out.columns.len(), 8);
+}
+
+#[rstest]
+#[case("SELECT * FROM {l} a JOIN {r} b ON a.k = b.k WHERE a.n + 10 = 30")]
+#[case("SELECT * FROM {l} a JOIN {r} b ON a.k = b.k WHERE a.n - b.n < 0 AND a.n * 2 > 30")]
+#[case("SELECT * FROM {l} a JOIN {r} b ON a.k = b.k WHERE a.n * 2 + 1 BETWEEN 20 AND 45")]
+#[case("SELECT * FROM {l} a JOIN {r} b ON a.k = b.k WHERE a.n + b.n > 40")]
+#[case("SELECT * FROM {l} a JOIN {r} b ON a.k = b.k WHERE a.v || b.w = 'bz'")]
+#[case("SELECT * FROM {l} a JOIN {r} b ON a.k = b.k WHERE a.v || '!' = 'b!'")]
+#[case("SELECT * FROM {l} a JOIN {r} b ON a.k = b.k WHERE lower(b.w) = 'z' AND upper(a.v) = 'B'")]
+#[case("SELECT * FROM {l} a JOIN {r} b ON a.k = b.k WHERE length(b.w) = 1 AND abs(a.n - 30) < 15")]
+#[case("SELECT * FROM {l} a JOIN {r} b ON a.k = b.k WHERE trim(a.v) = 'b'")]
+#[case("SELECT * FROM {l} a JOIN {r} b ON a.k = b.k WHERE upper(a.n) = '20'")]
+#[case("SELECT * FROM {l} a JOIN {r} b ON a.k = b.k WHERE upper(a.v) = upper(b.w)")]
+// NULL operands: arithmetic and functions give NULL, which is not truthy
+#[case("SELECT * FROM {l} a JOIN {r} b ON a.k = b.k WHERE a.n + 1 IS NULL")]
+#[case("SELECT * FROM {l} a JOIN {r} b ON a.k = b.k WHERE NOT (a.n + 1 = 21)")]
+#[case("SELECT * FROM {l} a JOIN {r} b ON a.k = b.k WHERE lower(a.v) IS NULL")]
+#[case("SELECT * FROM {l} a LEFT JOIN {r} b ON a.k = b.k WHERE a.n + 10 > 25")]
+#[case("SELECT * FROM {l} a LEFT JOIN {r} b ON a.k = b.k WHERE lower(b.w) IS NULL")]
+#[case("SELECT * FROM {l} a LEFT JOIN {r} b ON a.k = b.k AND upper(b.w) = 'Z'")]
+#[case("SELECT * FROM {l} a JOIN {r} b ON a.k = b.k AND a.n + b.n > 40 AND b.n * 1 < 60")]
+// Not pure or not row-local
+#[case("SELECT * FROM {l} a JOIN {r} b ON a.k = b.k WHERE a.n / 10 = 2")]
+#[case("SELECT * FROM {l} a JOIN {r} b ON a.k = b.k WHERE coalesce(a.v, 'x') = 'b'")]
+#[case("SELECT * FROM {l} a JOIN {r} b ON a.k = b.k WHERE a.n < random() * 100")]
+#[case("SELECT * FROM {l} a JOIN {r} b ON a.k = b.k WHERE a.n + (SELECT max(n) FROM r) > 60")]
+fn arithmetic_and_pure_functions_match_unpushed(#[case] sql: &str) {
+    check(&fixture(), sql, false);
+}
+
+#[rstest]
+#[case("SELECT * FROM l a JOIN r b ON a.k = b.k WHERE a.n * 2 > 30", true)]
+#[case(
+    "SELECT * FROM l a JOIN r b ON a.k = b.k WHERE lower(trim(b.w)) = 'z'",
+    true
+)]
+#[case(
+    "SELECT * FROM l a JOIN r b ON a.k = b.k WHERE abs(a.n) > 1 AND length(b.w) = 1",
+    true
+)]
+#[case(
+    "SELECT * FROM l a JOIN r b ON a.k = b.k WHERE a.v || b.w = 'bz'",
+    false
+)]
+#[case("SELECT * FROM l a JOIN r b ON a.k = b.k WHERE a.n / 10 = 2", false)]
+#[case(
+    "SELECT * FROM l a JOIN r b ON a.k = b.k WHERE coalesce(a.v, 'x') = 'b'",
+    false
+)]
+#[case(
+    "SELECT * FROM l a JOIN r b ON a.k = b.k WHERE a.n < random() * 100",
+    false
+)]
+#[case("SELECT * FROM l a JOIN r b ON a.k = b.k WHERE max(a.n) > 1", false)]
+#[case(
+    "SELECT * FROM l a LEFT JOIN r b ON a.k = b.k WHERE lower(b.w) = 'z'",
+    false
+)]
+fn explain_reports_expression_pushdown(#[case] sql: &str, #[case] pushed_down: bool) {
+    let store = fixture();
+    let got = pushed(&store, sql);
+    assert_eq!(!got.is_empty(), pushed_down, "{sql}: {got:?}");
 }

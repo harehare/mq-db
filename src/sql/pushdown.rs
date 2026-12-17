@@ -11,7 +11,8 @@ use super::value::{Row, resolve_column};
 use crate::MqdbError;
 use crate::indexes::IndexHint;
 use sqlparser::ast::{
-    BinaryOperator, Expr, InTarget, JoinConstraint, JoinOperator, TableFactor, TableWithJoins,
+    BinaryOperator, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, InTarget,
+    JoinConstraint, JoinOperator, TableFactor, TableWithJoins,
 };
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -91,7 +92,11 @@ fn pushable_columns(expr: &Expr, out: &mut Vec<String>) -> bool {
                 | BinaryOperator::Gt
                 | BinaryOperator::GtEq
                 | BinaryOperator::And
-                | BinaryOperator::Or,
+                | BinaryOperator::Or
+                | BinaryOperator::Plus
+                | BinaryOperator::Minus
+                | BinaryOperator::Multiply
+                | BinaryOperator::StringConcat,
             right,
         } => return pushable_columns(left, out) && pushable_columns(right, out),
         Expr::In {
@@ -111,9 +116,43 @@ fn pushable_columns(expr: &Expr, out: &mut Vec<String>) -> bool {
         Expr::Like { expr, pattern, .. } | Expr::ILike { expr, pattern, .. } => {
             return pushable_columns(expr, out) && pushable_columns(pattern, out);
         }
+        Expr::Function(f) => return pushable_function(f, out),
+        Expr::Trim {
+            expr,
+            trim_where: None,
+            trim_what: None,
+            trim_characters: None,
+        } => return pushable_columns(expr, out),
         _ => return false,
     }
     true
+}
+
+/// Row-local scalar functions: no state, no clock, no randomness.
+const PURE_FUNCTIONS: [&str; 5] = ["lower", "upper", "length", "abs", "trim"];
+
+fn pushable_function(f: &Function, out: &mut Vec<String>) -> bool {
+    let [name] = f.name.0.as_slice() else {
+        return false;
+    };
+    let name = ident_value(name).to_lowercase();
+    if !PURE_FUNCTIONS.contains(&name.as_str())
+        || f.over.is_some()
+        || f.filter.is_some()
+        || !f.within_group.is_empty()
+        || !matches!(f.parameters, FunctionArguments::None)
+    {
+        return false;
+    }
+    let FunctionArguments::List(list) = &f.args else {
+        return false;
+    };
+    list.duplicate_treatment.is_none()
+        && list.clauses.is_empty()
+        && list.args.iter().all(|a| match a {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => pushable_columns(e, out),
+            _ => false,
+        })
 }
 
 impl SqlEngine<'_> {
