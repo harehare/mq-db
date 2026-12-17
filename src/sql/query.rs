@@ -10,7 +10,7 @@ use super::analysis::{
 use super::cancel::cancelled;
 use super::compiled::CompiledExpr;
 use super::engine::SqlEngine;
-use super::expr::{eval_expr, retain_matching};
+use super::expr::{eval_expr, in_values, retain_matching};
 use super::external::table_factor_ident;
 use super::fts::{
     Bm25CorpusScope, QUERY_HAS_BM25, TableBm25Scope, TableTokenizersScope, TokenizerScope,
@@ -1416,13 +1416,12 @@ impl<'a> SqlEngine<'a> {
                     });
                 };
                 let needle_val = eval_expr(&needle_expr, row);
-                let found = !needle_val.is_null()
-                    && out
-                        .rows
-                        .iter()
-                        .any(|r| r.first().is_some_and(|v| v.sql_eq(&needle_val)));
-                let result = if *negated { !found } else { found };
-                Ok(Expr::Value(SqlValue::Boolean(result).with_empty_span()))
+                let result = in_values(
+                    &needle_val,
+                    out.rows.iter().filter_map(|r| r.first().cloned()),
+                    *negated,
+                );
+                Ok(super::analysis::value_to_expr(&result))
             }
             Expr::Exists { subquery, negated } => {
                 let q = self.correlate_subquery(subquery, outer_row);

@@ -192,14 +192,13 @@ pub(super) fn canonical_int(s: &str) -> Option<i64> {
     s.parse::<i64>().ok().filter(|n| n.to_string() == s)
 }
 
-/// Hash key matching [`Value::sql_eq`].
+/// Hash key matching [`Value::sql_eq`]; `NULL` has none, as it equals nothing.
 #[derive(PartialEq, Eq, Hash)]
 pub(super) enum JoinKey {
     Str(String),
     Int(i64),
     Bool(bool),
     FloatBits(u64),
-    Null,
 }
 
 pub(super) fn value_join_key(v: &Value) -> Option<JoinKey> {
@@ -210,7 +209,7 @@ pub(super) fn value_join_key(v: &Value) -> Option<JoinKey> {
         }),
         Value::Int(i) => Some(JoinKey::Int(*i)),
         Value::Bool(b) => Some(JoinKey::Bool(*b)),
-        Value::Null => Some(JoinKey::Null),
+        Value::Null => None,                   // NULL matches nothing
         Value::Float(f) if f.is_nan() => None, // NaN matches nothing
         Value::Float(f) => {
             let normalized = if *f == 0.0 { 0.0 } else { *f };
