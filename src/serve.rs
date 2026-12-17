@@ -24,6 +24,7 @@ mod handlers;
 pub(crate) mod keys;
 mod limits;
 mod security;
+mod tls;
 
 use self::{handlers::*, limits::*, security::*};
 
@@ -104,6 +105,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         basic_auth,
         tls_cert,
         tls_key,
+        tls_client_ca,
         attach,
         auto_vacuum,
     } = args;
@@ -215,6 +217,12 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
 
     let grace = Duration::from_secs(shutdown_timeout);
     let tls = tls_cert.is_some();
+    if !tls && !addr.ip().is_loopback() {
+        eprintln!(
+            "mq-db: warning: listening on {addr} without TLS; traffic and credentials are sent in the clear. \
+             Use --tls-cert/--tls-key or a TLS-terminating proxy"
+        );
+    }
     let signal = shutdown_signal();
     // Writable: keep the file open and locked. Read-only: read on demand.
     let load = move || -> anyhow::Result<DocumentStore> {
@@ -235,14 +243,36 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         attach_all(&store, &attach)?;
         Ok(store)
     };
-    let tls_config = match (tls_cert, tls_key) {
-        (Some(cert), Some(key)) => Some(
-            axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key)
-                .await
-                .map_err(|e| anyhow::anyhow!("Failed to load TLS certificate/key: {}", e))?,
-        ),
+    let tls_files = match (tls_cert, tls_key) {
+        (Some(cert), Some(key)) => Some(tls::TlsFiles {
+            cert,
+            key,
+            client_ca: tls_client_ca,
+        }),
         _ => None,
     };
+    let revoke = Arc::new(tokio::sync::watch::Sender::new(()));
+    let loaded_tls = match &tls_files {
+        Some(files) => {
+            let f = files.clone();
+            let loaded = tokio::task::spawn_blocking(move || tls::load(&f))
+                .await?
+                .map_err(|e| anyhow::anyhow!("Failed to load TLS certificate/key: {e:#}"))?;
+            let config = axum_server::tls_rustls::RustlsConfig::from_config(loaded.config.clone());
+            Some((config, loaded))
+        }
+        None => None,
+    };
+    #[cfg(unix)]
+    if let (Some(files), Some((config, loaded))) = (&tls_files, &loaded_tls) {
+        tls::spawn_reload(
+            files.clone(),
+            config.clone(),
+            loaded.client_anchors.clone(),
+            revoke.clone(),
+        );
+    }
+    let tls_config = loaded_tls.map(|(config, _)| config);
     let listener = std::net::TcpListener::bind(addr)
         .map_err(|e| anyhow::anyhow!("Cannot bind {}: {}", addr, e))?;
     listener.set_nonblocking(true)?;
@@ -281,6 +311,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         match tls_config {
             Some(config) => {
                 let acceptor = axum_server::tls_rustls::RustlsAcceptor::new(config);
+                let acceptor = tls::RevocableAcceptor::new(acceptor, revoke);
                 server
                     .acceptor(LimitAcceptor::new(acceptor, max))
                     .serve(app)

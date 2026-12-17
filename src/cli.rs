@@ -522,6 +522,16 @@ pub(crate) struct ServeArgs {
     #[arg(long, requires = "tls_cert", env = "MQ_DB_TLS_KEY")]
     pub(crate) tls_key: Option<PathBuf>,
 
+    /// PEM file of CA certificates; clients must present a certificate signed by one of them
+    /// (mutual TLS). Requires --tls-cert. The certificate, key and CA are reloaded on SIGHUP.
+    #[arg(
+        long,
+        requires = "tls_cert",
+        env = "MQ_DB_TLS_CLIENT_CA",
+        value_name = "PATH"
+    )]
+    pub(crate) tls_client_ca: Option<PathBuf>,
+
     /// Attach another .mq-db store, queryable as <alias>.blocks etc.
     /// Format: PATH:ALIAS. Repeatable.
     #[arg(long, value_name = "PATH:ALIAS")]
