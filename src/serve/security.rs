@@ -18,6 +18,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
+use mq_db::metrics::AuthFailure;
 
 use super::keys::{Access, KeySet};
 
@@ -137,11 +138,16 @@ pub(crate) async fn serve_security(
         Access::full("probe") // answers nothing but liveness
     } else {
         match authenticate(&security, &request) {
-            Some(access) => access,
-            None => return auth_error_response(&security),
+            Ok(access) => access,
+            Err(failure) => {
+                let mut response = auth_error_response(&security);
+                response.extensions_mut().insert(failure);
+                return response;
+            }
         }
     };
     let key_id = KeyId(access.key_id.clone());
+    let denied = access.denied.clone();
     let mut request = request;
     request.extensions_mut().insert(access);
 
@@ -178,6 +184,11 @@ pub(crate) async fn serve_security(
         None => next.run(request).await,
     };
     response.extensions_mut().insert(key_id);
+    if let Some(scope) = denied.get() {
+        response
+            .extensions_mut()
+            .insert(AuthFailure::InsufficientScope(scope.name()));
+    }
     response
 }
 
@@ -190,12 +201,23 @@ fn same(a: &str, b: &str) -> bool {
             == 0
 }
 
-/// What the request is allowed to do, or `None` if it is not authenticated.
-pub(crate) fn authenticate(security: &ServeSecurity, request: &Request) -> Option<Access> {
+/// What the request is allowed to do, or why it is not authenticated.
+pub(crate) fn authenticate(
+    security: &ServeSecurity,
+    request: &Request,
+) -> Result<Access, AuthFailure> {
     let keys = security.keys();
     if keys.is_empty() && security.basic_auth.is_none() {
-        return Some(Access::full("anonymous")); // no authentication configured
+        return Ok(Access::full("anonymous")); // no authentication configured
     }
+
+    let headers = request.headers();
+    let mut failure =
+        if headers.contains_key("api-key") || headers.contains_key(header::AUTHORIZATION) {
+            AuthFailure::InvalidCredentials
+        } else {
+            AuthFailure::MissingCredentials
+        };
 
     if !keys.is_empty() {
         let provided = [
@@ -206,14 +228,19 @@ pub(crate) fn authenticate(security: &ServeSecurity, request: &Request) -> Optio
                 .map(str::to_owned),
             bearer_token(request),
         ];
-        if let Some(access) = provided.iter().flatten().find_map(|k| keys.authenticate(k)) {
-            return Some(access);
+        for key in provided.iter().flatten() {
+            match keys.authenticate(key) {
+                Ok(access) => return Ok(access),
+                Err(AuthFailure::ExpiredKey) => failure = AuthFailure::ExpiredKey,
+                Err(_) => {}
+            }
         }
-        // Not a key; only continue to basic auth if it is also set.
-        security.basic_auth.as_ref()?;
     }
 
-    let expected = security.basic_auth.as_ref()?;
+    // Not a key; basic auth may still grant access.
+    let Some(expected) = security.basic_auth.as_ref() else {
+        return Err(failure);
+    };
     let provided = request
         .headers()
         .get(header::AUTHORIZATION)
@@ -225,6 +252,7 @@ pub(crate) fn authenticate(security: &ServeSecurity, request: &Request) -> Optio
         .as_deref()
         .is_some_and(|p| same(p, expected))
         .then(|| Access::full("basic"))
+        .ok_or(failure)
 }
 
 pub(crate) fn bearer_token(request: &Request) -> Option<String> {
@@ -277,7 +305,7 @@ mod serve_security_tests {
     }
 
     fn check_auth(security: &ServeSecurity, request: &Request) -> bool {
-        authenticate(security, request).is_some()
+        authenticate(security, request).is_ok()
     }
 
     fn basic_header(user: &str, pass: &str) -> String {
@@ -434,7 +462,7 @@ mod serve_security_tests {
                 .body(Body::empty())
                 .unwrap()
         };
-        let id = |r: &Request| authenticate(&sec, r).map(|a| a.key_id.to_string());
+        let id = |r: &Request| authenticate(&sec, r).ok().map(|a| a.key_id.to_string());
         assert_eq!(id(&with("api-key", "full")).as_deref(), Some("full"));
         assert_eq!(
             id(&with("authorization", "Bearer full")).as_deref(),

@@ -5,6 +5,8 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::metrics::AuthFailure;
+
 /// The ids of a W3C `traceparent` header (`00-<trace-id>-<parent-id>-<flags>`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraceContext {
@@ -69,6 +71,7 @@ pub struct Entry<'a> {
     pub trace: Option<&'a TraceContext>,
     /// The id of the API key the request used, if it was authenticated.
     pub key_id: Option<&'a str>,
+    pub auth_failure: Option<AuthFailure>,
 }
 
 /// One log line without newline; `slow` logs at `warn`.
@@ -87,6 +90,12 @@ pub fn render(at: SystemTime, e: &Entry<'_>, slow: bool) -> String {
     }
     if let Some(k) = e.key_id {
         v["key_id"] = k.into();
+    }
+    if let Some(f) = e.auth_failure {
+        v["reason"] = f.reason().into();
+        if let AuthFailure::InsufficientScope(scope) = f {
+            v["missing_scope"] = scope.into();
+        }
     }
     v.to_string()
 }
@@ -154,6 +163,7 @@ mod tests {
                 took: Duration::from_micros(12_345),
                 trace: Some(&ctx),
                 key_id: Some("gateway"),
+                auth_failure: None,
             },
             false,
         );
@@ -178,6 +188,7 @@ mod tests {
             took: Duration::from_secs(2),
             trace: None,
             key_id: None,
+            auth_failure: None,
         };
         let v: serde_json::Value = serde_json::from_str(&render(UNIX_EPOCH, &e, true)).unwrap();
         assert_eq!(
@@ -191,6 +202,7 @@ mod tests {
             took: Duration::ZERO,
             trace: None,
             key_id: None,
+            auth_failure: None,
         };
         let v: serde_json::Value = serde_json::from_str(&render(UNIX_EPOCH, &e, false)).unwrap();
         assert_eq!(v["level"], "warn");

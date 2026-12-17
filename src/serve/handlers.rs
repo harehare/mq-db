@@ -1,6 +1,7 @@
 //! The HTTP handlers of `mq-db serve`.
 
 use mq_db::QueryLimits;
+use mq_db::metrics::AuthFailure;
 use std::{
     convert::Infallible,
     path::PathBuf,
@@ -481,6 +482,10 @@ pub(crate) async fn serve_metrics_layer(
         .extensions()
         .get::<KeyId>()
         .map(|k| k.0.to_string());
+    let auth_failure = response.extensions().get::<AuthFailure>().copied();
+    if let Some(failure) = auth_failure {
+        obs.metrics.auth_failure(failure);
+    }
     let slow = route.starts_with("sql") && obs.slow.is_some_and(|t| took >= t);
     if obs.log_requests || slow {
         let entry = mq_db::accesslog::Entry {
@@ -489,6 +494,7 @@ pub(crate) async fn serve_metrics_layer(
             took,
             trace: trace.as_ref(),
             key_id: key_id.as_deref(),
+            auth_failure,
         };
         eprintln!(
             "{}",
@@ -594,6 +600,7 @@ pub(crate) fn require(
     if access.has(scope) {
         Ok(())
     } else {
+        let _ = access.denied.set(scope);
         Err(err(
             StatusCode::FORBIDDEN,
             format!("this key lacks the \"{}\" scope", scope.name()),
