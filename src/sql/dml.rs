@@ -4,7 +4,9 @@ use super::engine::SqlEngine;
 use super::expr::eval_expr;
 use super::limits;
 use super::output::QueryOutput;
-use super::rows::{ident_value, qualify_row, require_unqualified};
+use super::rows::{
+    NULL_CELL, cell_text, cell_value, ident_value, qualify_row, require_unqualified,
+};
 use super::value::{Row, Value};
 use crate::MqdbError;
 use crate::storage::RowSegment;
@@ -44,7 +46,7 @@ fn row_of(columns: &[String], cells: &[String], prefix: &str) -> Row {
     qualify_row(
         Row {
             columns: columns.to_vec().into(),
-            values: cells.iter().map(|c| Value::str(c.clone())).collect(),
+            values: cells.iter().map(|c| cell_value(c)).collect(),
         },
         prefix,
     )
@@ -66,7 +68,7 @@ impl SqlEngine<'_> {
         let assignments = resolve_assignments(&table, &columns, &update.assignments)?;
         let n = self.rewrite_rows(&table, &prefix, update.selection.as_ref(), |row, cells| {
             for (idx, expr) in &assignments {
-                cells[*idx] = eval_expr(expr, row).display();
+                cells[*idx] = cell_text(&eval_expr(expr, row));
             }
             true
         })?;
@@ -272,7 +274,10 @@ fn check_constraints(
             limits::check()?;
         }
         for &idx in &state.not_null {
-            if row.get(idx).is_none_or(|v| v.is_empty() || v == "NULL") {
+            if row
+                .get(idx)
+                .is_none_or(|v| v.is_empty() || v == "NULL" || v == NULL_CELL)
+            {
                 return Err(MqdbError::SqlExec(format!(
                     "NOT NULL constraint failed: {}.{}",
                     table, state.columns[idx]
@@ -287,6 +292,10 @@ fn check_constraints(
                 limits::check()?;
             }
             let key: Vec<&String> = group.iter().map(|&i| &row[i]).collect();
+            // NULLs are distinct from each other, so a key holding one never clashes.
+            if key.iter().any(|c| *c == NULL_CELL) {
+                continue;
+            }
             if !seen.insert(key) {
                 let cols: Vec<&str> = group.iter().map(|&i| state.columns[i].as_str()).collect();
                 return Err(MqdbError::SqlExec(format!(

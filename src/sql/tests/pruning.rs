@@ -189,11 +189,11 @@ fn write_statements_read_whole_rows() {
     engine
         .execute("CREATE TABLE out AS SELECT a.id, b.w FROM l a JOIN r b ON a.k = b.k")
         .unwrap();
-    assert_eq!(engine.execute("SELECT * FROM out").unwrap().rows.len(), 4);
+    assert_eq!(engine.execute("SELECT * FROM out").unwrap().rows.len(), 3);
     engine
         .execute("INSERT INTO out SELECT a.id, b.w FROM l a JOIN r b ON a.k = b.k WHERE a.id = 1")
         .unwrap();
-    assert_eq!(engine.execute("SELECT * FROM out").unwrap().rows.len(), 5);
+    assert_eq!(engine.execute("SELECT * FROM out").unwrap().rows.len(), 4);
     engine
         .execute("UPDATE l SET v = 'u' WHERE id IN (SELECT a.id FROM l a JOIN r b ON a.k = b.k)")
         .unwrap();
@@ -202,7 +202,7 @@ fn write_statements_read_whole_rows() {
             .execute("SELECT count(*) FROM l WHERE v = 'u'")
             .unwrap()
             .text_rows(),
-        vec![vec!["3".to_string()]]
+        vec![vec!["2".to_string()]]
     );
 }
 

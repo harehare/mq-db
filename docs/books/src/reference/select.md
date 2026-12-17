@@ -24,7 +24,7 @@ SELECT code, typeof(code), n, typeof(n), f, typeof(f), typeof(missing) FROM t
 
 JSON output (`-F json`) writes numbers as numbers, text as strings and `NULL` as `null`. `SUM` over integers returns an integer.
 
-> Custom tables created with `CREATE TABLE` still store their cells as text; numeric-looking text compares and sums like a number.
+> Custom tables created with `CREATE TABLE` store their cells as text, and `NULL` is kept as `NULL`; numeric-looking text compares and sums like a number. `UNIQUE` lets any number of rows hold `NULL`.
 
 ## `NULL`
 

@@ -16,6 +16,7 @@ mod pushdown;
 mod select;
 mod subquery;
 mod table_functions;
+mod table_nulls;
 mod transaction;
 mod window;
 mod write_back;

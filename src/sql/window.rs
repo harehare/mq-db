@@ -2,7 +2,7 @@
 //! that the rest of the query reads.
 
 use super::compiled::CompiledExpr;
-use super::expr::function_name;
+use super::expr::{function_name, numeric};
 use super::limits;
 use super::result_ops::SortDir;
 use super::value::{Row, Value, ValueKey, row_key};
@@ -506,7 +506,9 @@ impl FrameAcc {
         }
         self.count += 1;
         self.any = true;
-        match v {
+        // Text that reads as a number sums as one.
+        let num = numeric(v.clone());
+        match &num {
             Value::Int(i) => {
                 self.int_sum = self.int_sum.and_then(|s| s.checked_add(*i));
                 self.float_sum += *i as f64;
@@ -516,7 +518,7 @@ impl FrameAcc {
                 self.float_sum += other.as_f64().unwrap_or(0.0);
             }
         }
-        if let Some(x) = v.as_f64() {
+        if let Some(x) = num.as_f64() {
             self.nums += 1;
             self.num_sum += x;
         }

@@ -341,6 +341,28 @@ pub(super) fn doc_to_row(doc: &Document) -> Row {
     }
 }
 
+/// What a stored table cell holds for `NULL`. Tables keep cells as text, so
+/// this is a marker no text value is expected to equal; files written before it
+/// existed hold the text `NULL`, which still reads back as that text.
+pub(super) const NULL_CELL: &str = "\u{1}NULL";
+
+/// The text a table stores for `value`.
+pub(super) fn cell_text(value: &Value) -> String {
+    match value {
+        Value::Null => NULL_CELL.to_string(),
+        other => other.display(),
+    }
+}
+
+/// The value of a stored table cell.
+pub(super) fn cell_value(cell: &str) -> Value {
+    if cell == NULL_CELL {
+        Value::Null
+    } else {
+        Value::str(cell)
+    }
+}
+
 /// Prefixes each column name with `prefix.`; consecutive rows of one table share the result.
 pub(super) fn qualify_row(row: Row, prefix: &str) -> Row {
     type Cached = (Arc<[String]>, String, Arc<[String]>);

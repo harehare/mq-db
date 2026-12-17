@@ -5,7 +5,7 @@ use super::aggregate::is_aggregate_name;
 use super::expr::{
     and_values, between_values, binary_values, call_function_aliased, escape_char, eval_cast,
     eval_expr, first_arg_alias, function_arg_exprs, function_name, in_values, like_values,
-    not_value, or_values, rlike_values,
+    not_value, numeric, or_values, rlike_values,
 };
 use super::rows::eval_sql_value;
 use super::value::{Row, Value, canonical_int, resolve_column};
@@ -198,7 +198,7 @@ impl Node<'_> {
             Node::Col(i) => row.values.get(*i).cloned().unwrap_or(Value::Null),
             Node::Lit(v) => v.clone(),
             Node::Not(e) => not_value(&e.eval(row)),
-            Node::Neg(e) => match e.eval(row) {
+            Node::Neg(e) => match numeric(e.eval(row)) {
                 Value::Int(n) => Value::Int(-n),
                 Value::Float(f) => Value::Float(-f),
                 _ => Value::Null,
@@ -238,7 +238,7 @@ impl Node<'_> {
                 let operand = operand.as_ref().map(|o| o.eval(row));
                 for (cond, result) in whens {
                     let matched = match &operand {
-                        Some(ov) => !ov.is_null() && *ov == cond.eval(row),
+                        Some(ov) => !ov.is_null() && ov.sql_eq(&cond.eval(row)),
                         None => cond.eval(row).is_truthy(),
                     };
                     if matched {

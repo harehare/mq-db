@@ -1,8 +1,8 @@
 use super::*;
 
 // Expressions in the SELECT list, HAVING and ORDER BY of a grouped query may
-// mix group keys, aggregates and ordinary functions. The expected rows are
-// standard SQL answers to the same statements over the same data.
+// mix group keys, aggregates and ordinary functions. The expected rows are what
+// standard SQL gives for the same statements over the same data.
 
 fn setup(engine: &SqlEngine) {
     for sql in [
@@ -264,11 +264,7 @@ const CASES: &[(&str, &[&str])] = &[
     ),
 ];
 
-#[test]
-fn grouped_expressions_follow_standard_sql() {
-    let store = DocumentStore::new();
-    let engine = SqlEngine::new(&store).unwrap();
-    setup(&engine);
+fn check_cases(engine: &SqlEngine) {
     let mut failures = Vec::new();
     for (sql, expected) in CASES {
         match engine.execute(sql) {
@@ -288,4 +284,30 @@ fn grouped_expressions_follow_standard_sql() {
         CASES.len(),
         failures.join("\n")
     );
+}
+
+#[test]
+fn grouped_expressions_follow_standard_sql() {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    setup(&engine);
+    check_cases(&engine);
+}
+
+/// The same data in stored tables, whose cells are text.
+#[test]
+fn grouped_expressions_over_stored_tables_follow_standard_sql() {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER, a INTEGER, b INTEGER, s TEXT)",
+        "INSERT INTO t VALUES (1,1,1,'x'),(2,1,2,'y'),(3,NULL,1,NULL),(4,NULL,NULL,'x'),(5,2,NULL,'z'),(6,2,5,'z'),(7,3,7,'w')",
+        "CREATE TABLE l (id INTEGER, k INTEGER, v TEXT)",
+        "INSERT INTO l VALUES (1,1,'a'),(2,2,'b'),(3,NULL,'c'),(4,NULL,'d')",
+        "CREATE TABLE r (id INTEGER, k INTEGER, w TEXT)",
+        "INSERT INTO r VALUES (1,1,'x'),(2,2,'y'),(3,NULL,'z'),(4,3,'q')",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    check_cases(&engine);
 }

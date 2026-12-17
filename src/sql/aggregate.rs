@@ -3,7 +3,7 @@
 use super::analysis::{validate_expr_columns, value_to_expr};
 use super::compiled::CompiledExpr;
 use super::engine::SqlEngine;
-use super::expr::eval_expr;
+use super::expr::{eval_expr, numeric};
 use super::limits;
 use super::output::QueryOutput;
 use super::result_ops::{
@@ -323,6 +323,7 @@ impl Acc {
                 }
             }
             Acc::Sum(sum, int_sum, any) => {
+                let v = numeric(v);
                 if let Some(x) = v.as_f64() {
                     *sum += x;
                     *any = true;
@@ -346,7 +347,7 @@ impl Acc {
                 }
             }
             Acc::Avg(sum, n) => {
-                if let Some(x) = v.as_f64() {
+                if let Some(x) = numeric(v).as_f64() {
                     *sum += x;
                     *n += 1;
                 }

@@ -2,8 +2,8 @@ use super::*;
 
 // NULL follows standard SQL three-valued logic: a comparison with NULL is
 // unknown, which a WHERE or ON treats as not matching. The expected rows below
-// are DuckDB's answers to the same statements over the same data. The data is
-// in views because a stored table keeps cells as text, so it has no real NULL.
+// are what standard SQL gives for the same statements over the same data, run
+// over views (real NULLs) and over stored tables (cells kept as text).
 
 fn setup(engine: &SqlEngine) {
     for sql in [
@@ -651,11 +651,7 @@ const CASES: &[(&str, &[&str])] = &[
     ),
 ];
 
-#[test]
-fn comparisons_with_null_match_duckdb() {
-    let store = DocumentStore::new();
-    let engine = SqlEngine::new(&store).unwrap();
-    setup(&engine);
+fn check_cases(engine: &SqlEngine) {
     let mut failures = Vec::new();
     for (sql, expected) in CASES {
         match engine.execute(sql) {
@@ -875,4 +871,30 @@ fn having_reaches_in_between_like_case_cast() {
         ["NULL", "1"]
     );
     assert_eq!(q("cast(max(a) AS INT) = 2"), ["2"]);
+}
+
+#[test]
+fn comparisons_with_null_follow_standard_sql() {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    setup(&engine);
+    check_cases(&engine);
+}
+
+/// The same data in stored tables, whose cells are text.
+#[test]
+fn comparisons_with_null_over_stored_tables_follow_standard_sql() {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER, a INTEGER, b INTEGER, s TEXT)",
+        "INSERT INTO t VALUES (1,1,1,'x'),(2,1,2,'y'),(3,NULL,1,NULL),(4,NULL,NULL,'x'),(5,2,NULL,'z')",
+        "CREATE TABLE l (id INTEGER, k INTEGER, v TEXT)",
+        "INSERT INTO l VALUES (1,1,'a'),(2,2,'b'),(3,NULL,'c'),(4,NULL,'d')",
+        "CREATE TABLE r (id INTEGER, k INTEGER, w TEXT)",
+        "INSERT INTO r VALUES (1,1,'x'),(2,2,'y'),(3,NULL,'z'),(4,3,'q')",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    check_cases(&engine);
 }
