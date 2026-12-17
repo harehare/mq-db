@@ -445,6 +445,13 @@ pub(super) fn binary_values(op: &BinaryOperator, l: Value, r: Value) -> Value {
         BinaryOperator::Plus => arith_op(l, r, |a, b| a + b, |a, b| a + b),
         BinaryOperator::Minus => arith_op(l, r, |a, b| a - b, |a, b| a - b),
         BinaryOperator::Multiply => arith_op(l, r, |a, b| a * b, |a, b| a * b),
+        BinaryOperator::Modulo => match (numeric(l), numeric(r)) {
+            (Value::Int(a), Value::Int(b)) if b != 0 => Value::Int(a.wrapping_rem(b)),
+            (l, r) => match (l.as_f64(), r.as_f64()) {
+                (Some(a), Some(b)) if b != 0.0 => Value::Float(a % b),
+                _ => Value::Null,
+            },
+        },
         BinaryOperator::Divide => {
             let (l, r) = (numeric(l), numeric(r));
             match (&l, &r) {

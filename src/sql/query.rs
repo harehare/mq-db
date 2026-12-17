@@ -780,19 +780,25 @@ impl<'a> SqlEngine<'a> {
         Ok(out)
     }
 
-    /// `select` with each uncorrelated subquery in its SELECT list replaced by
-    /// its value, or `None` when the list has none.
+    /// `select` with each uncorrelated subquery in its SELECT list and `HAVING`
+    /// replaced by its value, or `None` when there are none.
     fn resolve_projection_subqueries(&self, select: &Select) -> Result<Option<Select>, MqdbError> {
-        let has_subquery = select.projection.iter().any(|item| match item {
+        let in_projection = select.projection.iter().any(|item| match item {
             SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
                 expr_has_subquery(e)
             }
             _ => false,
         });
-        if !has_subquery {
+        let in_having = select.having.as_ref().is_some_and(expr_has_subquery);
+        if !in_projection && !in_having {
             return Ok(None);
         }
         let mut resolved = select.clone();
+        if let Some(having) = &mut resolved.having
+            && in_having
+        {
+            *having = self.resolve_subqueries(having, None)?;
+        }
         for item in &mut resolved.projection {
             match item {
                 SelectItem::UnnamedExpr(e) if expr_has_subquery(e) => {
