@@ -85,6 +85,7 @@ fn put(addr: &str, path: &str, text: &str) {
     );
 }
 
+// Stored paths use the platform separator; compare with `/`.
 fn documents(db: &Path) -> Vec<String> {
     let o = run(&[
         "sql",
@@ -98,7 +99,7 @@ fn documents(db: &Path) -> Vec<String> {
     v.as_array()
         .unwrap()
         .iter()
-        .map(|r| r["path"].as_str().unwrap().to_owned())
+        .map(|r| r["path"].as_str().unwrap().replace('\\', "/"))
         .collect()
 }
 
