@@ -265,7 +265,7 @@ impl SqlEngine<'_> {
         // An `ON` conjunct only decides which rows pair up, so it may drop rows
         // of its own table; for an inner join, of any earlier table that is
         // not NULL-extended too.
-        let mut on_conjuncts: Vec<Expr> = Vec::new();
+        let mut on_conjuncts: Vec<(usize, bool, Expr)> = Vec::new();
         for &(index, on, inner) in &ons {
             for conjunct in flatten_and_conjuncts(on) {
                 let conjunct = fold_constants(conjunct);
@@ -274,7 +274,7 @@ impl SqlEngine<'_> {
                 {
                     push(owner, &conjunct);
                 }
-                on_conjuncts.push(conjunct);
+                on_conjuncts.push((index, inner, conjunct));
             }
         }
         // `x = 1` with `x = y` gives `y = 1`, for integer columns only, where
@@ -301,7 +301,10 @@ impl SqlEngine<'_> {
             _ => None,
         };
         let mut known: Vec<(usize, Expr)> = Vec::new();
+        // Equalities that hold on every result row, usable both ways.
         let mut equalities: Vec<((usize, Expr), (usize, Expr))> = Vec::new();
+        // `LEFT JOIN` equalities, kept side by side: (preserved, optional).
+        let mut outer_edges: Vec<((usize, Expr), (usize, Expr))> = Vec::new();
         for conjunct in &where_conjuncts {
             let Expr::BinaryOp {
                 left,
@@ -318,7 +321,7 @@ impl SqlEngine<'_> {
                 (None, None) => {}
             }
         }
-        for conjunct in &on_conjuncts {
+        for (index, inner, conjunct) in &on_conjuncts {
             if let Expr::BinaryOp {
                 left,
                 op: BinaryOperator::Eq,
@@ -326,37 +329,60 @@ impl SqlEngine<'_> {
             } = conjunct
                 && let (Some(l), Some(r)) = (int_column(left), int_column(right))
             {
-                equalities.push((l, r));
+                if *inner {
+                    equalities.push((l, r));
+                    continue;
+                }
+                // Only matched pairs satisfy a `LEFT JOIN` equality.
+                match (owner_of(l.0), owner_of(r.0)) {
+                    (Some(lo), Some(ro)) if ro == *index && lo < *index => outer_edges.push((l, r)),
+                    (Some(lo), Some(ro)) if lo == *index && ro < *index => outer_edges.push((r, l)),
+                    _ => {}
+                }
             }
         }
         // Constants only come from the `WHERE`, which every result row satisfies.
+        // Directed edges `from -> to`. A value known for an optional column holds
+        // for its partner too: the row matched, or the `WHERE` would drop it.
+        let mut edges: Vec<((usize, Expr), (usize, Expr))> = Vec::new();
+        for (a, b) in &equalities {
+            edges.push((a.clone(), b.clone()));
+            edges.push((b.clone(), a.clone()));
+        }
+        for (p, o) in &outer_edges {
+            edges.push((o.clone(), p.clone()));
+        }
+        let eq = |to_expr: &Expr, value: Expr| Expr::BinaryOp {
+            left: Box::new(to_expr.clone()),
+            op: BinaryOperator::Eq,
+            right: Box::new(value),
+        };
         let mut derived = Vec::new();
-        for _ in 0..equalities.len() {
+        for _ in 0..=edges.len() {
             let mut changed = false;
-            for ((la, lexpr), (ra, rexpr)) in &equalities {
-                for ((from, _), (to, to_expr)) in
-                    [((la, lexpr), (ra, rexpr)), ((ra, rexpr), (la, lexpr))]
-                {
-                    let Some((_, value)) = known.iter().find(|(c, _)| c == from).cloned() else {
-                        continue;
-                    };
-                    if known.iter().any(|(c, _)| c == to) {
-                        continue;
-                    }
-                    known.push((*to, value.clone()));
-                    derived.push((
-                        *to,
-                        Expr::BinaryOp {
-                            left: Box::new(to_expr.clone()),
-                            op: BinaryOperator::Eq,
-                            right: Box::new(value),
-                        },
-                    ));
-                    changed = true;
+            for ((from, _), (to, to_expr)) in &edges {
+                let Some((_, value)) = known.iter().find(|(c, _)| c == from).cloned() else {
+                    continue;
+                };
+                if known.iter().any(|(c, _)| c == to) {
+                    continue;
                 }
+                known.push((*to, value.clone()));
+                derived.push((*to, eq(to_expr, value)));
+                changed = true;
             }
             if !changed {
                 break;
+            }
+        }
+        // The other way only filters the optional table: its rows can match
+        // just the preserved rows that survive, but the value is not a fact
+        // about the output rows.
+        for ((from, _), (to, to_expr)) in &outer_edges {
+            if let Some((_, value)) = known.iter().find(|(c, _)| c == from)
+                && !known.iter().any(|(c, _)| c == to)
+            {
+                derived.push((*to, eq(to_expr, value.clone())));
             }
         }
         for (at, filter) in derived {
@@ -401,9 +427,23 @@ impl SqlEngine<'_> {
 
     /// Index hint for a pushed filter.
     pub(super) fn pushed_hint(&self, table: &PushedTable) -> Result<IndexHint, MqdbError> {
+        self.pushed_hint_with(table, true)
+    }
+
+    /// As [`Self::pushed_hint`]; unpriced takes the first candidate without
+    /// loading documents, for plans that stop early.
+    pub(super) fn pushed_hint_with(
+        &self,
+        table: &PushedTable,
+        priced: bool,
+    ) -> Result<IndexHint, MqdbError> {
         match &table.filter {
             Some(filter) if table.name == "blocks" => {
-                self.choose_best_hint(candidate_hints_for_where(filter), Some(filter))
+                let mut candidates = candidate_hints_for_where(filter);
+                if !priced {
+                    candidates.truncate(1);
+                }
+                self.choose_best_hint(candidates, Some(filter))
             }
             _ => Ok(IndexHint::FullScan),
         }
@@ -496,6 +536,26 @@ mod tests {
         "SELECT k.url, b.content FROM {k} k JOIN {b} b ON b.pre = k.block_id \
          WHERE k.url = 'u1' AND match(b.content, 'x')"
     )]
+    #[case(
+        "SELECT a.id FROM {d} a LEFT JOIN {d} b ON a.id = b.id AND b.id = a.block_count \
+         WHERE a.id = 0"
+    )]
+    #[case(
+        "SELECT a.id, c.id FROM {d} a LEFT JOIN {d} b ON a.id = b.id AND b.id = a.block_count \
+         LEFT JOIN {d} c ON b.id = c.id AND c.id = a.block_count WHERE a.id = 1"
+    )]
+    #[case(
+        "SELECT b.content FROM {b} b JOIN {d} d ON d.id = b.document_id \
+         WHERE b.block_type IN ('heading', lower('PARAGRAPH'))"
+    )]
+    #[case(
+        "SELECT b.content FROM {b} b JOIN {d} d ON d.id = b.document_id \
+         WHERE b.pre BETWEEN -1 AND 3"
+    )]
+    #[case(
+        "SELECT b.content FROM {b} b JOIN {d} d ON d.id = b.document_id WHERE b.pre BETWEEN 3 AND 1"
+    )]
+    #[case("SELECT a.id, b.id FROM {d} a LEFT JOIN {d} b ON a.id = b.id AND b.id = 99 LIMIT 1")]
     fn pushdown_matches_unpushed(#[case] sql: &str) {
         let store = store();
         let engine = SqlEngine::new(&store).unwrap();
@@ -536,5 +596,20 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("d: d.id = 0"), "{text}");
+    }
+
+    #[test]
+    fn empty_right_side_still_honours_the_row_cap() {
+        let store = store();
+        let engine = SqlEngine::new(&store)
+            .unwrap()
+            .with_limits(crate::QueryLimits {
+                max_intermediate_rows: Some(1),
+                ..Default::default()
+            });
+        let error = engine
+            .execute("SELECT * FROM documents a LEFT JOIN documents b ON a.id = b.id AND b.id = 99")
+            .unwrap_err();
+        assert!(error.to_string().contains("row"), "{error}");
     }
 }

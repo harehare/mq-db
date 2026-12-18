@@ -1115,7 +1115,7 @@ impl<'a> SqlEngine<'a> {
         // Only narrows the base scan: `emit` applies the whole WHERE.
         let base = pushdown.and_then(|p| p.tables.first());
         let base_hint = match base {
-            Some(t) => self.pushed_hint(t)?,
+            Some(t) => self.pushed_hint_with(t, false)?,
             None => IndexHint::FullScan,
         };
         let base_filter = base.and_then(|t| t.filter.as_ref());
@@ -1143,14 +1143,27 @@ impl<'a> SqlEngine<'a> {
                     None,
                 )?,
             };
-            let Some(first) = right.first() else {
-                return Ok(None);
-            };
-            let Some((left_key, right_key)) = find_equi_join_exprs(on, &columns, &first.columns)
+            // A pushed filter may empty the right side; its planned schema remains.
+            let Some(right_cols) = right
+                .first()
+                .map(|r| Arc::clone(&r.columns))
+                .or_else(|| pushed.map(|t| t.columns.clone()))
             else {
                 return Ok(None);
             };
-            let probe = HashProbe::new(&columns, right, left_key, right_key, on, *outer);
+            let Some((left_key, right_key)) = find_equi_join_exprs(on, &columns, &right_cols)
+            else {
+                return Ok(None);
+            };
+            let probe = HashProbe::new(
+                &columns,
+                right,
+                &right_cols,
+                left_key,
+                right_key,
+                on,
+                *outer,
+            );
             columns = Arc::clone(probe.columns());
             probes.push(probe);
         }
