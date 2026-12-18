@@ -360,7 +360,7 @@ fn paths_in(addr: &str) -> Vec<String> {
     rows.as_array()
         .unwrap()
         .iter()
-        .map(|r| r["path"].as_str().unwrap().to_owned())
+        .map(|r| r["path"].as_str().unwrap().replace('\\', "/"))
         .collect()
 }
 
@@ -2388,16 +2388,16 @@ fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
 }
 
 fn body_of(addr: &str, path: &str) -> Vec<String> {
+    // Stored paths use the platform separator; compare with `/`.
     let (_, rows) = post_sql(
         addr,
-        &format!(
-            "SELECT b.content FROM blocks b JOIN documents d ON d.id = b.document_id \
-             WHERE d.path = '{path}' AND b.block_type = 'paragraph' ORDER BY b.id"
-        ),
+        "SELECT d.path, b.content FROM blocks b JOIN documents d ON d.id = b.document_id \
+         WHERE b.block_type = 'paragraph' ORDER BY b.id",
     );
     rows.as_array()
         .map(|r| {
             r.iter()
+                .filter(|x| x["path"].as_str().unwrap_or("").replace('\\', "/") == path)
                 .map(|x| x["content"].as_str().unwrap_or("").to_owned())
                 .collect()
         })
