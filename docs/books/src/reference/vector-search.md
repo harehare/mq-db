@@ -27,13 +27,15 @@ It embeds the blocks that have no row in the table yet, in batches, and deletes 
 | `--api-key-env` | `OPENAI_API_KEY` | Name of the environment variable holding the key. The key is never read from the command line. |
 | `--table` | `embeddings` | Table with columns `content_hash`, `embedding`, `model` |
 | `--batch-size` | `64` | Texts per request |
+| `--concurrency` | `4` | Requests in flight at once; batches are stored in order |
+| `--cache-dir` (`MQ_DB_EMBED_CACHE`) | none | Directory that keeps each computed vector by model, dimensions and content hash, so `--rebuild`, a new table or a re-created store does not embed unchanged text again. A damaged or unwritable cache is skipped, never an error |
 | `--dimensions` | none | Forwarded to models that can shorten their vectors |
 | `--rebuild` | off | Replace every stored embedding |
 | `--no-index` | off | Do not build or refresh the [HNSW index](#hnsw-index) |
 
 The table remembers which model produced its vectors. Running with a different `--model` is refused, because vectors from different models cannot be compared; pass `--rebuild` or use another `--table`. A `--dimensions` that differs from the stored vector size is refused the same way.
 
-Search it with the query from [Searching](#searching), or with an [HNSW index](#hnsw-index) for large tables. Rate limits (429), request timeouts (408), server errors and network failures are retried twice with exponential backoff, waiting for `Retry-After` (up to 60 seconds) when the server sends it; other errors fail at once. Connecting is limited to 10 seconds, and waiting for the response to 60. Credentials and query strings in the endpoint URL are left out of error messages; text is sent to the configured endpoint, so use a local server for private documents.
+Search it with the query from [Searching](#searching), or with an [HNSW index](#hnsw-index) for large tables. Rate limits (429), request timeouts (408), server errors and network failures are retried twice with exponential backoff, waiting for `Retry-After` (up to 60 seconds) when the server sends it; other errors fail at once. Connecting is limited to 10 seconds, and waiting for the response to 60. A batch also ends at about 512 KB of text, whatever `--batch-size` says. Redirects are not followed, so the key cannot be sent to another host. Credentials and query strings in the endpoint URL are left out of error messages; text is sent to the configured endpoint, so use a local server for private documents.
 
 ## Bring your own embeddings
 
