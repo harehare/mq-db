@@ -43,7 +43,7 @@ windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Storag
 [dev-dependencies]
 tempfile = "3"
 rstest = "0.29"
-rusqlite = { version = "0.43", features = ["bundled", "functions"] }
+rusqlite = { version = "0.44", features = ["bundled", "functions"] }
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 proptest = "1.12.0"
 
