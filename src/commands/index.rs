@@ -17,6 +17,18 @@ pub(crate) fn index(args: IndexArgs) -> anyhow::Result<()> {
         #[cfg(feature = "watch")]
         watch_debounce_ms,
     } = args;
+    // Subscribe before reading anything, so an edit made while indexing is
+    // queued rather than lost.
+    #[cfg(feature = "watch")]
+    let early_watcher = if watch && paths.iter().all(|p| p.exists()) {
+        let mut cfg = mq_db::watch::WatchConfig::new(paths.clone(), recursive);
+        cfg.debounce = std::time::Duration::from_millis(watch_debounce_ms);
+        let watcher =
+            mq_db::watch::Watcher::start(cfg.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
+        Some((cfg, watcher))
+    } else {
+        None
+    };
     let files = mq_db::discover::collect_markdown_files(&paths, recursive);
     if files.is_empty() {
         if let Some(missing) = paths.iter().find(|p| !p.exists()) {
@@ -102,12 +114,17 @@ pub(crate) fn index(args: IndexArgs) -> anyhow::Result<()> {
     #[cfg(feature = "watch")]
     if watch {
         drop(store);
-        return watch_loop(
-            &output,
-            paths,
-            recursive,
-            std::time::Duration::from_millis(watch_debounce_ms),
-        );
+        let (cfg, watcher) = match early_watcher {
+            Some(w) => w,
+            None => {
+                let mut cfg = mq_db::watch::WatchConfig::new(paths, recursive);
+                cfg.debounce = std::time::Duration::from_millis(watch_debounce_ms);
+                let watcher = mq_db::watch::Watcher::start(cfg.clone())
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                (cfg, watcher)
+            }
+        };
+        return watch_loop(&output, cfg, watcher);
     }
 
     Ok(())
@@ -118,17 +135,13 @@ pub(crate) fn index(args: IndexArgs) -> anyhow::Result<()> {
 #[cfg(feature = "watch")]
 fn watch_loop(
     output: &std::path::Path,
-    paths: Vec<std::path::PathBuf>,
-    recursive: bool,
-    debounce: std::time::Duration,
+    cfg: mq_db::watch::WatchConfig,
+    watcher: mq_db::watch::Watcher,
 ) -> anyhow::Result<()> {
-    use mq_db::watch::{Poll, WatchConfig, Watcher, apply};
+    use mq_db::watch::{Poll, apply};
 
     let open =
         || DocumentStore::open(output).map_err(|e| anyhow::anyhow!("Failed to open store: {}", e));
-    let mut cfg = WatchConfig::new(paths, recursive);
-    cfg.debounce = debounce;
-    let watcher = Watcher::start(cfg.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
     let mut store = open()?;
     eprintln!("watching for changes (Ctrl-C to stop)");
     loop {

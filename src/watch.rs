@@ -97,7 +97,12 @@ fn to_root_form(roots: &[PathBuf], event_path: &Path) -> Option<PathBuf> {
                         .as_ref()
                         .and_then(|c| event.strip_prefix(c).ok().map(Path::to_path_buf))
                 })?;
-            Some((abs.components().count(), root.join(rel)))
+            let path = if rel.as_os_str().is_empty() {
+                root.clone()
+            } else {
+                root.join(rel)
+            };
+            Some((abs.components().count(), path))
         })
         .max_by_key(|(depth, _)| *depth)
         .map(|(_, p)| p)
@@ -243,7 +248,8 @@ pub fn apply(
         return store.reindex_changed(&paths);
     }
 
-    // Lost events: compare every file under the roots, and every stored one.
+    // Lost events: compare every file under the roots. Stored documents that
+    // are gone are removed; ones that merely fall outside discovery are left.
     let files = crate::discover::collect_markdown_files(&cfg.roots, cfg.recursive);
     let mut report = store.reindex_paths(&files, false)?;
     let present: std::collections::HashSet<&PathBuf> = files.iter().collect();
@@ -251,7 +257,7 @@ pub fn apply(
         .documents()
         .iter()
         .filter_map(|d| d.path.clone())
-        .filter(|p| under_roots(p) && !present.contains(p))
+        .filter(|p| under_roots(p) && !present.contains(p) && !p.exists())
         .collect();
     let removed = store.reindex_changed(&gone)?;
     report.removed.extend(removed.removed);
@@ -475,6 +481,31 @@ mod tests {
         let mut want = vec![a, fresh, outside];
         want.sort();
         assert_eq!(doc_paths(&store), want);
+    }
+
+    #[test]
+    fn a_rescan_never_imports_stored_non_markdown_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = md(&dir, "secret.txt", "top secret\n");
+        let mut store = DocumentStore::new();
+        store
+            .add_str_with_path("# Planted\n", Some(secret.clone()))
+            .unwrap();
+        let c = cfg(vec![dir.path().to_path_buf()]);
+        let batch = Batch {
+            paths: vec![],
+            rescan: true,
+        };
+        apply(&mut store, &c, &batch).unwrap();
+        let text = format!("{:?}", store.documents());
+        assert!(!text.contains("top secret"), "{text}");
+    }
+
+    #[test]
+    fn a_watched_file_root_maps_to_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = md(&dir, "one.md", "# One\n");
+        assert_eq!(to_root_form(std::slice::from_ref(&f), &f), Some(f));
     }
 
     /// Polls until `done`, or panics after a few seconds.

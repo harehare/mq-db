@@ -325,20 +325,35 @@ impl DocumentStore {
         let mut report = ReindexReport::default();
         let mut seen = HashSet::with_capacity(paths.len());
         let paths: Vec<&PathBuf> = paths.iter().filter(|p| seen.insert(*p)).collect();
-        let present: Vec<PathBuf> = paths
+        // Each read stays paired with its path: files may appear or vanish
+        // while the batch is processed.
+        let was_present: Vec<bool> = paths.iter().map(|p| !is_missing(p)).collect();
+        let to_read: Vec<PathBuf> = paths
             .iter()
-            .filter(|p| !is_missing(p))
-            .map(|p| (*p).clone())
+            .zip(&was_present)
+            .filter(|(_, present)| **present)
+            .map(|(p, _)| (*p).clone())
             .collect();
-        let mut contents = read_files_parallel(&present).into_iter();
+        let mut results = read_files_parallel(&to_read).into_iter();
+        let reads: Vec<Option<Result<String, MqdbError>>> = was_present
+            .iter()
+            .map(|present| if *present { results.next() } else { None })
+            .collect();
         let mut undo: Vec<Undo> = Vec::new();
 
-        for path in paths {
+        for (path, read) in paths.into_iter().zip(reads) {
             let position = self
                 .documents
                 .iter()
                 .position(|d| d.path.as_deref() == Some(path.as_path()));
-            if is_missing(path) {
+            // `None`: the file is gone.
+            let read = match read {
+                Some(Err(MqdbError::Io(e))) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Some(r) => Some(r),
+                None if is_missing(path) => None,
+                None => Some(std::fs::read_to_string(path).map_err(MqdbError::from)),
+            };
+            let Some(content) = read else {
                 if let Some(pos) = position {
                     let doc = self.documents.remove(pos);
                     let idx = self.doc_indexes.remove(pos);
@@ -347,8 +362,7 @@ impl DocumentStore {
                     undo.push(Undo::Removed(pos, Box::new(doc), idx, hash));
                 }
                 continue;
-            }
-            let content = contents.next().expect("one read per present path");
+            };
             let result = (|| -> Result<(), MqdbError> {
                 let content = content?;
                 let hash = hash_bytes(content.as_bytes());
