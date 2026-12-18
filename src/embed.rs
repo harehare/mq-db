@@ -15,8 +15,8 @@ pub struct EmbedConfig {
     pub batch_size: usize,
     /// Requests in flight at once.
     pub concurrency: usize,
-    /// Directory of computed vectors keyed by (model, dimensions, content
-    /// hash), so a rebuilt table or store does not pay for them again.
+    /// Directory of computed vectors keyed by (endpoint, model, dimensions,
+    /// content hash), so a rebuilt table or store does not pay for them again.
     pub cache_dir: Option<std::path::PathBuf>,
     /// Forwarded as `dimensions` to models that support shortening.
     pub dimensions: Option<usize>,
@@ -136,6 +136,9 @@ fn is_transient(e: &ureq::Error) -> bool {
 const FLUSH_BYTES: usize = 32 * 1024 * 1024;
 
 /// A text batch is cut short of `batch_size` once it holds this many bytes.
+/// Cached vectors read and written per group.
+const CACHE_GROUP: usize = 512;
+
 const MAX_BATCH_BYTES: usize = 512 * 1024;
 
 fn new_agent(cfg: &EmbedConfig) -> ureq::Agent {
@@ -240,9 +243,11 @@ fn batch_ranges(texts: &[&str], max_count: usize) -> Vec<std::ops::Range<usize>>
     out
 }
 
-/// Vectors on disk, one small file per (model, dimensions, content hash).
+/// Vectors on disk, one small file per (endpoint, model, dimensions, content
+/// hash). The endpoint is only hashed, so credentials in it never reach a path.
 struct VectorCache<'a> {
     dir: &'a std::path::Path,
+    endpoint: &'a str,
     model: &'a str,
     dimensions: Option<usize>,
 }
@@ -251,12 +256,21 @@ impl VectorCache<'_> {
     fn path(&self, content_hash: &str) -> std::path::PathBuf {
         use sha2::{Digest, Sha256};
         let mut h = Sha256::new();
+        h.update(b"mq-db-vector-cache-v2\0");
+        h.update(self.endpoint.trim_end_matches('/').as_bytes());
+        h.update([0]);
         h.update(self.model.as_bytes());
         h.update([0]);
         h.update(self.dimensions.map_or(0, |d| d + 1).to_le_bytes());
         h.update(content_hash.as_bytes());
         let name: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
         self.dir.join(&name[..2]).join(&name[2..])
+    }
+
+    /// Length of the cached vector, from the file size alone.
+    fn len(&self, content_hash: &str) -> Option<usize> {
+        let n = std::fs::metadata(self.path(content_hash)).ok()?.len() as usize;
+        (n > 0 && n.is_multiple_of(4)).then_some(n / 4)
     }
 
     /// A damaged or mis-sized file counts as a miss.
@@ -451,22 +465,14 @@ pub fn sync_embeddings(
 
     let cache = cfg.cache_dir.as_deref().map(|dir| VectorCache {
         dir,
+        endpoint: &cfg.endpoint,
         model: &cfg.model,
         dimensions: cfg.dimensions,
     });
     let mut failure = None;
-    // Rows to write: (hash, vector). Vectors from the cache come first.
+    // Rows to write: (hash, vector).
     let mut ready: Vec<(&str, Vec<f32>)> = Vec::new();
     let mut missing: Vec<&[String]> = Vec::new();
-    for row in &todo {
-        match cache.as_ref().and_then(|c| c.get(&row[0])) {
-            Some(v) if dims.is_none_or(|d| d == v.len()) => {
-                ready.push((&row[0], v));
-                report.cached += 1;
-            }
-            _ => missing.push(row),
-        }
-    }
     let mut store_rows = |ready: &mut Vec<(&str, Vec<f32>)>,
                           pending: &mut Vec<String>,
                           pending_bytes: &mut usize|
@@ -481,17 +487,46 @@ pub fn sync_embeddings(
             *pending_bytes += tuple.len();
             pending.push(tuple);
             report.embedded += 1;
-        }
-        if *pending_bytes >= FLUSH_BYTES {
-            flush(pending, pending_bytes)?;
+            if *pending_bytes >= FLUSH_BYTES {
+                flush(pending, pending_bytes)?;
+            }
         }
         progress(report.embedded, todo.len());
         Ok(())
     };
-    if dims.is_none() {
-        dims = ready.first().map(|(_, v)| v.len());
+
+    // Cached vectors are used only if they agree on one length. With no length
+    // known yet and cached sizes in conflict, none is used: the endpoint then
+    // decides, and its responses are checked like any other.
+    let mut use_cache = cache.is_some();
+    if let (Some(c), None) = (&cache, dims) {
+        let mut lens = todo.iter().filter_map(|r| c.len(&r[0]));
+        if let Some(first) = lens.next() {
+            use_cache = lens.all(|l| l == first);
+        }
+    }
+    let mut cached = 0usize;
+    for row in &todo {
+        let hit = cache
+            .as_ref()
+            .filter(|_| use_cache)
+            .and_then(|c| c.get(&row[0]))
+            .filter(|v| dims.is_none_or(|d| d == v.len()));
+        match hit {
+            Some(v) => {
+                dims.get_or_insert(v.len());
+                ready.push((&row[0], v));
+                cached += 1;
+                // Bounded groups keep memory flat on a warm rebuild.
+                if ready.len() >= CACHE_GROUP {
+                    store_rows(&mut ready, &mut pending, &mut pending_bytes)?;
+                }
+            }
+            None => missing.push(row),
+        }
     }
     store_rows(&mut ready, &mut pending, &mut pending_bytes)?;
+    report.cached = cached;
 
     let agent = new_agent(cfg);
     let texts: Vec<&str> = missing.iter().map(|r| r[1].as_str()).collect();
@@ -1389,6 +1424,7 @@ mod tests {
         let k = |model: &str, dimensions| {
             VectorCache {
                 dir: dir.path(),
+                endpoint: "http://a",
                 model,
                 dimensions,
             }
@@ -1402,10 +1438,76 @@ mod tests {
     }
 
     #[test]
+    fn the_cache_is_keyed_by_endpoint_without_leaking_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let k = |endpoint: &str| {
+            VectorCache {
+                dir: dir.path(),
+                endpoint,
+                model: "m",
+                dimensions: None,
+            }
+            .path("abc")
+        };
+        assert_ne!(k("http://a/v1"), k("http://b/v1"));
+        assert_eq!(k("http://a/v1"), k("http://a/v1/"));
+        assert!(
+            !k("http://user:secret@a/v1")
+                .to_string_lossy()
+                .contains("secret")
+        );
+    }
+
+    #[test]
+    fn a_cache_shared_by_two_endpoints_does_not_mix_vectors() {
+        let (a, _) = mock_server();
+        let (b, requests_b) = mock_server();
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with(&["# A\n\none\n"]);
+        let mut c = cfg(a);
+        c.cache_dir = Some(dir.path().to_path_buf());
+        sync_embeddings(&store, &c, "emb", |_, _| {}).unwrap();
+        c.endpoint = b;
+        c.rebuild = true;
+        let r = sync_embeddings(&store, &c, "emb", |_, _| {}).unwrap();
+        assert_eq!(r.cached, 0);
+        assert!(!requests_b.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn conflicting_cached_lengths_defer_to_the_endpoint() {
+        let (endpoint, requests) = mock_server();
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with(&["# A\n\none\n"]);
+        let mut c = cfg(endpoint.clone());
+        c.cache_dir = Some(dir.path().to_path_buf());
+        let cache = VectorCache {
+            dir: dir.path(),
+            endpoint: &endpoint,
+            model: &c.model,
+            dimensions: None,
+        };
+        let engine = SqlEngine::new(&store).unwrap();
+        let hashes = engine
+            .execute("SELECT DISTINCT content_hash FROM blocks")
+            .unwrap();
+        let rows = hashes.text_rows();
+        assert!(rows.len() >= 2);
+        cache.put(&rows[0][0], &[1.0, 2.0]);
+        cache.put(&rows[1][0], &[1.0, 2.0, 3.0]);
+        let r = sync_embeddings(&store, &c, "emb", |_, _| {}).unwrap();
+        assert_eq!(r.cached, 0);
+        assert!(!requests.lock().unwrap().is_empty());
+        let lens = engine.execute("SELECT count(*) FROM emb").unwrap();
+        assert_ne!(lens.text_rows()[0][0], "0");
+    }
+
+    #[test]
     fn a_cached_vector_of_the_wrong_size_is_a_miss() {
         let dir = tempfile::tempdir().unwrap();
         let cache = VectorCache {
             dir: dir.path(),
+            endpoint: "http://a",
             model: "m",
             dimensions: Some(2),
         };
