@@ -183,7 +183,7 @@ impl DocumentStore {
     pub(crate) fn append_table_rows_to_storage(
         &self,
         table_name: &str,
-        _new_rows: &[Vec<String>],
+        _new_rows: &[Vec<crate::storage::codec::Cell>],
         session: u64,
     ) -> Result<(), MqdbError> {
         let publish = !self.defer_to_commit(session);

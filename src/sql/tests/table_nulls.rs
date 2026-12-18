@@ -1,7 +1,7 @@
 use super::*;
 
-// A stored table keeps its cells as text, with its own marker for NULL. A NULL
-// written to a table must read back as NULL, and the text `NULL` as text.
+// A stored table keeps cells as optional text: NULL is its own state, never a
+// text value. A NULL written to a table must read back as NULL, and text as text.
 
 fn engine_with(store: &DocumentStore, sql: &[&str]) {
     let engine = SqlEngine::new(store).unwrap();
@@ -284,8 +284,8 @@ fn a_table_written_before_the_marker_still_reads_as_text() {
     {
         let mut guard = store.custom_tables.write().unwrap();
         let state = guard.get_mut("t").unwrap();
-        state.rows.push(vec!["1".into(), "NULL".into()]);
-        state.rows.push(vec!["2".into(), "a".into()]);
+        state.rows.push(vec![Some("1".into()), Some("NULL".into())]);
+        state.rows.push(vec![Some("2".into()), Some("a".into())]);
     }
     assert_eq!(
         texts(&store, "SELECT id, typeof(v) FROM t ORDER BY id"),
@@ -313,4 +313,72 @@ fn a_null_vector_cell_is_skipped_by_vector_search() {
         .execute("SELECT id FROM emb ORDER BY cosine_similarity(v, '[1,0]') DESC LIMIT 1")
         .unwrap();
     assert_eq!(out.text_rows(), vec![vec!["1".to_string()]]);
+}
+
+#[test]
+fn text_equal_to_the_old_marker_stays_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("marker.mq-db");
+    let mut store = DocumentStore::new();
+    store.add_str("# Doc\n\nbody\n").unwrap();
+    engine_with(
+        &store,
+        &[
+            "CREATE TABLE t (id INTEGER, v TEXT UNIQUE)",
+            "INSERT INTO t VALUES (1, CHR(1) || 'NULL'), (2, NULL), (3, NULL)",
+        ],
+    );
+    let check = |s: &DocumentStore| {
+        assert_eq!(
+            texts(s, "SELECT id, typeof(v) FROM t ORDER BY id"),
+            ["1|text", "2|null", "3|null"]
+        );
+        assert_eq!(
+            texts(s, "SELECT id FROM t WHERE v IS NULL ORDER BY id"),
+            ["2", "3"]
+        );
+    };
+    check(&store);
+    // The text takes part in UNIQUE like any other value.
+    let engine = SqlEngine::new(&store).unwrap();
+    assert!(
+        engine
+            .execute("INSERT INTO t VALUES (4, CHR(1) || 'NULL')")
+            .is_err()
+    );
+    store.save(&path).unwrap();
+    check(&DocumentStore::open(&path).unwrap());
+    check(&DocumentStore::open_lazy(&path).unwrap());
+}
+
+#[test]
+fn negating_the_minimum_integer_text_does_not_overflow() {
+    let store = DocumentStore::new();
+    engine_with(
+        &store,
+        &[
+            "CREATE TABLE t (v TEXT)",
+            "INSERT INTO t VALUES ('-9223372036854775808')",
+        ],
+    );
+    assert_eq!(texts(&store, "SELECT -v > 0 FROM t"), ["true"]);
+    engine_with(&store, &["UPDATE t SET v = -v"]);
+    assert_eq!(texts(&store, "SELECT v + 0 > 0 FROM t"), ["true"]);
+}
+
+#[test]
+fn window_sum_skips_non_numeric_text_like_plain_sum() {
+    let store = DocumentStore::new();
+    engine_with(
+        &store,
+        &[
+            "CREATE TABLE t (v TEXT)",
+            "INSERT INTO t VALUES ('9007199254740993'), ('n/a')",
+        ],
+    );
+    assert_eq!(texts(&store, "SELECT sum(v) FROM t"), ["9007199254740993"]);
+    assert_eq!(
+        texts(&store, "SELECT sum(v) OVER () FROM t"),
+        ["9007199254740993", "9007199254740993"]
+    );
 }

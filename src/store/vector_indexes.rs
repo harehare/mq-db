@@ -164,7 +164,7 @@ impl DocumentStore {
             if crate::sql::limits::stop() {
                 crate::sql::limits::check()?;
             }
-            let Some(vec) = row.get(col).and_then(|v| parse_vector_text(v)) else {
+            let Some(vec) = row.get(col).and_then(|v| parse_vector_text(v.as_deref()?)) else {
                 skipped += 1;
                 continue;
             };
@@ -214,7 +214,7 @@ impl DocumentStore {
         &self,
         table: &str,
         first_new_row: usize,
-        new_rows: &[Vec<String>],
+        new_rows: &[Vec<crate::storage::codec::Cell>],
     ) {
         let targets: Vec<(String, String, u32)> = self
             .vector_indexes
@@ -251,7 +251,7 @@ impl DocumentStore {
             // Cheap unless a search is holding the index right now.
             let idx = Arc::make_mut(&mut index);
             for (offset, row) in new_rows.iter().enumerate() {
-                if let Some(vec) = row.get(col).and_then(|v| parse_vector_text(v)) {
+                if let Some(vec) = row.get(col).and_then(|v| parse_vector_text(v.as_deref()?)) {
                     // A vector of the wrong length or with no direction is
                     // skipped, as when the index was built.
                     idx.insert((first_new_row + offset) as u32, &vec);
@@ -400,7 +400,7 @@ mod tests {
             .get_mut("emb")
             .unwrap()
             .rows
-            .push(vec!["x".into(), "[1,0,0,0]".into()]);
+            .push(vec![Some("x".into()), Some("[1,0,0,0]".into())]);
         assert_eq!(s.find_vector_index("emb", "v"), None);
         assert!(s.has_vector_index("emb_hnsw"), "still listed until dropped");
         assert!(!s.vector_index_list()[0].3, "reported as not current");

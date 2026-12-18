@@ -5,7 +5,7 @@ use super::expr::eval_expr;
 use super::limits;
 use super::output::QueryOutput;
 use super::rows::{
-    NULL_CELL, cell_text, cell_value, ident_value, qualify_row, require_unqualified,
+    Cell, cell_is_missing, cell_text, cell_value, ident_value, qualify_row, require_unqualified,
 };
 use super::value::{Row, Value};
 use crate::MqdbError;
@@ -42,11 +42,11 @@ fn target(twj: &TableWithJoins) -> Result<(String, String), MqdbError> {
     Ok((table, prefix))
 }
 
-fn row_of(columns: &[String], cells: &[String], prefix: &str) -> Row {
+fn row_of(columns: &[String], cells: &[Cell], prefix: &str) -> Row {
     qualify_row(
         Row {
             columns: columns.to_vec().into(),
-            values: cells.iter().map(|c| cell_value(c)).collect(),
+            values: cells.iter().map(cell_value).collect(),
         },
         prefix,
     )
@@ -115,7 +115,7 @@ impl SqlEngine<'_> {
         table: &str,
         prefix: &str,
         selection: Option<&Expr>,
-        edit: impl Fn(&Row, &mut Vec<String>) -> bool,
+        edit: impl Fn(&Row, &mut Vec<Cell>) -> bool,
     ) -> Result<usize, MqdbError> {
         // Serialize mutate+flush+rollback against other catalog writers.
         let _catalog_guard = self.store.catalog_commit.lock().unwrap();
@@ -267,17 +267,14 @@ fn resolve_assignments(
 fn check_constraints(
     table: &str,
     state: &CustomTableState,
-    rows: &[Vec<String>],
+    rows: &[Vec<Cell>],
 ) -> Result<(), MqdbError> {
     for row in rows {
         if limits::stop() {
             limits::check()?;
         }
         for &idx in &state.not_null {
-            if row
-                .get(idx)
-                .is_none_or(|v| v.is_empty() || v == "NULL" || v == NULL_CELL)
-            {
+            if cell_is_missing(row.get(idx)) {
                 return Err(MqdbError::SqlExec(format!(
                     "NOT NULL constraint failed: {}.{}",
                     table, state.columns[idx]
@@ -291,9 +288,9 @@ fn check_constraints(
             if limits::stop() {
                 limits::check()?;
             }
-            let key: Vec<&String> = group.iter().map(|&i| &row[i]).collect();
+            let key: Vec<&Cell> = group.iter().map(|&i| &row[i]).collect();
             // NULLs are distinct from each other, so a key holding one never clashes.
-            if key.iter().any(|c| *c == NULL_CELL) {
+            if key.iter().any(|c| c.is_none()) {
                 continue;
             }
             if !seen.insert(key) {

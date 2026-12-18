@@ -32,7 +32,7 @@ fn failed_append_publish_restores_page_pointers() {
         .get_mut("t")
         .unwrap()
         .rows
-        .push(vec!["c".to_string()]);
+        .push(vec![Some("c".to_string())]);
     assert!(store.append_table_rows_to_storage("t", &[], 0).is_err());
     store.rollback_appended_rows("t", 1);
     store
@@ -53,7 +53,7 @@ fn failed_append_publish_restores_page_pointers() {
     let reopened = DocumentStore::open(&db_path).unwrap();
     assert_eq!(
         reopened.custom_tables.read().unwrap()["t"].rows,
-        vec![vec!["a".to_string()], vec!["b".to_string()]]
+        vec![vec![Some("a".to_string())], vec![Some("b".to_string())]]
     );
 }
 
@@ -65,9 +65,9 @@ fn rollback_appended_rows_truncates_the_tail() {
         CustomTableState {
             columns: vec!["x".to_string()],
             rows: vec![
-                vec!["a".to_string()],
-                vec!["b".to_string()],
-                vec!["c".to_string()],
+                vec![Some("a".to_string())],
+                vec![Some("b".to_string())],
+                vec![Some("c".to_string())],
             ],
             first_row_page: 0,
             last_row_page: 0,
@@ -80,7 +80,7 @@ fn rollback_appended_rows_truncates_the_tail() {
     store.rollback_appended_rows("t", 2);
 
     let rows = store.custom_tables.read().unwrap()["t"].rows.clone();
-    assert_eq!(rows, vec![vec!["a".to_string()]]);
+    assert_eq!(rows, vec![vec![Some("a".to_string())]]);
 }
 
 #[test]
@@ -130,7 +130,7 @@ fn a_commit_that_reached_the_log_is_not_rolled_back() {
     let reopened = DocumentStore::open(&db).unwrap();
     assert_eq!(
         reopened.custom_tables.read().unwrap()["t"].rows,
-        [["a"], ["b"]]
+        [[Some("a".to_string())], [Some("b".to_string())]]
     );
 }
 
@@ -202,7 +202,10 @@ fn reopening_clears_an_uncertain_commit_and_can_be_retried() {
 
     assert!(store.reopen_if_uncertain().unwrap());
     store.execute_sql_mut("INSERT INTO t VALUES ('b')").unwrap();
-    assert_eq!(store.custom_tables.read().unwrap()["t"].rows, [["b"]]);
+    assert_eq!(
+        store.custom_tables.read().unwrap()["t"].rows,
+        [[Some("b".to_string())]]
+    );
     assert!(
         DocumentStore::open(&db).is_err(),
         "the writer lock is held again"
@@ -258,7 +261,10 @@ fn reopening_rewrites_a_commit_whose_sync_failed() {
                 .any(|op| matches!(op, Op::Sync { ino: synced } if *synced == ino)),
             "superblock synced"
         );
-        assert_eq!(store.custom_tables.read().unwrap()["t"].rows, [["a"]]);
+        assert_eq!(
+            store.custom_tables.read().unwrap()["t"].rows,
+            [[Some("a".to_string())]]
+        );
     }
 }
 

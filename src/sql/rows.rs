@@ -5,6 +5,7 @@ use super::value::{Row, Value};
 use crate::MqdbError;
 use crate::block::{Block, Properties, PropertyValue};
 use crate::document::Document;
+pub(super) use crate::storage::codec::Cell;
 use rustc_hash::FxHashMap;
 use sha2::{Digest, Sha256};
 use sqlparser::ast::{ObjectName, ObjectNamePart, Value as SqlValue};
@@ -341,25 +342,27 @@ pub(super) fn doc_to_row(doc: &Document) -> Row {
     }
 }
 
-/// What a stored table cell holds for `NULL`. Tables keep cells as text, so
-/// this is a marker no text value is expected to equal; files written before it
-/// existed hold the text `NULL`, which still reads back as that text.
-pub(super) const NULL_CELL: &str = "\u{1}NULL";
-
-/// The text a table stores for `value`.
-pub(super) fn cell_text(value: &Value) -> String {
+/// The cell a table stores for `value`.
+pub(super) fn cell_text(value: &Value) -> Cell {
     match value {
-        Value::Null => NULL_CELL.to_string(),
-        other => other.display(),
+        Value::Null => None,
+        other => Some(other.display()),
+    }
+}
+
+/// Whether a `NOT NULL` column rejects `cell`: NULL, or the empty / `NULL` text older files used for it.
+pub(super) fn cell_is_missing(cell: Option<&Cell>) -> bool {
+    match cell {
+        Some(Some(text)) => text.is_empty() || text == "NULL",
+        _ => true,
     }
 }
 
 /// The value of a stored table cell.
-pub(super) fn cell_value(cell: &str) -> Value {
-    if cell == NULL_CELL {
-        Value::Null
-    } else {
-        Value::str(cell)
+pub(super) fn cell_value(cell: &Cell) -> Value {
+    match cell {
+        None => Value::Null,
+        Some(text) => Value::str(text.as_str()),
     }
 }
 

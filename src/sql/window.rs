@@ -481,8 +481,8 @@ struct FrameAcc {
     end: usize,
     count: i64,
     any: bool,
+    sum_any: bool,
     int_sum: Option<i64>,
-    float_sum: f64,
     nums: usize,
     num_sum: f64,
     min: Option<Value>,
@@ -508,17 +508,12 @@ impl FrameAcc {
         self.any = true;
         // Text that reads as a number sums as one.
         let num = numeric(v.clone());
-        match &num {
-            Value::Int(i) => {
-                self.int_sum = self.int_sum.and_then(|s| s.checked_add(*i));
-                self.float_sum += *i as f64;
-            }
-            other => {
-                self.int_sum = None;
-                self.float_sum += other.as_f64().unwrap_or(0.0);
-            }
-        }
         if let Some(x) = num.as_f64() {
+            self.sum_any = true;
+            match &num {
+                Value::Int(i) => self.int_sum = self.int_sum.and_then(|s| s.checked_add(*i)),
+                _ => self.int_sum = None,
+            }
             self.nums += 1;
             self.num_sum += x;
         }
@@ -534,10 +529,10 @@ impl FrameAcc {
     fn value(&self, name: &str) -> Value {
         match name {
             "count" => Value::Int(self.count),
-            "sum" => match (self.any, self.int_sum) {
+            "sum" => match (self.sum_any, self.int_sum) {
                 (false, _) => Value::Null,
                 (true, Some(i)) => Value::Int(i),
-                (true, None) => Value::Float(self.float_sum),
+                (true, None) => Value::Float(self.num_sum),
             },
             "avg" if self.nums > 0 => Value::Float(self.num_sum / self.nums as f64),
             "min" => self.min.clone().unwrap_or(Value::Null),

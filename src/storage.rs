@@ -21,7 +21,7 @@ use crate::{
             CatalogData, CatalogEntry, CatalogSegment, CustomTableEntry, VectorIndexEntry,
             ViewEntry, append_catalog, read_catalog, read_catalog_segments, write_catalog,
         },
-        codec::{decode_block, decode_table_rows, encode_block, encode_table_rows},
+        codec::{Cell, decode_block, decode_table_rows, encode_block, encode_table_rows},
         page::{
             FILE_VERSION, PAGE_BODY_SIZE, PAGE_HEADER_SIZE, PAGE_TYPE_BLOCK_DATA, PAGE_TYPE_INDEX,
             PAGE_TYPE_OVERFLOW, PAGE_TYPE_TABLE_DATA, PAGE_TYPE_TABLE_DIR, PageFile, make_page,
@@ -1122,7 +1122,7 @@ impl Storage {
     /// Write a fresh chain of table-row pages, starting a brand-new table.
     /// Returns `(first_page, last_page)`, or `(0, 0)` if `rows` is empty
     /// (nothing written; 0 is never a valid page id).
-    pub fn write_table_rows(&mut self, rows: &[Vec<String>]) -> Result<(u32, u32), MqdbError> {
+    pub fn write_table_rows(&mut self, rows: &[Vec<Cell>]) -> Result<(u32, u32), MqdbError> {
         self.write_table_row_chunks(rows, PAGE_TYPE_TABLE_DATA)
     }
 
@@ -1132,7 +1132,7 @@ impl Storage {
     pub fn append_table_rows(
         &mut self,
         tail_page: u32,
-        rows: &[Vec<String>],
+        rows: &[Vec<Cell>],
     ) -> Result<u32, MqdbError> {
         if rows.is_empty() {
             return Ok(tail_page);
@@ -1148,7 +1148,7 @@ impl Storage {
     /// length of the chunk it holds, so a short chunk never needs padding.
     fn write_table_row_chunks(
         &mut self,
-        rows: &[Vec<String>],
+        rows: &[Vec<Cell>],
         head_page_type: u32,
     ) -> Result<(u32, u32), MqdbError> {
         if rows.is_empty() {
@@ -1191,7 +1191,7 @@ impl Storage {
     /// directory page (0 if empty) and the segments.
     pub(crate) fn write_table_segments(
         &mut self,
-        rows: &[Vec<String>],
+        rows: &[Vec<Cell>],
         old: &[RowSegment],
     ) -> Result<(u32, Vec<RowSegment>), MqdbError> {
         if rows.is_empty() {
@@ -1244,13 +1244,16 @@ impl Storage {
     /// Cut `rows` into segments of about `SEGMENT_TARGET_BYTES` and write each.
     fn write_segment_run(
         &mut self,
-        rows: &[Vec<String>],
+        rows: &[Vec<Cell>],
         out: &mut Vec<RowSegment>,
     ) -> Result<(), MqdbError> {
         let mut start = 0usize;
         let mut bytes = 0usize;
         for (i, row) in rows.iter().enumerate() {
-            bytes += row.iter().map(|c| c.len() + 4).sum::<usize>();
+            bytes += row
+                .iter()
+                .map(|c| c.as_ref().map_or(0, String::len) + 4)
+                .sum::<usize>();
             let count = i + 1 - start;
             if bytes >= SEGMENT_TARGET_BYTES || count >= MAX_SEGMENT_ROWS || i + 1 == rows.len() {
                 let (first, _) =
@@ -1294,7 +1297,7 @@ impl Storage {
         first_page: u32,
         num_rows: u32,
         num_cols: usize,
-    ) -> Result<Vec<Vec<String>>, MqdbError> {
+    ) -> Result<Vec<Vec<Cell>>, MqdbError> {
         Ok(self.read_table(first_page, num_rows, num_cols)?.0)
     }
 
@@ -1305,7 +1308,7 @@ impl Storage {
         first_page: u32,
         num_rows: u32,
         num_cols: usize,
-    ) -> Result<(Vec<Vec<String>>, Vec<RowSegment>), MqdbError> {
+    ) -> Result<(Vec<Vec<Cell>>, Vec<RowSegment>), MqdbError> {
         if first_page == 0 || num_rows == 0 {
             return Ok((Vec::new(), Vec::new()));
         }

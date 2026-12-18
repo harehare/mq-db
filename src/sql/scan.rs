@@ -492,7 +492,7 @@ impl<'a> SqlEngine<'a> {
                     let row = qualify_row(
                         Row {
                             columns: state.columns.clone().into(),
-                            values: row_vals.iter().map(|v| cell_value(v)).collect(),
+                            values: row_vals.iter().map(cell_value).collect(),
                         },
                         prefix,
                     );
