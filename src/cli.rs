@@ -114,6 +114,18 @@ pub(crate) struct IndexArgs {
     /// the indexed paths (only applies when --output already exists)
     #[arg(long)]
     pub(crate) prune: bool,
+
+    /// After indexing, keep running and update the store as the files
+    /// change. Holds the store's write lock, so no other writer (such as
+    /// `serve --writable`) can use it meanwhile. Stop with Ctrl-C.
+    #[cfg(feature = "watch")]
+    #[arg(long)]
+    pub(crate) watch: bool,
+
+    /// Quiet time after the last change before --watch updates the store
+    #[cfg(feature = "watch")]
+    #[arg(long, default_value_t = 300, value_name = "MS", requires = "watch")]
+    pub(crate) watch_debounce_ms: u64,
 }
 
 #[derive(Args)]

@@ -55,6 +55,8 @@ pub mod store;
 pub mod tui;
 pub mod vector;
 pub mod wal;
+#[cfg(feature = "watch")]
+pub mod watch;
 
 pub use document::Document;
 pub use error::MqdbError;

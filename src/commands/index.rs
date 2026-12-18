@@ -12,6 +12,10 @@ pub(crate) fn index(args: IndexArgs) -> anyhow::Result<()> {
         no_spans,
         tokenizer,
         prune,
+        #[cfg(feature = "watch")]
+        watch,
+        #[cfg(feature = "watch")]
+        watch_debounce_ms,
     } = args;
     let files = mq_db::discover::collect_markdown_files(&paths, recursive);
     if files.is_empty() {
@@ -95,7 +99,75 @@ pub(crate) fn index(args: IndexArgs) -> anyhow::Result<()> {
         output.display()
     );
 
+    #[cfg(feature = "watch")]
+    if watch {
+        drop(store);
+        return watch_loop(
+            &output,
+            paths,
+            recursive,
+            std::time::Duration::from_millis(watch_debounce_ms),
+        );
+    }
+
     Ok(())
+}
+
+/// Keeps `output` current until interrupted. Each batch of changes is one
+/// flush; if a flush fails the store is reopened, which also clears its error.
+#[cfg(feature = "watch")]
+fn watch_loop(
+    output: &std::path::Path,
+    paths: Vec<std::path::PathBuf>,
+    recursive: bool,
+    debounce: std::time::Duration,
+) -> anyhow::Result<()> {
+    use mq_db::watch::{Poll, WatchConfig, Watcher, apply};
+
+    let open =
+        || DocumentStore::open(output).map_err(|e| anyhow::anyhow!("Failed to open store: {}", e));
+    let mut cfg = WatchConfig::new(paths, recursive);
+    cfg.debounce = debounce;
+    let watcher = Watcher::start(cfg.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mut store = open()?;
+    eprintln!("watching for changes (Ctrl-C to stop)");
+    loop {
+        let Poll::Batch(batch) = watcher.poll(std::time::Duration::from_secs(1)) else {
+            continue;
+        };
+        match apply(&mut store, &cfg, &batch) {
+            Ok(report) => {
+                for path in &report.added {
+                    eprintln!("  + {}", path.display());
+                }
+                for path in &report.updated {
+                    eprintln!("  ~ {}", path.display());
+                }
+                for path in &report.removed {
+                    eprintln!("  - {}", path.display());
+                }
+                for (path, err) in &report.failed {
+                    eprintln!("  ✗ {}: {}", path.display(), err);
+                }
+            }
+            Err(e) => {
+                eprintln!("update failed, reopening the store: {e}");
+                drop(store);
+                store = open()?;
+                // What the failed batch held is compared again.
+                if let Err(e) = apply(
+                    &mut store,
+                    &cfg,
+                    &mq_db::watch::Batch {
+                        paths: Vec::new(),
+                        rescan: true,
+                    },
+                ) {
+                    anyhow::bail!("update failed again: {e}");
+                }
+            }
+        }
+    }
 }
 
 #[cfg(feature = "embed")]
