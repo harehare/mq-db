@@ -15,7 +15,7 @@ use super::profile;
 use super::pushdown::Pushdown;
 use super::rewrite::fold_constants;
 use super::rows::{
-    BlockRowBuilder, QUERY_NEEDS, block_anchors, doc_to_row, ident_value, link_rows,
+    BlockRowBuilder, QUERY_COLUMNS, QUERY_NEEDS, block_anchors, doc_to_row, ident_value, link_rows,
     qualified_block_columns, qualify_row,
 };
 use super::value::{Row, Value};
@@ -44,12 +44,17 @@ impl<'a> SqlEngine<'a> {
             }]);
         }
         // Factors are numbered as in `Pushdown::tables`.
+        let joined = from.len() > 1 || !from[0].joins.is_empty();
         let table_rows = |index: usize, factor: &TableFactor, hint, zone_filter| {
             let pushed = pushdown.and_then(|p| p.tables.get(index));
-            match pushed.and_then(|t| Some((t, t.filter.as_ref()?))) {
+            let mut rows = match pushed.and_then(|t| Some((t, t.filter.as_ref()?))) {
                 Some((table, filter)) => self.pushed_rows(table, filter),
                 None => self.table_rows_with_hint(factor, hint, zone_filter),
+            }?;
+            if joined {
+                prune_to_referenced(&mut rows);
             }
+            Ok::<_, MqdbError>(rows)
         };
         let mut factor_index = 0;
         let mut rows = if matches!(from[0].relation, TableFactor::UNNEST { .. }) {
@@ -515,6 +520,8 @@ impl<'a> SqlEngine<'a> {
         }
         self.view_stack.borrow_mut().push(name.to_string());
         let outer_needs = QUERY_NEEDS.with(std::cell::Cell::get);
+        // The view body names columns the outer statement does not.
+        let outer_columns = QUERY_COLUMNS.with(|c| c.replace(None));
         let result = (|| {
             let stmt = Parser::parse_sql(&GenericDialect {}, sql_text)
                 .map_err(|e| MqdbError::SqlParse(e.to_string()))?
@@ -529,6 +536,7 @@ impl<'a> SqlEngine<'a> {
             self.exec_query(query)
         })();
         QUERY_NEEDS.with(|c| c.set(outer_needs));
+        QUERY_COLUMNS.with(|c| *c.borrow_mut() = outer_columns);
         self.view_stack.borrow_mut().pop();
         result
     }
@@ -671,4 +679,53 @@ fn json_array_elements(v: &Value) -> Result<Vec<Value>, MqdbError> {
             nested => Value::str(nested.to_string()),
         })
         .collect())
+}
+
+/// Drops the columns the statement never mentions, so a join copies fewer values.
+pub(super) fn prune_to_referenced(rows: &mut [Row]) {
+    #[cfg(test)]
+    if super::rows::PRUNING_OFF.with(std::cell::Cell::get) {
+        return;
+    }
+    let Some(referenced) = QUERY_COLUMNS.with(|c| c.borrow().clone()) else {
+        return;
+    };
+    let Some(first) = rows.first() else {
+        return;
+    };
+    let mut keep: Vec<bool> = first
+        .columns
+        .iter()
+        .map(|c| {
+            referenced.contains(
+                c.rsplit('.')
+                    .next()
+                    .unwrap_or(c)
+                    .to_ascii_lowercase()
+                    .as_str(),
+            )
+        })
+        .collect();
+    if keep.iter().all(|&k| k) || !rows.iter().all(|r| Arc::ptr_eq(&r.columns, &first.columns)) {
+        return;
+    }
+    // A row with no columns would look like a missing schema.
+    if !keep.contains(&true) {
+        keep[0] = true;
+    }
+    let columns: Arc<[String]> = first
+        .columns
+        .iter()
+        .zip(&keep)
+        .filter(|&(_, &k)| k)
+        .map(|(c, _)| c.clone())
+        .collect();
+    for row in rows {
+        let mut i = 0;
+        row.values.retain(|_| {
+            i += 1;
+            keep[i - 1]
+        });
+        row.columns = Arc::clone(&columns);
+    }
 }

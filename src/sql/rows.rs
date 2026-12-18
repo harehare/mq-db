@@ -79,6 +79,22 @@ thread_local! {
         const { std::cell::Cell::new(ColumnNeeds::ALL) };
 }
 
+/// Short lowercase names of every column a `SELECT` statement mentions.
+pub(super) type ReferencedColumns = Arc<rustc_hash::FxHashSet<Box<str>>>;
+
+thread_local! {
+    /// `None` unless the statement is a `SELECT` whose columns are all named,
+    /// so the rows joined may be cut down to them.
+    pub(super) static QUERY_COLUMNS: std::cell::RefCell<Option<ReferencedColumns>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Lets tests run a query with and without column pruning.
+    pub(super) static PRUNING_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// SHA-256 over `block_type`, a NUL and `content`, as 64 hex digits.
 fn content_hash(block: &Block) -> String {
     let mut hasher = Sha256::new();
