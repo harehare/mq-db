@@ -152,11 +152,13 @@ pub(super) fn eval_expr(expr: &Expr, row: &Row) -> Value {
             expr,
             negated,
             pattern,
+            escape_char: esc,
             ..
         } => like_values(
             &lowercase(eval_expr(expr, row)),
             &lowercase(eval_expr(pattern, row)),
             *negated,
+            escape_char(esc),
         ),
         Expr::IsDistinctFrom(a, b) => {
             Value::Bool(!null_safe_eq(&eval_expr(a, row), &eval_expr(b, row)))
@@ -179,8 +181,14 @@ pub(super) fn eval_expr(expr: &Expr, row: &Row) -> Value {
             expr,
             negated,
             pattern,
+            escape_char: esc,
             ..
-        } => like_values(&eval_expr(expr, row), &eval_expr(pattern, row), *negated),
+        } => like_values(
+            &eval_expr(expr, row),
+            &eval_expr(pattern, row),
+            *negated,
+            escape_char(esc),
+        ),
         Expr::RLike {
             expr,
             negated,
@@ -219,12 +227,27 @@ pub(super) fn eval_expr(expr: &Expr, row: &Row) -> Value {
     }
 }
 
-pub(super) fn like_values(val: &Value, pat: &Value, negated: bool) -> Value {
+/// The `ESCAPE` character of a `LIKE`, if it names one.
+pub(super) fn escape_char(escape: &Option<Box<Expr>>) -> Option<char> {
+    let e = escape.as_deref()?;
+    eval_expr(
+        e,
+        &Row {
+            columns: vec![].into(),
+            values: vec![],
+        },
+    )
+    .as_str()?
+    .chars()
+    .next()
+}
+
+pub(super) fn like_values(val: &Value, pat: &Value, negated: bool, escape: Option<char>) -> Value {
     if val.is_null() || pat.is_null() {
         return Value::Null;
     }
     match (val, pat) {
-        (Value::Str(s), Value::Str(p)) => Value::Bool(like_match_str(s, p) != negated),
+        (Value::Str(s), Value::Str(p)) => Value::Bool(like_match_str(s, p, escape) != negated),
         _ => Value::Bool(false),
     }
 }
@@ -347,15 +370,13 @@ fn eval_position(expr: &Expr, r#in: &Expr, row: &Row) -> Value {
         (Some(needle), Some(haystack)) => {
             let hay_chars: Vec<char> = haystack.chars().collect();
             let needle_chars: Vec<char> = needle.chars().collect();
-            if needle_chars.is_empty() {
+            if needle_chars.is_empty() || needle_chars.len() > hay_chars.len() {
                 return Value::Int(0);
             }
-            for i in 0..=hay_chars.len().saturating_sub(needle_chars.len()) {
-                if hay_chars[i..i + needle_chars.len()] == needle_chars[..] {
-                    return Value::Int(i as i64 + 1);
-                }
-            }
-            Value::Int(0)
+            hay_chars
+                .windows(needle_chars.len())
+                .position(|w| w == needle_chars.as_slice())
+                .map_or(Value::Int(0), |i| Value::Int(i as i64 + 1))
         }
         _ => Value::Null,
     }

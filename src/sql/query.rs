@@ -1328,6 +1328,11 @@ impl<'a> SqlEngine<'a> {
         expr: &Expr,
         outer_row: Option<&Row>,
     ) -> Result<Expr, MqdbError> {
+        if let Some(r) = super::analysis::map_null_safe_operands(expr, &mut |e| {
+            self.resolve_subqueries(e, outer_row)
+        }) {
+            return r;
+        }
         match expr {
             Expr::BinaryOp { left, op, right } => Ok(Expr::BinaryOp {
                 left: Box::new(self.resolve_subqueries(left, outer_row)?),

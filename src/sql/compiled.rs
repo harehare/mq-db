@@ -3,9 +3,9 @@
 
 use super::aggregate::is_aggregate_name;
 use super::expr::{
-    and_values, between_values, binary_values, call_function_aliased, eval_cast, eval_expr,
-    first_arg_alias, function_arg_exprs, function_name, in_values, like_values, not_value,
-    or_values, rlike_values,
+    and_values, between_values, binary_values, call_function_aliased, escape_char, eval_cast,
+    eval_expr, first_arg_alias, function_arg_exprs, function_name, in_values, like_values,
+    not_value, or_values, rlike_values,
 };
 use super::rows::eval_sql_value;
 use super::value::{Row, Value, canonical_int, resolve_column};
@@ -77,7 +77,7 @@ enum Node<'e> {
     InList(Box<Node<'e>>, Vec<Node<'e>>, bool),
     InSet(Box<Node<'e>>, FxHashSet<SetKey>, bool),
     Between(Box<Node<'e>>, Box<Node<'e>>, Box<Node<'e>>, bool),
-    Like(Box<Node<'e>>, Box<Node<'e>>, bool),
+    Like(Box<Node<'e>>, Box<Node<'e>>, bool, Option<char>),
     RLike(Box<Node<'e>>, Box<Node<'e>>, bool),
     Func(&'e Function, Option<String>, Vec<Node<'e>>),
     Cast(Box<Node<'e>>, &'e DataType),
@@ -152,8 +152,9 @@ fn compile<'e>(expr: &'e Expr, columns: &[String]) -> Node<'e> {
             expr,
             negated,
             pattern,
+            escape_char: esc,
             ..
-        } => Node::Like(sub(expr), sub(pattern), *negated),
+        } => Node::Like(sub(expr), sub(pattern), *negated, escape_char(esc)),
         Expr::RLike {
             expr,
             negated,
@@ -224,7 +225,9 @@ impl Node<'_> {
             Node::Between(e, lo, hi, negated) => {
                 between_values(&e.eval(row), &lo.eval(row), &hi.eval(row), *negated)
             }
-            Node::Like(e, p, negated) => like_values(&e.eval(row), &p.eval(row), *negated),
+            Node::Like(e, p, negated, esc) => {
+                like_values(&e.eval(row), &p.eval(row), *negated, *esc)
+            }
             Node::RLike(e, p, negated) => rlike_values(&e.eval(row), &p.eval(row), *negated),
             Node::Func(f, alias, args) => {
                 let args: Vec<Value> = args.iter().map(|a| a.eval(row)).collect();

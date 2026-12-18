@@ -3,7 +3,7 @@
 use super::analysis::{validate_expr_columns, value_to_expr};
 use super::compiled::CompiledExpr;
 use super::engine::SqlEngine;
-use super::expr::eval_expr;
+use super::expr::{eval_expr, function_arg_exprs};
 use super::limits;
 use super::output::QueryOutput;
 use super::result_ops::{
@@ -15,8 +15,9 @@ use super::window::HIDDEN_PREFIX;
 use crate::MqdbError;
 use rustc_hash::FxHashMap;
 use sqlparser::ast::{
-    DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
-    GroupByExpr, OrderByExpr, OrderByKind, Select, SelectItem,
+    CaseWhen, DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr,
+    FunctionArgumentList, FunctionArguments, GroupByExpr, InTarget, OrderByExpr, OrderByKind,
+    Select, SelectItem,
 };
 use std::sync::Arc;
 
@@ -349,6 +350,7 @@ impl Acc {
                     };
                 }
             }
+            Acc::Min(_) | Acc::Max(_) if v.is_null() => {}
             Acc::Min(cur) => {
                 let keep = cur.as_ref().is_some_and(|c| cmp_or_equal(c, &v).is_le());
                 if !keep {
@@ -400,24 +402,126 @@ fn substitute_having_expr(
             agg_value,
         ))
     };
+    if let Some(r) = super::analysis::map_null_safe_operands(expr, &mut |e| {
+        Ok::<_, std::convert::Infallible>(*sub(e))
+    }) {
+        return r.unwrap_or_else(|e| match e {});
+    }
+    if !matches!(expr, Expr::Function(f) if is_aggregate_name(&func_name(f)))
+        && let Some(ki) = group_by_exprs
+            .iter()
+            .position(|g| expr_structurally_eq(g, expr))
+    {
+        return value_to_expr(key_vals.get(ki).unwrap_or(&Value::Null));
+    }
     match expr {
         Expr::Function(f) if is_aggregate_name(&func_name(f)) => value_to_expr(&agg_value(f)),
+        Expr::In {
+            expr: e,
+            target: InTarget::List(list),
+            negated,
+            global,
+        } => Expr::In {
+            expr: sub(e),
+            target: InTarget::List(list.iter().map(|x| *sub(x)).collect()),
+            negated: *negated,
+            global: *global,
+        },
+        Expr::Between {
+            expr: e,
+            negated,
+            low,
+            high,
+        } => Expr::Between {
+            expr: sub(e),
+            negated: *negated,
+            low: sub(low),
+            high: sub(high),
+        },
+        Expr::Like {
+            negated,
+            any,
+            expr: e,
+            pattern,
+            escape_char,
+        } => Expr::Like {
+            negated: *negated,
+            any: *any,
+            expr: sub(e),
+            pattern: sub(pattern),
+            escape_char: escape_char.clone(),
+        },
+        Expr::RLike {
+            negated,
+            expr: e,
+            pattern,
+            regexp,
+        } => Expr::RLike {
+            negated: *negated,
+            expr: sub(e),
+            pattern: sub(pattern),
+            regexp: *regexp,
+        },
+        Expr::Cast {
+            kind,
+            expr: e,
+            data_type,
+            format,
+        } => Expr::Cast {
+            kind: kind.clone(),
+            expr: sub(e),
+            data_type: data_type.clone(),
+            format: format.clone(),
+        },
+        Expr::Case {
+            case_token,
+            end_token,
+            operand,
+            conditions,
+            else_result,
+        } => Expr::Case {
+            case_token: case_token.clone(),
+            end_token: end_token.clone(),
+            operand: operand.as_deref().map(sub),
+            conditions: conditions
+                .iter()
+                .map(|w| CaseWhen {
+                    condition: *sub(&w.condition),
+                    result: *sub(&w.result),
+                })
+                .collect(),
+            else_result: else_result.as_deref().map(sub),
+        },
         Expr::BinaryOp { left, op, right } => Expr::BinaryOp {
             left: sub(left),
             op: op.clone(),
             right: sub(right),
         },
         Expr::Nested(inner) => Expr::Nested(sub(inner)),
+        Expr::IsNull(inner) => Expr::IsNull(sub(inner)),
+        Expr::IsNotNull(inner) => Expr::IsNotNull(sub(inner)),
         Expr::UnaryOp { op, expr: inner } => Expr::UnaryOp {
             op: *op,
             expr: sub(inner),
         },
         other => {
-            if let Some(ki) = group_by_exprs
-                .iter()
-                .position(|g| expr_structurally_eq(g, other))
+            if let Expr::Function(f) = other
+                && let FunctionArguments::List(al) = &f.args
             {
-                value_to_expr(key_vals.get(ki).unwrap_or(&Value::Null))
+                let args = al
+                    .args
+                    .iter()
+                    .map(|a| match a {
+                        FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => {
+                            FunctionArg::Unnamed(FunctionArgExpr::Expr(*sub(e)))
+                        }
+                        other => other.clone(),
+                    })
+                    .collect();
+                Expr::Function(Function {
+                    args: FunctionArguments::List(FunctionArgumentList { args, ..al.clone() }),
+                    ..f.clone()
+                })
             } else {
                 other.clone()
             }
@@ -426,6 +530,11 @@ fn substitute_having_expr(
 }
 
 fn collect_having_aggregates(expr: &Expr, out: &mut Vec<Function>) {
+    if let Some(ops) = super::analysis::null_safe_operands(expr) {
+        ops.into_iter()
+            .for_each(|e| collect_having_aggregates(e, out));
+        return;
+    }
     match expr {
         Expr::Function(f) if is_aggregate_name(&func_name(f)) => {
             if !out.contains(f) {
@@ -436,8 +545,50 @@ fn collect_having_aggregates(expr: &Expr, out: &mut Vec<Function>) {
             collect_having_aggregates(left, out);
             collect_having_aggregates(right, out);
         }
-        Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } => {
+        Expr::Nested(inner)
+        | Expr::IsNull(inner)
+        | Expr::IsNotNull(inner)
+        | Expr::UnaryOp { expr: inner, .. } => {
             collect_having_aggregates(inner, out);
+        }
+        Expr::Function(f) => {
+            for e in function_arg_exprs(f) {
+                collect_having_aggregates(e, out);
+            }
+        }
+        Expr::In {
+            expr,
+            target: InTarget::List(list),
+            ..
+        } => {
+            collect_having_aggregates(expr, out);
+            list.iter().for_each(|e| collect_having_aggregates(e, out));
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            for e in [expr, low, high] {
+                collect_having_aggregates(e, out);
+            }
+        }
+        Expr::Like { expr, pattern, .. } | Expr::RLike { expr, pattern, .. } => {
+            collect_having_aggregates(expr, out);
+            collect_having_aggregates(pattern, out);
+        }
+        Expr::Cast { expr, .. } => collect_having_aggregates(expr, out),
+        Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            for e in operand.iter().chain(else_result) {
+                collect_having_aggregates(e, out);
+            }
+            for w in conditions {
+                collect_having_aggregates(&w.condition, out);
+                collect_having_aggregates(&w.result, out);
+            }
         }
         _ => {}
     }

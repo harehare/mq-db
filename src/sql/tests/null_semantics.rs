@@ -676,3 +676,203 @@ fn comparisons_with_null_match_duckdb() {
         failures.join("\n")
     );
 }
+
+fn rows(engine: &SqlEngine, sql: &str) -> Vec<String> {
+    let out = engine.execute(sql).unwrap();
+    out.text_rows().iter().map(|r| r.join("|")).collect()
+}
+
+#[test]
+fn null_safe_predicates_resolve_subqueries() {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    setup(&engine);
+    assert_eq!(
+        rows(
+            &engine,
+            "SELECT id FROM t WHERE s IS DISTINCT FROM (SELECT 'x') ORDER BY id"
+        ),
+        ["2", "3", "5"]
+    );
+    assert_eq!(
+        rows(
+            &engine,
+            "SELECT id FROM t WHERE (a = 1) IS TRUE AND s IS NOT DISTINCT FROM (SELECT 'y') ORDER BY id"
+        ),
+        ["2"]
+    );
+    // Correlated reference inside a null-safe predicate.
+    assert_eq!(
+        rows(
+            &engine,
+            "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM l WHERE l.k IS NOT DISTINCT FROM t.a AND l.v = 'a') ORDER BY id"
+        ),
+        ["1", "2"]
+    );
+    engine.execute("CREATE TABLE jobs (status TEXT)").unwrap();
+    engine
+        .execute("INSERT INTO jobs VALUES ('done'), ('new')")
+        .unwrap();
+    engine
+        .execute("DELETE FROM jobs WHERE status IS DISTINCT FROM (SELECT 'done')")
+        .unwrap();
+    assert_eq!(rows(&engine, "SELECT status FROM jobs"), ["done"]);
+}
+
+#[test]
+fn ilike_and_like_honor_escape() {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    engine.execute("CREATE TABLE files (name TEXT)").unwrap();
+    engine
+        .execute("INSERT INTO files VALUES ('tmp_old'), ('tmp!old'), ('TMP_x')")
+        .unwrap();
+    assert_eq!(
+        rows(
+            &engine,
+            "SELECT name FROM files WHERE name ILIKE 'tmp!_%' ESCAPE '!' ORDER BY name"
+        ),
+        ["TMP_x", "tmp_old"]
+    );
+    assert_eq!(
+        rows(
+            &engine,
+            "SELECT name FROM files WHERE name NOT ILIKE 'tmp!_%' ESCAPE '!'"
+        ),
+        ["tmp!old"]
+    );
+    assert_eq!(
+        rows(
+            &engine,
+            "SELECT name FROM files WHERE name LIKE 'tmp!_%' ESCAPE '!' ORDER BY name"
+        ),
+        ["TMP_x", "tmp_old"]
+    );
+    engine
+        .execute("DELETE FROM files WHERE name ILIKE 'tmp!_%' ESCAPE '!'")
+        .unwrap();
+    assert_eq!(rows(&engine, "SELECT name FROM files"), ["tmp!old"]);
+}
+
+#[test]
+fn count_position_miss_does_not_panic() {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    assert_eq!(rows(&engine, "SELECT count(position('abc' IN 'a'))"), ["1"]);
+}
+
+#[test]
+fn having_null_safe_predicates_use_group_keys() {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    setup(&engine);
+    assert_eq!(
+        rows(
+            &engine,
+            "SELECT a, count(*) FROM t GROUP BY a HAVING a IS NOT DISTINCT FROM NULL"
+        ),
+        ["NULL|2"]
+    );
+    assert_eq!(
+        rows(
+            &engine,
+            "SELECT a, count(*) FROM t GROUP BY a HAVING a IS DISTINCT FROM NULL ORDER BY a"
+        ),
+        ["1|2", "2|1"]
+    );
+    assert_eq!(
+        rows(
+            &engine,
+            "SELECT a FROM t GROUP BY a HAVING (count(*) > 1) IS TRUE ORDER BY a"
+        ),
+        ["NULL", "1"]
+    );
+}
+
+#[test]
+fn having_is_null_uses_group_keys() {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    setup(&engine);
+    assert_eq!(
+        rows(
+            &engine,
+            "SELECT a, count(*) FROM t GROUP BY a HAVING a IS NULL"
+        ),
+        ["NULL|2"]
+    );
+    assert_eq!(
+        rows(
+            &engine,
+            "SELECT a, count(*) FROM t GROUP BY a HAVING a IS NOT NULL ORDER BY a"
+        ),
+        ["1|2", "2|1"]
+    );
+    assert_eq!(
+        rows(
+            &engine,
+            "SELECT a FROM t GROUP BY a HAVING (count(b) > 0) IS TRUE ORDER BY a"
+        ),
+        ["NULL", "1"]
+    );
+}
+
+#[test]
+fn min_max_skip_null() {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    setup(&engine);
+    assert_eq!(
+        rows(
+            &engine,
+            "SELECT a, min(b), max(b) FROM t GROUP BY a ORDER BY a"
+        ),
+        ["NULL|1|1", "1|1|2", "2|NULL|NULL"]
+    );
+}
+
+#[test]
+fn having_reaches_function_arguments() {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    setup(&engine);
+    assert_eq!(
+        rows(
+            &engine,
+            "SELECT a FROM t GROUP BY a HAVING nullif(count(b), 0) IS NOT NULL ORDER BY a"
+        ),
+        ["NULL", "1"]
+    );
+    assert_eq!(
+        rows(
+            &engine,
+            "SELECT a FROM t GROUP BY a HAVING coalesce(a, 0) = 0"
+        ),
+        ["NULL"]
+    );
+}
+
+#[test]
+fn having_reaches_in_between_like_case_cast() {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    setup(&engine);
+    let q = |having: &str| {
+        rows(
+            &engine,
+            &format!("SELECT a FROM t GROUP BY a HAVING {having} ORDER BY a"),
+        )
+    };
+    assert_eq!(q("a IN (2, 3)"), ["2"]);
+    assert_eq!(q("a NOT IN (2, 3)"), ["1"]);
+    assert_eq!(q("count(*) IN (1)"), ["2"]);
+    assert_eq!(q("a BETWEEN 2 AND 3"), ["2"]);
+    assert_eq!(q("count(*) BETWEEN 2 AND 3"), ["NULL", "1"]);
+    assert_eq!(q("cast(a AS TEXT) LIKE '2'"), ["2"]);
+    assert_eq!(q("CASE WHEN a IS NULL THEN true ELSE false END"), ["NULL"]);
+    assert_eq!(
+        q("CASE WHEN count(*) > 1 THEN true ELSE false END"),
+        ["NULL", "1"]
+    );
+    assert_eq!(q("cast(max(a) AS INT) = 2"), ["2"]);
+}
