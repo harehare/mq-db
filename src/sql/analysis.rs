@@ -168,8 +168,61 @@ pub(super) fn validate_projection_columns(
     Ok(())
 }
 
+/// Operands of the truth tests, `IS [NOT] DISTINCT FROM` and `ILIKE`.
+pub(super) fn null_safe_operands(expr: &Expr) -> Option<Vec<&Expr>> {
+    Some(match expr {
+        Expr::IsTrue(e)
+        | Expr::IsNotTrue(e)
+        | Expr::IsFalse(e)
+        | Expr::IsNotFalse(e)
+        | Expr::IsUnknown(e)
+        | Expr::IsNotUnknown(e) => vec![e],
+        Expr::IsDistinctFrom(a, b) | Expr::IsNotDistinctFrom(a, b) => vec![a, b],
+        Expr::ILike { expr, pattern, .. } => vec![expr, pattern],
+        _ => return None,
+    })
+}
+
+/// Rebuilds one of the forms of [`null_safe_operands`] with `f` applied to
+/// each operand, or `None` for any other expression.
+pub(super) fn map_null_safe_operands<E>(
+    expr: &Expr,
+    f: &mut dyn FnMut(&Expr) -> Result<Expr, E>,
+) -> Option<Result<Expr, E>> {
+    let mut b = |e: &Expr| f(e).map(Box::new);
+    Some(match expr {
+        Expr::IsTrue(e) => b(e).map(Expr::IsTrue),
+        Expr::IsNotTrue(e) => b(e).map(Expr::IsNotTrue),
+        Expr::IsFalse(e) => b(e).map(Expr::IsFalse),
+        Expr::IsNotFalse(e) => b(e).map(Expr::IsNotFalse),
+        Expr::IsUnknown(e) => b(e).map(Expr::IsUnknown),
+        Expr::IsNotUnknown(e) => b(e).map(Expr::IsNotUnknown),
+        Expr::IsDistinctFrom(l, r) => b(l).and_then(|l| Ok(Expr::IsDistinctFrom(l, b(r)?))),
+        Expr::IsNotDistinctFrom(l, r) => b(l).and_then(|l| Ok(Expr::IsNotDistinctFrom(l, b(r)?))),
+        Expr::ILike {
+            negated,
+            any,
+            expr,
+            pattern,
+            escape_char,
+        } => b(expr).and_then(|expr| {
+            Ok(Expr::ILike {
+                negated: *negated,
+                any: *any,
+                expr,
+                pattern: b(pattern)?,
+                escape_char: escape_char.clone(),
+            })
+        }),
+        _ => return None,
+    })
+}
+
 /// Whether `expr` has a subquery, gating the slow per-row path.
 pub(super) fn expr_has_subquery(expr: &Expr) -> bool {
+    if let Some(ops) = null_safe_operands(expr) {
+        return ops.into_iter().any(expr_has_subquery);
+    }
     match expr {
         Expr::Subquery(_)
         | Expr::In {
@@ -201,6 +254,10 @@ pub(super) fn expr_has_subquery(expr: &Expr) -> bool {
 
 /// Pushes every subquery in `expr` onto `out`.
 pub(super) fn collect_subqueries<'e>(expr: &'e Expr, out: &mut Vec<&'e Query>) {
+    if let Some(ops) = null_safe_operands(expr) {
+        ops.into_iter().for_each(|e| collect_subqueries(e, out));
+        return;
+    }
     match expr {
         Expr::Subquery(q) => out.push(q),
         Expr::In {

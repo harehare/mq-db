@@ -11,6 +11,11 @@ use sqlparser::ast::{
 /// Replaces `<alias>.<column>` with values from `outer_row` for aliases not
 /// bound locally. Unqualified names are left alone.
 fn substitute_outer_refs(expr: &Expr, outer_row: &Row, own_aliases: &[String]) -> Expr {
+    if let Some(r) = super::analysis::map_null_safe_operands(expr, &mut |e| {
+        Ok::<_, std::convert::Infallible>(substitute_outer_refs(e, outer_row, own_aliases))
+    }) {
+        return r.unwrap_or_else(|e| match e {});
+    }
     match expr {
         Expr::CompoundIdentifier(parts) => {
             let alias = parts

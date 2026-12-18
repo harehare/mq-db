@@ -25,6 +25,86 @@ pub(super) fn retain_matching(rows: &mut Vec<Row>, pred: &Expr) {
     rows.retain(|row| !limits::stop() && pred.is_truthy(row));
 }
 
+/// SQL truth value of `v`: `None` is unknown, i.e. `NULL`.
+fn truth(v: &Value) -> Option<bool> {
+    (!v.is_null()).then(|| v.is_truthy())
+}
+
+fn from_truth(t: Option<bool>) -> Value {
+    t.map_or(Value::Null, Value::Bool)
+}
+
+fn and3(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    match (a, b) {
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (Some(true), Some(true)) => Some(true),
+        _ => None,
+    }
+}
+
+/// `NOT`: unknown stays unknown.
+pub(super) fn not_value(v: &Value) -> Value {
+    from_truth(truth(v).map(|b| !b))
+}
+
+/// `AND`, skipping the right side when the left is false.
+pub(super) fn and_values(l: &Value, r: impl FnOnce() -> Value) -> Value {
+    let l = truth(l);
+    if l == Some(false) {
+        return Value::Bool(false);
+    }
+    from_truth(and3(l, truth(&r())))
+}
+
+/// `OR`, skipping the right side when the left is true.
+pub(super) fn or_values(l: &Value, r: impl FnOnce() -> Value) -> Value {
+    let l = truth(l);
+    if l == Some(true) {
+        return Value::Bool(true);
+    }
+    let r = truth(&r());
+    from_truth(match (l, r) {
+        (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
+        _ => None,
+    })
+}
+
+/// `val [NOT] IN (items)`: a match is true; otherwise unknown if `val` or an
+/// item is `NULL`, and false for an empty list.
+pub(super) fn in_values(val: &Value, items: impl Iterator<Item = Value>, negated: bool) -> Value {
+    let (mut any, mut unknown) = (false, false);
+    for item in items {
+        any = true;
+        if item.is_null() || val.is_null() {
+            unknown = true;
+        } else if item.sql_eq(val) {
+            return Value::Bool(!negated);
+        }
+    }
+    if any && unknown {
+        Value::Null
+    } else {
+        Value::Bool(negated)
+    }
+}
+
+fn lowercase(v: Value) -> Value {
+    match v {
+        Value::Str(s) => Value::str(s.to_lowercase()),
+        other => other,
+    }
+}
+
+/// `a IS NOT DISTINCT FROM b`: equal, counting two `NULL`s as equal.
+fn null_safe_eq(a: &Value, b: &Value) -> bool {
+    match (a.is_null(), b.is_null()) {
+        (true, true) => true,
+        (false, false) => a.sql_eq(b),
+        _ => false,
+    }
+}
+
 pub(super) fn eval_expr(expr: &Expr, row: &Row) -> Value {
     match expr {
         Expr::Value(v) => eval_sql_value(&v.value),
@@ -43,7 +123,7 @@ pub(super) fn eval_expr(expr: &Expr, row: &Row) -> Value {
         }
         Expr::BinaryOp { left, op, right } => eval_binary(left, op, right, row),
         Expr::UnaryOp { op, expr } => match op {
-            UnaryOperator::Not => Value::Bool(!eval_expr(expr, row).is_truthy()),
+            UnaryOperator::Not => not_value(&eval_expr(expr, row)),
             UnaryOperator::Minus => match eval_expr(expr, row) {
                 Value::Int(n) => Value::Int(-n),
                 Value::Float(f) => Value::Float(-f),
@@ -60,8 +140,31 @@ pub(super) fn eval_expr(expr: &Expr, row: &Row) -> Value {
             ..
         } => {
             let val = eval_expr(expr, row);
-            let found = list.iter().any(|e| eval_expr(e, row).sql_eq(&val));
-            Value::Bool(if *negated { !found } else { found })
+            in_values(&val, list.iter().map(|e| eval_expr(e, row)), *negated)
+        }
+        Expr::IsTrue(e) => Value::Bool(truth(&eval_expr(e, row)) == Some(true)),
+        Expr::IsNotTrue(e) => Value::Bool(truth(&eval_expr(e, row)) != Some(true)),
+        Expr::IsFalse(e) => Value::Bool(truth(&eval_expr(e, row)) == Some(false)),
+        Expr::IsNotFalse(e) => Value::Bool(truth(&eval_expr(e, row)) != Some(false)),
+        Expr::IsUnknown(e) => Value::Bool(eval_expr(e, row).is_null()),
+        Expr::IsNotUnknown(e) => Value::Bool(!eval_expr(e, row).is_null()),
+        Expr::ILike {
+            expr,
+            negated,
+            pattern,
+            escape_char: esc,
+            ..
+        } => like_values(
+            &lowercase(eval_expr(expr, row)),
+            &lowercase(eval_expr(pattern, row)),
+            *negated,
+            escape_char(esc),
+        ),
+        Expr::IsDistinctFrom(a, b) => {
+            Value::Bool(!null_safe_eq(&eval_expr(a, row), &eval_expr(b, row)))
+        }
+        Expr::IsNotDistinctFrom(a, b) => {
+            Value::Bool(null_safe_eq(&eval_expr(a, row), &eval_expr(b, row)))
         }
         Expr::Between {
             expr,
@@ -78,8 +181,14 @@ pub(super) fn eval_expr(expr: &Expr, row: &Row) -> Value {
             expr,
             negated,
             pattern,
+            escape_char: esc,
             ..
-        } => like_values(&eval_expr(expr, row), &eval_expr(pattern, row), *negated),
+        } => like_values(
+            &eval_expr(expr, row),
+            &eval_expr(pattern, row),
+            *negated,
+            escape_char(esc),
+        ),
         Expr::RLike {
             expr,
             negated,
@@ -118,14 +227,35 @@ pub(super) fn eval_expr(expr: &Expr, row: &Row) -> Value {
     }
 }
 
-pub(super) fn like_values(val: &Value, pat: &Value, negated: bool) -> Value {
+/// The `ESCAPE` character of a `LIKE`, if it names one.
+pub(super) fn escape_char(escape: &Option<Box<Expr>>) -> Option<char> {
+    let e = escape.as_deref()?;
+    eval_expr(
+        e,
+        &Row {
+            columns: vec![].into(),
+            values: vec![],
+        },
+    )
+    .as_str()?
+    .chars()
+    .next()
+}
+
+pub(super) fn like_values(val: &Value, pat: &Value, negated: bool, escape: Option<char>) -> Value {
+    if val.is_null() || pat.is_null() {
+        return Value::Null;
+    }
     match (val, pat) {
-        (Value::Str(s), Value::Str(p)) => Value::Bool(like_match_str(s, p) != negated),
+        (Value::Str(s), Value::Str(p)) => Value::Bool(like_match_str(s, p, escape) != negated),
         _ => Value::Bool(false),
     }
 }
 
 pub(super) fn rlike_values(val: &Value, pat: &Value, negated: bool) -> Value {
+    if val.is_null() || pat.is_null() {
+        return Value::Null;
+    }
     match (val, pat) {
         (Value::Str(s), Value::Str(p)) => {
             Value::Bool(compile_regex(p).is_some_and(|re| re.is_match(s)) != negated)
@@ -134,11 +264,14 @@ pub(super) fn rlike_values(val: &Value, pat: &Value, negated: bool) -> Value {
     }
 }
 
-/// `lo <= val <= hi` under [`Value::cmp_val`], negated if asked.
+/// `lo <= val <= hi` under [`Value::cmp_val`], negated if asked; unknown if
+/// a bound can not be told from `NULL`.
 pub(super) fn between_values(val: &Value, lo: &Value, hi: &Value, negated: bool) -> Value {
-    let in_range =
-        lo.cmp_val(val).is_some_and(|o| o.is_le()) && val.cmp_val(hi).is_some_and(|o| o.is_le());
-    Value::Bool(in_range != negated)
+    let le = |a: &Value, b: &Value| {
+        (!a.is_null() && !b.is_null()).then(|| a.cmp_val(b).is_some_and(|o| o.is_le()))
+    };
+    let in_range = and3(le(lo, val), le(val, hi));
+    from_truth(in_range.map(|b| b != negated))
 }
 
 fn eval_case(
@@ -150,7 +283,7 @@ fn eval_case(
     let operand_val = operand.map(|o| eval_expr(o, row));
     for when in conditions {
         let matched = match &operand_val {
-            Some(ov) => *ov == eval_expr(&when.condition, row),
+            Some(ov) => !ov.is_null() && *ov == eval_expr(&when.condition, row),
             None => eval_expr(&when.condition, row).is_truthy(),
         };
         if matched {
@@ -237,15 +370,13 @@ fn eval_position(expr: &Expr, r#in: &Expr, row: &Row) -> Value {
         (Some(needle), Some(haystack)) => {
             let hay_chars: Vec<char> = haystack.chars().collect();
             let needle_chars: Vec<char> = needle.chars().collect();
-            if needle_chars.is_empty() {
+            if needle_chars.is_empty() || needle_chars.len() > hay_chars.len() {
                 return Value::Int(0);
             }
-            for i in 0..=hay_chars.len().saturating_sub(needle_chars.len()) {
-                if hay_chars[i..i + needle_chars.len()] == needle_chars[..] {
-                    return Value::Int(i as i64 + 1);
-                }
-            }
-            Value::Int(0)
+            hay_chars
+                .windows(needle_chars.len())
+                .position(|w| w == needle_chars.as_slice())
+                .map_or(Value::Int(0), |i| Value::Int(i as i64 + 1))
         }
         _ => Value::Null,
     }
@@ -282,24 +413,27 @@ fn eval_ceil_floor(expr: &Expr, field: &CeilFloorKind, row: &Row, is_ceil: bool)
 
 fn eval_binary(left: &Expr, op: &BinaryOperator, right: &Expr, row: &Row) -> Value {
     match op {
-        BinaryOperator::And => {
-            if !eval_expr(left, row).is_truthy() {
-                return Value::Bool(false);
-            }
-            Value::Bool(eval_expr(right, row).is_truthy())
-        }
-        BinaryOperator::Or => {
-            if eval_expr(left, row).is_truthy() {
-                return Value::Bool(true);
-            }
-            Value::Bool(eval_expr(right, row).is_truthy())
-        }
+        BinaryOperator::And => and_values(&eval_expr(left, row), || eval_expr(right, row)),
+        BinaryOperator::Or => or_values(&eval_expr(left, row), || eval_expr(right, row)),
         _ => binary_values(op, eval_expr(left, row), eval_expr(right, row)),
     }
 }
 
 /// A non-short-circuiting binary operator applied to evaluated operands.
 pub(super) fn binary_values(op: &BinaryOperator, l: Value, r: Value) -> Value {
+    if (l.is_null() || r.is_null())
+        && matches!(
+            op,
+            BinaryOperator::Eq
+                | BinaryOperator::NotEq
+                | BinaryOperator::Lt
+                | BinaryOperator::LtEq
+                | BinaryOperator::Gt
+                | BinaryOperator::GtEq
+        )
+    {
+        return Value::Null;
+    }
     let cmp = |f: fn(std::cmp::Ordering) -> bool| Value::Bool(l.cmp_val(&r).is_some_and(f));
     match op {
         BinaryOperator::Eq => Value::Bool(l.sql_eq(&r)),

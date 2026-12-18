@@ -8,6 +8,7 @@ mod explain;
 mod fts;
 mod functions;
 mod join;
+mod null_semantics;
 mod planner;
 mod pruning;
 mod pushdown;

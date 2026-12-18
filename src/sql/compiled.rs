@@ -3,8 +3,9 @@
 
 use super::aggregate::is_aggregate_name;
 use super::expr::{
-    between_values, binary_values, call_function_aliased, eval_cast, eval_expr, first_arg_alias,
-    function_arg_exprs, function_name, like_values, rlike_values,
+    and_values, between_values, binary_values, call_function_aliased, escape_char, eval_cast,
+    eval_expr, first_arg_alias, function_arg_exprs, function_name, in_values, like_values,
+    not_value, or_values, rlike_values,
 };
 use super::rows::eval_sql_value;
 use super::value::{Row, Value, canonical_int, resolve_column};
@@ -76,7 +77,7 @@ enum Node<'e> {
     InList(Box<Node<'e>>, Vec<Node<'e>>, bool),
     InSet(Box<Node<'e>>, FxHashSet<SetKey>, bool),
     Between(Box<Node<'e>>, Box<Node<'e>>, Box<Node<'e>>, bool),
-    Like(Box<Node<'e>>, Box<Node<'e>>, bool),
+    Like(Box<Node<'e>>, Box<Node<'e>>, bool, Option<char>),
     RLike(Box<Node<'e>>, Box<Node<'e>>, bool),
     Func(&'e Function, Option<String>, Vec<Node<'e>>),
     Cast(Box<Node<'e>>, &'e DataType),
@@ -151,8 +152,9 @@ fn compile<'e>(expr: &'e Expr, columns: &[String]) -> Node<'e> {
             expr,
             negated,
             pattern,
+            escape_char: esc,
             ..
-        } => Node::Like(sub(expr), sub(pattern), *negated),
+        } => Node::Like(sub(expr), sub(pattern), *negated, escape_char(esc)),
         Expr::RLike {
             expr,
             negated,
@@ -195,28 +197,37 @@ impl Node<'_> {
         match self {
             Node::Col(i) => row.values.get(*i).cloned().unwrap_or(Value::Null),
             Node::Lit(v) => v.clone(),
-            Node::Not(e) => Value::Bool(!e.eval(row).is_truthy()),
+            Node::Not(e) => not_value(&e.eval(row)),
             Node::Neg(e) => match e.eval(row) {
                 Value::Int(n) => Value::Int(-n),
                 Value::Float(f) => Value::Float(-f),
                 _ => Value::Null,
             },
-            Node::And(l, r) => Value::Bool(l.eval(row).is_truthy() && r.eval(row).is_truthy()),
-            Node::Or(l, r) => Value::Bool(l.eval(row).is_truthy() || r.eval(row).is_truthy()),
+            Node::And(l, r) => and_values(&l.eval(row), || r.eval(row)),
+            Node::Or(l, r) => or_values(&l.eval(row), || r.eval(row)),
             Node::Binary(op, l, r) => binary_values(op, l.eval(row), r.eval(row)),
             Node::IsNull(e, negated) => Value::Bool(matches!(e.eval(row), Value::Null) != *negated),
             Node::InList(e, list, negated) => {
                 let val = e.eval(row);
-                Value::Bool(list.iter().any(|item| item.eval(row).sql_eq(&val)) != *negated)
+                in_values(&val, list.iter().map(|item| item.eval(row)), *negated)
             }
             Node::InSet(e, set, negated) => {
-                let found = set_key(&e.eval(row)).is_some_and(|k| set.contains(&k));
-                Value::Bool(found != *negated)
+                let val = e.eval(row);
+                let found = !val.is_null() && set_key(&val).is_some_and(|k| set.contains(&k));
+                if found {
+                    Value::Bool(!*negated)
+                } else if val.is_null() || set.contains(&SetKey::Null) {
+                    Value::Null
+                } else {
+                    Value::Bool(*negated)
+                }
             }
             Node::Between(e, lo, hi, negated) => {
                 between_values(&e.eval(row), &lo.eval(row), &hi.eval(row), *negated)
             }
-            Node::Like(e, p, negated) => like_values(&e.eval(row), &p.eval(row), *negated),
+            Node::Like(e, p, negated, esc) => {
+                like_values(&e.eval(row), &p.eval(row), *negated, *esc)
+            }
             Node::RLike(e, p, negated) => rlike_values(&e.eval(row), &p.eval(row), *negated),
             Node::Func(f, alias, args) => {
                 let args: Vec<Value> = args.iter().map(|a| a.eval(row)).collect();
@@ -227,7 +238,7 @@ impl Node<'_> {
                 let operand = operand.as_ref().map(|o| o.eval(row));
                 for (cond, result) in whens {
                     let matched = match &operand {
-                        Some(ov) => *ov == cond.eval(row),
+                        Some(ov) => !ov.is_null() && *ov == cond.eval(row),
                         None => cond.eval(row).is_truthy(),
                     };
                     if matched {

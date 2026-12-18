@@ -26,6 +26,23 @@ JSON output (`-F json`) writes numbers as numbers, text as strings and `NULL` as
 
 > Custom tables created with `CREATE TABLE` still store their cells as text; numeric-looking text compares and sums like a number.
 
+## `NULL`
+
+`NULL` follows standard SQL: a comparison with `NULL` is unknown, not true or false, and a row is kept by `WHERE`, `ON` or `HAVING` only when the condition is true. So `x = NULL` and `x <> 1` both skip the rows where `x` is `NULL`; use `x IS NULL`, `x IS NOT NULL`, or `IS [NOT] DISTINCT FROM` to test for it.
+
+| Expression | Result |
+| ---------- | ------ |
+| `NULL = NULL`, `NULL <> 1`, `NULL < 1` | `NULL` |
+| `NOT NULL` | `NULL` |
+| `FALSE AND NULL`, `TRUE OR NULL` | `FALSE`, `TRUE` |
+| `TRUE AND NULL`, `FALSE OR NULL` | `NULL` |
+| `1 IN (2, NULL)`, `1 NOT IN (2, NULL)` | `NULL`, `NULL` |
+| `NULL IN (1, 2)` | `NULL` |
+| `x BETWEEN 1 AND NULL` | `NULL`, or `FALSE` when `x < 1` |
+| `NULL IS NOT DISTINCT FROM NULL` | `TRUE` |
+
+A join never matches `NULL` keys, so `a JOIN b ON a.k = b.k` drops rows where either `k` is `NULL`, and a `LEFT JOIN` keeps them with `NULL` on the right. `GROUP BY`, `DISTINCT` and the set operations treat `NULL`s as equal to each other. `count(x)` skips `NULL`s, and `count(*)` counts rows. `ORDER BY` puts `NULL` first when ascending.
+
 ## Shorthands
 
 `GROUP BY ALL` groups by every `SELECT` item that is not an aggregate. `ORDER BY 2` and `GROUP BY 1` refer to `SELECT` items by position:
