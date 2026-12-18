@@ -348,7 +348,18 @@ impl DocumentStore {
                 .position(|d| d.path.as_deref() == Some(path.as_path()));
             // `None`: the file is gone.
             let read = match read {
-                Some(Err(MqdbError::Io(e))) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Some(Err(MqdbError::Io(e)))
+                    if e.kind() == std::io::ErrorKind::NotFound && is_missing(path) =>
+                {
+                    None
+                }
+                // Dangling symlink: the entry remains, so keep the document.
+                Some(Err(MqdbError::Io(e))) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if position.is_some() {
+                        report.unchanged += 1;
+                    }
+                    continue;
+                }
                 Some(r) => Some(r),
                 None if is_missing(path) => None,
                 None => Some(std::fs::read_to_string(path).map_err(MqdbError::from)),

@@ -373,3 +373,26 @@ fn a_failed_flush_leaves_the_store_as_it_was() {
     assert_eq!(store.content_hashes, hashes_before);
     // The store refuses further writes until reopened; its memory is unchanged.
 }
+
+#[cfg(unix)]
+#[test]
+fn reindex_changed_keeps_a_document_whose_symlink_target_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = write_md(&dir, "target.md", "# T\n");
+    let link = dir.path().join("link.md");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let mut store = DocumentStore::new();
+    store
+        .reindex_paths(std::slice::from_ref(&link), false)
+        .unwrap();
+
+    std::fs::remove_file(&target).unwrap();
+    let report = store.reindex_changed(std::slice::from_ref(&link)).unwrap();
+
+    assert!(report.removed.is_empty());
+    assert_eq!(paths_of(&store), vec![link.clone()]);
+
+    std::fs::remove_file(&link).unwrap();
+    let report = store.reindex_changed(std::slice::from_ref(&link)).unwrap();
+    assert_eq!(report.removed, vec![link]);
+}
