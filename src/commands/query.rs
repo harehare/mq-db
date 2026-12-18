@@ -349,14 +349,16 @@ pub(crate) fn show(args: ShowArgs) -> anyhow::Result<()> {
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|| format!("<doc {}>", doc.id));
 
-    println!("  {}", path);
+    let mut fields = Vec::new();
     if let Some(title) = &doc.zone_maps.title {
-        println!("  title   {}", title);
+        fields.push(("title", title.clone()));
     }
-    println!("  blocks  {}", doc.blocks.len());
+    fields.push(("blocks", doc.blocks.len().to_string()));
     if !doc.zone_maps.tags.is_empty() {
-        println!("  tags    {}", doc.zone_maps.tags.join(", "));
+        fields.push(("tags", doc.zone_maps.tags.join(", ")));
     }
+    println!("  {path}");
+    print_fields(10, &fields);
     println!();
 
     let pre_w = doc

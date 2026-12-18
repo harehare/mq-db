@@ -2,7 +2,7 @@
 
 use mq_db::{DocumentStore, indexes::TokenizerKind};
 
-use crate::{cli::*, open::*};
+use crate::{cli::*, open::*, render::print_changes};
 
 pub(crate) fn index(args: IndexArgs) -> anyhow::Result<()> {
     let IndexArgs {
@@ -84,18 +84,7 @@ pub(crate) fn index(args: IndexArgs) -> anyhow::Result<()> {
             .map_err(|e| anyhow::anyhow!("Failed to save store: {}", e))?;
     }
 
-    for path in &report.added {
-        eprintln!("  + {}", path.display());
-    }
-    for path in &report.updated {
-        eprintln!("  ~ {}", path.display());
-    }
-    for path in &report.removed {
-        eprintln!("  - {}", path.display());
-    }
-    for (path, err) in &report.failed {
-        eprintln!("  ✗ {}: {}", path.display(), err);
-    }
+    print_changes(&report);
 
     println!(
         "\n{} added, {} updated, {} unchanged, {} removed{} → {}",
@@ -150,18 +139,7 @@ fn watch_loop(
         };
         match apply(&mut store, &cfg, &batch) {
             Ok(report) => {
-                for path in &report.added {
-                    eprintln!("  + {}", path.display());
-                }
-                for path in &report.updated {
-                    eprintln!("  ~ {}", path.display());
-                }
-                for path in &report.removed {
-                    eprintln!("  - {}", path.display());
-                }
-                for (path, err) in &report.failed {
-                    eprintln!("  ✗ {}: {}", path.display(), err);
-                }
+                print_changes(&report);
             }
             Err(e) => {
                 eprintln!("update failed, reopening the store: {e}");
