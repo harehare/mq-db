@@ -130,7 +130,7 @@ pub(crate) fn check(args: CheckArgs) -> anyhow::Result<()> {
 }
 
 pub(crate) fn vacuum(args: VacuumArgs) -> anyhow::Result<()> {
-    let VacuumArgs { db } = args;
+    let VacuumArgs { db, backup_to } = args;
     let mut store = open_store_for_sql(&db)?;
     let report = store
         .vacuum(&db)
@@ -139,6 +139,28 @@ pub(crate) fn vacuum(args: VacuumArgs) -> anyhow::Result<()> {
     println!("  Pages before   {}", report.pages_before);
     println!("  Pages after    {}", report.pages_after);
     println!("  Reclaimed      {}", format_bytes(reclaimed));
+    drop(store);
+
+    let logged = mq_db::wal::path_for(&db).exists();
+    match backup_to {
+        Some(to) => {
+            let (info, logs) = super::backup::backup_and_archive(&db, &to)?;
+            println!(
+                "  Base backup    {} (generation {}) in {}",
+                info.file,
+                info.generation,
+                to.display()
+            );
+            println!("  Logs archived  {}", logs.len());
+        }
+        None if logged => eprintln!(
+            "warning: the vacuum started a new write-ahead log, which earlier backups \
+             cannot continue. Take a base backup now (`mq-db backup --db {} --to <DIR>`, \
+             or run vacuum with --backup-to), or later commits cannot be restored.",
+            db.display()
+        ),
+        None => {}
+    }
 
     Ok(())
 }

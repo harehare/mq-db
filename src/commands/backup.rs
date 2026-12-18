@@ -8,18 +8,27 @@ pub(crate) fn backup(args: BackupArgs) -> anyhow::Result<()> {
         anyhow::bail!("Store file not found: {}", db.display());
     }
     maybe_migrate(&db)?;
-    let info = mq_db::backup::take_backup(&db, &to)?;
-    let logs = if mq_db::wal::path_for(&db).exists() {
-        mq_db::backup::archive_wal(&db, &to)?
-    } else {
-        Vec::new()
-    };
+    let (info, logs) = backup_and_archive(&db, &to)?;
     println!(
         "{}",
         serde_json::json!({ "backup": info, "archived_logs": logs })
     );
 
     Ok(())
+}
+
+/// A base backup of `db` in `to`, and its log archived beside it if it has one.
+pub(crate) fn backup_and_archive(
+    db: &std::path::Path,
+    to: &std::path::Path,
+) -> anyhow::Result<(mq_db::backup::BackupInfo, Vec<mq_db::backup::ArchivedLog>)> {
+    let info = mq_db::backup::take_backup(db, to)?;
+    let logs = if mq_db::wal::path_for(db).exists() {
+        mq_db::backup::archive_wal(db, to)?
+    } else {
+        Vec::new()
+    };
+    Ok((info, logs))
 }
 
 pub(crate) fn backups(args: BackupsArgs) -> anyhow::Result<()> {
@@ -48,6 +57,9 @@ pub(crate) fn restore(args: RestoreArgs) -> anyhow::Result<()> {
         (None, None) => Target::Latest,
     };
     let report = mq_db::backup::restore(&from, target, &output)?;
+    for w in &report.warnings {
+        eprintln!("warning: {w}");
+    }
     println!("{}", serde_json::to_string(&report)?);
 
     Ok(())

@@ -345,6 +345,13 @@ pub(crate) struct VacuumArgs {
     /// Path to .mq-db store file
     #[arg(short, long, default_value = "store.mq-db")]
     pub(crate) db: PathBuf,
+
+    /// Take a base backup into this directory right after vacuuming (and
+    /// archive the log). A vacuum starts a new write-ahead log timeline,
+    /// which earlier backups cannot continue, so without a new base the
+    /// commits made after it cannot be restored.
+    #[arg(long, value_name = "DIR")]
+    pub(crate) backup_to: Option<PathBuf>,
 }
 
 #[cfg(feature = "embed")]

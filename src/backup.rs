@@ -470,6 +470,51 @@ pub struct RestoreReport {
     pub restored_to: String,
     pub bytes: u64,
     pub sha256: String,
+    /// Things the restore could not reach, such as commits of a log no base
+    /// backup continues. Empty when everything archived was applied.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Archived logs with commits that no restore can reach: their timeline has no
+/// base backup, and no base was taken after their last commit (which would
+/// already hold them). A vacuum or migration starts a new timeline, which needs
+/// a new base backup.
+fn unreachable_logs(listing: &Listing) -> Vec<String> {
+    let covered: std::collections::HashSet<&str> = listing
+        .bases
+        .iter()
+        .filter_map(|b| b.timeline.as_deref())
+        .collect();
+    let newest_base = listing
+        .bases
+        .iter()
+        .map(|b| b.taken_unix_millis)
+        .max()
+        .unwrap_or(0);
+    listing
+        .logs
+        .iter()
+        .filter(|l| l.commits > 0 && !covered.contains(l.timeline.as_str()))
+        .filter(|l| {
+            let last = l.last_taken_at.as_deref().and_then(parse_timestamp);
+            last.is_none_or(|t| t > newest_base)
+        })
+        .map(|l| {
+            format!(
+                "log {} holds {} commit(s) (generations {} to {}, up to {}) that no base backup \
+                 continues, so they are not in the restored store; a vacuum or migration starts \
+                 a new log, and a base backup taken afterwards would cover it",
+                l.timeline,
+                l.commits,
+                l.first_generation
+                    .map_or_else(|| "?".into(), |g| g.to_string()),
+                l.last_generation
+                    .map_or_else(|| "?".into(), |g| g.to_string()),
+                l.last_taken_at.as_deref().unwrap_or("?"),
+            )
+        })
+        .collect()
 }
 
 struct Plan {
@@ -553,6 +598,10 @@ pub fn restore(dir: &Path, target: Target, output: &Path) -> Result<RestoreRepor
         )));
     }
     let plan = plan(dir, target)?;
+    let warnings = match target {
+        Target::Latest => unreachable_logs(&list_backups(dir)?),
+        _ => Vec::new(),
+    };
     let base_path = dir.join(&plan.base.file);
     if file_sha256(&base_path)? != plan.base.sha256 {
         return Err(err(format!(
@@ -640,6 +689,7 @@ pub fn restore(dir: &Path, target: Target, output: &Path) -> Result<RestoreRepor
         restored_to: at(last_millis),
         bytes,
         sha256: sha,
+        warnings,
     })
 }
 
@@ -787,6 +837,57 @@ fn check_wal(path: &Path, r: &mut CheckReport) {
 
 #[cfg(test)]
 mod tests {
+    fn log(timeline: &str, commits: u64, last: &str) -> ArchivedLog {
+        ArchivedLog {
+            timeline: timeline.into(),
+            base_generation: 2,
+            first_generation: Some(3),
+            last_generation: Some(2 + commits),
+            first_taken_at: Some(last.into()),
+            last_taken_at: Some(last.into()),
+            commits,
+            bytes: 0,
+        }
+    }
+
+    fn base(timeline: &str, taken: &str) -> BackupInfo {
+        BackupInfo {
+            file: "b".into(),
+            taken_at: taken.into(),
+            taken_unix_millis: parse_timestamp(taken).unwrap(),
+            generation: 2,
+            committed_pages: 1,
+            bytes: 0,
+            sha256: String::new(),
+            store_format: 11,
+            timeline: Some(timeline.into()),
+        }
+    }
+
+    #[test]
+    fn a_log_without_a_base_is_unreachable_unless_a_later_base_holds_it() {
+        let listing = |bases, logs| Listing { bases, logs };
+        let early = "2026-12-01T00:00:00Z";
+        let mid = "2026-12-02T00:00:00Z";
+        let late = "2026-12-03T00:00:00Z";
+
+        // Its own base: reachable.
+        let l = listing(vec![base("a", early)], vec![log("a", 2, mid)]);
+        assert!(unreachable_logs(&l).is_empty());
+        // Commits after the only base, on a timeline it does not continue.
+        let l = listing(vec![base("a", early)], vec![log("b", 2, mid)]);
+        assert_eq!(unreachable_logs(&l).len(), 1);
+        // A base taken afterwards already contains them.
+        let l = listing(
+            vec![base("a", early), base("c", late)],
+            vec![log("b", 2, mid)],
+        );
+        assert!(unreachable_logs(&l).is_empty());
+        // No commits: nothing to lose.
+        let l = listing(vec![base("a", early)], vec![log("b", 0, mid)]);
+        assert!(unreachable_logs(&l).is_empty());
+    }
+
     use super::*;
     use std::cell::RefCell;
     use std::sync::mpsc;
