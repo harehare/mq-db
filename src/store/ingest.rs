@@ -306,6 +306,118 @@ impl DocumentStore {
         Ok(true)
     }
 
+    /// Brings just `paths` up to date with the file system: a path that no longer
+    /// exists is removed, an unchanged one (by content hash) is skipped, a changed
+    /// one replaced in place and a new one added. Other documents are not read.
+    /// One flush covers the batch; if it fails the store is as it was. Paths are
+    /// matched against stored document paths as given.
+    pub fn reindex_changed(&mut self, paths: &[PathBuf]) -> Result<ReindexReport, MqdbError> {
+        enum Undo {
+            Replaced(
+                DocumentId,
+                Box<Document>,
+                Option<DocumentIndex>,
+                Option<u64>,
+            ),
+            Added(DocumentId),
+            Removed(usize, Box<Document>, Option<DocumentIndex>, Option<u64>),
+        }
+        let mut report = ReindexReport::default();
+        let mut seen = HashSet::with_capacity(paths.len());
+        let paths: Vec<&PathBuf> = paths.iter().filter(|p| seen.insert(*p)).collect();
+        let present: Vec<PathBuf> = paths
+            .iter()
+            .filter(|p| !is_missing(p))
+            .map(|p| (*p).clone())
+            .collect();
+        let mut contents = read_files_parallel(&present).into_iter();
+        let mut undo: Vec<Undo> = Vec::new();
+
+        for path in paths {
+            let position = self
+                .documents
+                .iter()
+                .position(|d| d.path.as_deref() == Some(path.as_path()));
+            if is_missing(path) {
+                if let Some(pos) = position {
+                    let doc = self.documents.remove(pos);
+                    let idx = self.doc_indexes.remove(pos);
+                    let hash = self.content_hashes.remove(&doc.id);
+                    report.removed.push(path.clone());
+                    undo.push(Undo::Removed(pos, Box::new(doc), idx, hash));
+                }
+                continue;
+            }
+            let content = contents.next().expect("one read per present path");
+            let result = (|| -> Result<(), MqdbError> {
+                let content = content?;
+                let hash = hash_bytes(content.as_bytes());
+                match position {
+                    Some(pos)
+                        if self.content_hashes.get(&self.documents[pos].id) == Some(&hash) =>
+                    {
+                        report.unchanged += 1;
+                    }
+                    Some(pos) => {
+                        let id = self.documents[pos].id;
+                        let old_doc = self.documents[pos].clone();
+                        let old_idx = self.doc_indexes[pos].clone();
+                        let old_hash = self.content_hashes.get(&id).copied();
+                        self.do_replace_at(pos, id, &content, Some(path.clone()), false)?;
+                        self.content_hashes.insert(id, hash);
+                        undo.push(Undo::Replaced(id, Box::new(old_doc), old_idx, old_hash));
+                        report.updated.push(path.clone());
+                    }
+                    None => {
+                        let id = if self.storage.lock().unwrap().is_some() {
+                            self.do_append(&content, Some(path.clone()), false)?
+                        } else {
+                            self.add_str_with_path(&content, Some(path.clone()))?
+                        };
+                        self.content_hashes.insert(id, hash);
+                        undo.push(Undo::Added(id));
+                        report.added.push(path.clone());
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(e) = result {
+                report.failed.push((path.clone(), e.to_string()));
+            }
+        }
+
+        if undo.is_empty() {
+            return Ok(report);
+        }
+        if let Err(err) = self.flush_catalog_to_storage() {
+            for step in undo.into_iter().rev() {
+                match step {
+                    Undo::Replaced(id, doc, idx, hash) => {
+                        if let Some(pos) = self.documents.iter().position(|d| d.id == id) {
+                            self.documents[pos] = *doc;
+                            self.doc_indexes[pos] = idx;
+                        }
+                        restore_hash(&mut self.content_hashes, id, hash);
+                    }
+                    Undo::Added(id) => {
+                        if let Some(pos) = self.documents.iter().position(|d| d.id == id) {
+                            self.documents.remove(pos);
+                            self.doc_indexes.remove(pos);
+                        }
+                        self.content_hashes.remove(&id);
+                    }
+                    Undo::Removed(pos, doc, idx, hash) => {
+                        restore_hash(&mut self.content_hashes, doc.id, hash);
+                        self.documents.insert(pos, *doc);
+                        self.doc_indexes.insert(pos, idx);
+                    }
+                }
+            }
+            return Err(err);
+        }
+        Ok(report)
+    }
+
     /// Indexes `files`: unchanged ones (by content hash) are skipped, changed ones
     /// replaced in place, new ones added. With `prune`, documents whose path is not
     /// in `files` are dropped; pathless documents are untouched.
@@ -391,6 +503,17 @@ impl DocumentStore {
         }
         Ok(report)
     }
+}
+
+fn is_missing(path: &Path) -> bool {
+    matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn restore_hash(hashes: &mut FxHashMap<DocumentId, u64>, id: DocumentId, hash: Option<u64>) {
+    match hash {
+        Some(h) => hashes.insert(id, h),
+        None => hashes.remove(&id),
+    };
 }
 
 #[cfg(test)]

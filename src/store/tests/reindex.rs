@@ -185,3 +185,191 @@ fn replaced_documents_stay_verified_files_after_reopening() {
         "the edited file is still eligible for MQ queries"
     );
 }
+
+fn sql(store: &DocumentStore, query: &str) -> Vec<Vec<String>> {
+    crate::SqlEngine::new(store)
+        .unwrap()
+        .execute(query)
+        .unwrap()
+        .text_rows()
+}
+
+fn paths_of(store: &DocumentStore) -> Vec<PathBuf> {
+    store
+        .documents()
+        .iter()
+        .filter_map(|d| d.path.clone())
+        .collect()
+}
+
+#[test]
+fn reindex_changed_adds_updates_removes_and_skips() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = write_md(&dir, "a.md", "# A\n");
+    let b = write_md(&dir, "b.md", "# B\n");
+    let c = write_md(&dir, "c.md", "# C\n");
+    let mut store = DocumentStore::new();
+    store
+        .reindex_paths(&[a.clone(), b.clone(), c.clone()], false)
+        .unwrap();
+    let id_b = store
+        .documents()
+        .iter()
+        .find(|d| d.path.as_ref() == Some(&b))
+        .unwrap()
+        .id;
+
+    std::fs::write(&b, "# B edited\n").unwrap();
+    std::fs::remove_file(&c).unwrap();
+    let d = write_md(&dir, "d.md", "# D\n");
+    let report = store
+        .reindex_changed(&[a.clone(), b.clone(), c.clone(), d.clone()])
+        .unwrap();
+
+    assert_eq!(report.unchanged, 1);
+    assert_eq!(report.updated, vec![b.clone()]);
+    assert_eq!(report.removed, vec![c.clone()]);
+    assert_eq!(report.added, vec![d.clone()]);
+    assert!(report.failed.is_empty());
+    assert_eq!(paths_of(&store), vec![a, b.clone(), d]);
+    let kept = store
+        .documents()
+        .iter()
+        .find(|d| d.path.as_ref() == Some(&b))
+        .unwrap();
+    assert_eq!(kept.id, id_b, "an edited document keeps its id");
+    let heading = sql(
+        &store,
+        "SELECT content FROM blocks WHERE block_type = 'heading' AND content LIKE 'B%'",
+    );
+    assert_eq!(heading, vec![vec!["B edited".to_string()]]);
+}
+
+#[test]
+fn reindex_changed_ignores_paths_it_never_knew() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = write_md(&dir, "a.md", "# A\n");
+    let mut store = DocumentStore::new();
+    store
+        .reindex_paths(std::slice::from_ref(&a), false)
+        .unwrap();
+    let report = store
+        .reindex_changed(&[dir.path().join("never-existed.md")])
+        .unwrap();
+    assert_eq!(report, ReindexReport::default());
+    assert_eq!(paths_of(&store), vec![a]);
+}
+
+#[test]
+fn reindex_changed_does_not_touch_other_documents() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = write_md(&dir, "a.md", "# A\n");
+    let b = write_md(&dir, "b.md", "# B\n");
+    let mut store = DocumentStore::new();
+    store.reindex_paths(&[a.clone(), b.clone()], false).unwrap();
+    // `a` changes on disk, but is not named: it keeps its old content.
+    std::fs::write(&a, "# A edited\n").unwrap();
+    std::fs::write(&b, "# B edited\n").unwrap();
+    let report = store.reindex_changed(std::slice::from_ref(&b)).unwrap();
+    assert_eq!(report.updated, vec![b]);
+    let rows = sql(
+        &store,
+        "SELECT count(*) FROM blocks WHERE content = 'A edited'",
+    );
+    assert_eq!(rows[0][0], "0");
+}
+
+#[test]
+fn reindex_changed_repeats_and_duplicates_are_harmless() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = write_md(&dir, "a.md", "# A\n");
+    let mut store = DocumentStore::new();
+    let first = store.reindex_changed(&[a.clone(), a.clone()]).unwrap();
+    assert_eq!(first.added, vec![a.clone()]);
+    let again = store.reindex_changed(std::slice::from_ref(&a)).unwrap();
+    assert_eq!(
+        (again.unchanged, again.added.len(), again.updated.len()),
+        (1, 0, 0)
+    );
+    assert_eq!(store.documents().len(), 1);
+}
+
+#[test]
+fn reindex_changed_reports_unreadable_paths_and_continues() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = write_md(&dir, "a.md", "# A\n");
+    let sub = dir.path().join("sub");
+    std::fs::create_dir(&sub).unwrap(); // exists, but cannot be read as a file
+    let mut store = DocumentStore::new();
+    let report = store.reindex_changed(&[sub.clone(), a.clone()]).unwrap();
+    assert_eq!(report.added, vec![a]);
+    assert_eq!(report.failed.len(), 1);
+    assert_eq!(report.failed[0].0, sub);
+}
+
+#[test]
+fn reindex_changed_persists_and_stays_verified_after_reopening() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = write_md(&dir, "a.md", "# A\n");
+    let b = write_md(&dir, "b.md", "# B\n");
+    let db = dir.path().join("s.mq-db");
+    let mut store = DocumentStore::new();
+    store.reindex_paths(&[a.clone(), b.clone()], false).unwrap();
+    store.save(&db).unwrap();
+    drop(store);
+
+    let mut store = DocumentStore::open(&db).unwrap();
+    std::fs::write(&a, "# A edited\n").unwrap();
+    std::fs::remove_file(&b).unwrap();
+    let c = write_md(&dir, "c.md", "# C\n");
+    let report = store
+        .reindex_changed(&[a.clone(), b.clone(), c.clone()])
+        .unwrap();
+    assert_eq!(
+        (
+            report.updated.len(),
+            report.removed.len(),
+            report.added.len()
+        ),
+        (1, 1, 1)
+    );
+    drop(store);
+
+    let mut reopened = DocumentStore::open(&db).unwrap();
+    assert_eq!(paths_of(&reopened), vec![a.clone(), c.clone()]);
+    let again = reopened.reindex_changed(&[a, c]).unwrap();
+    assert_eq!(again.unchanged, 2, "hashes survived the reload");
+}
+
+#[test]
+fn a_failed_flush_leaves_the_store_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = write_md(&dir, "a.md", "# A\n");
+    let b = write_md(&dir, "b.md", "# B\n");
+    let db = dir.path().join("s.mq-db");
+    let mut store = DocumentStore::new();
+    store.reindex_paths(&[a.clone(), b.clone()], false).unwrap();
+    store.save(&db).unwrap();
+    drop(store);
+
+    let mut store = DocumentStore::open(&db).unwrap();
+    store.load_all_blocks().unwrap();
+    store.load_all_indexes().unwrap();
+    let before: Vec<_> = store.documents().to_vec();
+    let hashes_before = store.content_hashes.clone();
+    std::fs::write(&a, "# A edited\n").unwrap();
+    std::fs::remove_file(&b).unwrap();
+    let c = write_md(&dir, "c.md", "# C\n");
+    store
+        .storage
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .fail_superblock_write_for_test();
+
+    assert!(store.reindex_changed(&[a.clone(), b.clone(), c]).is_err());
+    assert_eq!(store.documents(), &before[..]);
+    assert_eq!(store.content_hashes, hashes_before);
+    // The store refuses further writes until reopened; its memory is unchanged.
+}
