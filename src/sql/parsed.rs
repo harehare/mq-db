@@ -400,7 +400,8 @@ impl Default for FactsVisitor {
 
 impl FactsVisitor {
     fn note_column(&mut self, name: &str) {
-        self.columns.insert(name.to_ascii_lowercase().into());
+        let short = name.rsplit('.').next().unwrap_or(name);
+        self.columns.insert(short.to_ascii_lowercase().into());
         match name.to_ascii_lowercase().as_str() {
             "content" => self.needs.content = true,
             "content_hash" => self.needs.content_hash = true,

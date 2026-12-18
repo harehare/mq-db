@@ -121,6 +121,10 @@ fn sorted(out: &QueryOutput) -> Vec<String> {
     "SELECT h.content, c.content FROM blocks h JOIN blocks c ON c.document_id = h.document_id WHERE h.block_type = 'heading' AND c.block_type = 'code'"
 )]
 #[case("SELECT b.content, l.v FROM blocks b JOIN l ON l.id = b.document_id")]
+// A quoted dotted name keeps its own column
+#[case(
+    "SELECT a.\"user.id\" FROM (SELECT 1 AS k, 7 AS \"user.id\") a CROSS JOIN (SELECT 99 AS id) b"
+)]
 // Limits take another path through the join
 #[case("SELECT a.v, b.w FROM l a JOIN r b ON a.k = b.k ORDER BY a.id, b.id LIMIT 2")]
 #[case(
