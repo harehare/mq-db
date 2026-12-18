@@ -619,20 +619,29 @@ mod tests {
         let setup = SqlEngine::new(&store).unwrap();
         setup.execute("CREATE TABLE big (id INTEGER)").unwrap();
         setup.execute("CREATE TABLE other (id INTEGER)").unwrap();
-        let rows = (1..=150).map(|n| format!("({n})")).collect::<Vec<_>>().join(",");
-        setup.execute(&format!("INSERT INTO big VALUES {rows}")).unwrap();
+        let rows = (1..=150)
+            .map(|n| format!("({n})"))
+            .collect::<Vec<_>>()
+            .join(",");
+        setup
+            .execute(&format!("INSERT INTO big VALUES {rows}"))
+            .unwrap();
         setup.execute("INSERT INTO other VALUES (1), (2)").unwrap();
         let sql = "SELECT count(*) FROM big a LEFT JOIN other b ON a.id = b.id AND b.id > 100";
-        let capped = SqlEngine::new(&store).unwrap().with_limits(crate::QueryLimits {
-            max_intermediate_rows: Some(100),
-            ..Default::default()
-        });
+        let capped = SqlEngine::new(&store)
+            .unwrap()
+            .with_limits(crate::QueryLimits {
+                max_intermediate_rows: Some(100),
+                ..Default::default()
+            });
         let error = capped.execute(sql).unwrap_err();
         assert!(error.to_string().contains("row"), "{error}");
-        let roomy = SqlEngine::new(&store).unwrap().with_limits(crate::QueryLimits {
-            max_intermediate_rows: Some(1000),
-            ..Default::default()
-        });
+        let roomy = SqlEngine::new(&store)
+            .unwrap()
+            .with_limits(crate::QueryLimits {
+                max_intermediate_rows: Some(1000),
+                ..Default::default()
+            });
         roomy.execute(sql).unwrap();
     }
 }
