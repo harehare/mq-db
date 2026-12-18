@@ -13,6 +13,11 @@ pub struct EmbedConfig {
     pub api_key: Option<String>,
     /// Texts sent per request.
     pub batch_size: usize,
+    /// Requests in flight at once.
+    pub concurrency: usize,
+    /// Directory of computed vectors keyed by (endpoint, model, dimensions,
+    /// content hash), so a rebuilt table or store does not pay for them again.
+    pub cache_dir: Option<std::path::PathBuf>,
     /// Forwarded as `dimensions` to models that support shortening.
     pub dimensions: Option<usize>,
     /// Drop every stored embedding first instead of refusing a model change.
@@ -35,6 +40,8 @@ impl Default for EmbedConfig {
             model: "text-embedding-3-small".into(),
             api_key: None,
             batch_size: 64,
+            concurrency: 4,
+            cache_dir: None,
             dimensions: None,
             rebuild: false,
             retry_backoff_ms: 1000,
@@ -53,6 +60,8 @@ impl std::fmt::Debug for EmbedConfig {
             .field("model", &self.model)
             .field("api_key", &self.api_key.as_ref().map(|_| "***"))
             .field("batch_size", &self.batch_size)
+            .field("concurrency", &self.concurrency)
+            .field("cache_dir", &self.cache_dir)
             .field("dimensions", &self.dimensions)
             .field("rebuild", &self.rebuild)
             .field("retry_backoff_ms", &self.retry_backoff_ms)
@@ -68,6 +77,8 @@ impl std::fmt::Debug for EmbedConfig {
 pub struct EmbedReport {
     /// Embeddings computed and stored by this run.
     pub embedded: usize,
+    /// Of `embedded`, the vectors that came from the cache rather than the API.
+    pub cached: usize,
     /// Blocks that already had an embedding.
     pub up_to_date: usize,
     /// Stored embeddings dropped because no block has that hash any more.
@@ -124,8 +135,35 @@ fn is_transient(e: &ureq::Error) -> bool {
 /// Pending rows are written once they reach about this many bytes of SQL.
 const FLUSH_BYTES: usize = 32 * 1024 * 1024;
 
+/// A text batch is cut short of `batch_size` once it holds this many bytes.
+/// Cached vectors read and written per group.
+const CACHE_GROUP: usize = 512;
+
+const MAX_BATCH_BYTES: usize = 512 * 1024;
+
+fn new_agent(cfg: &EmbedConfig) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        // Statuses are handled here to read `Retry-After`.
+        .http_status_as_error(false)
+        // A redirect could carry the API key to another host.
+        .max_redirects(0)
+        .timeout_connect(Some(cfg.connect_timeout))
+        .timeout_recv_response(Some(cfg.read_timeout))
+        .timeout_recv_body(Some(cfg.read_timeout))
+        .build()
+        .into()
+}
+
 /// Embeds `inputs` in one request; the result is in `inputs` order.
 pub fn embed_batch(cfg: &EmbedConfig, inputs: &[String]) -> Result<Vec<Vec<f32>>, MqdbError> {
+    embed_batch_with(&new_agent(cfg), cfg, inputs)
+}
+
+fn embed_batch_with(
+    agent: &ureq::Agent,
+    cfg: &EmbedConfig,
+    inputs: &[String],
+) -> Result<Vec<Vec<f32>>, MqdbError> {
     if inputs.is_empty() {
         return Ok(Vec::new());
     }
@@ -143,15 +181,6 @@ pub fn embed_batch(cfg: &EmbedConfig, inputs: &[String]) -> Result<Vec<Vec<f32>>
     if let Some(d) = cfg.dimensions {
         body["dimensions"] = d.into();
     }
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        // Statuses are handled here to read `Retry-After`.
-        .http_status_as_error(false)
-        .timeout_connect(Some(cfg.connect_timeout))
-        .timeout_recv_response(Some(cfg.read_timeout))
-        .timeout_recv_body(Some(cfg.read_timeout))
-        .build()
-        .into();
-
     let mut attempt = 1;
     loop {
         let mut req = agent.post(&url);
@@ -193,6 +222,87 @@ pub fn embed_batch(cfg: &EmbedConfig, inputs: &[String]) -> Result<Vec<Vec<f32>>
         }
         std::thread::sleep(retry_delay(cfg.retry_backoff_ms, attempt, retry_after));
         attempt += 1;
+    }
+}
+
+/// Splits `texts` into runs of at most `max_count` texts and `MAX_BATCH_BYTES`
+/// bytes (a single larger text goes alone).
+fn batch_ranges(texts: &[&str], max_count: usize) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let (mut start, mut bytes) = (0, 0);
+    for (i, t) in texts.iter().enumerate() {
+        if i > start && (i - start >= max_count || bytes + t.len() > MAX_BATCH_BYTES) {
+            out.push(start..i);
+            (start, bytes) = (i, 0);
+        }
+        bytes += t.len();
+    }
+    if start < texts.len() {
+        out.push(start..texts.len());
+    }
+    out
+}
+
+/// Vectors on disk, one small file per (endpoint, model, dimensions, content
+/// hash). The endpoint is only hashed, so credentials in it never reach a path.
+struct VectorCache<'a> {
+    dir: &'a std::path::Path,
+    endpoint: &'a str,
+    model: &'a str,
+    dimensions: Option<usize>,
+}
+
+impl VectorCache<'_> {
+    fn path(&self, content_hash: &str) -> std::path::PathBuf {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"mq-db-vector-cache-v2\0");
+        h.update(self.endpoint.trim_end_matches('/').as_bytes());
+        h.update([0]);
+        h.update(self.model.as_bytes());
+        h.update([0]);
+        h.update(self.dimensions.map_or(0, |d| d + 1).to_le_bytes());
+        h.update(content_hash.as_bytes());
+        let name: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        self.dir.join(&name[..2]).join(&name[2..])
+    }
+
+    /// Length of the cached vector, from the file size alone.
+    fn len(&self, content_hash: &str) -> Option<usize> {
+        let n = std::fs::metadata(self.path(content_hash)).ok()?.len() as usize;
+        (n > 0 && n.is_multiple_of(4)).then_some(n / 4)
+    }
+
+    /// A damaged or mis-sized file counts as a miss.
+    fn get(&self, content_hash: &str) -> Option<Vec<f32>> {
+        let bytes = std::fs::read(self.path(content_hash)).ok()?;
+        if bytes.is_empty() || bytes.len() % 4 != 0 {
+            return None;
+        }
+        let v: Vec<f32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        match self.dimensions {
+            Some(d) if d != v.len() => None,
+            _ => v.iter().all(|x| x.is_finite()).then_some(v),
+        }
+    }
+
+    /// Best effort: a cache that cannot be written only costs a later re-embed.
+    fn put(&self, content_hash: &str, vector: &[f32]) {
+        let path = self.path(content_hash);
+        let Some(parent) = path.parent() else { return };
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+        let bytes: Vec<u8> = vector.iter().flat_map(|x| x.to_le_bytes()).collect();
+        if std::fs::write(&tmp, bytes).is_err() || std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 }
 
@@ -266,6 +376,9 @@ pub fn sync_embeddings(
     if cfg.batch_size == 0 {
         return Err(MqdbError::Embed("batch size must be at least 1".into()));
     }
+    if cfg.concurrency == 0 {
+        return Err(MqdbError::Embed("concurrency must be at least 1".into()));
+    }
     let engine = SqlEngine::new(store)?;
     engine.execute(&format!(
         "CREATE TABLE IF NOT EXISTS {table} (content_hash TEXT, embedding TEXT, model TEXT)"
@@ -329,6 +442,7 @@ pub fn sync_embeddings(
         embedded: 0,
         up_to_date: total_blocks.saturating_sub(todo.len()),
         removed,
+        cached: 0,
         index_built: false,
     };
 
@@ -349,44 +463,131 @@ pub fn sync_embeddings(
         Ok(())
     };
 
+    let cache = cfg.cache_dir.as_deref().map(|dir| VectorCache {
+        dir,
+        endpoint: &cfg.endpoint,
+        model: &cfg.model,
+        dimensions: cfg.dimensions,
+    });
     let mut failure = None;
-    for chunk in todo.chunks(cfg.batch_size) {
-        let texts: Vec<String> = chunk.iter().map(|r| r[1].clone()).collect();
-        let vectors = match embed_batch(cfg, &texts) {
-            Ok(v) => v,
-            Err(e) => {
-                failure = Some(e);
-                break;
-            }
-        };
-        if dims.is_none() {
-            dims = vectors.first().map(Vec::len);
-        }
-        if let Some(want) = dims
-            && let Some(bad) = vectors.iter().find(|v| v.len() != want)
-        {
-            failure = Some(MqdbError::Embed(format!(
-                "the model returned {} dimensions but table '{table}' holds {want}; \
-                 use --rebuild to replace them or pass --dimensions {want}",
-                bad.len()
-            )));
-            break;
-        }
-        for (row, v) in chunk.iter().zip(&vectors) {
+    // Rows to write: (hash, vector).
+    let mut ready: Vec<(&str, Vec<f32>)> = Vec::new();
+    let mut missing: Vec<&[String]> = Vec::new();
+    let mut store_rows = |ready: &mut Vec<(&str, Vec<f32>)>,
+                          pending: &mut Vec<String>,
+                          pending_bytes: &mut usize|
+     -> Result<(), MqdbError> {
+        for (hash, v) in ready.drain(..) {
             let tuple = format!(
                 "({}, {}, {})",
-                sql_quote(&row[0]),
-                sql_quote(&vector_json(v)),
+                sql_quote(hash),
+                sql_quote(&vector_json(&v)),
                 sql_quote(&cfg.model)
             );
-            pending_bytes += tuple.len();
+            *pending_bytes += tuple.len();
             pending.push(tuple);
-        }
-        report.embedded += chunk.len();
-        if pending_bytes >= FLUSH_BYTES {
-            flush(&mut pending, &mut pending_bytes)?;
+            report.embedded += 1;
+            if *pending_bytes >= FLUSH_BYTES {
+                flush(pending, pending_bytes)?;
+            }
         }
         progress(report.embedded, todo.len());
+        Ok(())
+    };
+
+    // Cached vectors are used only if they agree on one length. With no length
+    // known yet and cached sizes in conflict, none is used: the endpoint then
+    // decides, and its responses are checked like any other.
+    let mut use_cache = cache.is_some();
+    if let (Some(c), None) = (&cache, dims) {
+        let mut lens = todo.iter().filter_map(|r| c.len(&r[0]));
+        if let Some(first) = lens.next() {
+            use_cache = lens.all(|l| l == first);
+        }
+    }
+    let mut cached = 0usize;
+    for row in &todo {
+        let hit = cache
+            .as_ref()
+            .filter(|_| use_cache)
+            .and_then(|c| c.get(&row[0]))
+            .filter(|v| dims.is_none_or(|d| d == v.len()));
+        match hit {
+            Some(v) => {
+                dims.get_or_insert(v.len());
+                ready.push((&row[0], v));
+                cached += 1;
+                // Bounded groups keep memory flat on a warm rebuild.
+                if ready.len() >= CACHE_GROUP {
+                    store_rows(&mut ready, &mut pending, &mut pending_bytes)?;
+                }
+            }
+            None => missing.push(row),
+        }
+    }
+    store_rows(&mut ready, &mut pending, &mut pending_bytes)?;
+    report.cached = cached;
+
+    let agent = new_agent(cfg);
+    let texts: Vec<&str> = missing.iter().map(|r| r[1].as_str()).collect();
+    let ranges = batch_ranges(&texts, cfg.batch_size);
+    // At most `concurrency` requests run at once; their results are stored in
+    // order, and nothing new starts after a failure.
+    for wave in ranges.chunks(cfg.concurrency) {
+        let results: Vec<Result<Vec<Vec<f32>>, MqdbError>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = wave
+                .iter()
+                .map(|range| {
+                    let inputs: Vec<String> = texts[range.clone()]
+                        .iter()
+                        .map(|t| (*t).to_string())
+                        .collect();
+                    let agent = &agent;
+                    scope.spawn(move || embed_batch_with(agent, cfg, &inputs))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| {
+                        Err(MqdbError::Embed("embedding worker panicked".into()))
+                    })
+                })
+                .collect()
+        });
+        // Finished batches are kept even when another in the wave failed.
+        for (range, result) in wave.iter().zip(results) {
+            let vectors = match result {
+                Ok(v) => v,
+                Err(e) => {
+                    failure.get_or_insert(e);
+                    continue;
+                }
+            };
+            if dims.is_none() {
+                dims = vectors.first().map(Vec::len);
+            }
+            if let Some(want) = dims
+                && let Some(bad) = vectors.iter().find(|v| v.len() != want)
+            {
+                failure.get_or_insert(MqdbError::Embed(format!(
+                    "the model returned {} dimensions but table '{table}' holds {want}; \
+                     use --rebuild to replace them or pass --dimensions {want}",
+                    bad.len()
+                )));
+                continue;
+            }
+            for (row, v) in missing[range.clone()].iter().zip(vectors) {
+                if let Some(c) = &cache {
+                    c.put(&row[0], &v);
+                }
+                ready.push((&row[0], v));
+            }
+            store_rows(&mut ready, &mut pending, &mut pending_bytes)?;
+        }
+        if failure.is_some() {
+            break;
+        }
     }
     flush(&mut pending, &mut pending_bytes)?;
     if let Some(e) = failure {
@@ -778,6 +979,7 @@ mod tests {
             again,
             EmbedReport {
                 embedded: 0,
+                cached: 0,
                 up_to_date: 3,
                 removed: 0,
                 index_built: false
@@ -1052,5 +1254,334 @@ mod tests {
         assert_eq!(resumed.up_to_date, 6);
         assert_eq!(resumed.embedded, 3);
         assert_eq!(requests.lock().unwrap().len(), 2);
+    }
+
+    /// Answers every request after `delay`, in its own thread, and records the
+    /// most requests seen in flight at once.
+    fn slow_server(delay: Duration) -> (String, Arc<Mutex<(usize, usize)>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let gauge = Arc::new(Mutex::new((0usize, 0usize))); // (now, peak)
+        let shared = gauge.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let gauge = shared.clone();
+                std::thread::spawn(move || {
+                    let body = read_request(&mut stream);
+                    {
+                        let mut g = gauge.lock().unwrap();
+                        g.0 += 1;
+                        g.1 = g.1.max(g.0);
+                    }
+                    std::thread::sleep(delay);
+                    gauge.lock().unwrap().0 -= 1;
+                    let req: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+                    let data: Vec<serde_json::Value> = req["input"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default()
+                        .iter()
+                        .enumerate()
+                        .map(|(i, t)| {
+                            serde_json::json!({
+                                "index": i,
+                                "embedding": [t.as_str().unwrap().len() as f64, 0.5, -1.0]
+                            })
+                        })
+                        .collect();
+                    let payload = serde_json::json!({ "data": data }).to_string();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                });
+            }
+        });
+        (format!("http://{addr}/v1"), gauge)
+    }
+
+    fn many_docs(n: usize) -> DocumentStore {
+        let mut store = DocumentStore::new();
+        for i in 0..n {
+            store
+                .add_str(&format!("# Doc {i}\n\nbody number {i}\n"))
+                .unwrap();
+        }
+        store
+    }
+
+    #[test]
+    fn requests_run_concurrently_up_to_the_limit() {
+        let (endpoint, gauge) = slow_server(Duration::from_millis(150));
+        let store = many_docs(6); // 12 blocks, batches of 2 -> 6 requests
+        let mut c = cfg(endpoint);
+        c.concurrency = 3;
+        let report = sync_embeddings(&store, &c, "emb", |_, _| {}).unwrap();
+        assert_eq!(report.embedded, 12);
+        let peak = gauge.lock().unwrap().1;
+        assert!((2..=3).contains(&peak), "peak in flight was {peak}");
+
+        let (endpoint, gauge) = slow_server(Duration::from_millis(20));
+        let mut c = cfg(endpoint);
+        c.concurrency = 1;
+        sync_embeddings(&store, &c, "emb2", |_, _| {}).unwrap();
+        assert_eq!(gauge.lock().unwrap().1, 1);
+    }
+
+    #[test]
+    fn concurrent_results_land_on_the_right_blocks() {
+        let (endpoint, _) = slow_server(Duration::from_millis(5));
+        let store = many_docs(10);
+        let mut c = cfg(endpoint);
+        c.concurrency = 4;
+        sync_embeddings(&store, &c, "emb", |_, _| {}).unwrap();
+        // The mock's first component is the text's length, so a mix-up
+        // between batches would pair a hash with another block's vector.
+        let engine = SqlEngine::new(&store).unwrap();
+        let rows = engine
+            .execute("SELECT DISTINCT b.content, e.embedding FROM blocks b JOIN emb e ON e.content_hash = b.content_hash")
+            .unwrap()
+            .text_rows();
+        assert!(!rows.is_empty());
+        for r in rows {
+            let first: f64 = r[1]
+                .trim_start_matches('[')
+                .split(',')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert_eq!(first as usize, r[0].len(), "{r:?}");
+        }
+    }
+
+    #[test]
+    fn a_failure_stops_new_requests_and_keeps_finished_batches() {
+        let (endpoint, requests) = mock_server_failing_after(2);
+        let store = many_docs(10);
+        let mut c = cfg(endpoint);
+        c.concurrency = 1;
+        let err = sync_embeddings(&store, &c, "emb", |_, _| {}).unwrap_err();
+        assert!(err.to_string().contains("500"), "{err}");
+        let engine = SqlEngine::new(&store).unwrap();
+        let kept = engine.execute("SELECT count(*) FROM emb").unwrap();
+        assert_eq!(kept.text_rows()[0][0], "4");
+        // Two good requests, then the failing one is tried MAX_ATTEMPTS times.
+        assert_eq!(requests.lock().unwrap().len(), 2 + MAX_ATTEMPTS as usize);
+    }
+
+    #[test]
+    fn batches_stop_at_the_count_and_byte_limits() {
+        let texts = ["a"; 5];
+        assert_eq!(batch_ranges(&texts, 2), vec![0..2, 2..4, 4..5]);
+        assert!(batch_ranges(&[], 2).is_empty());
+        let big = "x".repeat(MAX_BATCH_BYTES / 2 + 1);
+        let texts = [big.as_str(), big.as_str(), "y"];
+        assert_eq!(batch_ranges(&texts, 64), vec![0..1, 1..3]);
+        let huge = "x".repeat(MAX_BATCH_BYTES * 2);
+        assert_eq!(batch_ranges(&[huge.as_str(), "y"], 64), vec![0..1, 1..2]);
+    }
+
+    #[test]
+    fn concurrency_must_be_positive() {
+        let store = store_with(&["# A\n"]);
+        let mut c = cfg("http://127.0.0.1:1/v1".into());
+        c.concurrency = 0;
+        assert!(sync_embeddings(&store, &c, "emb", |_, _| {}).is_err());
+    }
+
+    #[test]
+    fn the_cache_spares_a_rebuilt_table() {
+        let (endpoint, requests) = mock_server();
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with(&["# A\n\none\n", "# B\n\ntwo\n"]);
+        let mut c = cfg(endpoint);
+        c.cache_dir = Some(dir.path().to_path_buf());
+        let first = sync_embeddings(&store, &c, "emb", |_, _| {}).unwrap();
+        assert_eq!((first.embedded, first.cached), (4, 0));
+        let sent = requests.lock().unwrap().len();
+
+        c.rebuild = true;
+        let again = sync_embeddings(&store, &c, "emb", |_, _| {}).unwrap();
+        assert_eq!((again.embedded, again.cached), (4, 4));
+        // A different store with some of the same content.
+        let other = store_with(&["# A\n\none\n"]);
+        let third = sync_embeddings(&other, &c, "emb2", |_, _| {}).unwrap();
+        assert_eq!((third.embedded, third.cached), (2, 2));
+        assert_eq!(requests.lock().unwrap().len(), sent, "no new requests");
+
+        let engine = SqlEngine::new(&store).unwrap();
+        let n = engine.execute("SELECT count(*) FROM emb").unwrap();
+        assert_eq!(n.text_rows()[0][0], "4");
+    }
+
+    #[test]
+    fn the_cache_is_keyed_by_model_and_dimensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let k = |model: &str, dimensions| {
+            VectorCache {
+                dir: dir.path(),
+                endpoint: "http://a",
+                model,
+                dimensions,
+            }
+            .path("abc")
+        };
+        assert_ne!(k("m1", None), k("m2", None));
+        assert_ne!(k("m1", None), k("m1", Some(3)));
+        assert_ne!(k("m1", Some(3)), k("m1", Some(4)));
+        assert_eq!(k("m1", Some(3)), k("m1", Some(3)));
+        assert_ne!(k("m1", None), k("m1", None).with_extension("x"));
+    }
+
+    #[test]
+    fn the_cache_is_keyed_by_endpoint_without_leaking_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let k = |endpoint: &str| {
+            VectorCache {
+                dir: dir.path(),
+                endpoint,
+                model: "m",
+                dimensions: None,
+            }
+            .path("abc")
+        };
+        assert_ne!(k("http://a/v1"), k("http://b/v1"));
+        assert_eq!(k("http://a/v1"), k("http://a/v1/"));
+        assert!(
+            !k("http://user:secret@a/v1")
+                .to_string_lossy()
+                .contains("secret")
+        );
+    }
+
+    #[test]
+    fn a_cache_shared_by_two_endpoints_does_not_mix_vectors() {
+        let (a, _) = mock_server();
+        let (b, requests_b) = mock_server();
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with(&["# A\n\none\n"]);
+        let mut c = cfg(a);
+        c.cache_dir = Some(dir.path().to_path_buf());
+        sync_embeddings(&store, &c, "emb", |_, _| {}).unwrap();
+        c.endpoint = b;
+        c.rebuild = true;
+        let r = sync_embeddings(&store, &c, "emb", |_, _| {}).unwrap();
+        assert_eq!(r.cached, 0);
+        assert!(!requests_b.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn conflicting_cached_lengths_defer_to_the_endpoint() {
+        let (endpoint, requests) = mock_server();
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with(&["# A\n\none\n"]);
+        let mut c = cfg(endpoint.clone());
+        c.cache_dir = Some(dir.path().to_path_buf());
+        let cache = VectorCache {
+            dir: dir.path(),
+            endpoint: &endpoint,
+            model: &c.model,
+            dimensions: None,
+        };
+        let engine = SqlEngine::new(&store).unwrap();
+        let hashes = engine
+            .execute("SELECT DISTINCT content_hash FROM blocks")
+            .unwrap();
+        let rows = hashes.text_rows();
+        assert!(rows.len() >= 2);
+        cache.put(&rows[0][0], &[1.0, 2.0]);
+        cache.put(&rows[1][0], &[1.0, 2.0, 3.0]);
+        let r = sync_embeddings(&store, &c, "emb", |_, _| {}).unwrap();
+        assert_eq!(r.cached, 0);
+        assert!(!requests.lock().unwrap().is_empty());
+        let lens = engine.execute("SELECT count(*) FROM emb").unwrap();
+        assert_ne!(lens.text_rows()[0][0], "0");
+    }
+
+    #[test]
+    fn a_cached_vector_of_the_wrong_size_is_a_miss() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = VectorCache {
+            dir: dir.path(),
+            endpoint: "http://a",
+            model: "m",
+            dimensions: Some(2),
+        };
+        cache.put("h", &[1.0, 2.0, 3.0]);
+        assert!(cache.get("h").is_none());
+        cache.put("h", &[1.0, 2.0]);
+        assert_eq!(cache.get("h"), Some(vec![1.0, 2.0]));
+    }
+
+    #[test]
+    fn damaged_cache_files_are_re_embedded() {
+        let (endpoint, requests) = mock_server();
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with(&["# A\n\none\n"]);
+        let mut c = cfg(endpoint);
+        c.cache_dir = Some(dir.path().to_path_buf());
+        sync_embeddings(&store, &c, "emb", |_, _| {}).unwrap();
+        let mut files = Vec::new();
+        for sub in std::fs::read_dir(dir.path()).unwrap() {
+            for f in std::fs::read_dir(sub.unwrap().path()).unwrap() {
+                files.push(f.unwrap().path());
+            }
+        }
+        assert_eq!(files.len(), 2);
+        std::fs::write(&files[0], [1u8, 2, 3]).unwrap(); // not a multiple of 4
+        std::fs::write(&files[1], f32::NAN.to_le_bytes()).unwrap();
+        c.rebuild = true;
+        let before = requests.lock().unwrap().len();
+        let report = sync_embeddings(&store, &c, "emb", |_, _| {}).unwrap();
+        assert_eq!((report.embedded, report.cached), (2, 0));
+        assert!(requests.lock().unwrap().len() > before);
+    }
+
+    #[test]
+    fn an_unwritable_cache_does_not_fail_the_run() {
+        let (endpoint, _) = mock_server();
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("file");
+        std::fs::write(&blocker, "x").unwrap();
+        let store = store_with(&["# A\n\none\n"]);
+        let mut c = cfg(endpoint);
+        c.cache_dir = Some(blocker.join("cache")); // its parent is a file
+        let report = sync_embeddings(&store, &c, "emb", |_, _| {}).unwrap();
+        assert_eq!((report.embedded, report.cached), (2, 0));
+    }
+
+    #[test]
+    fn redirects_are_not_followed() {
+        let elsewhere = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = elsewhere.local_addr().unwrap();
+        let hit = Arc::new(Mutex::new(false));
+        let seen = hit.clone();
+        std::thread::spawn(move || {
+            if elsewhere.accept().is_ok() {
+                *seen.lock().unwrap() = true;
+            }
+        });
+        let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = origin.local_addr().unwrap();
+        std::thread::spawn(move || {
+            while let Ok((mut stream, _)) = origin.accept() {
+                read_request(&mut stream);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{target}/v1/embeddings\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+            }
+        });
+        let mut c = cfg(format!("http://{addr}/v1"));
+        c.api_key = Some("sk-secret-key".into());
+        let err = embed_batch(&c, &["x".into()]).unwrap_err().to_string();
+        assert!(err.contains("307"), "{err}");
+        assert!(!err.contains("sk-secret-key"), "{err}");
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!*hit.lock().unwrap(), "the redirect was followed");
     }
 }

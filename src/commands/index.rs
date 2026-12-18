@@ -106,12 +106,16 @@ pub(crate) fn embed(args: EmbedArgs) -> anyhow::Result<()> {
         model,
         table,
         batch_size,
+        concurrency,
+        cache_dir,
         rebuild,
         no_index,
     } = args;
     let store = open_store_for_sql(&db)?;
     let cfg = mq_db::embed::EmbedConfig {
         batch_size,
+        concurrency,
+        cache_dir,
         rebuild,
         build_index: !no_index,
         ..api.config(model)
@@ -124,8 +128,13 @@ pub(crate) fn embed(args: EmbedArgs) -> anyhow::Result<()> {
         eprintln!();
     }
     println!(
-        "{} embedded, {} up to date, {} removed → table '{}'{}",
+        "{} embedded{}, {} up to date, {} removed → table '{}'{}",
         report.embedded,
+        if report.cached > 0 {
+            format!(" ({} from cache)", report.cached)
+        } else {
+            String::new()
+        },
         report.up_to_date,
         report.removed,
         table,

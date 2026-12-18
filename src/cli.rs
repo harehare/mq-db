@@ -361,6 +361,15 @@ pub(crate) struct EmbedArgs {
     #[arg(long, default_value_t = 64)]
     pub(crate) batch_size: usize,
 
+    /// Requests in flight at once
+    #[arg(long, default_value_t = 4)]
+    pub(crate) concurrency: usize,
+
+    /// Directory that keeps computed vectors by (model, dimensions, content
+    /// hash), so --rebuild or a new store does not pay for them again
+    #[arg(long, env = "MQ_DB_EMBED_CACHE")]
+    pub(crate) cache_dir: Option<PathBuf>,
+
     /// Replace all stored embeddings, e.g. after changing model
     #[arg(long)]
     pub(crate) rebuild: bool,
