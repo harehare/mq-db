@@ -2,7 +2,7 @@ use super::*;
 
 // Expressions in the SELECT list, HAVING and ORDER BY of a grouped query may
 // mix group keys, aggregates and ordinary functions. The expected rows are
-// DuckDB's answers to the same statements over the same data.
+// standard SQL answers to the same statements over the same data.
 
 fn setup(engine: &SqlEngine) {
     for sql in [
@@ -265,7 +265,7 @@ const CASES: &[(&str, &[&str])] = &[
 ];
 
 #[test]
-fn grouped_expressions_match_duckdb() {
+fn grouped_expressions_follow_standard_sql() {
     let store = DocumentStore::new();
     let engine = SqlEngine::new(&store).unwrap();
     setup(&engine);
