@@ -156,7 +156,7 @@ pub(crate) async fn serve_security(
     // the body under a deadline first; `/sql` hands the time left to the engine.
     let may_write = matches!(
         request.uri().path(),
-        "/sql" | "/sql/transaction" | "/documents"
+        "/sql" | "/sql/transaction" | "/documents" | "/branches"
     );
     if may_write {
         let limit = security.body_read_timeout;
