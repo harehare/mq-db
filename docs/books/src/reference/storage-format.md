@@ -61,6 +61,18 @@ Page 0 always has `page_type = 1` and `page_id = 0`.
 | 16              | 4    | `catalog_start_page`  | `u32 LE`     | Always `1`                      |
 | 20              | 8156 | `reserved`            | `[u8; 8156]` | All zero bytes                  |
 
+A branch (see [`branch`](../start/cli.md#branch)) records its base in the reserved bytes:
+
+| Offset in body | Size | Field    | Type     | Description |
+| -------------- | ---- | -------- | -------- | ----------- |
+| 20             | 4    | `magic`  |          | `"MQBR"` |
+| 24             | 4    | `pages`  | `u32 LE` | Committed pages of the base at the branch point |
+| 28             | 4    | `root`   | `u32 LE` | Catalog root of that commit |
+| 32             | 8    | `digest` | `u64 LE` | Catalog fingerprint of that commit, checked on every open |
+| 40             | 2    | `path_len` | `u16 LE` | Followed by the base's absolute path (UTF-8) |
+
+Pages `3..pages` are read from the base. The branch file keeps pages 0 to 2 and then its own pages from page id `pages` on, closed up behind them: page id `n >= pages` is at file position `n - pages + 3`. A branch's superblocks are its own; the first is a copy of the base's newest one.
+
 Since v8 a commit does not rewrite page 0. `num_pages` stays at its initial value: readers take the page count from the file length, and the selected superblock's `committed_pages` bounds the committed data. `catalog_start_page` only locates the catalog in v4 to v7 files.
 
 ## Superblocks and Generations (pages 1 and 2)

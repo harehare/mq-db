@@ -139,6 +139,17 @@ pub(crate) fn check(args: CheckArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub(crate) fn branch(args: BranchArgs) -> anyhow::Result<()> {
+    let BranchArgs { db, to } = args;
+    let storage = mq_db::storage::Storage::create_branch(&db, &to)
+        .map_err(|e| anyhow::anyhow!("Failed to create branch: {}", e))?;
+    println!("  Branch         {}", to.display());
+    println!("  Base           {}", db.display());
+    println!("  Generation     {}", storage.generation());
+    println!("  Shared pages   {}", storage.num_pages());
+    Ok(())
+}
+
 pub(crate) fn vacuum(args: VacuumArgs) -> anyhow::Result<()> {
     let VacuumArgs { db, backup_to } = args;
     let mut store = open_store_for_sql(&db)?;

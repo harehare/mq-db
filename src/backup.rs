@@ -124,6 +124,11 @@ fn base_name(millis: u64, generation: u64) -> String {
 /// Takes a consistent base backup of one generation without the write lock,
 /// retrying if a commit lands meanwhile.
 pub fn take_backup(db: &Path, dir: &Path) -> Result<BackupInfo, MqdbError> {
+    if Storage::branch_base(db)?.is_some() {
+        return Err(err(
+            "a branch shares pages with its base and cannot be backed up as a file; vacuum it into a standalone store first",
+        ));
+    }
     fs::create_dir_all(dir)?;
     for attempt in 0..30 {
         let before = Storage::peek_commit(db)?;

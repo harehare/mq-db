@@ -23,6 +23,7 @@ pub(crate) async fn run(command: Commands) -> anyhow::Result<()> {
         Commands::Stats(a) => maintenance::stats(a),
         Commands::Check(a) => maintenance::check(a),
         Commands::Vacuum(a) => maintenance::vacuum(a),
+        Commands::Branch(a) => maintenance::branch(a),
         Commands::Backup(a) => backup::backup(a),
         Commands::Backups(a) => backup::backups(a),
         Commands::Restore(a) => backup::restore(a),

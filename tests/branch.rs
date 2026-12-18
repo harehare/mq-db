@@ -1,0 +1,138 @@
+//! Copy-on-write branches: a new store file that reads its base's pages.
+
+use mq_db::DocumentStore;
+use mq_db::backup;
+use mq_db::storage::Storage;
+use std::path::{Path, PathBuf};
+
+fn texts(db: &Path) -> Vec<String> {
+    let s = DocumentStore::load(db).unwrap();
+    let mut v: Vec<_> = s
+        .documents()
+        .iter()
+        .map(|d| {
+            let path = d.path.as_ref().map(|p| p.display().to_string());
+            format!("{}:{}", path.unwrap_or_default(), d.blocks.len())
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+fn base_store() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("main.mq-db");
+    let mut s = DocumentStore::new();
+    for i in 0..5 {
+        s.upsert_document(
+            Path::new(&format!("d{i}.md")),
+            &format!("# Doc {i}\n\ntext\n"),
+        )
+        .unwrap();
+    }
+    s.save(&db).unwrap();
+    (dir, db)
+}
+
+fn commit_to(db: &Path, path: &str, text: &str) {
+    let mut s = DocumentStore::open(db).unwrap();
+    s.upsert_document(Path::new(path), text).unwrap();
+}
+
+#[test]
+fn a_branch_starts_as_the_base_and_then_diverges() {
+    let (dir, db) = base_store();
+    let br = dir.path().join("exp.mq-db");
+    let before = texts(&db);
+    Storage::create_branch(&db, &br).unwrap();
+    assert_eq!(texts(&br), before);
+
+    commit_to(&br, "only-branch.md", "# B\n");
+    commit_to(&db, "only-base.md", "# M\n");
+
+    let in_branch = texts(&br);
+    let in_base = texts(&db);
+    assert!(in_branch.iter().any(|t| t.starts_with("only-branch.md")));
+    assert!(!in_branch.iter().any(|t| t.starts_with("only-base.md")));
+    assert!(in_base.iter().any(|t| t.starts_with("only-base.md")));
+    assert!(!in_base.iter().any(|t| t.starts_with("only-branch.md")));
+    assert!(backup::check(&db).ok);
+    assert!(backup::check(&br).ok, "{:?}", backup::check(&br).problems);
+}
+
+#[test]
+fn a_branch_file_holds_only_its_own_pages() {
+    let (dir, db) = base_store();
+    let mut s = DocumentStore::open(&db).unwrap();
+    for i in 0..200 {
+        let body = format!("# Big {i}\n\n{}\n", "lorem ipsum ".repeat(400));
+        s.upsert_document(Path::new(&format!("big{i}.md")), &body)
+            .unwrap();
+    }
+    drop(s);
+    let br = dir.path().join("exp.mq-db");
+    Storage::create_branch(&db, &br).unwrap();
+    commit_to(&br, "x.md", "# X\n");
+    let own = std::fs::metadata(&br).unwrap().len();
+    let base_len = std::fs::metadata(&db).unwrap().len();
+    assert!(own < base_len / 4, "{own} bytes, base is {base_len}");
+}
+
+#[test]
+fn branches_stack() {
+    let (dir, db) = base_store();
+    let (b1, b2) = (dir.path().join("b1.mq-db"), dir.path().join("b2.mq-db"));
+    Storage::create_branch(&db, &b1).unwrap();
+    commit_to(&b1, "one.md", "# One\n");
+    Storage::create_branch(&b1, &b2).unwrap();
+    commit_to(&b2, "two.md", "# Two\n");
+    let names = texts(&b2);
+    assert!(names.iter().any(|t| t.starts_with("one.md")));
+    assert!(names.iter().any(|t| t.starts_with("two.md")));
+    assert!(!texts(&b1).iter().any(|t| t.starts_with("two.md")));
+    assert!(backup::check(&b2).ok);
+}
+
+#[test]
+fn an_existing_file_is_never_overwritten() {
+    let (dir, db) = base_store();
+    let other = dir.path().join("other.mq-db");
+    std::fs::write(&other, b"keep").unwrap();
+    assert!(Storage::create_branch(&db, &other).is_err());
+    assert_eq!(std::fs::read(&other).unwrap(), b"keep");
+}
+
+#[test]
+fn a_branch_cannot_be_backed_up_or_logged() {
+    let (dir, db) = base_store();
+    let br = dir.path().join("exp.mq-db");
+    let mut storage = Storage::create_branch(&db, &br).unwrap();
+    assert!(storage.enable_wal().is_err());
+    drop(storage);
+    assert!(backup::take_backup(&br, &dir.path().join("bk")).is_err());
+    assert!(backup::take_backup(&db, &dir.path().join("bk")).is_ok());
+}
+
+#[test]
+fn vacuum_makes_a_branch_standalone() {
+    let (dir, db) = base_store();
+    let br = dir.path().join("exp.mq-db");
+    Storage::create_branch(&db, &br).unwrap();
+    commit_to(&br, "x.md", "# X\n");
+    let want = texts(&br);
+    DocumentStore::open(&br).unwrap().vacuum(&br).unwrap();
+    assert_eq!(Storage::branch_base(&br).unwrap(), None);
+    std::fs::remove_file(&db).unwrap();
+    assert_eq!(texts(&br), want);
+}
+
+#[test]
+fn a_branch_whose_base_was_vacuumed_refuses_to_open() {
+    let (dir, db) = base_store();
+    let br = dir.path().join("exp.mq-db");
+    Storage::create_branch(&db, &br).unwrap();
+    commit_to(&db, "y.md", "# Y\n");
+    DocumentStore::open(&db).unwrap().vacuum(&db).unwrap();
+    let err = DocumentStore::load(&br).err().expect("must not open");
+    assert!(err.to_string().contains("base of this branch"), "{err}");
+}
