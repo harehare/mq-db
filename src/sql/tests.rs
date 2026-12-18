@@ -7,6 +7,7 @@ mod dml;
 mod explain;
 mod fts;
 mod functions;
+mod group_by_expressions;
 mod join;
 mod null_semantics;
 mod planner;
