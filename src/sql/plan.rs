@@ -181,8 +181,8 @@ fn hint_for_conjunct(expr: &Expr) -> IndexHint {
                     IndexHint::FullScan
                 }
                 Some("pre") => {
-                    if let Some(n) = int_val {
-                        return IndexHint::PreExact(n as u32);
+                    if let Some(n) = int_val.and_then(|n| u32::try_from(n).ok()) {
+                        return IndexHint::PreExact(n);
                     }
                     IndexHint::FullScan
                 }
@@ -201,11 +201,11 @@ fn hint_for_conjunct(expr: &Expr) -> IndexHint {
                     IndexHint::FullScan
                 }
                 Some("depth") => {
-                    if let Some(n) = int_val {
-                        // depth 0 isn't indexed
-                        if n > 0 {
-                            return IndexHint::DepthExact(n as u8);
-                        }
+                    // depth 0 isn't indexed
+                    if let Some(n) = int_val.and_then(|n| u8::try_from(n).ok())
+                        && n > 0
+                    {
+                        return IndexHint::DepthExact(n);
                     }
                     IndexHint::FullScan
                 }
@@ -219,12 +219,14 @@ fn hint_for_conjunct(expr: &Expr) -> IndexHint {
             ..
         } => {
             if expr_col_name(expr).as_deref() == Some("block_type") {
-                let types: Vec<BlockType> = list
+                // Every entry must be a known type, or the index would miss rows.
+                let types: Option<Vec<BlockType>> = list
                     .iter()
-                    .filter_map(expr_str_val)
-                    .filter_map(|s| BlockType::from_str(&s))
+                    .map(|e| expr_str_val(e).and_then(|s| BlockType::from_str(&s)))
                     .collect();
-                if !types.is_empty() {
+                if let Some(types) = types
+                    && !types.is_empty()
+                {
                     return IndexHint::BlockType(types);
                 }
             }
@@ -238,8 +240,13 @@ fn hint_for_conjunct(expr: &Expr) -> IndexHint {
         } => {
             if expr_col_name(expr).as_deref() == Some("pre")
                 && let (Some(lo), Some(hi)) = (expr_int_val(low), expr_int_val(high))
+                && let (Some(lo), Some(hi)) = (
+                    u32::try_from(lo.max(0)).ok(),
+                    u32::try_from(hi.min(i64::from(u32::MAX))).ok(),
+                )
+                && lo <= hi
             {
-                return IndexHint::PreRange(lo as u32, hi as u32);
+                return IndexHint::PreRange(lo, hi);
             }
             IndexHint::FullScan
         }

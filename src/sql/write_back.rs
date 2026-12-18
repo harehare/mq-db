@@ -92,6 +92,7 @@ fn collect_matched_edits(
         std::slice::from_ref(target),
         &IndexHint::FullScan,
         None,
+        None,
     )?;
     if let Some(sel) = selection {
         let resolved = fold_constants(&engine.resolve_subqueries(sel, None)?);

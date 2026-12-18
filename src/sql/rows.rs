@@ -240,6 +240,9 @@ impl BlockRowBuilder {
     }
 }
 
+pub(super) const LINK_COLUMNS: [&str; 6] =
+    ["document_id", "block_id", "kind", "url", "text", "title"];
+
 /// One row per link or image recorded on `block` at index time.
 pub(super) fn link_rows(doc_id: u32, block: &Block, block_idx: u32) -> Vec<Row> {
     let Some(PropertyValue::Array(links)) = block.properties.get("links") else {
@@ -256,15 +259,7 @@ pub(super) fn link_rows(doc_id: u32, block: &Block, block_idx: u32) -> Vec<Row> 
                 _ => Value::str(String::new()),
             };
             Some(Row {
-                columns: vec![
-                    "document_id".into(),
-                    "block_id".into(),
-                    "kind".into(),
-                    "url".into(),
-                    "text".into(),
-                    "title".into(),
-                ]
-                .into(),
+                columns: LINK_COLUMNS.iter().map(|c| c.to_string()).collect(),
                 values: vec![
                     Value::Int(doc_id as i64),
                     Value::Int(block_idx as i64),
@@ -289,20 +284,21 @@ fn json_string_array_sorted<'a>(items: impl Iterator<Item = &'a String>) -> Stri
     json_string_array(sorted.into_iter())
 }
 
+pub(super) const DOCUMENT_COLUMNS: [&str; 9] = [
+    "id",
+    "path",
+    "title",
+    "tags",
+    "block_count",
+    "max_heading_depth",
+    "code_languages",
+    "frontmatter_keys",
+    "properties",
+];
+
 pub(super) fn doc_to_row(doc: &Document) -> Row {
     Row {
-        columns: vec![
-            "id".into(),
-            "path".into(),
-            "title".into(),
-            "tags".into(),
-            "block_count".into(),
-            "max_heading_depth".into(),
-            "code_languages".into(),
-            "frontmatter_keys".into(),
-            "properties".into(),
-        ]
-        .into(),
+        columns: DOCUMENT_COLUMNS.iter().map(|c| c.to_string()).collect(),
         values: vec![
             Value::Int(doc.id as i64),
             Value::str(

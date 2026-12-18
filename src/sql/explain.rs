@@ -242,10 +242,21 @@ impl<'a> SqlEngine<'a> {
                     let single_unjoined_from = select.from.len() == 1 && twj.joins.is_empty();
                     let is_plain_blocks = kind == "blocks";
 
+                    let pushdown = self.plan_pushdown(&select.from, select.selection.as_ref());
+                    for table in pushdown.iter().flat_map(|p| &p.tables) {
+                        if let Some(filter) = &table.filter {
+                            let hint = self.pushed_hint(table)?;
+                            out.push((
+                                format!("{label}:pushdown"),
+                                format!("{}: {filter} ({})", table.alias, describe_hint(&hint)),
+                            ));
+                        }
+                    }
+
                     match select.selection.as_ref() {
-                        Some(we) if is_plain_blocks => {
+                        Some(we) if is_plain_blocks && single_unjoined_from => {
                             let candidates = candidate_hints_for_where(we);
-                            let zone = single_unjoined_from.then_some(we);
+                            let zone = Some(we);
                             let hint = if candidates.len() <= 1 {
                                 let hint = self.choose_best_hint(candidates, zone)?;
                                 out.push((
@@ -276,29 +287,20 @@ impl<'a> SqlEngine<'a> {
                                 hint.clone()
                             };
 
-                            if single_unjoined_from {
-                                let fields = zone_map_candidate_fields(we);
-                                if fields.is_empty() {
-                                    out.push((
-                                        format!("{label}:zone-map"),
-                                        "not eligible (no lang=/depth=/heading-content= conjunct)"
-                                            .to_string(),
-                                    ));
-                                } else {
-                                    out.push((
-                                        format!("{label}:zone-map"),
-                                        format!("eligible via {}", fields.join(", ")),
-                                    ));
-                                }
+                            let fields = zone_map_candidate_fields(we);
+                            if fields.is_empty() {
+                                out.push((
+                                    format!("{label}:zone-map"),
+                                    "not eligible (no lang=/depth=/heading-content= conjunct)"
+                                        .to_string(),
+                                ));
                             } else {
                                 out.push((
                                     format!("{label}:zone-map"),
-                                    "disabled (JOIN or multiple FROM tables)".to_string(),
+                                    format!("eligible via {}", fields.join(", ")),
                                 ));
                             }
-
                             let where_fully_indexed = matches!(hint, IndexHint::TermMatch(_))
-                                && single_unjoined_from
                                 && matches!(unwrap_nested(we), Expr::Function(_));
                             out.push((
                                 format!("{label}:where-recheck"),
@@ -313,7 +315,12 @@ impl<'a> SqlEngine<'a> {
                         Some(_) => {
                             out.push((
                                 format!("{label}:where"),
-                                "row-by-row (no secondary index for this table)".to_string(),
+                                if single_unjoined_from {
+                                    "row-by-row (no secondary index for this table)"
+                                } else {
+                                    "row-by-row (full predicate re-evaluated after join)"
+                                }
+                                .to_string(),
                             ));
                         }
                         None => {

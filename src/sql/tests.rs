@@ -9,6 +9,7 @@ mod fts;
 mod functions;
 mod join;
 mod planner;
+mod pushdown;
 mod select;
 mod subquery;
 mod table_functions;

@@ -12,6 +12,7 @@ use super::output::QueryOutput;
 use super::parsed::StatementFacts;
 use super::plan::{find_equi_join_exprs, zone_map_skip};
 use super::profile;
+use super::pushdown::Pushdown;
 use super::rewrite::fold_constants;
 use super::rows::{
     BlockRowBuilder, QUERY_NEEDS, block_anchors, doc_to_row, ident_value, link_rows,
@@ -34,6 +35,7 @@ impl<'a> SqlEngine<'a> {
         from: &[sqlparser::ast::TableWithJoins],
         hint: &IndexHint,
         zone_filter: Option<&Expr>,
+        pushdown: Option<&Pushdown>,
     ) -> Result<Vec<Row>, MqdbError> {
         if from.is_empty() {
             return Ok(vec![Row {
@@ -41,6 +43,15 @@ impl<'a> SqlEngine<'a> {
                 values: vec![],
             }]);
         }
+        // Factors are numbered as in `Pushdown::tables`.
+        let table_rows = |index: usize, factor: &TableFactor, hint, zone_filter| {
+            let pushed = pushdown.and_then(|p| p.tables.get(index));
+            match pushed.and_then(|t| Some((t, t.filter.as_ref()?))) {
+                Some((table, filter)) => self.pushed_rows(table, filter),
+                None => self.table_rows_with_hint(factor, hint, zone_filter),
+            }
+        };
+        let mut factor_index = 0;
         let mut rows = if matches!(from[0].relation, TableFactor::UNNEST { .. }) {
             let unit = Row {
                 columns: Vec::<String>::new().into(),
@@ -48,9 +59,10 @@ impl<'a> SqlEngine<'a> {
             };
             unnest_lateral(vec![unit], &from[0].relation, false, None)?
         } else {
-            self.table_rows_with_hint(&from[0].relation, hint, zone_filter)?
+            table_rows(0, &from[0].relation, hint, zone_filter)?
         };
         for join in &from[0].joins {
+            factor_index += 1;
             if matches!(join.relation, TableFactor::UNNEST { .. }) {
                 let (outer, constraint) = match &join.join_operator {
                     JoinOperator::Join(c) | JoinOperator::Inner(c) | JoinOperator::CrossJoin(c) => {
@@ -79,8 +91,7 @@ impl<'a> SqlEngine<'a> {
                 rows = unnest_lateral(rows, &join.relation, outer, on.as_ref())?;
                 continue;
             }
-            // The join partner always full-scans
-            let right = self.table_rows_with_hint(&join.relation, &IndexHint::FullScan, None)?;
+            let right = table_rows(factor_index, &join.relation, &IndexHint::FullScan, None)?;
             let outer = matches!(
                 &join.join_operator,
                 JoinOperator::Left(_) | JoinOperator::LeftOuter(_)
@@ -92,7 +103,16 @@ impl<'a> SqlEngine<'a> {
                 | JoinOperator::LeftOuter(JoinConstraint::On(on)) => {
                     let resolved = fold_constants(&self.resolve_subqueries(on, None)?);
                     let left_cols = rows.first().map(|r| r.columns.clone()).unwrap_or_default();
-                    let right_cols = right.first().map(|r| r.columns.clone()).unwrap_or_default();
+                    // A pre-filtered table may be empty but still has columns to NULL-extend.
+                    let right_cols = right
+                        .first()
+                        .map(|r| r.columns.clone())
+                        .or_else(|| {
+                            pushdown
+                                .and_then(|p| p.tables.get(factor_index))
+                                .map(|t| t.columns.clone())
+                        })
+                        .unwrap_or_default();
                     rows = match find_equi_join_exprs(&resolved, &left_cols, &right_cols) {
                         Some((left_key, right_key)) => hash_equi_join(
                             rows,
@@ -145,10 +165,11 @@ impl<'a> SqlEngine<'a> {
             for factor in
                 std::iter::once(&twj.relation).chain(twj.joins.iter().map(|j| &j.relation))
             {
+                factor_index += 1;
                 rows = if matches!(factor, TableFactor::UNNEST { .. }) {
                     unnest_lateral(rows, factor, false, None)?
                 } else {
-                    let right = self.table_rows_with_hint(factor, &IndexHint::FullScan, None)?;
+                    let right = table_rows(factor_index, factor, &IndexHint::FullScan, None)?;
                     cross_join(rows, right)?
                 };
             }
