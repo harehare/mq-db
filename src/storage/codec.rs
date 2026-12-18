@@ -172,6 +172,17 @@ impl<'a> Decoder<'a> {
             .map_err(|e| invalid_data(format!("invalid UTF-8 string: {e}")))
     }
 
+    fn read_cell(&mut self) -> Result<Cell, MqdbError> {
+        let len = self.read_u32()?;
+        if len == NULL_CELL_LEN {
+            return Ok(None);
+        }
+        let bytes = self.read_exact(usize_from_u32(len, "string length")?)?;
+        String::from_utf8(bytes.to_vec())
+            .map(Some)
+            .map_err(|e| invalid_data(format!("invalid UTF-8 string: {e}")))
+    }
+
     fn read_string_u32(&mut self) -> Result<String, MqdbError> {
         let len = usize_from_u32(self.read_u32()?, "string length")?;
         let bytes = self.read_exact(len)?;
@@ -366,13 +377,24 @@ pub fn decode_block(data: &[u8]) -> Result<(Block, usize), MqdbError> {
     ))
 }
 
-/// Encodes rows as u32-length-prefixed cells; decoding needs the column count.
-pub fn encode_table_rows(rows: &[Vec<String>]) -> Vec<u8> {
+/// A stored table cell; `None` is SQL NULL.
+pub type Cell = Option<String>;
+
+/// Length prefix that marks a NULL cell; no text cell can be that long.
+const NULL_CELL_LEN: u32 = u32::MAX;
+
+/// Encodes rows as u32-length-prefixed cells, NULL as [`NULL_CELL_LEN`]; decoding needs the column count.
+pub fn encode_table_rows(rows: &[Vec<Cell>]) -> Vec<u8> {
     let mut out = Vec::new();
     for row in rows {
         for cell in row {
-            out.extend_from_slice(&as_u32(cell.len(), "cell length").to_le_bytes());
-            out.extend_from_slice(cell.as_bytes());
+            match cell {
+                Some(text) => {
+                    out.extend_from_slice(&as_u32(text.len(), "cell length").to_le_bytes());
+                    out.extend_from_slice(text.as_bytes());
+                }
+                None => out.extend_from_slice(&NULL_CELL_LEN.to_le_bytes()),
+            }
         }
     }
     out
@@ -382,14 +404,14 @@ pub fn decode_table_rows(
     data: &[u8],
     num_rows: usize,
     num_cols: usize,
-) -> Result<Vec<Vec<String>>, MqdbError> {
+) -> Result<Vec<Vec<Cell>>, MqdbError> {
     let mut decoder = Decoder::new(data);
     // Counts come from disk: never reserve more than the data could hold.
     let mut rows = Vec::with_capacity(num_rows.min(data.len()));
     for _ in 0..num_rows {
         let mut row = Vec::with_capacity(num_cols.min(data.len()));
         for _ in 0..num_cols {
-            row.push(decoder.read_string_u32()?);
+            row.push(decoder.read_cell()?);
         }
         rows.push(row);
     }
@@ -614,11 +636,19 @@ mod prop_tests {
         fn table_rows_round_trip(
             (cols, rows) in (1usize..5).prop_flat_map(|cols| (
                 Just(cols),
-                prop::collection::vec(prop::collection::vec(any::<String>(), cols), 0..6),
+                prop::collection::vec(prop::collection::vec(prop::option::of(any::<String>()), cols), 0..6),
             ))
         ) {
             let bytes = encode_table_rows(&rows);
             prop_assert_eq!(decode_table_rows(&bytes, rows.len(), cols).unwrap(), rows);
+        }
+
+        #[test]
+        fn legacy_cells_decode_as_text(text in any::<String>()) {
+            // Without the NULL length, every cell, even marker bytes, is text.
+            let mut bytes = (text.len() as u32).to_le_bytes().to_vec();
+            bytes.extend_from_slice(text.as_bytes());
+            prop_assert_eq!(decode_table_rows(&bytes, 1, 1).unwrap(), vec![vec![Some(text)]]);
         }
 
         #[test]
@@ -663,5 +693,30 @@ mod encodable_tests {
         };
         block.properties.set("k".repeat(300), PropertyValue::Null);
         assert!(check_block_encodable(&block).is_err());
+    }
+}
+
+#[cfg(test)]
+mod null_cell_tests {
+    use super::*;
+
+    #[test]
+    fn marker_bytes_from_older_files_decode_as_text() {
+        let text = "\u{1}NULL";
+        let mut bytes = (text.len() as u32).to_le_bytes().to_vec();
+        bytes.extend_from_slice(text.as_bytes());
+        assert_eq!(
+            decode_table_rows(&bytes, 1, 1).unwrap(),
+            vec![vec![Some(text.to_string())]]
+        );
+    }
+
+    #[test]
+    fn null_and_text_cells_round_trip_apart() {
+        let rows = vec![vec![None, Some("NULL".to_string()), Some(String::new())]];
+        assert_eq!(
+            decode_table_rows(&encode_table_rows(&rows), 1, 3).unwrap(),
+            rows
+        );
     }
 }

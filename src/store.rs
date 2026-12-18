@@ -15,7 +15,7 @@ use rustc_hash::FxHashMap;
 #[derive(Clone)]
 pub(crate) struct CustomTableState {
     pub columns: Vec<String>,
-    pub rows: Vec<Vec<String>>,
+    pub rows: Vec<Vec<crate::storage::codec::Cell>>,
     pub first_row_page: u32,
     pub last_row_page: u32,
     pub segments: Vec<crate::storage::RowSegment>,
@@ -417,7 +417,10 @@ impl DocumentStore {
             name,
             CustomTableState {
                 columns,
-                rows,
+                rows: rows
+                    .into_iter()
+                    .map(|r| r.into_iter().map(Some).collect())
+                    .collect(),
                 first_row_page: 0,
                 last_row_page: 0,
                 segments: vec![],

@@ -395,7 +395,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("s.mq-db");
         let mut storage = Storage::create(&db).unwrap();
-        let (first, _) = storage.write_table_rows(&[vec!["a".to_string()]]).unwrap();
+        let (first, _) = storage
+            .write_table_rows(&[vec![Some("a".to_string())]])
+            .unwrap();
         let table = |name: &str| CustomTableEntry {
             name: name.into(),
             columns: vec!["c".into()],
@@ -455,7 +457,9 @@ mod tests {
     fn a_segment_listed_twice_is_a_problem() {
         let dir = tempfile::tempdir().unwrap();
         let mut storage = Storage::create(&dir.path().join("s.mq-db")).unwrap();
-        let (segment, _) = storage.write_table_rows(&[vec!["a".to_string()]]).unwrap();
+        let (segment, _) = storage
+            .write_table_rows(&[vec![Some("a".to_string())]])
+            .unwrap();
         let entry = [segment.to_le_bytes(), 1u32.to_le_bytes()].concat();
         let (directory, _) = storage
             .write_len_prefixed_chain(&entry.repeat(2), PAGE_TYPE_TABLE_DIR)

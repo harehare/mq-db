@@ -403,7 +403,7 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
             if args.len() < 2 {
                 return Value::Null;
             }
-            if args[0] == args[1] {
+            if args[0].sql_eq(&args[1]) {
                 Value::Null
             } else {
                 args[0].clone()

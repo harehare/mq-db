@@ -3,7 +3,7 @@
 use super::engine::SqlEngine;
 use super::limits;
 use super::output::{QueryOutput, text_cells};
-use super::rows::{ident_value, ok_result, require_unqualified};
+use super::rows::{Cell, cell_is_missing, cell_text, ident_value, ok_result, require_unqualified};
 use super::value::Value;
 use crate::MqdbError;
 use crate::store::CustomTableState;
@@ -230,7 +230,11 @@ impl<'a> SqlEngine<'a> {
             }
             let result = self.exec_query(query)?;
             let n = result.rows.len();
-            let rows = result.text_rows();
+            let rows: Vec<Vec<Cell>> = result
+                .rows
+                .iter()
+                .map(|r| r.iter().map(cell_text).collect())
+                .collect();
             limits::commit_point()?;
             self.store.drop_vector_indexes_for_table(&table_name);
             let previous = self.store.custom_tables.write().unwrap().insert(
@@ -514,7 +518,7 @@ impl<'a> SqlEngine<'a> {
                 if limits::stop() {
                     limits::check()?;
                 }
-                let mut row = vec![String::new(); ncols];
+                let mut row: Vec<Cell> = vec![None; ncols];
                 match &col_indices {
                     None => {
                         if src_row.len() != ncols {
@@ -523,12 +527,12 @@ impl<'a> SqlEngine<'a> {
                                 src_row.len()
                             )));
                         }
-                        row = src_row.iter().map(Value::display).collect();
+                        row = src_row.iter().map(cell_text).collect();
                     }
                     Some(idx_map) => {
                         for (dst_idx, &src_idx) in idx_map.iter().enumerate() {
                             if let Some(v) = src_row.get(dst_idx) {
-                                row[src_idx] = v.display();
+                                row[src_idx] = cell_text(v);
                             }
                         }
                     }
@@ -541,7 +545,7 @@ impl<'a> SqlEngine<'a> {
                     limits::check()?;
                 }
                 for &idx in &state.not_null {
-                    if row.get(idx).is_none_or(|v| v.is_empty() || v == "NULL") {
+                    if cell_is_missing(row.get(idx)) {
                         return Err(MqdbError::SqlExec(format!(
                             "NOT NULL constraint failed: {}.{}",
                             table_name, state.columns[idx]
@@ -550,22 +554,27 @@ impl<'a> SqlEngine<'a> {
                 }
             }
             for group in &state.unique {
-                let key = |row: &[String]| -> Vec<String> {
-                    group.iter().map(|&i| row[i].clone()).collect()
+                // NULLs are distinct from each other, so a key holding one never clashes.
+                let key = |row: &[Cell]| -> Option<Vec<Cell>> {
+                    let key: Vec<Cell> = group.iter().map(|&i| row[i].clone()).collect();
+                    (!key.iter().any(|c| c.is_none())).then_some(key)
                 };
                 let mut seen = std::collections::HashSet::with_capacity(state.rows.len());
                 for row in &state.rows {
                     if limits::stop() {
                         limits::check()?;
                     }
-                    seen.insert(key(row));
+                    if let Some(k) = key(row) {
+                        seen.insert(k);
+                    }
                 }
                 for row in &new_rows {
                     if limits::stop() {
                         limits::check()?;
                     }
-                    let k = key(row);
-                    if !seen.insert(k) {
+                    if let Some(k) = key(row)
+                        && !seen.insert(k)
+                    {
                         let cols: Vec<&str> =
                             group.iter().map(|&i| state.columns[i].as_str()).collect();
                         return Err(MqdbError::SqlExec(format!(

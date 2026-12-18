@@ -625,3 +625,32 @@ fn test_sql_set_operation_order_by_unknown_column_errors() {
             .is_err()
     );
 }
+
+#[test]
+fn numeric_looking_cells_of_a_table_act_as_numbers() {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    for sql in [
+        "CREATE TABLE n (id INTEGER, v INTEGER)",
+        "INSERT INTO n VALUES (1, 10), (2, 20), (3, 30)",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    let one = |sql: &str| engine.execute(sql).unwrap().text_rows()[0].join("|");
+    assert_eq!(
+        one("SELECT sum(v), avg(v), min(v), max(v), count(v) FROM n"),
+        "60|20|10|30|3"
+    );
+    assert_eq!(one("SELECT -v FROM n WHERE id = 1"), "-10");
+    assert_eq!(
+        one("SELECT CASE v WHEN 10 THEN 'ten' ELSE 'other' END FROM n WHERE id = 1"),
+        "ten"
+    );
+    assert_eq!(one("SELECT nullif(v, 10) FROM n WHERE id = 1"), "NULL");
+    assert_eq!(one("SELECT nullif(v, 11) FROM n WHERE id = 1"), "10");
+    assert_eq!(
+        one("SELECT sum(v) OVER () FROM n ORDER BY id LIMIT 1"),
+        "60"
+    );
+    assert_eq!(one("SELECT sum(v) FROM n WHERE id > 3"), "NULL");
+}

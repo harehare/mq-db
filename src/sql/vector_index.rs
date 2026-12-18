@@ -5,7 +5,7 @@ use super::engine::SqlEngine;
 use super::limits;
 use super::output::QueryOutput;
 use super::plan::{expr_int_val, expr_str_val};
-use super::rows::{qualify_row, require_unqualified};
+use super::rows::{Cell, cell_value, qualify_row, require_unqualified};
 use super::value::{Row, Value};
 use crate::MqdbError;
 use crate::vector::{HnswParams, normalized, parse_vector_text};
@@ -272,10 +272,7 @@ impl SqlEngine<'_> {
         Ok(hits
             .into_iter()
             .map(|(row, score)| {
-                let mut values: Vec<Value> = state.rows[row]
-                    .iter()
-                    .map(|c| Value::str(c.clone()))
-                    .collect();
+                let mut values: Vec<Value> = state.rows[row].iter().map(cell_value).collect();
                 values.push(Value::Float(f64::from(score)));
                 qualify_row(
                     Row {
@@ -318,7 +315,7 @@ fn ident_value_of(id: &sqlparser::ast::Ident) -> String {
 
 /// Brute-force top-`k` by cosine similarity; rows whose value is not a
 /// vector of the query's length are skipped.
-fn exact_search(rows: &[Vec<String>], col: usize, query: &[f32], k: usize) -> Vec<(usize, f32)> {
+fn exact_search(rows: &[Vec<Cell>], col: usize, query: &[f32], k: usize) -> Vec<(usize, f32)> {
     let Some(q) = normalized(query) else {
         return Vec::new();
     };
@@ -327,7 +324,7 @@ fn exact_search(rows: &[Vec<String>], col: usize, query: &[f32], k: usize) -> Ve
         .enumerate()
         .take_while(|_| !limits::stop())
         .filter_map(|(i, row)| {
-            let v = normalized(&parse_vector_text(row.get(col)?)?)?;
+            let v = normalized(&parse_vector_text(row.get(col)?.as_deref()?)?)?;
             (v.len() == q.len()).then(|| (i, crate::vector::dot(&v, &q)))
         })
         .collect();
@@ -452,7 +449,7 @@ mod tests {
             .get_mut("emb")
             .unwrap()
             .rows
-            .push(vec!["extra".into(), "[0.3, 0.3, 0.3]".into()]);
+            .push(vec![Some("extra".into()), Some("[0.3, 0.3, 0.3]".into())]);
         assert_eq!(indexes(&e)[0][4], "stale");
         let hits = e
             .execute("SELECT id FROM vector_search('emb', 'v', '[0.3, 0.3, 0.3]', 1)")
@@ -682,7 +679,7 @@ mod tests {
             .get_mut("emb")
             .unwrap()
             .rows
-            .push(vec!["sneaky".into(), "[1,1,1]".into()]);
+            .push(vec![Some("sneaky".into()), Some("[1,1,1]".into())]);
         e.execute("INSERT INTO emb VALUES ('x', '[0,1,0]')")
             .unwrap();
         assert!(indexes(&e).is_empty());

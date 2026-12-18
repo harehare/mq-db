@@ -124,11 +124,7 @@ pub(super) fn eval_expr(expr: &Expr, row: &Row) -> Value {
         Expr::BinaryOp { left, op, right } => eval_binary(left, op, right, row),
         Expr::UnaryOp { op, expr } => match op {
             UnaryOperator::Not => not_value(&eval_expr(expr, row)),
-            UnaryOperator::Minus => match eval_expr(expr, row) {
-                Value::Int(n) => Value::Int(-n),
-                Value::Float(f) => Value::Float(-f),
-                _ => Value::Null,
-            },
+            UnaryOperator::Minus => negate(eval_expr(expr, row)),
             _ => Value::Null,
         },
         Expr::IsNull(inner) => Value::Bool(matches!(eval_expr(inner, row), Value::Null)),
@@ -283,7 +279,7 @@ fn eval_case(
     let operand_val = operand.map(|o| eval_expr(o, row));
     for when in conditions {
         let matched = match &operand_val {
-            Some(ov) => !ov.is_null() && *ov == eval_expr(&when.condition, row),
+            Some(ov) => !ov.is_null() && ov.sql_eq(&eval_expr(&when.condition, row)),
             None => eval_expr(&when.condition, row).is_truthy(),
         };
         if matched {
@@ -524,7 +520,19 @@ fn float_to_i64(f: f64) -> Option<i64> {
 
 /// A string holding a number, such as a custom table cell, as that number.
 /// Anything else is returned unchanged.
-fn numeric(v: Value) -> Value {
+/// `-v`; `-i64::MIN` has no integer form, so it becomes a float.
+pub(super) fn negate(v: Value) -> Value {
+    match numeric(v) {
+        Value::Int(n) => n
+            .checked_neg()
+            .map_or_else(|| Value::Float(-(n as f64)), Value::Int),
+        Value::Float(f) => Value::Float(-f),
+        _ => Value::Null,
+    }
+}
+
+/// `v`, with text that reads as a number turned into one.
+pub(super) fn numeric(v: Value) -> Value {
     match &v {
         Value::Str(s) => {
             let t = s.trim();

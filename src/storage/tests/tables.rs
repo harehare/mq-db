@@ -17,13 +17,13 @@ fn table_row_chain_round_trip_across_multiple_appends() {
         .unwrap();
 
     let batch1 = vec![
-        vec!["1".to_string(), "a".to_string()],
-        vec!["2".to_string(), "b".to_string()],
+        vec![Some("1".to_string()), Some("a".to_string())],
+        vec![Some("2".to_string()), Some("b".to_string())],
     ];
-    let batch2 = vec![vec!["3".to_string(), "c".to_string()]];
+    let batch2 = vec![vec![Some("3".to_string()), Some("c".to_string())]];
     let batch3 = vec![
-        vec!["4".to_string(), "d".to_string()],
-        vec!["5".to_string(), "e".to_string()],
+        vec![Some("4".to_string()), Some("d".to_string())],
+        vec![Some("5".to_string()), Some("e".to_string())],
     ];
 
     let (first_page, last_page) = storage.write_table_rows(&batch1).unwrap();
@@ -32,27 +32,32 @@ fn table_row_chain_round_trip_across_multiple_appends() {
     assert_ne!(last_page, 0);
 
     let all_rows = storage.read_table_rows(first_page, 5, 2).unwrap();
-    let expected: Vec<Vec<String>> = batch1.into_iter().chain(batch2).chain(batch3).collect();
+    let expected: Vec<Vec<Cell>> = batch1.into_iter().chain(batch2).chain(batch3).collect();
     assert_eq!(all_rows, expected);
 
     // A batch large enough to span multiple pages, appended after the
     // small single-page batches above, must not corrupt either side.
-    let big_batch: Vec<Vec<String>> = (0..10)
-        .map(|i| vec![i.to_string(), "x".repeat(PAGE_BODY_SIZE)])
+    let big_batch: Vec<Vec<Cell>> = (0..10)
+        .map(|i| vec![Some(i.to_string()), Some("x".repeat(PAGE_BODY_SIZE))])
         .collect();
     let last_page = storage.append_table_rows(last_page, &big_batch).unwrap();
     assert_ne!(last_page, 0);
 
     let all_rows = storage.read_table_rows(first_page, 15, 2).unwrap();
-    let expected: Vec<Vec<String>> = expected.into_iter().chain(big_batch).collect();
+    let expected: Vec<Vec<Cell>> = expected.into_iter().chain(big_batch).collect();
     assert_eq!(all_rows, expected);
 
     cleanup(&path);
 }
 
-fn sample_rows(n: usize) -> Vec<Vec<String>> {
+fn sample_rows(n: usize) -> Vec<Vec<Cell>> {
     (0..n)
-        .map(|i| vec![i.to_string(), format!("body-{i}-{}", "x".repeat(40))])
+        .map(|i| {
+            vec![
+                Some(i.to_string()),
+                Some(format!("body-{i}-{}", "x".repeat(40))),
+            ]
+        })
         .collect()
 }
 
@@ -66,7 +71,7 @@ fn table_segments_rewrite_only_what_changed() {
     let full = storage.num_pages();
 
     // Append one row: only the tail segment and the directory are written.
-    rows.push(vec!["new".into(), "row".into()]);
+    rows.push(vec![Some("new".into()), Some("row".into())]);
     let before = storage.num_pages();
     let (dir2, segs2) = storage.write_table_segments(&rows, &segs).unwrap();
     assert!(storage.num_pages() - before < 10, "append wrote too much");
@@ -76,7 +81,7 @@ fn table_segments_rewrite_only_what_changed() {
     assert_eq!(read_segs, segs2);
 
     // Change a middle row: its segment becomes dirty, the rest are reused.
-    rows[2500][1] = "changed".into();
+    rows[2500][1] = Some("changed".into());
     let mut dirty = segs2.clone();
     let mut pos = 0;
     let hit = dirty
