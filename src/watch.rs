@@ -42,6 +42,18 @@ pub struct Batch {
     pub rescan: bool,
 }
 
+impl Batch {
+    /// Folds `other`'s changes into this batch.
+    pub fn merge(&mut self, other: Batch) {
+        for p in other.paths {
+            if !self.paths.contains(&p) {
+                self.paths.push(p);
+            }
+        }
+        self.rescan |= other.rescan;
+    }
+}
+
 /// What [`Watcher::poll`] found.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Poll {
@@ -325,6 +337,27 @@ mod tests {
         );
         assert_eq!(batch.paths, vec![b, a]);
         assert!(batch.rescan);
+    }
+
+    #[test]
+    fn merging_batches_keeps_each_path_once_and_any_rescan() {
+        let a = PathBuf::from("a.md");
+        let b = PathBuf::from("b.md");
+        let mut one = Batch {
+            paths: vec![a.clone()],
+            rescan: false,
+        };
+        one.merge(Batch {
+            paths: vec![b.clone(), a.clone()],
+            rescan: true,
+        });
+        assert_eq!(
+            one,
+            Batch {
+                paths: vec![a, b],
+                rescan: true
+            }
+        );
     }
 
     #[test]

@@ -435,6 +435,23 @@ pub(crate) struct ServeArgs {
     #[arg(long, env = "MQ_DB_AUTO_VACUUM")]
     pub(crate) auto_vacuum: bool,
 
+    /// Keep the store in step with the Markdown files at this path (a file
+    /// or directory, repeatable), written as it was given to `index`. Needs
+    /// --writable.
+    #[cfg(feature = "watch")]
+    #[arg(long, value_name = "PATH", requires = "writable")]
+    pub(crate) watch: Vec<PathBuf>,
+
+    /// Also watch the subdirectories of --watch directories
+    #[cfg(feature = "watch")]
+    #[arg(long, requires = "watch")]
+    pub(crate) watch_recursive: bool,
+
+    /// Quiet time after the last change before --watch updates the store
+    #[cfg(feature = "watch")]
+    #[arg(long, default_value_t = 300, value_name = "MS", requires = "watch")]
+    pub(crate) watch_debounce_ms: u64,
+
     /// Path to .mq-db store file
     #[arg(short, long, default_value = "store.mq-db", env = "MQ_DB_DB")]
     pub(crate) db: PathBuf,
