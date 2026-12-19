@@ -169,3 +169,48 @@ fn a_branch_that_replaced_its_own_base_reports_a_cycle() {
     let err = DocumentStore::load(&db).err().expect("must not open");
     assert!(err.to_string().contains("cycle"), "{err}");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_branch_is_owner_only_and_a_read_only_base_can_be_branched() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, db) = base_store();
+    std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o664)).unwrap();
+    let a = dir.path().join("a.mq-db");
+    Storage::create_branch(&db, &a).unwrap();
+    assert_eq!(
+        std::fs::metadata(&a).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o400)).unwrap();
+    let b = dir.path().join("b.mq-db");
+    Storage::create_branch(&db, &b).unwrap();
+    assert_eq!(
+        std::fs::metadata(&b).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(texts(&b), texts(&db));
+}
+
+#[test]
+fn the_deepest_accepted_branch_reopens_and_the_next_leaves_no_file() {
+    let (dir, db) = base_store();
+    let mut last = db;
+    let mut depth = 0;
+    loop {
+        let next = dir.path().join(format!("b{depth}.mq-db"));
+        if Storage::create_branch(&last, &next).is_err() {
+            assert!(!next.exists());
+            break;
+        }
+        assert!(
+            DocumentStore::load(&next).is_ok(),
+            "branch {depth} must reopen"
+        );
+        last = next;
+        depth += 1;
+        assert!(depth < 100, "depth is not limited");
+    }
+    assert!(depth > 1);
+}

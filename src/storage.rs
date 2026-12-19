@@ -787,7 +787,7 @@ impl Storage {
         if path.exists() {
             return Err(invalid_data(format!("{} already exists", path.display())));
         }
-        let mut base_file = PageFile::open_read_only(base)?;
+        let mut base_file = PageFile::open_as_branch_base(base, path)?;
         if base_file.version != FILE_VERSION {
             return Err(invalid_data(
                 "a branch needs the current file format; run any command on the base with `--yes` to migrate it first",
@@ -832,22 +832,32 @@ impl Storage {
             }
         });
         let mut lock = DatabaseLock::acquire(path)?;
-        let mut page_file = PageFile::create_branch(path, record, base_file)?;
-        lock.acquire_inode_lock(path)?;
-        for page_id in [SUPERBLOCK_A, SUPERBLOCK_B] {
-            let page = superblocks[page_id as usize - 1];
-            if page_file.append_page(&page)? != page_id {
-                return Err(invalid_data("superblock page allocation failed"));
+        let mut page_file = PageFile::create_branch(path, record, base_file).inspect_err(|_| {
+            let _ = crate::fsio::remove_file(path);
+        })?;
+        let init = (|| {
+            lock.acquire_inode_lock(path)?;
+            for page_id in [SUPERBLOCK_A, SUPERBLOCK_B] {
+                let page = superblocks[page_id as usize - 1];
+                if page_file.append_page(&page)? != page_id {
+                    return Err(invalid_data("superblock page allocation failed"));
+                }
             }
+            page_file.share_base_pages()?;
+            page_file.sync_all()?;
+            // The new name is durable only once its directory is synced.
+            let dir = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            crate::fsio::sync_dir(dir)?;
+            Ok::<(), MqdbError>(())
+        })();
+        if let Err(e) = init {
+            drop(page_file);
+            let _ = crate::fsio::remove_file(path);
+            return Err(e);
         }
-        page_file.share_base_pages()?;
-        page_file.sync_all()?;
-        // The new name is durable only once its directory is synced.
-        let dir = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        crate::fsio::sync_dir(dir)?;
         Ok(Self {
             page_file,
             _lock: Some(lock),

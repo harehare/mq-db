@@ -234,9 +234,13 @@ impl PageFile {
         record: BranchRecord,
         base: PageFile,
     ) -> Result<Self, MqdbError> {
-        // Same mode and group as the base, so the branch is no more readable.
-        fsio::create_like(path, &record.base)?;
-        let file = fsio::open(OpenOptions::new().read(true).write(true), path)?;
+        // Owner-only: the base's mode and group say nothing of its ACLs, so
+        // copying them could widen access. Never fails on a read-only base.
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let file = fsio::open(&opts, path)?;
         let mut page_file = Self {
             file,
             num_pages: 1,
@@ -331,6 +335,12 @@ impl PageFile {
     /// Writing through the result fails at the OS level.
     pub fn open_read_only(path: &Path) -> Result<Self, MqdbError> {
         Self::open_with(path, false)
+    }
+
+    /// Opens `base` read-only with one level reserved for the branch `child`
+    /// about to be created on it, so the child can be reopened.
+    pub(crate) fn open_as_branch_base(base: &Path, child: &Path) -> Result<Self, MqdbError> {
+        Self::open_chain(base, false, &[child.to_path_buf()])
     }
 
     fn open_with(path: &Path, writable: bool) -> Result<Self, MqdbError> {
@@ -621,7 +631,11 @@ impl PageFile {
     }
 
     fn write_file_header(&mut self) -> Result<(), MqdbError> {
-        let body = file_header_body(self.num_pages, self.layout, self.branch.as_ref().map(|(r, _)| r))?;
+        let body = file_header_body(
+            self.num_pages,
+            self.layout,
+            self.branch.as_ref().map(|(r, _)| r),
+        )?;
         let page = make_page(PAGE_TYPE_FILE_HEADER, 0, 0, &body);
         self.file.seek(SeekFrom::Start(0))?;
         fsio::write_all(&self.file, &page)?;
