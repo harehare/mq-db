@@ -17,8 +17,8 @@ use crate::{
         codec::{Cell, decode_block, decode_table_rows, encode_block, encode_table_rows},
         page::{
             BranchRecord, FILE_VERSION, PAGE_BODY_SIZE, PAGE_HEADER_SIZE, PAGE_TYPE_BLOCK_DATA,
-            PAGE_TYPE_INDEX, PAGE_TYPE_OVERFLOW, PAGE_TYPE_TABLE_DATA, PAGE_TYPE_TABLE_DIR,
-            PageFile, make_page, parse_page_header,
+            PAGE_TYPE_INDEX, PAGE_TYPE_OVERFLOW, PAGE_TYPE_SUPERBLOCK, PAGE_TYPE_TABLE_DATA,
+            PAGE_TYPE_TABLE_DIR, PageFile, PageHeader, PageType, make_page, parse_page_header,
         },
     },
 };
@@ -85,7 +85,6 @@ pub struct Storage {
     fail_superblock_sync: bool,
 }
 
-const PAGE_TYPE_SUPERBLOCK: u32 = 7;
 const SUPERBLOCK_MAGIC: u32 = 0x4D51_5342; // "MQSB"
 const SUPERBLOCK_A: u32 = 1;
 const SUPERBLOCK_B: u32 = 2;
@@ -231,49 +230,75 @@ impl DatabaseLock {
     }
 }
 
-fn superblock_page(
-    page_id: u32,
-    generation: u64,
-    catalog_root: u32,
-    committed_pages: u32,
-) -> [u8; crate::storage::page::PAGE_SIZE] {
-    let mut body = [0u8; PAGE_BODY_SIZE];
-    body[0..4].copy_from_slice(&SUPERBLOCK_MAGIC.to_le_bytes());
-    body[4..12].copy_from_slice(&generation.to_le_bytes());
-    body[12..16].copy_from_slice(&catalog_root.to_le_bytes());
-    body[16..20].copy_from_slice(&committed_pages.to_le_bytes());
-    make_page(PAGE_TYPE_SUPERBLOCK, page_id, 0, &body)
+/// A commit record. Body layout, after the 16-byte page header:
+/// `magic u32 | generation u64 | catalog_root u32 | committed_pages u32`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Superblock {
+    pub generation: u64,
+    pub catalog_root: u32,
+    pub committed_pages: u32,
 }
 
-fn decode_superblock(
-    page_id: u32,
-    page: &[u8; crate::storage::page::PAGE_SIZE],
-    physical_pages: u32,
-) -> Option<(u64, u32)> {
-    let (page_type, _, stored_page_id, next_page) = parse_page_header(page);
-
-    if page_type != PAGE_TYPE_SUPERBLOCK || stored_page_id != page_id || next_page != 0 {
-        return None;
+impl Superblock {
+    /// Slot that generation `generation` is written to; slots alternate.
+    pub(crate) fn slot_for(generation: u64) -> u32 {
+        if generation.is_multiple_of(2) {
+            SUPERBLOCK_B
+        } else {
+            SUPERBLOCK_A
+        }
     }
 
-    let body = &page[PAGE_HEADER_SIZE..];
-
-    if u32::from_le_bytes(body[0..4].try_into().ok()?) != SUPERBLOCK_MAGIC {
-        return None;
+    pub(crate) fn encode(&self, slot: u32) -> [u8; page::PAGE_SIZE] {
+        let mut body = [0u8; PAGE_BODY_SIZE];
+        body[0..4].copy_from_slice(&SUPERBLOCK_MAGIC.to_le_bytes());
+        body[4..12].copy_from_slice(&self.generation.to_le_bytes());
+        body[12..16].copy_from_slice(&self.catalog_root.to_le_bytes());
+        body[16..20].copy_from_slice(&self.committed_pages.to_le_bytes());
+        make_page(PAGE_TYPE_SUPERBLOCK, slot, 0, &body)
     }
 
-    let generation = u64::from_le_bytes(body[4..12].try_into().ok()?);
-    let catalog_root = u32::from_le_bytes(body[12..16].try_into().ok()?);
-    let committed_pages = u32::from_le_bytes(body[16..20].try_into().ok()?);
+    /// `None` unless `page` is a valid superblock for `slot` that fits in `physical_pages`.
+    pub(crate) fn decode(
+        slot: u32,
+        page: &[u8; page::PAGE_SIZE],
+        physical_pages: u32,
+    ) -> Option<Self> {
+        let header = parse_page_header(page);
 
-    if generation == 0
-        || catalog_root < 3
-        || catalog_root >= committed_pages
-        || committed_pages > physical_pages
-    {
-        return None;
+        if header.page_type != PAGE_TYPE_SUPERBLOCK
+            || header.page_id != slot
+            || header.next_page != 0
+        {
+            return None;
+        }
+
+        let body = &page[PAGE_HEADER_SIZE..];
+
+        if u32::from_le_bytes(body[0..4].try_into().ok()?) != SUPERBLOCK_MAGIC {
+            return None;
+        }
+
+        let sb = Self {
+            generation: u64::from_le_bytes(body[4..12].try_into().ok()?),
+            catalog_root: u32::from_le_bytes(body[12..16].try_into().ok()?),
+            committed_pages: u32::from_le_bytes(body[16..20].try_into().ok()?),
+        };
+
+        if sb.generation == 0
+            || sb.catalog_root < 3
+            || sb.catalog_root >= sb.committed_pages
+            || sb.committed_pages > physical_pages
+        {
+            return None;
+        }
+        Some(sb)
     }
-    Some((generation, catalog_root))
+
+    fn catalog_root_of(image: &[u8; page::PAGE_SIZE]) -> u32 {
+        let at = PAGE_HEADER_SIZE + 12;
+        u32::from_le_bytes(image[at..at + 4].try_into().expect("4 bytes"))
+    }
 }
 
 fn invalid_data(message: impl Into<String>) -> MqdbError {
@@ -287,10 +312,10 @@ fn newest_superblock(
     let mut best = None;
     for slot in [SUPERBLOCK_A, SUPERBLOCK_B] {
         if let Ok(page) = page_file.read_page(slot)
-            && let Some((generation, _)) = decode_superblock(slot, &page, page_file.num_pages)
-            && best.as_ref().is_none_or(|(g, _, _)| generation > *g)
+            && let Some(sb) = Superblock::decode(slot, &page, page_file.num_pages)
+            && best.as_ref().is_none_or(|(g, _, _)| sb.generation > *g)
         {
-            best = Some((generation, slot, Box::new(page)));
+            best = Some((sb.generation, slot, Box::new(page)));
         }
     }
     best
@@ -310,11 +335,7 @@ fn superblock_fingerprint(
     let Some((_, _, image)) = db else {
         return 0;
     };
-    let root = u32::from_le_bytes(
-        image[PAGE_HEADER_SIZE + 12..PAGE_HEADER_SIZE + 16]
-            .try_into()
-            .expect("4 bytes"),
-    );
+    let root = Superblock::catalog_root_of(image);
     crate::storage::catalog::catalog_fingerprint(page_file, root).unwrap_or(0)
 }
 
@@ -326,11 +347,7 @@ fn commit_matches_file(
     image: &crate::wal::PageImage,
     page_file: &mut PageFile,
 ) -> bool {
-    let root = u32::from_le_bytes(
-        image[PAGE_HEADER_SIZE + 12..PAGE_HEADER_SIZE + 16]
-            .try_into()
-            .expect("4 bytes"),
-    );
+    let root = Superblock::catalog_root_of(image);
     c.slot == slot
         && c.superblock[..] == image[..]
         && crate::storage::catalog::catalog_fingerprint(page_file, root)
@@ -613,19 +630,13 @@ impl Storage {
         let mut best: Option<CommitState> = None;
         for slot in [SUPERBLOCK_A, SUPERBLOCK_B] {
             if let Ok(page) = page_file.read_page(slot)
-                && let Some((generation, catalog_root)) =
-                    decode_superblock(slot, &page, physical_pages)
-                && best.is_none_or(|b| generation > b.generation)
+                && let Some(sb) = Superblock::decode(slot, &page, physical_pages)
+                && best.is_none_or(|b| sb.generation > b.generation)
             {
-                let committed_pages = u32::from_le_bytes(
-                    page[PAGE_HEADER_SIZE + 16..PAGE_HEADER_SIZE + 20]
-                        .try_into()
-                        .expect("4 bytes"),
-                );
                 best = Some(CommitState {
-                    generation,
-                    committed_pages,
-                    catalog_root,
+                    generation: sb.generation,
+                    committed_pages: sb.committed_pages,
+                    catalog_root: sb.catalog_root,
                     physical_pages,
                     file_version: page_file.version,
                 });
@@ -706,16 +717,13 @@ impl Storage {
             let mut candidates = Vec::new();
             for page_id in [SUPERBLOCK_A, SUPERBLOCK_B] {
                 if let Ok(page) = page_file.read_page(page_id)
-                    && let Some(candidate) = decode_superblock(page_id, &page, page_file.num_pages)
+                    && let Some(candidate) = Superblock::decode(page_id, &page, page_file.num_pages)
                 {
                     candidates.push(candidate);
                 }
             }
-            if let Some((generation, root)) = candidates
-                .into_iter()
-                .max_by_key(|(generation, _)| *generation)
-            {
-                (root, generation)
+            if let Some(newest) = candidates.into_iter().max_by_key(|sb| sb.generation) {
+                (newest.catalog_root, newest.generation)
             } else if page_file.version >= page::SUPERBLOCK_VERSION {
                 return Err(invalid_data("no valid superblock found"));
             } else {
@@ -760,7 +768,12 @@ impl Storage {
         )?;
         page_file.sync_all()?;
         let committed_pages = page_file.num_pages;
-        let commit = superblock_page(SUPERBLOCK_A, 1, catalog_root, committed_pages);
+        let commit = Superblock {
+            generation: 1,
+            catalog_root,
+            committed_pages,
+        }
+        .encode(SUPERBLOCK_A);
         page_file.write_page(SUPERBLOCK_A, &commit)?;
         page_file.sync_all()?;
         Ok(Self {
@@ -823,8 +836,8 @@ impl Storage {
             }
             match base_file.read_page(page_id) {
                 Ok(page)
-                    if decode_superblock(page_id, &page, pages)
-                        .is_some_and(|(g, _)| g < generation) =>
+                    if Superblock::decode(page_id, &page, pages)
+                        .is_some_and(|sb| sb.generation < generation) =>
                 {
                     page
                 }
@@ -1014,7 +1027,12 @@ impl Storage {
             }
 
             let page = self.page_file.read_page(page_id)?;
-            let (page_type, _, stored_page_id, next_page) = parse_page_header(&page);
+            let PageHeader {
+                page_type,
+                page_id: stored_page_id,
+                next_page,
+                ..
+            } = parse_page_header(&page);
             let expected_type = if first {
                 PAGE_TYPE_BLOCK_DATA
             } else {
@@ -1089,12 +1107,13 @@ impl Storage {
             .generation
             .checked_add(1)
             .ok_or_else(|| invalid_data("catalog generation overflow"))?;
-        let slot = if generation % 2 == 0 {
-            SUPERBLOCK_B
-        } else {
-            SUPERBLOCK_A
-        };
-        let commit = superblock_page(slot, generation, catalog_root, self.page_file.num_pages);
+        let slot = Superblock::slot_for(generation);
+        let commit = Superblock {
+            generation,
+            catalog_root,
+            committed_pages: self.page_file.num_pages,
+        }
+        .encode(slot);
         let record = self
             .page_file
             .wal_record(generation, catalog_root, slot, &commit)?;
@@ -1191,7 +1210,12 @@ impl Storage {
             }
 
             let page = self.page_file.read_page(page_id)?;
-            let (page_type, _, stored_page_id, next_page) = parse_page_header(&page);
+            let PageHeader {
+                page_type,
+                page_id: stored_page_id,
+                next_page,
+                ..
+            } = parse_page_header(&page);
 
             let expected = if first {
                 PAGE_TYPE_INDEX
@@ -1251,7 +1275,7 @@ impl Storage {
     fn write_table_row_chunks(
         &mut self,
         rows: &[Vec<Cell>],
-        head_page_type: u32,
+        head_page_type: PageType,
     ) -> Result<(u32, u32), MqdbError> {
         if rows.is_empty() {
             return Ok((0, 0));
@@ -1262,7 +1286,7 @@ impl Storage {
     fn write_len_prefixed_chain(
         &mut self,
         bytes: &[u8],
-        head_page_type: u32,
+        head_page_type: PageType,
     ) -> Result<(u32, u32), MqdbError> {
         self.check_commit_certain()?;
         let chunks: Vec<&[u8]> = bytes.chunks(TABLE_ROW_PAGE_CAPACITY).collect();
@@ -1387,7 +1411,11 @@ impl Storage {
     /// Rewrites only a page's `next_page` pointer.
     fn relink_next(&mut self, page_id: u32, next_page: u32) -> Result<(), MqdbError> {
         let page = self.page_file.read_page(page_id)?;
-        let (page_type, _, stored_page_id, _) = parse_page_header(&page);
+        let PageHeader {
+            page_type,
+            page_id: stored_page_id,
+            ..
+        } = parse_page_header(&page);
         let body = &page[PAGE_HEADER_SIZE..];
         let relinked = make_page(page_type, stored_page_id, next_page, body);
         self.page_file.write_page(page_id, &relinked)
@@ -1415,7 +1443,10 @@ impl Storage {
             return Ok((Vec::new(), Vec::new()));
         }
 
-        let (head_type, _, _, _) = parse_page_header(&self.page_file.probe_page(first_page)?);
+        let PageHeader {
+            page_type: head_type,
+            ..
+        } = parse_page_header(&self.page_file.probe_page(first_page)?);
 
         if head_type != PAGE_TYPE_TABLE_DIR {
             let bytes = self.read_len_prefixed_chain(first_page, PAGE_TYPE_TABLE_DATA)?;
@@ -1455,7 +1486,7 @@ impl Storage {
     fn read_len_prefixed_chain(
         &mut self,
         first_page: u32,
-        head_type: u32,
+        head_type: PageType,
     ) -> Result<Vec<u8>, MqdbError> {
         let mut bytes = Vec::new();
         let mut page_id = first_page;
@@ -1468,7 +1499,12 @@ impl Storage {
             }
 
             let page = self.page_file.read_page(page_id)?;
-            let (page_type, _, stored_page_id, next_page) = parse_page_header(&page);
+            let PageHeader {
+                page_type,
+                page_id: stored_page_id,
+                next_page,
+                ..
+            } = parse_page_header(&page);
             let expected_type = if first { head_type } else { PAGE_TYPE_OVERFLOW };
             if page_type != expected_type {
                 return Err(invalid_data(format!(

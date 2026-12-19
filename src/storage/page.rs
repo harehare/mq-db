@@ -11,15 +11,34 @@ pub const PAGE_SIZE: usize = 8192;
 pub const PAGE_HEADER_SIZE: usize = 16;
 pub const PAGE_BODY_SIZE: usize = PAGE_SIZE - PAGE_HEADER_SIZE;
 
-pub const PAGE_TYPE_FREE: u32 = 0;
-pub(crate) const PAGE_TYPE_FILE_HEADER: u32 = 1;
-pub(crate) const PAGE_TYPE_CATALOG: u32 = 2;
-pub(crate) const PAGE_TYPE_BLOCK_DATA: u32 = 3;
-pub(crate) const PAGE_TYPE_OVERFLOW: u32 = 4;
-pub(crate) const PAGE_TYPE_INDEX: u32 = 5;
-pub(crate) const PAGE_TYPE_TABLE_DATA: u32 = 6;
+/// On-disk page kind (header bytes 0..4). A newtype, not an enum: `SUPERBLOCK`
+/// and `TABLE_DIR` share a value, so the kind alone doesn't identify a page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageType(u32);
+
+impl PageType {
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for PageType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+pub const PAGE_TYPE_FREE: PageType = PageType(0);
+pub(crate) const PAGE_TYPE_FILE_HEADER: PageType = PageType(1);
+pub(crate) const PAGE_TYPE_CATALOG: PageType = PageType(2);
+pub(crate) const PAGE_TYPE_BLOCK_DATA: PageType = PageType(3);
+pub(crate) const PAGE_TYPE_OVERFLOW: PageType = PageType(4);
+pub(crate) const PAGE_TYPE_INDEX: PageType = PageType(5);
+pub(crate) const PAGE_TYPE_TABLE_DATA: PageType = PageType(6);
 /// Head of a custom table's segment directory.
-pub(crate) const PAGE_TYPE_TABLE_DIR: u32 = 7;
+pub(crate) const PAGE_TYPE_TABLE_DIR: PageType = PageType(7);
+/// Commit record in page slot 1 or 2; same value as `PAGE_TYPE_TABLE_DIR`.
+pub(crate) const PAGE_TYPE_SUPERBLOCK: PageType = PageType(7);
 
 const FILE_MAGIC: u32 = 0x4D51_4442;
 // v7: persisted tokenizer tag. v8: copy-on-write catalog with two superblocks.
@@ -157,21 +176,36 @@ pub fn compute_checksum(page: &[u8; PAGE_SIZE]) -> u32 {
 }
 
 pub fn verify_checksum(page: &[u8; PAGE_SIZE]) -> bool {
-    let (_, checksum, _, _) = parse_page_header(page);
-    checksum == compute_checksum(page)
+    parse_page_header(page).checksum == compute_checksum(page)
 }
 
-pub fn parse_page_header(page: &[u8; PAGE_SIZE]) -> (u32, u32, u32, u32) {
-    let page_type = u32::from_le_bytes(page[0..4].try_into().expect("page type slice"));
-    let checksum = u32::from_le_bytes(page[4..8].try_into().expect("checksum slice"));
-    let page_id = u32::from_le_bytes(page[8..12].try_into().expect("page id slice"));
-    let next_page = u32::from_le_bytes(page[12..16].try_into().expect("next page slice"));
-    (page_type, checksum, page_id, next_page)
+/// The 16-byte header of every page: type, checksum, own id, next page in the chain.
+#[derive(Debug, Clone, Copy)]
+pub struct PageHeader {
+    pub page_type: PageType,
+    pub checksum: u32,
+    pub page_id: u32,
+    pub next_page: u32,
 }
 
-pub fn make_page(page_type: u32, page_id: u32, next_page: u32, body: &[u8]) -> [u8; PAGE_SIZE] {
+pub fn parse_page_header(page: &[u8; PAGE_SIZE]) -> PageHeader {
+    let word = |at: usize| u32::from_le_bytes(page[at..at + 4].try_into().expect("header word"));
+    PageHeader {
+        page_type: PageType(word(0)),
+        checksum: word(4),
+        page_id: word(8),
+        next_page: word(12),
+    }
+}
+
+pub fn make_page(
+    page_type: PageType,
+    page_id: u32,
+    next_page: u32,
+    body: &[u8],
+) -> [u8; PAGE_SIZE] {
     let mut page = [0u8; PAGE_SIZE];
-    page[0..4].copy_from_slice(&page_type.to_le_bytes());
+    page[0..4].copy_from_slice(&page_type.raw().to_le_bytes());
     page[8..12].copy_from_slice(&page_id.to_le_bytes());
     page[12..16].copy_from_slice(&next_page.to_le_bytes());
 
@@ -376,7 +410,9 @@ impl PageFile {
             return Err(invalid_data("invalid file header checksum"));
         }
 
-        let (page_type, _, page_id, _) = parse_page_header(&page);
+        let PageHeader {
+            page_type, page_id, ..
+        } = parse_page_header(&page);
         if page_type != PAGE_TYPE_FILE_HEADER || page_id != 0 {
             return Err(invalid_data("page 0 is not a valid file header page"));
         }
@@ -497,7 +533,10 @@ impl PageFile {
             )));
         }
 
-        let (_, _, stored_page_id, _) = parse_page_header(&page);
+        let PageHeader {
+            page_id: stored_page_id,
+            ..
+        } = parse_page_header(&page);
         if stored_page_id != page_id {
             return Err(invalid_data(format!(
                 "page header id mismatch: expected {page_id}, found {stored_page_id}"

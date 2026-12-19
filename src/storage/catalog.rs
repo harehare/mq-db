@@ -4,7 +4,8 @@ use crate::{
     error::MqdbError,
     indexes::TokenizerKind,
     storage::page::{
-        PAGE_BODY_SIZE, PAGE_HEADER_SIZE, PAGE_TYPE_CATALOG, PageFile, make_page, parse_page_header,
+        PAGE_BODY_SIZE, PAGE_HEADER_SIZE, PAGE_TYPE_CATALOG, PageFile, PageHeader, make_page,
+        parse_page_header,
     },
 };
 
@@ -522,7 +523,12 @@ fn read_chain(pf: &mut PageFile, start_page: u32) -> Result<Vec<u8>, MqdbError> 
         }
 
         let page = pf.read_page(page_id)?;
-        let (page_type, _, stored_page_id, next_page) = parse_page_header(&page);
+        let PageHeader {
+            page_type,
+            page_id: stored_page_id,
+            next_page,
+            ..
+        } = parse_page_header(&page);
         if page_type != PAGE_TYPE_CATALOG {
             return Err(invalid_data(format!(
                 "page {page_id} is not a catalog page"

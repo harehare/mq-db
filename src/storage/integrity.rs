@@ -65,8 +65,6 @@ impl Owners {
     }
 }
 
-type Superblock = (u64, u32, u32);
-
 fn inspect_superblocks(page_file: &mut PageFile, out: &mut Inspection) -> Option<Superblock> {
     let mut slots: [Option<Superblock>; 2] = [None; 2];
     let mut states = ["damaged"; 2];
@@ -83,19 +81,14 @@ fn inspect_superblocks(page_file: &mut PageFile, out: &mut Inspection) -> Option
         let word = |at: usize| u32::from_le_bytes(body[at..at + 4].try_into().expect("4 bytes"));
         if word(0) == 0 {
             states[i] = "unused";
-        } else if let Some((generation, root)) = decode_superblock(slot, &page, page_file.num_pages)
-        {
-            let expected = if generation % 2 == 0 {
-                SUPERBLOCK_B
-            } else {
-                SUPERBLOCK_A
-            };
-            if slot != expected {
+        } else if let Some(sb) = Superblock::decode(slot, &page, page_file.num_pages) {
+            let generation = sb.generation;
+            if slot != Superblock::slot_for(generation) {
                 out.problems.push(format!(
                     "superblock {name} holds generation {generation}, which belongs in the other slot"
                 ));
             }
-            slots[i] = Some((generation, root, word(16)));
+            slots[i] = Some(sb);
         } else if word(0) == SUPERBLOCK_MAGIC && word(16) > page_file.num_pages {
             out.problems.push(format!(
                 "superblock {name} commits {} pages but the file holds {}",
@@ -107,7 +100,7 @@ fn inspect_superblocks(page_file: &mut PageFile, out: &mut Inspection) -> Option
                 .push(format!("superblock {name} is not a valid commit record"));
         }
     }
-    let newest = slots.iter().flatten().copied().max_by_key(|s| s.0);
+    let newest = slots.iter().flatten().copied().max_by_key(|s| s.generation);
     for i in 0..2 {
         if let Some(s) = slots[i] {
             states[i] = if Some(s) == newest {
@@ -117,8 +110,8 @@ fn inspect_superblocks(page_file: &mut PageFile, out: &mut Inspection) -> Option
             };
         }
     }
-    if let Some((generation, ..)) = newest
-        && generation > 1
+    if let Some(newest) = newest
+        && newest.generation > 1
         && states.contains(&"unused")
     {
         out.warnings
@@ -126,8 +119,8 @@ fn inspect_superblocks(page_file: &mut PageFile, out: &mut Inspection) -> Option
     }
     for (i, s) in slots.iter().enumerate() {
         if states[i] == "previous"
-            && let Some((_, root, _)) = s
-            && let Err(e) = read_catalog_segments(page_file, *root)
+            && let Some(sb) = s
+            && let Err(e) = read_catalog_segments(page_file, sb.catalog_root)
         {
             out.warnings
                 .push(format!("the previous commit cannot be read: {e}"));
@@ -147,12 +140,10 @@ pub(crate) fn inspect(path: &Path) -> Result<Inspection, MqdbError> {
 
     let mut committed = storage.page_file.num_pages;
     if version >= SUPERBLOCK_VERSION {
-        if let Some((generation, root, pages)) =
-            inspect_superblocks(&mut storage.page_file, &mut out)
-        {
-            storage.generation = generation;
-            storage.catalog_root = root;
-            committed = pages;
+        if let Some(sb) = inspect_superblocks(&mut storage.page_file, &mut out) {
+            storage.generation = sb.generation;
+            storage.catalog_root = sb.catalog_root;
+            committed = sb.committed_pages;
         }
         if length % PAGE_SIZE as u64 != 0 {
             out.warnings
@@ -332,8 +323,8 @@ pub(crate) fn inspect_wal(path: &Path, wal_path: &Path) -> Result<WalInspection,
                 c.generation
             ));
         }
-        if decode_superblock(c.slot, &c.superblock, u32::MAX)
-            != Some((c.generation, c.catalog_root))
+        if !Superblock::decode(c.slot, &c.superblock, u32::MAX)
+            .is_some_and(|sb| (sb.generation, sb.catalog_root) == (c.generation, c.catalog_root))
         {
             problems.push(format!(
                 "the log's commit {} disagrees with its superblock",
