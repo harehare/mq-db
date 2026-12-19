@@ -41,7 +41,7 @@ fn sample_block(block_type: BlockType, id: u32) -> Block {
     );
 
     Block {
-        id,
+        id: crate::block::BlockId::new(id),
         document_id: crate::block::DocumentId::new(7),
         block_type,
         content: format!("content-{id}"),
