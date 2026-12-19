@@ -500,16 +500,9 @@ fn unreachable_logs(listing: &Listing, target: Target) -> Vec<String> {
         .iter()
         .filter(|b| b.taken_unix_millis <= cutoff)
         .collect();
-    let covered: HashSet<&str> = bases
-        .iter()
-        .filter_map(|b| b.timeline.as_deref())
-        .collect();
+    let covered: HashSet<&str> = bases.iter().filter_map(|b| b.timeline.as_deref()).collect();
 
-    let newest_base = bases
-        .iter()
-        .map(|b| b.taken_unix_millis)
-        .max()
-        .unwrap_or(0);
+    let newest_base = bases.iter().map(|b| b.taken_unix_millis).max().unwrap_or(0);
 
     let generation = |g: Option<u64>| g.map_or_else(|| "?".into(), |g| g.to_string());
 
