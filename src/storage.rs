@@ -3,14 +3,6 @@ pub mod codec;
 pub(crate) mod integrity;
 pub mod page;
 
-use std::{
-    collections::HashSet,
-    fs::{File, OpenOptions},
-    path::{Path, PathBuf},
-};
-
-use fs2::FileExt;
-
 use crate::{
     block::Block,
     document::Document,
@@ -29,6 +21,12 @@ use crate::{
             PageFile, make_page, parse_page_header,
         },
     },
+};
+use fs2::FileExt;
+use std::{
+    collections::HashSet,
+    fs::{File, OpenOptions},
+    path::{Path, PathBuf},
 };
 
 /// Usable bytes per table-row page, reserving 2 bytes for the page's real
@@ -253,16 +251,21 @@ fn decode_superblock(
     physical_pages: u32,
 ) -> Option<(u64, u32)> {
     let (page_type, _, stored_page_id, next_page) = parse_page_header(page);
+
     if page_type != PAGE_TYPE_SUPERBLOCK || stored_page_id != page_id || next_page != 0 {
         return None;
     }
+
     let body = &page[PAGE_HEADER_SIZE..];
+
     if u32::from_le_bytes(body[0..4].try_into().ok()?) != SUPERBLOCK_MAGIC {
         return None;
     }
+
     let generation = u64::from_le_bytes(body[4..12].try_into().ok()?);
     let catalog_root = u32::from_le_bytes(body[12..16].try_into().ok()?);
     let committed_pages = u32::from_le_bytes(body[16..20].try_into().ok()?);
+
     if generation == 0
         || catalog_root < 3
         || catalog_root >= committed_pages
@@ -271,11 +274,6 @@ fn decode_superblock(
         return None;
     }
     Some((generation, catalog_root))
-}
-
-#[cfg(test)]
-thread_local! {
-    pub(crate) static FAIL_SETTLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn invalid_data(message: impl Into<String>) -> MqdbError {
@@ -1386,7 +1384,9 @@ impl Storage {
         if first_page == 0 || num_rows == 0 {
             return Ok((Vec::new(), Vec::new()));
         }
+
         let (head_type, _, _, _) = parse_page_header(&self.page_file.probe_page(first_page)?);
+
         if head_type != PAGE_TYPE_TABLE_DIR {
             let bytes = self.read_len_prefixed_chain(first_page, PAGE_TYPE_TABLE_DATA)?;
             return Ok((
@@ -1396,12 +1396,14 @@ impl Storage {
         }
 
         let dir = self.read_len_prefixed_chain(first_page, PAGE_TYPE_TABLE_DIR)?;
+
         if !dir.len().is_multiple_of(8) {
             return Err(invalid_data("table segment directory length"));
         }
         // A row is at least one byte per column on disk, in some page.
         let mut rows = Vec::with_capacity(num_rows.min(1 << 16) as usize);
         let mut segments = Vec::with_capacity(dir.len() / 8);
+
         for entry in dir.as_chunks::<8>().0 {
             let first_page = u32::from_le_bytes(entry[..4].try_into().expect("4 bytes"));
             let len = u32::from_le_bytes(entry[4..].try_into().expect("4 bytes"));
@@ -1412,9 +1414,11 @@ impl Storage {
             rows.extend(decode_table_rows(&bytes, len as usize, num_cols)?);
             segments.push(RowSegment { first_page, len });
         }
+
         if rows.len() != num_rows as usize {
             return Err(invalid_data("table segment row count mismatch"));
         }
+
         Ok((rows, segments))
     }
 
@@ -1465,6 +1469,11 @@ impl Storage {
         }
         Ok(bytes)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_SETTLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
