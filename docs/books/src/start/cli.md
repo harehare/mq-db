@@ -23,6 +23,19 @@ mq-db index docs/ --no-spans   # omit source spans (~21 bytes/block saved)
 | `-o, --output <PATH>` | Output store file (default `store.mq-db`) |
 | `-r, --recursive` | Recursively walk directories |
 | `--no-spans` | Do not store source line/column spans |
+| `--prune` | Remove documents whose path is no longer among `paths` |
+| `--watch` | After indexing, keep running and update the store as files change |
+| `--watch-debounce-ms <MS>` | Quiet time after the last change before updating (default `300`) |
+
+### Watching for changes
+
+```bash
+mq-db index docs/ --recursive --output store.mq-db --watch
+```
+
+Re-running `index` reads every file to find what changed. `--watch` instead listens for file system events and updates only the files that changed, in one write per burst of events: an edit replaces the document, a new file is added, and a deleted file (or directory) is removed. Only documents under the given `paths` are ever removed. If the operating system drops events, or the update fails, it compares everything under `paths` again.
+
+It holds the store's write lock until you stop it with Ctrl-C, so no other writer, such as `serve --writable`, can open the store meanwhile. Readers that open the file on demand are not affected.
 
 ```text
   ✓ docs/DESIGN.md

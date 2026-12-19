@@ -36,6 +36,7 @@ fs2 = "0.4"
 saphyr = "0.4.1"
 ureq = { version = "3", features = ["json"], optional = true }
 humantime = "2"
+notify = { version = "9", default-features = false, features = ["macos_fsevent"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
@@ -63,10 +64,11 @@ strip = true
 
 
 [features]
-default = ["std", "use_mimalloc", "embed"]
+default = ["std", "use_mimalloc", "embed", "watch"]
 use_mimalloc = ["dep:mimalloc"]
 embed = ["dep:ureq"]
 std = []
+watch = ["dep:notify"]
 
 [lints.clippy]
 mod_module_files = "deny"

@@ -12,7 +12,23 @@ pub(crate) fn index(args: IndexArgs) -> anyhow::Result<()> {
         no_spans,
         tokenizer,
         prune,
+        #[cfg(feature = "watch")]
+        watch,
+        #[cfg(feature = "watch")]
+        watch_debounce_ms,
     } = args;
+    // Subscribe before reading anything, so an edit made while indexing is
+    // queued rather than lost.
+    #[cfg(feature = "watch")]
+    let early_watcher = if watch && paths.iter().all(|p| p.exists()) {
+        let mut cfg = mq_db::watch::WatchConfig::new(paths.clone(), recursive);
+        cfg.debounce = std::time::Duration::from_millis(watch_debounce_ms);
+        let watcher =
+            mq_db::watch::Watcher::start(cfg.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
+        Some((cfg, watcher))
+    } else {
+        None
+    };
     let files = mq_db::discover::collect_markdown_files(&paths, recursive);
     if files.is_empty() {
         if let Some(missing) = paths.iter().find(|p| !p.exists()) {
@@ -95,7 +111,76 @@ pub(crate) fn index(args: IndexArgs) -> anyhow::Result<()> {
         output.display()
     );
 
+    #[cfg(feature = "watch")]
+    if watch {
+        drop(store);
+        let (cfg, watcher) = match early_watcher {
+            Some(w) => w,
+            None => {
+                let mut cfg = mq_db::watch::WatchConfig::new(paths, recursive);
+                cfg.debounce = std::time::Duration::from_millis(watch_debounce_ms);
+                let watcher = mq_db::watch::Watcher::start(cfg.clone())
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                (cfg, watcher)
+            }
+        };
+        return watch_loop(&output, cfg, watcher);
+    }
+
     Ok(())
+}
+
+/// Keeps `output` current until interrupted. Each batch of changes is one
+/// flush; if a flush fails the store is reopened, which also clears its error.
+#[cfg(feature = "watch")]
+fn watch_loop(
+    output: &std::path::Path,
+    cfg: mq_db::watch::WatchConfig,
+    watcher: mq_db::watch::Watcher,
+) -> anyhow::Result<()> {
+    use mq_db::watch::{Poll, apply};
+
+    let open =
+        || DocumentStore::open(output).map_err(|e| anyhow::anyhow!("Failed to open store: {}", e));
+    let mut store = open()?;
+    eprintln!("watching for changes (Ctrl-C to stop)");
+    loop {
+        let Poll::Batch(batch) = watcher.poll(std::time::Duration::from_secs(1)) else {
+            continue;
+        };
+        match apply(&mut store, &cfg, &batch) {
+            Ok(report) => {
+                for path in &report.added {
+                    eprintln!("  + {}", path.display());
+                }
+                for path in &report.updated {
+                    eprintln!("  ~ {}", path.display());
+                }
+                for path in &report.removed {
+                    eprintln!("  - {}", path.display());
+                }
+                for (path, err) in &report.failed {
+                    eprintln!("  ✗ {}: {}", path.display(), err);
+                }
+            }
+            Err(e) => {
+                eprintln!("update failed, reopening the store: {e}");
+                drop(store);
+                store = open()?;
+                // What the failed batch held is compared again.
+                if let Err(e) = apply(
+                    &mut store,
+                    &cfg,
+                    &mq_db::watch::Batch {
+                        paths: Vec::new(),
+                        rescan: true,
+                    },
+                ) {
+                    anyhow::bail!("update failed again: {e}");
+                }
+            }
+        }
+    }
 }
 
 #[cfg(feature = "embed")]

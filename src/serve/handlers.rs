@@ -610,7 +610,7 @@ pub(crate) fn require(
 
 /// Applies a change under the exclusive guard. The guard is awaited here, as a
 /// blocking thread waiting for it could starve the job that holds it.
-async fn change_store<T: Send + 'static, E: Send + 'static>(
+pub(crate) async fn change_store<T: Send + 'static, E: Send + 'static>(
     store: SharedStore,
     recovering: Arc<AtomicBool>,
     change: impl FnOnce(&mut DocumentStore) -> Result<T, E> + Send + 'static,

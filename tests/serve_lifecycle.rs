@@ -360,7 +360,7 @@ fn paths_in(addr: &str) -> Vec<String> {
     rows.as_array()
         .unwrap()
         .iter()
-        .map(|r| r["path"].as_str().unwrap().to_owned())
+        .map(|r| r["path"].as_str().unwrap().replace('\\', "/"))
         .collect()
 }
 
@@ -2374,4 +2374,108 @@ fn binding_beyond_loopback_without_tls_warns() {
     };
     assert!(run("0.0.0.0").contains("without TLS"));
     assert!(!run("127.0.0.1").contains("without TLS"));
+}
+
+fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < end {
+        if ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("timed out waiting for {what}");
+}
+
+fn body_of(addr: &str, path: &str) -> Vec<String> {
+    // Stored paths use the platform separator; compare with `/`.
+    let (_, rows) = post_sql(
+        addr,
+        "SELECT d.path, b.content FROM blocks b JOIN documents d ON d.id = b.document_id \
+         WHERE b.block_type = 'paragraph' ORDER BY b.id",
+    );
+    rows.as_array()
+        .map(|r| {
+            r.iter()
+                .filter(|x| x["path"].as_str().unwrap_or("").replace('\\', "/") == path)
+                .map(|x| x["content"].as_str().unwrap_or("").to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_watching_server_follows_the_files_and_leaves_other_documents_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let notes = dir.path().join("notes");
+    std::fs::create_dir(&notes).unwrap();
+    std::fs::write(notes.join("a.md"), "# A\n\none\n").unwrap();
+    let db = dir.path().join("s.mq-db");
+    let out = Command::new(BIN)
+        .current_dir(dir.path())
+        .args(["index", "notes", "-o"])
+        .arg(&db)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    // Changes made while the server is down are caught up at start.
+    std::fs::write(notes.join("a.md"), "# A\n\ntwo\n").unwrap();
+    std::fs::write(notes.join("c.md"), "# C\n\nsee\n").unwrap();
+
+    let srv = start(&db, |c| {
+        c.current_dir(dir.path()).args([
+            "--port",
+            "0",
+            "--writable",
+            "--watch",
+            "notes",
+            "--watch-debounce-ms",
+            "50",
+        ]);
+    });
+    wait_until("the startup catch-up", || {
+        paths_in(&srv.addr) == ["notes/a.md", "notes/c.md"]
+            && body_of(&srv.addr, "notes/a.md") == ["two"]
+    });
+
+    // A document written through the API lives outside the watched files.
+    assert_eq!(put_doc(&srv.addr, "api/x.md", "# X\n\napi\n").0, 200);
+
+    std::fs::write(notes.join("b.md"), "# B\n\nnew\n").unwrap();
+    wait_until("a new file", || {
+        paths_in(&srv.addr).contains(&"notes/b.md".to_string())
+    });
+    std::fs::write(notes.join("b.md"), "# B\n\nedited\n").unwrap();
+    wait_until("an edit", || body_of(&srv.addr, "notes/b.md") == ["edited"]);
+    std::fs::remove_file(notes.join("c.md")).unwrap();
+    wait_until("a removal", || {
+        !paths_in(&srv.addr).contains(&"notes/c.md".to_string())
+    });
+    assert_eq!(
+        paths_in(&srv.addr),
+        ["api/x.md", "notes/a.md", "notes/b.md"],
+        "the API document is untouched"
+    );
+    assert_eq!(get(&srv.addr, "/health/ready", None).0, 200);
+}
+
+#[test]
+fn watch_needs_writable_and_an_existing_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let run = |args: &[&str]| {
+        Command::new(BIN)
+            .current_dir(dir.path())
+            .args(["serve", "--port", "0", "--db"])
+            .arg(&db)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let out = run(&["--watch", "a.md"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--writable"));
+    let out = run(&["--writable", "--watch", "missing-dir"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot watch"));
 }

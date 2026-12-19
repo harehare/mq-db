@@ -23,6 +23,8 @@ use crate::{cli::*, open::*};
 mod handlers;
 pub(crate) mod keys;
 mod limits;
+#[cfg(feature = "watch")]
+mod live;
 mod security;
 mod tls;
 
@@ -108,6 +110,12 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         tls_client_ca,
         attach,
         auto_vacuum,
+        #[cfg(feature = "watch")]
+        watch,
+        #[cfg(feature = "watch")]
+        watch_recursive,
+        #[cfg(feature = "watch")]
+        watch_debounce_ms,
     } = args;
     // Empty until `start_up` fills it; requests are refused until then.
     let store: SharedStore = Arc::new(tokio::sync::RwLock::new(DocumentStore::new()));
@@ -175,6 +183,12 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         ready: ready.clone(),
         recovering: recovering.clone(),
     };
+    #[cfg(feature = "watch")]
+    if !watch.is_empty() {
+        let mut cfg = mq_db::watch::WatchConfig::new(watch, watch_recursive);
+        cfg.debounce = Duration::from_millis(watch_debounce_ms);
+        live::start(cfg, store.clone(), recovering.clone(), ready.clone())?;
+    }
     let retries = tokio::spawn(retry_recovery(store.clone(), recovering)).abort_handle();
     let draining = health.draining.clone();
     let app = Router::new()
