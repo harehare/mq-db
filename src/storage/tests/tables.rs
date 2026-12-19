@@ -253,3 +253,74 @@ fn custom_table_round_trip() {
 
     cleanup(&path);
 }
+
+fn dir_entry(first_page: u32, len: u32) -> Vec<u8> {
+    let mut entry = first_page.to_le_bytes().to_vec();
+    entry.extend_from_slice(&len.to_le_bytes());
+    entry
+}
+
+/// Reads a table whose directory is built from the page of its one 2-row data segment.
+fn read_with_directory(
+    name: &str,
+    dir: impl FnOnce(u32) -> Vec<u8>,
+    num_rows: u32,
+) -> Result<(), String> {
+    let path = test_file_path(name);
+    cleanup(&path);
+    let mut storage = Storage::create(&path).unwrap();
+    let (data, _) = storage.write_table_rows(&sample_rows(2)).unwrap().unwrap();
+    let (dir_page, _) = storage
+        .write_len_prefixed_chain(&dir(data.get()), PAGE_TYPE_TABLE_DIR)
+        .unwrap();
+    let result = storage
+        .read_table(Some(dir_page), num_rows, 2)
+        .map(|_| ())
+        .map_err(|e| e.to_string());
+    cleanup(&path);
+    result
+}
+
+#[test]
+fn a_segment_directory_is_read_back_entry_by_entry() {
+    let result = read_with_directory("segdir-ok", |p| dir_entry(p, 2), 2);
+    assert_eq!(result, Ok(()));
+}
+
+#[test]
+fn a_segment_directory_that_is_not_whole_entries_is_rejected() {
+    let result = read_with_directory(
+        "segdir-length",
+        |p| {
+            let mut dir = dir_entry(p, 2);
+            dir.push(0);
+            dir
+        },
+        2,
+    );
+    assert!(result.unwrap_err().contains("directory length"));
+}
+
+#[rstest]
+#[case::no_page(true, 2, 2)]
+#[case::empty_segment(false, 0, 2)]
+#[case::more_rows_than_the_table_has(false, 3, 2)]
+fn a_bad_segment_directory_entry_is_rejected(
+    #[case] no_page: bool,
+    #[case] len: u32,
+    #[case] num_rows: u32,
+) {
+    let name = format!("segdir-entry-{no_page}-{len}-{num_rows}");
+    let result = read_with_directory(
+        &name,
+        |p| dir_entry(if no_page { 0 } else { p }, len),
+        num_rows,
+    );
+    assert!(result.unwrap_err().contains("directory entry"));
+}
+
+#[test]
+fn segments_that_hold_fewer_rows_than_the_table_are_rejected() {
+    let result = read_with_directory("segdir-count", |p| dir_entry(p, 2), 3);
+    assert!(result.unwrap_err().contains("row count mismatch"));
+}

@@ -77,9 +77,8 @@ fn inspect_superblocks(page_file: &mut PageFile, out: &mut Inspection) -> Option
                 .push(format!("superblock {name} fails its checksum"));
             continue;
         };
-        let body = &page[PAGE_HEADER_SIZE..];
-        let word = |at: usize| u32::from_le_bytes(body[at..at + 4].try_into().expect("4 bytes"));
-        if word(0) == 0 {
+        let fields = SuperblockFields::read(&page).expect("a page holds a superblock body");
+        if fields.magic == 0 {
             states[i] = "unused";
         } else if let Some(sb) = Superblock::decode(slot, &page, page_file.num_pages) {
             let generation = sb.generation;
@@ -89,11 +88,10 @@ fn inspect_superblocks(page_file: &mut PageFile, out: &mut Inspection) -> Option
                 ));
             }
             slots[i] = Some(sb);
-        } else if word(0) == SUPERBLOCK_MAGIC && word(16) > page_file.num_pages {
+        } else if fields.magic == SUPERBLOCK_MAGIC && fields.committed_pages > page_file.num_pages {
             out.problems.push(format!(
                 "superblock {name} commits {} pages but the file holds {}",
-                word(16),
-                page_file.num_pages
+                fields.committed_pages, page_file.num_pages
             ));
         } else {
             out.warnings
@@ -502,6 +500,111 @@ mod tests {
                 "document {}: Storage error: checksum mismatch for page {page}",
                 entries[0].document_id
             )]
+        );
+    }
+
+    /// A file at generation 3: superblock A holds it, B holds generation 2.
+    fn two_commit_db(dir: &Path) -> PathBuf {
+        let db = dir.join("s.mq-db");
+        let mut storage = Storage::create(&db).unwrap();
+        storage.flush_catalog(&CatalogRef::default()).unwrap();
+        storage.flush_catalog(&CatalogRef::default()).unwrap();
+        db
+    }
+
+    fn overwrite_slot(db: &Path, slot: Slot, image: &[u8; PAGE_SIZE]) {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut file = std::fs::OpenOptions::new().write(true).open(db).unwrap();
+        file.seek(SeekFrom::Start(
+            u64::from(slot.page().get()) * PAGE_SIZE as u64,
+        ))
+        .unwrap();
+        file.write_all(image).unwrap();
+    }
+
+    fn read_slot(db: &Path, slot: Slot) -> Superblock {
+        let mut file = PageFile::open_read_only(db).unwrap();
+        let page = file.read_page(slot.page()).unwrap();
+        Superblock::decode(slot, &page, u32::MAX).unwrap()
+    }
+
+    fn has(messages: &[String], needle: &str) -> bool {
+        messages.iter().any(|m| m.contains(needle))
+    }
+
+    #[test]
+    fn healthy_superblocks_are_current_and_previous() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = two_commit_db(dir.path());
+        let found = inspect(&db).unwrap();
+        assert_eq!(found.superblocks, Some(["current", "previous"]));
+        assert!(found.problems.is_empty(), "{:?}", found.problems);
+    }
+
+    #[test]
+    fn a_superblock_with_no_magic_is_unused() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = two_commit_db(dir.path());
+        let blank = make_page(PAGE_TYPE_SUPERBLOCK, Slot::B.page(), None, &[]);
+        overwrite_slot(&db, Slot::B, &blank);
+        let found = inspect(&db).unwrap();
+        assert_eq!(found.superblocks, Some(["current", "unused"]));
+        assert!(has(&found.warnings, "one superblock was never written"));
+    }
+
+    #[test]
+    fn a_generation_in_the_wrong_slot_is_a_problem() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = two_commit_db(dir.path());
+        let in_a = read_slot(&db, Slot::A);
+        overwrite_slot(&db, Slot::B, &in_a.encode(Slot::B));
+        let found = inspect(&db).unwrap();
+        assert!(
+            has(
+                &found.problems,
+                "superblock B holds generation 3, which belongs in the other slot"
+            ),
+            "{:?}",
+            found.problems
+        );
+    }
+
+    #[test]
+    fn a_superblock_that_fails_validation_is_a_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = two_commit_db(dir.path());
+        let invalid = Superblock {
+            generation: Generation::ZERO,
+            catalog_root: PageId::new(3),
+            committed_pages: 4,
+        };
+        overwrite_slot(&db, Slot::B, &invalid.encode(Slot::B));
+        let found = inspect(&db).unwrap();
+        assert!(
+            has(&found.warnings, "superblock B is not a valid commit record"),
+            "{:?}",
+            found.warnings
+        );
+    }
+
+    #[test]
+    fn a_superblock_committing_more_pages_than_the_file_holds_is_a_problem() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = two_commit_db(dir.path());
+        let greedy = Superblock {
+            generation: Generation::new(2),
+            catalog_root: PageId::new(3),
+            committed_pages: 1_000_000,
+        };
+        overwrite_slot(&db, Slot::B, &greedy.encode(Slot::B));
+        let found = inspect(&db).unwrap();
+        assert!(
+            has(
+                &found.problems,
+                "superblock B commits 1000000 pages but the file holds"
+            ),
+            "{:?}",
+            found.problems
         );
     }
 }

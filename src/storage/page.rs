@@ -51,6 +51,11 @@ use crate::storage::wire::{Decoder, PutBytes};
 
 pub const PAGE_SIZE: usize = 8192;
 pub const PAGE_HEADER_SIZE: usize = 16;
+/// Byte ranges of the header fields, each a little-endian `u32`.
+const TYPE_AT: std::ops::Range<usize> = 0..4;
+const CHECKSUM_AT: std::ops::Range<usize> = 4..8;
+const PAGE_ID_AT: std::ops::Range<usize> = 8..12;
+const NEXT_PAGE_AT: std::ops::Range<usize> = 12..16;
 pub const PAGE_BODY_SIZE: usize = PAGE_SIZE - PAGE_HEADER_SIZE;
 
 /// Position of a page in the file. Page 0 is the file header, so 0 is a real
@@ -475,10 +480,11 @@ fn file_header_body(
 
 pub fn compute_checksum(page: &[u8; PAGE_SIZE]) -> u32 {
     let mut checksum = 0u32;
-    for byte in &page[0..4] {
+    // The checksum field itself is not summed.
+    for byte in &page[TYPE_AT] {
         checksum = checksum.wrapping_add(u32::from(*byte));
     }
-    for byte in &page[8..PAGE_SIZE] {
+    for byte in &page[PAGE_ID_AT.start..] {
         checksum = checksum.wrapping_add(u32::from(*byte));
     }
     checksum
@@ -498,12 +504,13 @@ pub struct PageHeader {
 }
 
 pub fn parse_page_header(page: &[u8; PAGE_SIZE]) -> PageHeader {
-    let word = |at: usize| u32::from_le_bytes(page[at..at + 4].try_into().expect("header word"));
+    let word =
+        |at: std::ops::Range<usize>| u32::from_le_bytes(page[at].try_into().expect("header word"));
     PageHeader {
-        page_type: PageType(word(0)),
-        checksum: word(4),
-        page_id: PageId(word(8)),
-        next_page: PageId::link(word(12)),
+        page_type: PageType(word(TYPE_AT)),
+        checksum: word(CHECKSUM_AT),
+        page_id: PageId(word(PAGE_ID_AT)),
+        next_page: PageId::link(word(NEXT_PAGE_AT)),
     }
 }
 
@@ -514,15 +521,15 @@ pub fn make_page(
     body: &[u8],
 ) -> [u8; PAGE_SIZE] {
     let mut page = [0u8; PAGE_SIZE];
-    page[0..4].copy_from_slice(&page_type.raw().to_le_bytes());
-    page[8..12].copy_from_slice(&page_id.get().to_le_bytes());
-    page[12..16].copy_from_slice(&PageId::raw_link(next_page).to_le_bytes());
+    page[TYPE_AT].copy_from_slice(&page_type.raw().to_le_bytes());
+    page[PAGE_ID_AT].copy_from_slice(&page_id.get().to_le_bytes());
+    page[NEXT_PAGE_AT].copy_from_slice(&PageId::raw_link(next_page).to_le_bytes());
 
     let copy_len = body.len().min(PAGE_BODY_SIZE);
     page[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + copy_len].copy_from_slice(&body[..copy_len]);
 
     let checksum = compute_checksum(&page);
-    page[4..8].copy_from_slice(&checksum.to_le_bytes());
+    page[CHECKSUM_AT].copy_from_slice(&checksum.to_le_bytes());
     page
 }
 

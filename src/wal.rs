@@ -34,6 +34,10 @@ use crate::storage::{
 
 const MAGIC: &[u8; 8] = b"MQDBWAL2";
 const HEADER_LEN: u64 = 40;
+/// A record starts with `kind u8 | len u32`.
+const RECORD_HEAD_LEN: usize = 1 + 4;
+/// Bytes of the checksum that closes a record.
+const CRC_LEN: usize = 4;
 /// First byte of a record.
 #[derive(Clone, Copy)]
 #[repr(u8)]
@@ -56,6 +60,10 @@ impl TryFrom<u8> for Kind {
 /// Bytes of a commit payload before its superblock image: generation, unix_millis,
 /// committed_pages, catalog_root, slot, root_digest.
 const COMMIT_FIXED: usize = 8 + 8 + 4 + 4 + 4 + 8;
+/// Where the slot page sits in the fixed part: after generation, unix_millis,
+/// committed_pages and catalog_root.
+#[cfg(test)]
+const COMMIT_SLOT_AT: usize = 8 + 8 + 4 + 4;
 
 /// An owned page image.
 pub type PageImage = Box<[u8; PAGE_SIZE]>;
@@ -247,7 +255,14 @@ impl Record {
 pub fn digest(page: &[u8; PAGE_SIZE]) -> u64 {
     use sha2::{Digest, Sha256};
     let d = Sha256::digest(page);
-    u64::from_le_bytes(d[..8].try_into().expect("8 bytes"))
+    leading_u64(&d)
+}
+
+/// The first 8 bytes of a hash, as a `u64`.
+fn leading_u64(hash: &[u8]) -> u64 {
+    Decoder::new(hash)
+        .read_u64()
+        .expect("a hash is at least 8 bytes")
 }
 
 impl std::fmt::Debug for Commit {
@@ -282,7 +297,7 @@ pub fn new_timeline_id() -> Timeline {
     h.update(std::process::id().to_le_bytes());
     h.update(N.fetch_add(1, Ordering::SeqCst).to_le_bytes());
     let d = h.finalize();
-    Timeline::new(u64::from_le_bytes(d[..8].try_into().expect("8 bytes")).max(1))
+    Timeline::new(leading_u64(&d).max(1))
 }
 
 fn sync_dir(path: &Path) -> Result<(), MqdbError> {
@@ -395,7 +410,7 @@ impl Groups {
 
     /// Next record, or `None` at the end or on damage (sets `damaged`).
     fn record(&mut self) -> Option<(Record, u64)> {
-        let mut head = [0u8; 5];
+        let mut head = [0u8; RECORD_HEAD_LEN];
         match self.r.read(&mut head[..1]) {
             Ok(0) => return None,
             Ok(_) => {}
@@ -408,17 +423,22 @@ impl Groups {
             self.damaged = true;
             return None;
         }
-        let len = u32::from_le_bytes(head[1..5].try_into().expect("4 bytes")) as usize;
+        let kind = head[0];
+        let len = Decoder::new(&head[1..])
+            .read_u32()
+            .expect("a record head holds its length") as usize;
         if len > PAGE_SIZE + 64 {
             self.damaged = true;
             return None;
         }
-        let mut payload = vec![0u8; len + 4];
+        let mut payload = vec![0u8; len + CRC_LEN];
         if self.r.read_exact(&mut payload).is_err() {
             self.damaged = true;
             return None;
         }
-        let crc = u32::from_le_bytes(payload[len..].try_into().expect("4 bytes"));
+        let crc = Decoder::new(&payload[len..])
+            .read_u32()
+            .expect("a record ends with its checksum");
         payload.truncate(len);
         let mut all = head.to_vec();
         all.extend_from_slice(&payload);
@@ -426,7 +446,7 @@ impl Groups {
             self.damaged = true;
             return None;
         }
-        let Some(record) = Record::decode(head[0], &payload) else {
+        let Some(record) = Record::decode(kind, &payload) else {
             self.damaged = true;
             return None;
         };
@@ -838,6 +858,94 @@ mod tests {
         assert_eq!(Timeline::new(u64::MAX).to_string().len(), 16);
     }
 
+    fn fresh_log() -> (tempfile::TempDir, PathBuf) {
+        let (d, p) = tmp();
+        create(
+            &p,
+            Header {
+                timeline: Timeline::new(1),
+                base_generation: Generation::new(1),
+                base_digest: CatalogDigest::new(0),
+            },
+        )
+        .unwrap();
+        (d, p)
+    }
+
+    /// Appends one record after a good group and checks that reading keeps the
+    /// group and then stops, flagging damage.
+    fn assert_bad_record_is_damage(append: impl FnOnce(&mut Writer)) {
+        let (_d, p) = fresh_log();
+        write_groups(&p, &[(vec![(5, 1)], commit(2, 6))]);
+        let mut w = Writer::open(&p).unwrap();
+        append(&mut w);
+        w.drain().unwrap();
+        let mut g = Groups::open(&p).unwrap();
+        assert_eq!(
+            g.next_group().unwrap().commit.generation,
+            Generation::new(2)
+        );
+        assert!(g.next_group().is_none());
+        assert!(g.damaged);
+    }
+
+    #[test]
+    fn a_record_longer_than_any_valid_one_is_damage() {
+        assert_bad_record_is_damage(|w| {
+            w.push(Kind::Page, &[&vec![0u8; PAGE_SIZE + 65][..]]);
+        });
+    }
+
+    #[test]
+    fn a_page_record_of_the_wrong_size_is_damage() {
+        assert_bad_record_is_damage(|w| {
+            w.push(Kind::Page, &[&[0u8; 10][..]]);
+        });
+    }
+
+    #[test]
+    fn a_commit_record_of_the_wrong_size_is_damage() {
+        assert_bad_record_is_damage(|w| {
+            w.push(Kind::Commit, &[&[0u8; 10][..]]);
+        });
+    }
+
+    /// A record with a valid checksum but a kind byte no writer produces.
+    #[test]
+    fn an_unknown_record_kind_is_damage() {
+        assert_bad_record_is_damage(|w| {
+            let start = w.buf.len();
+            w.buf.push(9);
+            w.buf.extend_from_slice(&0u32.to_le_bytes());
+            let crc = crc32(&w.buf[start..]);
+            w.buf.extend_from_slice(&crc.to_le_bytes());
+        });
+    }
+
+    #[test]
+    fn kinds_round_trip_through_their_byte() {
+        for kind in [Kind::Page, Kind::Commit] {
+            assert_eq!(Kind::try_from(kind as u8).map(|k| k as u8), Ok(kind as u8));
+        }
+        assert_eq!(Kind::try_from(0).map(|k| k as u8), Err(0));
+        assert_eq!(Kind::try_from(3).map(|k| k as u8), Err(3));
+    }
+
+    /// A header whose checksum is right but whose page size is not this build's.
+    #[test]
+    fn a_header_for_another_page_size_is_rejected() {
+        let mut b = Vec::new();
+        b.extend_from_slice(MAGIC);
+        b.put_u64(1);
+        b.put_generation(Generation::new(1));
+        b.put_digest(CatalogDigest::new(0));
+        b.put_u32(PAGE_SIZE as u32 * 2);
+        let crc = crc32(&b);
+        b.put_u32(crc);
+        let err = Header::decode(&b).unwrap_err().to_string();
+        assert!(err.contains("unsupported page size"), "{err}");
+    }
+
     #[test]
     fn timeline_ids_differ() {
         assert_ne!(new_timeline_id(), new_timeline_id());
@@ -862,8 +970,7 @@ mod tests {
         w.commit(&good).unwrap();
         for bad_slot in [0u32, 3, 77] {
             let mut fixed = commit(3, 7).encode_fixed();
-            // generation 8 | unix_millis 8 | committed_pages 4 | catalog_root 4 | slot 4
-            fixed[24..28].copy_from_slice(&bad_slot.to_le_bytes());
+            fixed[COMMIT_SLOT_AT..COMMIT_SLOT_AT + 4].copy_from_slice(&bad_slot.to_le_bytes());
             w.push(Kind::Commit, &[&fixed, &page(3)[..]]);
             w.drain().unwrap();
         }

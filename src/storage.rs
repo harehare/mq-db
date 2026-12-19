@@ -22,6 +22,7 @@ use crate::{
             PAGE_TYPE_OVERFLOW, PAGE_TYPE_SUPERBLOCK, PAGE_TYPE_TABLE_DATA, PAGE_TYPE_TABLE_DIR,
             PageFile, PageHeader, PageId, PageType, make_page, parse_page_header,
         },
+        wire::{Decoder, PutBytes},
     },
 };
 use fs2::FileExt;
@@ -272,6 +273,9 @@ impl DatabaseLock {
     }
 }
 
+/// A segment directory entry: `first_page u32 | len u32`.
+const SEGMENT_ENTRY_LEN: usize = 4 + 4;
+
 /// A commit record. Body layout, after the 16-byte page header:
 /// `magic u32 | generation u64 | catalog_root u32 | committed_pages u32`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -281,13 +285,35 @@ pub(crate) struct Superblock {
     pub committed_pages: u32,
 }
 
+/// The body fields of a superblock page as stored, before any validation.
+#[derive(Clone, Copy)]
+pub(crate) struct SuperblockFields {
+    pub magic: u32,
+    pub generation: Generation,
+    pub catalog_root: PageId,
+    pub committed_pages: u32,
+}
+
+impl SuperblockFields {
+    pub(crate) fn read(page: &[u8; page::PAGE_SIZE]) -> Option<Self> {
+        let mut d = Decoder::new(&page[PAGE_HEADER_SIZE..]);
+        Some(Self {
+            magic: d.read_u32().ok()?,
+            generation: d.read_generation().ok()?,
+            catalog_root: d.read_page().ok()?,
+            committed_pages: d.read_u32().ok()?,
+        })
+    }
+}
+
 impl Superblock {
     pub(crate) fn encode(&self, slot: Slot) -> [u8; page::PAGE_SIZE] {
-        let mut body = [0u8; PAGE_BODY_SIZE];
-        body[0..4].copy_from_slice(&SUPERBLOCK_MAGIC.to_le_bytes());
-        body[4..12].copy_from_slice(&self.generation.get().to_le_bytes());
-        body[12..16].copy_from_slice(&self.catalog_root.get().to_le_bytes());
-        body[16..20].copy_from_slice(&self.committed_pages.to_le_bytes());
+        let mut body = Vec::with_capacity(PAGE_BODY_SIZE);
+        body.put_u32(SUPERBLOCK_MAGIC);
+        body.put_generation(self.generation);
+        body.put_page(self.catalog_root);
+        body.put_u32(self.committed_pages);
+        body.resize(PAGE_BODY_SIZE, 0);
         make_page(PAGE_TYPE_SUPERBLOCK, slot.page(), None, &body)
     }
 
@@ -308,16 +334,15 @@ impl Superblock {
             return None;
         }
 
-        let body = &page[PAGE_HEADER_SIZE..];
-
-        if u32::from_le_bytes(body[0..4].try_into().ok()?) != SUPERBLOCK_MAGIC {
+        let fields = SuperblockFields::read(page)?;
+        if fields.magic != SUPERBLOCK_MAGIC {
             return None;
         }
 
         let sb = Self {
-            generation: Generation::new(u64::from_le_bytes(body[4..12].try_into().ok()?)),
-            catalog_root: PageId::new(u32::from_le_bytes(body[12..16].try_into().ok()?)),
-            committed_pages: u32::from_le_bytes(body[16..20].try_into().ok()?),
+            generation: fields.generation,
+            catalog_root: fields.catalog_root,
+            committed_pages: fields.committed_pages,
         };
 
         if sb.generation == Generation::ZERO
@@ -331,10 +356,9 @@ impl Superblock {
     }
 
     fn catalog_root_of(image: &[u8; page::PAGE_SIZE]) -> PageId {
-        let at = PAGE_HEADER_SIZE + 12;
-        PageId::new(u32::from_le_bytes(
-            image[at..at + 4].try_into().expect("4 bytes"),
-        ))
+        SuperblockFields::read(image)
+            .expect("a page holds a superblock body")
+            .catalog_root
     }
 }
 
@@ -1470,17 +1494,17 @@ impl Storage {
 
         let dir = self.read_len_prefixed_chain(first_page, PAGE_TYPE_TABLE_DIR)?;
 
-        if !dir.len().is_multiple_of(8) {
+        if !dir.len().is_multiple_of(SEGMENT_ENTRY_LEN) {
             return Err(invalid_data("table segment directory length"));
         }
         // A row is at least one byte per column on disk, in some page.
         let mut rows = Vec::with_capacity(num_rows.min(1 << 16) as usize);
-        let mut segments = Vec::with_capacity(dir.len() / 8);
+        let mut segments = Vec::with_capacity(dir.len() / SEGMENT_ENTRY_LEN);
 
-        for entry in dir.as_chunks::<8>().0 {
-            let first_page =
-                PageId::link(u32::from_le_bytes(entry[..4].try_into().expect("4 bytes")));
-            let len = u32::from_le_bytes(entry[4..].try_into().expect("4 bytes"));
+        for entry in dir.as_chunks::<SEGMENT_ENTRY_LEN>().0 {
+            let mut d = Decoder::new(entry);
+            let first_page = d.read_page_link()?;
+            let len = d.read_u32()?;
             let Some(first_page) =
                 first_page.filter(|_| len != 0 && rows.len() + len as usize <= num_rows as usize)
             else {

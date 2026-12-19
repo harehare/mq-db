@@ -648,6 +648,62 @@ mod encodable_tests {
 }
 
 #[cfg(test)]
+mod prop_tag_tests {
+    use super::*;
+
+    fn decode(bytes: &[u8]) -> Result<PropertyValue, MqdbError> {
+        decode_property_value(&mut Decoder::new(bytes))
+    }
+
+    fn message(err: MqdbError) -> String {
+        err.to_string()
+    }
+
+    #[rstest::rstest]
+    #[case::just_past_array(0x06)]
+    #[case::high_bit(0x80)]
+    #[case::max(0xff)]
+    fn an_unknown_tag_is_rejected(#[case] tag: u8) {
+        let err = decode(&[tag]).unwrap_err();
+        assert!(
+            message(err).contains(&format!("unknown property value tag: {tag}")),
+            "unexpected message"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case(2)]
+    #[case(0xff)]
+    fn a_bool_other_than_zero_or_one_is_rejected(#[case] byte: u8) {
+        let err = decode(&[0x04, byte]).unwrap_err();
+        assert!(message(err).contains("invalid bool tag"));
+    }
+
+    #[test]
+    fn each_tag_byte_is_stable() {
+        let tag = |v: PropertyValue| {
+            let mut out = Vec::new();
+            encode_property_value(&v, &mut out);
+            out[0]
+        };
+        assert_eq!(tag(PropertyValue::Null), 0x00);
+        assert_eq!(tag(PropertyValue::String(String::new())), 0x01);
+        assert_eq!(tag(PropertyValue::Int(0)), 0x02);
+        assert_eq!(tag(PropertyValue::Float(0.0)), 0x03);
+        assert_eq!(tag(PropertyValue::Bool(false)), 0x04);
+        assert_eq!(tag(PropertyValue::Array(Vec::new())), 0x05);
+    }
+
+    #[test]
+    fn a_value_cut_short_is_an_error_not_a_panic() {
+        // An int tag without its 8 bytes, and an array promising an element.
+        assert!(decode(&[0x02, 1, 2]).is_err());
+        assert!(decode(&[0x05, 1, 0]).is_err());
+        assert!(decode(&[]).is_err());
+    }
+}
+
+#[cfg(test)]
 mod null_cell_tests {
     use super::*;
 
