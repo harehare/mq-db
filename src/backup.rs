@@ -489,15 +489,23 @@ pub struct RestoreReport {
     pub warnings: Vec<String>,
 }
 
-fn unreachable_logs(listing: &Listing) -> Vec<String> {
-    let covered: HashSet<&str> = listing
+fn unreachable_logs(listing: &Listing, target: Target) -> Vec<String> {
+    let cutoff = match target {
+        Target::Latest => u64::MAX,
+        Target::Time(t) => t,
+        Target::Generation(_) => return Vec::new(),
+    };
+    let bases: Vec<&BackupInfo> = listing
         .bases
+        .iter()
+        .filter(|b| b.taken_unix_millis <= cutoff)
+        .collect();
+    let covered: HashSet<&str> = bases
         .iter()
         .filter_map(|b| b.timeline.as_deref())
         .collect();
 
-    let newest_base = listing
-        .bases
+    let newest_base = bases
         .iter()
         .map(|b| b.taken_unix_millis)
         .max()
@@ -510,8 +518,12 @@ fn unreachable_logs(listing: &Listing) -> Vec<String> {
         .iter()
         .filter(|l| l.commits > 0 && !covered.contains(l.timeline.as_str()))
         .filter(|l| {
+            let first = l.first_taken_at.as_deref().and_then(parse_timestamp);
+            first.is_none_or(|t| t <= cutoff)
+        })
+        .filter(|l| {
             let last = l.last_taken_at.as_deref().and_then(parse_timestamp);
-            last.is_none_or(|t| t > newest_base)
+            last.is_none_or(|t| t.min(cutoff) > newest_base)
         })
         .map(|l| {
             format!(
@@ -609,10 +621,7 @@ pub fn restore(dir: &Path, target: Target, output: &Path) -> Result<RestoreRepor
         )));
     }
     let plan = plan(dir, target)?;
-    let warnings = match target {
-        Target::Latest => unreachable_logs(&list_backups(dir)?),
-        _ => Vec::new(),
-    };
+    let warnings = unreachable_logs(&list_backups(dir)?, target);
     let base_path = dir.join(&plan.base.file);
     if file_sha256(&base_path)? != plan.base.sha256 {
         return Err(err(format!(
@@ -889,22 +898,22 @@ mod tests {
 
         // Its own base: reachable.
         let l = listing(vec![base("a", early)], vec![log("a", 2, mid)]);
-        assert!(unreachable_logs(&l).is_empty());
+        assert!(unreachable_logs(&l, Target::Latest).is_empty());
 
         // Commits after the only base, on a timeline it does not continue.
         let l = listing(vec![base("a", early)], vec![log("b", 2, mid)]);
-        assert_eq!(unreachable_logs(&l).len(), 1);
+        assert_eq!(unreachable_logs(&l, Target::Latest).len(), 1);
 
         // A base taken afterwards already contains them.
         let l = listing(
             vec![base("a", early), base("c", late)],
             vec![log("b", 2, mid)],
         );
-        assert!(unreachable_logs(&l).is_empty());
+        assert!(unreachable_logs(&l, Target::Latest).is_empty());
 
         // No commits: nothing to lose.
         let l = listing(vec![base("a", early)], vec![log("b", 0, mid)]);
-        assert!(unreachable_logs(&l).is_empty());
+        assert!(unreachable_logs(&l, Target::Latest).is_empty());
     }
 
     thread_local! {

@@ -152,8 +152,6 @@ pub(crate) fn vacuum(args: VacuumArgs) -> anyhow::Result<()> {
     println!("  Pages after    {}", report.pages_after);
     println!("  Reclaimed      {}", format_bytes(reclaimed));
 
-    drop(store);
-
     let logged = mq_db::wal::path_for(&db).exists();
 
     match backup_to {
@@ -176,6 +174,8 @@ pub(crate) fn vacuum(args: VacuumArgs) -> anyhow::Result<()> {
         ),
         None => {}
     }
+
+    drop(store);
 
     Ok(())
 }

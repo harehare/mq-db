@@ -506,3 +506,80 @@ fn restoring_to_an_earlier_point_does_not_warn() {
     assert!(o.status.success());
     assert!(String::from_utf8_lossy(&o.stderr).is_empty());
 }
+
+fn now_stamp() -> String {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    mq_db::accesslog::format_timestamp(std::time::UNIX_EPOCH + Duration::from_millis(ms))
+}
+
+fn restored_to_time(bk: &Path, out: &Path, t: &str) -> (Vec<String>, String) {
+    let o = run(&[
+        "restore",
+        "--from",
+        bk.to_str().unwrap(),
+        "--to-time",
+        t,
+        "-o",
+        out.to_str().unwrap(),
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    (
+        documents(out),
+        String::from_utf8_lossy(&o.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn time_restores_warn_only_past_the_first_unreachable_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, bk) = logged_store(dir.path());
+    let pause = || std::thread::sleep(Duration::from_millis(50));
+    pause();
+    assert!(
+        run(&["vacuum", "--db", db.to_str().unwrap()])
+            .status
+            .success()
+    );
+    pause();
+    let before_commit = now_stamp();
+    pause();
+    add_note(dir.path(), 4);
+    index(dir.path(), &db);
+    archive(&db, &bk);
+    pause();
+    let after_commit = now_stamp();
+    pause();
+
+    let (docs, warning) = restored_to_time(&bk, &dir.path().join("r1.mq-db"), &before_commit);
+    assert_eq!(docs, notes(1..=3));
+    assert!(warning.is_empty(), "{warning}");
+
+    let (docs, warning) = restored_to_time(&bk, &dir.path().join("r2.mq-db"), &after_commit);
+    assert_eq!(docs, notes(1..=3), "the post-vacuum commit has no base");
+    assert!(warning.contains("no base backup continues"), "{warning}");
+
+    // A base taken later cannot serve a time before it, so the warning stays.
+    assert!(
+        run(&[
+            "backup",
+            "--db",
+            db.to_str().unwrap(),
+            "--to",
+            bk.to_str().unwrap()
+        ])
+        .status
+        .success()
+    );
+    pause();
+    let after_base = now_stamp();
+
+    let (_, warning) = restored_to_time(&bk, &dir.path().join("r3.mq-db"), &after_commit);
+    assert!(warning.contains("no base backup continues"), "{warning}");
+
+    let (docs, warning) = restored_to_time(&bk, &dir.path().join("r4.mq-db"), &after_base);
+    assert_eq!(docs, notes(1..=4));
+    assert!(warning.is_empty(), "{warning}");
+}
