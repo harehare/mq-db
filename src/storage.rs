@@ -834,7 +834,7 @@ impl Storage {
                 "a branch needs the current file format; run any command on the base with `--yes` to migrate it first",
             ));
         }
-        if base_file.layout() == 0 {
+        if base_file.layout().is_none() {
             return Err(invalid_data(
                 "the base predates branch support; vacuum it first to make it branchable",
             ));

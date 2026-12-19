@@ -86,6 +86,33 @@ impl std::fmt::Display for PageId {
     }
 }
 
+/// Identifies a file's page layout. A branch records its base's, so it only
+/// opens over the file it was made from. 0 marks a file from before branches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Layout(u64);
+
+impl Layout {
+    /// Files written before branch support carry none.
+    pub const NONE: Self = Self(0);
+
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    /// A new random id for a file being created.
+    pub fn fresh() -> Self {
+        Self(crate::wal::new_timeline_id().get())
+    }
+
+    pub const fn is_none(self) -> bool {
+        self.0 == 0
+    }
+}
+
 /// Commit counter: it rises by one with every commit, and the newest valid
 /// superblock is the one with the highest.
 #[derive(
@@ -300,7 +327,7 @@ pub(crate) struct BranchRecord {
     pub pages: u32,
     pub root: PageId,
     pub digest: CatalogDigest,
-    pub layout: u64,
+    pub layout: Layout,
 }
 
 /// Where a file header keeps its page-layout id.
@@ -328,7 +355,7 @@ impl BranchRecord {
         out.put_u32(self.pages);
         out.put_page(self.root);
         out.put_digest(self.digest);
-        out.put_u64(self.layout);
+        out.put_u64(self.layout.get());
         out.put_u16(len);
         out.extend_from_slice(path);
         Ok(out)
@@ -344,7 +371,7 @@ impl BranchRecord {
         let pages = d.read_u32().map_err(|_| damaged())?;
         let root = d.read_page().map_err(|_| damaged())?;
         let digest = d.read_digest().map_err(|_| damaged())?;
-        let layout = d.read_u64().map_err(|_| damaged())?;
+        let layout = Layout::new(d.read_u64().map_err(|_| damaged())?);
         let len = usize::from(d.read_u16().map_err(|_| damaged())?);
         let path = d
             .read_bytes(len)
@@ -433,7 +460,7 @@ pub(crate) fn read_branch_record(path: &Path) -> Result<Option<BranchRecord>, Mq
 
 fn file_header_body(
     num_pages: u32,
-    layout: u64,
+    layout: Layout,
     branch: Option<&BranchRecord>,
 ) -> Result<[u8; PAGE_BODY_SIZE], MqdbError> {
     let mut bytes = FileHeader::current(num_pages).encode();
@@ -442,7 +469,7 @@ fn file_header_body(
     }
     let mut body = [0u8; PAGE_BODY_SIZE];
     body[..bytes.len()].copy_from_slice(&bytes);
-    body[LAYOUT_AT..].copy_from_slice(&layout.to_le_bytes());
+    body[LAYOUT_AT..].copy_from_slice(&layout.get().to_le_bytes());
     Ok(body)
 }
 
@@ -515,7 +542,7 @@ pub struct PageFile {
     branch: Option<(BranchRecord, Box<PageFile>)>,
     /// Identifies this file's page layout. Commits append and keep it; every
     /// rewrite draws a new one. 0 for files that predate it.
-    layout: u64,
+    layout: Layout,
 }
 
 impl PageFile {
@@ -536,7 +563,7 @@ impl PageFile {
             wal: None,
             read_log: None,
             branch: None,
-            layout: crate::wal::new_timeline_id().get(),
+            layout: Layout::fresh(),
         };
         page_file.write_file_header()?;
         Ok(page_file)
@@ -565,7 +592,7 @@ impl PageFile {
             wal: None,
             read_log: None,
             branch: Some((record, Box::new(base))),
-            layout: crate::wal::new_timeline_id().get(),
+            layout: Layout::fresh(),
         };
         // The file is ours from here on; a failed open above leaves `path` alone.
         if let Err(e) = page_file.write_file_header() {
@@ -608,7 +635,7 @@ impl PageFile {
         u64::from(slot) * PAGE_SIZE as u64
     }
 
-    pub(crate) fn layout(&self) -> u64 {
+    pub(crate) fn layout(&self) -> Layout {
         self.layout
     }
 
@@ -751,9 +778,11 @@ impl PageFile {
         let physical_pages = u32::try_from(file_len / PAGE_SIZE as u64)
             .map_err(|_| invalid_data("database file has too many pages"))?;
         let layout = if version == FormatVersion::CURRENT {
-            u64::from_le_bytes(body[LAYOUT_AT..].try_into().expect("8 bytes"))
+            Layout::new(u64::from_le_bytes(
+                body[LAYOUT_AT..].try_into().expect("8 bytes"),
+            ))
         } else {
-            0
+            Layout::NONE
         };
         let branch = match record {
             Some(record) => {
@@ -986,13 +1015,13 @@ mod header_tests {
             pages: 5,
             root: PageId::new(4),
             digest: CatalogDigest::new(0x0102_0304_0506_0708),
-            layout: 0x1112_1314_1516_1718,
+            layout: Layout::new(0x1112_1314_1516_1718),
         }
     }
 
     #[test]
     fn a_branch_header_is_laid_out_as_documented() {
-        let body = file_header_body(7, 0, Some(&branch("/b.x"))).unwrap();
+        let body = file_header_body(7, Layout::NONE, Some(&branch("/b.x"))).unwrap();
         assert_eq!(
             hex(&body[..FileHeader::LEN + BranchRecord::FIXED + 4]),
             concat!(
@@ -1014,13 +1043,13 @@ mod header_tests {
 
     #[test]
     fn a_header_without_a_branch_has_no_branch_record() {
-        let body = file_header_body(3, 0, None).unwrap();
+        let body = file_header_body(3, Layout::NONE, None).unwrap();
         assert_eq!(BranchRecord::decode(&body).unwrap(), None);
     }
 
     #[test]
     fn a_branch_record_cut_short_is_damage() {
-        let mut body = file_header_body(7, 0, Some(&branch("/b.x"))).unwrap();
+        let mut body = file_header_body(7, Layout::NONE, Some(&branch("/b.x"))).unwrap();
         // Claim a path longer than the page.
         let len_at = FileHeader::LEN + BranchRecord::FIXED - 2;
         body[len_at..len_at + 2].copy_from_slice(&u16::MAX.to_le_bytes());
@@ -1034,7 +1063,7 @@ mod header_tests {
             pages in 4u32..,
             root in 3u32..,
             digest in any::<u64>(),
-            layout in any::<u64>(),
+            layout in any::<u64>().prop_map(Layout::new),
             base in "[a-zA-Z0-9/._ -]{1,200}",
         ) {
             let record = BranchRecord {
