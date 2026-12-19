@@ -257,7 +257,7 @@ fn check_backups(root: &Path, state: &State, marks: &[Mark]) -> Result<(), Strin
     // After a vacuum the new timeline has no base to replay onto until the
     // next backup.
     let live = wal::read_header(&wal::path_for(&db)).map_err(|e| e.to_string())?;
-    let timeline = format!("{:016x}", live.timeline);
+    let timeline = live.timeline.to_string();
     let based = backup::list_backups(&dir)
         .map_err(|e| e.to_string())?
         .bases

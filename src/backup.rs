@@ -179,7 +179,7 @@ pub fn take_backup(db: &Path, dir: &Path) -> Result<BackupInfo, MqdbError> {
             .ok()
             .filter(|h| h.base_generation <= before.generation)
             .filter(|_| crate::storage::log_continues_store(&live, &tmp))
-            .map(|h| format!("{:016x}", h.timeline));
+            .map(|h| h.timeline.to_string());
         let info = BackupInfo {
             file: name.clone(),
             taken_at: at(millis),
@@ -268,7 +268,7 @@ pub fn archive_wal(db: &Path, dir: &Path) -> Result<Vec<ArchivedLog>, MqdbError>
         // One handle for scan and copy, so a replaced log can't be mixed in.
         let held = File::open(&src)?;
         let timeline = wal::Groups::from_file(held.try_clone()?)?.header.timeline;
-        let mirror = wal_dir.join(format!("{timeline:016x}.wal"));
+        let mirror = wal_dir.join(format!("{timeline}.wal"));
         // Scan under the lock so a waiting job can't publish an older view.
         let _lock = lock_mirror(&wal_dir, timeline)?;
         (&held).seek(SeekFrom::Start(0))?;
@@ -344,13 +344,13 @@ pub fn archive_wal(db: &Path, dir: &Path) -> Result<Vec<ArchivedLog>, MqdbError>
 }
 
 /// Waits for exclusive use of one archived log, across processes.
-fn lock_mirror(dir: &Path, timeline: u64) -> Result<File, MqdbError> {
+fn lock_mirror(dir: &Path, timeline: wal::Timeline) -> Result<File, MqdbError> {
     // Not through `fsio`: a lock file holds no data to recover.
     let file = crate::wal::private_options()
         .write(true)
         .create(true)
         .truncate(false)
-        .open(dir.join(format!(".{timeline:016x}.lock")))?;
+        .open(dir.join(format!(".{timeline}.lock")))?;
     fs2::FileExt::lock_exclusive(&file)?;
     Ok(file)
 }
@@ -405,7 +405,7 @@ fn describe_log(path: &Path) -> Result<ArchivedLog, MqdbError> {
         last = Some((group.commit.generation, group.commit.unix_millis));
     }
     Ok(ArchivedLog {
-        timeline: format!("{:016x}", header.timeline),
+        timeline: header.timeline.to_string(),
         base_generation: header.base_generation,
         first_generation: first.map(|f| f.0),
         last_generation: last.map(|l| l.0),
@@ -856,7 +856,7 @@ fn check_wal(path: &Path, r: &mut CheckReport) {
             r.problems.extend(found.problems);
             r.warnings.extend(found.warnings);
             r.wal = Some(WalStatus {
-                timeline: format!("{:016x}", found.header.timeline),
+                timeline: found.header.timeline.to_string(),
                 base_generation: found.header.base_generation,
                 last_generation: found.last_generation,
                 state: found.state,

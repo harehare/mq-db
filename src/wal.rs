@@ -82,11 +82,32 @@ fn crc32(data: &[u8]) -> u32 {
     !c
 }
 
+/// Names one log: a new one starts whenever the commit chain breaks. Written as
+/// 16 hex digits wherever it appears in a file name or report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Timeline(u64);
+
+impl Timeline {
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for Timeline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:016x}", self.0)
+    }
+}
+
 /// Log identity: `timeline` changes when the commit chain breaks;
 /// `base_generation` is what the first commit builds on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Header {
-    pub timeline: u64,
+    pub timeline: Timeline,
     pub base_generation: Generation,
     /// Catalog root [`digest`] of the base file, binding the log to it.
     pub base_digest: CatalogDigest,
@@ -110,7 +131,7 @@ impl Header {
     fn encode(&self) -> [u8; HEADER_LEN as usize] {
         let mut b = Vec::with_capacity(HEADER_LEN as usize);
         b.extend_from_slice(MAGIC);
-        b.put_u64(self.timeline);
+        b.put_u64(self.timeline.get());
         b.put_generation(self.base_generation);
         b.put_digest(self.base_digest);
         b.put_u32(PAGE_SIZE as u32);
@@ -124,7 +145,7 @@ impl Header {
             return Err(wal_err("not a write-ahead log"));
         }
         let mut d = Decoder::new(&b[MAGIC.len()..HEADER_LEN as usize]);
-        let timeline = d.read_u64()?;
+        let timeline = Timeline::new(d.read_u64()?);
         let base_generation = d.read_generation()?;
         let base_digest = d.read_digest()?;
         let page_size = d.read_u32()?;
@@ -232,7 +253,7 @@ pub struct Group {
 }
 
 /// A new random-enough timeline id (time, process and a counter, hashed).
-pub fn new_timeline_id() -> u64 {
+pub fn new_timeline_id() -> Timeline {
     use sha2::{Digest, Sha256};
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
@@ -247,7 +268,7 @@ pub fn new_timeline_id() -> u64 {
     h.update(std::process::id().to_le_bytes());
     h.update(N.fetch_add(1, Ordering::SeqCst).to_le_bytes());
     let d = h.finalize();
-    u64::from_le_bytes(d[..8].try_into().expect("8 bytes")).max(1)
+    Timeline::new(u64::from_le_bytes(d[..8].try_into().expect("8 bytes")).max(1))
 }
 
 fn sync_dir(path: &Path) -> Result<(), MqdbError> {
@@ -303,7 +324,7 @@ fn start(path: &Path, header: Header) -> Result<(), MqdbError> {
 /// stays at `path` throughout, since a gap would read as logging being off.
 pub(crate) fn rotate(path: &Path, header: Header) -> Result<(), MqdbError> {
     let old = read_header(path)?;
-    let kept = with_suffix(path, &format!(".{:016x}.old", old.timeline));
+    let kept = with_suffix(path, &format!(".{}.old", old.timeline));
     if !kept.try_exists()? && fsio::hard_link(path, &kept).is_err() {
         // No hard links on this file system.
         let tmp = with_suffix(&kept, ".tmp");
@@ -588,7 +609,7 @@ mod tests {
         create(
             &p,
             Header {
-                timeline: 7,
+                timeline: Timeline::new(7),
                 base_generation: Generation::new(4),
                 base_digest: CatalogDigest::new(0),
             },
@@ -614,7 +635,7 @@ mod tests {
         create(
             &p,
             Header {
-                timeline: 7,
+                timeline: Timeline::new(7),
                 base_generation: Generation::new(4),
                 base_digest: CatalogDigest::new(0),
             },
@@ -631,7 +652,7 @@ mod tests {
         assert_eq!(
             g.header,
             Header {
-                timeline: 7,
+                timeline: Timeline::new(7),
                 base_generation: Generation::new(4),
                 base_digest: CatalogDigest::new(0),
             }
@@ -670,7 +691,7 @@ mod tests {
         create(
             &p,
             Header {
-                timeline: 1,
+                timeline: Timeline::new(1),
                 base_generation: Generation::new(1),
                 base_digest: CatalogDigest::new(0),
             },
@@ -698,7 +719,7 @@ mod tests {
         create(
             &p,
             Header {
-                timeline: 1,
+                timeline: Timeline::new(1),
                 base_generation: Generation::new(1),
                 base_digest: CatalogDigest::new(0),
             },
@@ -739,7 +760,7 @@ mod tests {
         create(
             &p,
             Header {
-                timeline: 1,
+                timeline: Timeline::new(1),
                 base_generation: Generation::new(1),
                 base_digest: CatalogDigest::new(0),
             },
@@ -764,7 +785,7 @@ mod tests {
             create(
                 &p,
                 Header {
-                    timeline: 1,
+                    timeline: Timeline::new(1),
                     base_generation: Generation::new(1),
                     base_digest: CatalogDigest::new(0),
                 }
@@ -780,7 +801,7 @@ mod tests {
         create(
             &p,
             Header {
-                timeline: 1,
+                timeline: Timeline::new(1),
                 base_generation: Generation::new(1),
                 base_digest: CatalogDigest::new(0),
             },
@@ -796,6 +817,13 @@ mod tests {
         assert_eq!(g.pages[0].0.get(), 10);
     }
 
+    /// File names and reports rely on this exact form.
+    #[test]
+    fn a_timeline_is_written_as_sixteen_hex_digits() {
+        assert_eq!(Timeline::new(0xab).to_string(), "00000000000000ab");
+        assert_eq!(Timeline::new(u64::MAX).to_string().len(), 16);
+    }
+
     #[test]
     fn timeline_ids_differ() {
         assert_ne!(new_timeline_id(), new_timeline_id());
@@ -809,7 +837,7 @@ mod tests {
         create(
             &p,
             Header {
-                timeline: 1,
+                timeline: Timeline::new(1),
                 base_generation: Generation::new(1),
                 base_digest: CatalogDigest::new(0),
             },
@@ -850,7 +878,7 @@ mod tests {
             create(
                 path,
                 Header {
-                    timeline: 9,
+                    timeline: Timeline::new(9),
                     base_generation: Generation::new(9),
                     base_digest: CatalogDigest::new(0),
                 },
@@ -953,7 +981,7 @@ mod tests {
             create(
                 &p,
                 Header {
-                    timeline: 1,
+                    timeline: Timeline::new(1),
                     base_generation: Generation::new(2),
                     base_digest: CatalogDigest::new(3),
                 },
@@ -975,7 +1003,7 @@ mod tests {
             create(
                 &p,
                 Header {
-                    timeline: 1,
+                    timeline: Timeline::new(1),
                     base_generation: Generation::new(2),
                     base_digest: CatalogDigest::new(3),
                 },
@@ -996,7 +1024,7 @@ mod tests {
             create(
                 &p,
                 Header {
-                    timeline: 1,
+                    timeline: Timeline::new(1),
                     base_generation: Generation::new(2),
                     base_digest: CatalogDigest::new(3),
                 },

@@ -87,7 +87,7 @@ pub(crate) fn wal(args: WalArgs) -> anyhow::Result<()> {
             println!(
                 "{}",
                 serde_json::json!({
-                    "timeline": format!("{:016x}", h.timeline),
+                    "timeline": h.timeline.to_string(),
                     "base_generation": h.base_generation,
                     "log": mq_db::wal::path_for(&db),
                     "next": "take a base backup with `mq-db backup` so the log has something to continue",

@@ -145,7 +145,7 @@ fn a_replaced_store_file_starts_a_new_timeline_and_keeps_the_old_log() {
     drop(s);
     let old = dir
         .path()
-        .join(format!("s.mq-db.wal.{:016x}.old", first.timeline));
+        .join(format!("s.mq-db.wal.{}.old", first.timeline));
     assert!(
         old.exists(),
         "the old log is kept for restoring from older backups"
