@@ -36,8 +36,6 @@ const MAGIC: &[u8; 8] = b"MQDBWAL2";
 const HEADER_LEN: u64 = 40;
 /// A record starts with `kind u8 | len u32`.
 const RECORD_HEAD_LEN: usize = 1 + 4;
-/// The longest payload any record carries: a commit's fixed part and a page image.
-const MAX_RECORD_LEN: usize = COMMIT_FIXED + PAGE_SIZE;
 /// Bytes of the checksum that closes a record.
 const CRC_LEN: usize = 4;
 /// First byte of a record.
@@ -46,6 +44,16 @@ const CRC_LEN: usize = 4;
 enum Kind {
     Page = 1,
     Commit = 2,
+}
+
+impl Kind {
+    /// The payload length every record of this kind has.
+    const fn payload_len(self) -> usize {
+        match self {
+            Kind::Page => 4 + PAGE_SIZE,
+            Kind::Commit => COMMIT_FIXED + PAGE_SIZE,
+        }
+    }
 }
 
 impl TryFrom<u8> for Kind {
@@ -241,10 +249,10 @@ enum Record {
 }
 
 impl Record {
-    /// `None` for an unknown kind or a payload that does not fit its kind.
-    fn decode(kind: u8, payload: &[u8]) -> Option<Self> {
-        match Kind::try_from(kind).ok()? {
-            Kind::Page if payload.len() == 4 + PAGE_SIZE => {
+    /// `None` for a payload that does not fit its kind.
+    fn decode(kind: Kind, payload: &[u8]) -> Option<Self> {
+        match kind {
+            Kind::Page if payload.len() == kind.payload_len() => {
                 let mut d = Decoder::new(payload);
                 let id = d.read_page().ok()?;
                 let mut image = Box::new([0u8; PAGE_SIZE]);
@@ -429,14 +437,17 @@ impl Groups {
             self.damaged = true;
             return None;
         }
-        let kind = head[0];
         let len = Decoder::new(&head[1..])
             .read_u32()
             .expect("a record head holds its length") as usize;
-        if len > MAX_RECORD_LEN {
+        // Checked before `len` sizes a buffer, so a damaged length costs nothing.
+        let Some(kind) = Kind::try_from(head[0])
+            .ok()
+            .filter(|kind| kind.payload_len() == len)
+        else {
             self.damaged = true;
             return None;
-        }
+        };
         let mut payload = vec![0u8; len + CRC_LEN];
         if self.r.read_exact(&mut payload).is_err() {
             self.damaged = true;
@@ -926,6 +937,22 @@ mod tests {
             let crc = crc32(&w.buf[start..]);
             w.buf.extend_from_slice(&crc.to_le_bytes());
         });
+    }
+
+    /// What the writer frames is what the reader expects of each kind.
+    #[test]
+    fn the_writer_emits_each_kind_at_its_payload_len() {
+        let (_d, p) = fresh_log();
+        write_groups(&p, &[(vec![(5, 1)], commit(2, 6))]);
+        let bytes = std::fs::read(&p).unwrap();
+        let mut at = HEADER_LEN as usize;
+        for kind in [Kind::Page, Kind::Commit] {
+            assert_eq!(bytes[at], kind as u8);
+            let len = u32::from_le_bytes(bytes[at + 1..at + 5].try_into().unwrap()) as usize;
+            assert_eq!(len, kind.payload_len());
+            at += RECORD_HEAD_LEN + len + CRC_LEN;
+        }
+        assert_eq!(at, bytes.len());
     }
 
     #[test]
