@@ -69,7 +69,7 @@ pub(crate) struct LazySource {
 impl LazySource {
     pub(super) fn new(storage: Storage) -> Self {
         Self {
-            persisted_index: storage.file_version() == FILE_VERSION,
+            persisted_index: storage.file_version().is_current(),
             storage: Mutex::new(storage),
             cache: Mutex::new(DocCache {
                 capacity: usize::MAX,

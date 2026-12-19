@@ -18,7 +18,7 @@ use crate::error::MqdbError;
 use crate::fsio;
 use crate::storage::Storage;
 use crate::storage::integrity;
-use crate::storage::page::{FILE_VERSION, PAGE_SIZE, SUPERBLOCK_VERSION, readable_versions};
+use crate::storage::page::{FILE_VERSION, FormatVersion, PAGE_SIZE};
 use crate::wal;
 
 fn err(msg: impl Into<String>) -> MqdbError {
@@ -132,7 +132,7 @@ pub fn take_backup(db: &Path, dir: &Path) -> Result<BackupInfo, MqdbError> {
     fs::create_dir_all(dir)?;
     for attempt in 0..30 {
         let before = Storage::peek_commit(db)?;
-        if before.file_version != FILE_VERSION {
+        if !before.file_version.is_current() {
             return Err(err(
                 "backup needs the current file format; run any command on it with `--yes` to migrate it first",
             ));
@@ -188,7 +188,7 @@ pub fn take_backup(db: &Path, dir: &Path) -> Result<BackupInfo, MqdbError> {
             committed_pages: before.committed_pages,
             bytes,
             sha256: sha,
-            store_format: before.file_version,
+            store_format: before.file_version.get(),
             timeline,
         };
 
@@ -769,7 +769,7 @@ fn check_with(path: &Path, require_current: bool) -> CheckReport {
         path: path.display().to_string(),
         ok: false,
         store_format: crate::DocumentStore::file_version(path).ok(),
-        readable_formats: readable_versions(),
+        readable_formats: crate::storage::page::readable_versions(),
         generation: None,
         committed_pages: None,
         physical_pages: None,
@@ -785,7 +785,7 @@ fn check_with(path: &Path, require_current: bool) -> CheckReport {
     };
     match r.store_format {
         None => r.problems.push("not a readable mq-db store file".into()),
-        Some(v) if !readable_versions().contains(&v) => {
+        Some(v) if FormatVersion::from_raw(v).is_none() => {
             r.problems.push(format!("store format {v} is not readable by this build"))
         }
         Some(v) if require_current && v != FILE_VERSION => r.problems.push(format!(
@@ -793,10 +793,11 @@ fn check_with(path: &Path, require_current: bool) -> CheckReport {
         )),
         Some(_) => {}
     }
-    let commit = if r.store_format.is_some_and(|v| {
-        v == FILE_VERSION
-            || (!require_current && v >= SUPERBLOCK_VERSION && readable_versions().contains(&v))
-    }) {
+    let commit = if r
+        .store_format
+        .and_then(FormatVersion::from_raw)
+        .is_some_and(|v| v.is_current() || (!require_current && v.has_superblocks()))
+    {
         match Storage::peek_commit(path) {
             Ok(c) => {
                 r.generation = Some(c.generation);

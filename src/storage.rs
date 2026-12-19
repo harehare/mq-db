@@ -15,7 +15,7 @@ use crate::{
         },
         codec::{Cell, decode_block, decode_table_rows, encode_block, encode_table_rows},
         page::{
-            BranchRecord, FILE_VERSION, PAGE_BODY_SIZE, PAGE_HEADER_SIZE, PAGE_TYPE_BLOCK_DATA,
+            BranchRecord, FormatVersion, PAGE_BODY_SIZE, PAGE_HEADER_SIZE, PAGE_TYPE_BLOCK_DATA,
             PAGE_TYPE_INDEX, PAGE_TYPE_OVERFLOW, PAGE_TYPE_SUPERBLOCK, PAGE_TYPE_TABLE_DATA,
             PAGE_TYPE_TABLE_DIR, PageFile, PageHeader, PageId, PageType, make_page,
             parse_page_header,
@@ -468,7 +468,7 @@ pub(crate) fn recover_legacy_commit(path: &Path, replay_unproven: bool) -> Resul
         return Ok(());
     }
     let mut page_file = PageFile::open(path)?;
-    if page_file.version < crate::storage::page::SUPERBLOCK_VERSION {
+    if !page_file.version.has_superblocks() {
         return Ok(());
     }
     let header = wal::read_header(&wal_path)?;
@@ -546,19 +546,19 @@ pub struct CommitState {
     pub catalog_root: PageId,
     /// Pages physically in the file (committed ones plus any unreachable tail).
     pub physical_pages: u32,
-    pub file_version: u32,
+    pub file_version: FormatVersion,
 }
 
 impl Storage {
     /// Makes every later catalog publish fail.
     #[cfg(test)]
     pub(crate) fn force_publish_failure_for_test(&mut self) {
-        self.page_file.version = page::SUPERBLOCK_VERSION;
+        self.page_file.version = FormatVersion::V8;
     }
 
     #[cfg(test)]
     pub(crate) fn restore_publish_for_test(&mut self) {
-        self.page_file.version = FILE_VERSION;
+        self.page_file.version = FormatVersion::CURRENT;
     }
 
     pub(crate) fn check_commit_certain(&self) -> Result<(), MqdbError> {
@@ -660,7 +660,7 @@ impl Storage {
                 "a branch has no write-ahead log; vacuum it into a standalone store first",
             ));
         }
-        if self.generation == 0 || self.page_file.version != FILE_VERSION {
+        if self.generation == 0 || !self.page_file.version.is_current() {
             return Err(invalid_data(
                 "the write-ahead log needs the current file format; run any command on it with `--yes` to migrate it first",
             ));
@@ -710,7 +710,7 @@ impl Storage {
             PageFile::open_read_only(path)?
         };
         if lock.is_some()
-            && page_file.version == FILE_VERSION
+            && page_file.version.is_current()
             && let Some(w) = recover_wal(path, &mut page_file)?
         {
             page_file.attach_wal(w);
@@ -726,7 +726,7 @@ impl Storage {
             }
             if let Some(newest) = candidates.into_iter().max_by_key(|sb| sb.generation) {
                 (newest.catalog_root, newest.generation)
-            } else if page_file.version >= page::SUPERBLOCK_VERSION {
+            } else if page_file.version.has_superblocks() {
                 return Err(invalid_data("no valid superblock found"));
             } else {
                 (PageId::new(1), 0)
@@ -794,7 +794,7 @@ impl Storage {
             return Err(invalid_data(format!("{} already exists", path.display())));
         }
         let mut base_file = PageFile::open_as_branch_base(base, path)?;
-        if base_file.version != FILE_VERSION {
+        if !base_file.version.is_current() {
             return Err(invalid_data(
                 "a branch needs the current file format; run any command on the base with `--yes` to migrate it first",
             ));
@@ -892,7 +892,7 @@ impl Storage {
     }
 
     /// The file-format version that was read.
-    pub fn file_version(&self) -> u32 {
+    pub fn file_version(&self) -> FormatVersion {
         self.page_file.version
     }
 
@@ -1058,12 +1058,12 @@ impl Storage {
     pub fn flush_catalog(&mut self, catalog: &CatalogRef) -> Result<(), MqdbError> {
         self.check_commit_certain()?;
         let version = self.page_file.version;
-        if version >= page::SUPERBLOCK_VERSION && version != FILE_VERSION {
+        if version.has_superblocks() && !version.is_current() {
             return Err(invalid_data(format!(
                 "store file is format v{version}; migrate it before writing"
             )));
         }
-        if version != FILE_VERSION {
+        if !version.is_current() {
             write_catalog(&mut self.page_file, catalog)?;
             return self.page_file.sync_header();
         }

@@ -246,7 +246,10 @@ fn migrating_through_a_symlink_keeps_the_link_and_the_log() {
 
     assert_eq!(DocumentStore::migrate(&alias).unwrap(), 8);
     assert!(std::fs::symlink_metadata(&alias).unwrap().is_symlink());
-    assert_eq!(DocumentStore::file_version(&path).unwrap(), FILE_VERSION);
+    assert_eq!(
+        DocumentStore::file_version(&path).unwrap(),
+        crate::storage::page::FILE_VERSION
+    );
 
     let wal = crate::wal::path_for(&alias);
     let mut s = DocumentStore::open(&alias).unwrap();

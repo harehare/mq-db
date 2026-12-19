@@ -12,7 +12,7 @@ use crate::{
     sql::limits,
     storage::{
         codec::{check_zone_map_encodable, decode_zone_map, encode_zone_map},
-        page::{PAGE_SIZE, SUPERBLOCK_VERSION},
+        page::PAGE_SIZE,
     },
     wal,
 };
@@ -139,7 +139,7 @@ pub(crate) fn inspect(path: &Path) -> Result<Inspection, MqdbError> {
     let length = std::fs::metadata(path)?.len();
 
     let mut committed = storage.page_file.num_pages;
-    if version >= SUPERBLOCK_VERSION {
+    if version.has_superblocks() {
         if let Some(sb) = inspect_superblocks(&mut storage.page_file, &mut out) {
             storage.generation = sb.generation;
             storage.catalog_root = sb.catalog_root;
@@ -194,7 +194,8 @@ pub(crate) fn inspect(path: &Path) -> Result<Inspection, MqdbError> {
                         |s| {
                             let bytes = s.read_index_bytes(index_start_page)?;
                             // Older layouts are never used: indexes are rebuilt from blocks.
-                            (version == FILE_VERSION)
+                            version
+                                .is_current()
                                 .then(|| DocumentIndex::from_bytes(&bytes))
                                 .transpose()
                         },
@@ -256,7 +257,7 @@ pub(crate) fn inspect(path: &Path) -> Result<Inspection, MqdbError> {
         }
     }
 
-    let first_data_page = if version >= SUPERBLOCK_VERSION {
+    let first_data_page = if version.has_superblocks() {
         PageId::new(SUPERBLOCK_B.get() + 1)
     } else {
         PageId::new(1)

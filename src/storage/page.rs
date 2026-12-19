@@ -28,7 +28,7 @@
 //! ```text
 //! offset  size  field
 //!      0     4  magic          FILE_MAGIC, 0x4D514442 ("MQDB" as a big-endian number)
-//!      4     4  version        FILE_VERSION, or a LEGACY_VERSIONS entry
+//!      4     4  version        a FormatVersion
 //!      8     4  page_size      must equal PAGE_SIZE
 //!     12     4  num_pages      pages in the file (authoritative only before v8; later
 //!                              the file length is)
@@ -115,22 +115,79 @@ pub(crate) const PAGE_TYPE_TABLE_DIR: PageType = PageType(7);
 pub(crate) const PAGE_TYPE_SUPERBLOCK: PageType = PageType(7);
 
 const FILE_MAGIC: u32 = 0x4D51_4442;
-// v7: persisted tokenizer tag. v8: copy-on-write catalog with two superblocks.
-// v9: segmented catalogs. v10: table constraints, which a v9 writer would drop.
-// v11: hashed content keys in secondary indexes.
-// Each bump stops older builds misreading or rewriting the file.
-pub const FILE_VERSION: u32 = 11;
-const LEGACY_VERSIONS: &[u32] = &[4, 5, 6, 7, 8, 9, 10];
-/// First version whose commit record is a superblock rather than page 0/1.
-pub(crate) const SUPERBLOCK_VERSION: u32 = 8;
+/// Version of the file format, from the file header. A version is bumped whenever
+/// an older build could misread or rewrite the file, so each build opens only the
+/// versions it knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u32)]
+pub enum FormatVersion {
+    V4 = 4,
+    V5 = 5,
+    V6 = 6,
+    V7 = 7,
+    /// Persisted tokenizer tag.
+    V8 = 8,
+    /// Segmented catalogs.
+    V9 = 9,
+    /// Table constraints, which a v9 writer would drop.
+    V10 = 10,
+    /// Hashed content keys in secondary indexes.
+    V11 = 11,
+}
+
+impl FormatVersion {
+    /// What this build writes; every other readable version is migrated to it.
+    pub const CURRENT: Self = Self::V11;
+
+    const ALL: [Self; 8] = [
+        Self::V4,
+        Self::V5,
+        Self::V6,
+        Self::V7,
+        Self::V8,
+        Self::V9,
+        Self::V10,
+        Self::V11,
+    ];
+
+    pub const fn get(self) -> u32 {
+        self as u32
+    }
+
+    /// `None` for a version this build cannot open.
+    pub fn from_raw(raw: u32) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| v.get() == raw)
+    }
+
+    /// Every version this build can open, oldest first.
+    pub fn readable() -> [Self; 8] {
+        Self::ALL
+    }
+
+    pub fn is_current(self) -> bool {
+        self == Self::CURRENT
+    }
+
+    /// Whether commits are recorded in the two superblocks (page 1 and 2) rather
+    /// than by rewriting page 0 and the catalog in place. Introduced with v8.
+    pub fn has_superblocks(self) -> bool {
+        self >= Self::V8
+    }
+}
+
+impl std::fmt::Display for FormatVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.get().fmt(f)
+    }
+}
+
+pub const FILE_VERSION: u32 = FormatVersion::CURRENT.get();
 const CATALOG_START_PAGE: u32 = 1;
 
 /// File-format versions this build can open (the current one and the older
 /// ones it still recognises).
 pub fn readable_versions() -> Vec<u32> {
-    let mut v = LEGACY_VERSIONS.to_vec();
-    v.push(FILE_VERSION);
-    v
+    FormatVersion::readable().map(FormatVersion::get).to_vec()
 }
 
 fn invalid_data(message: impl Into<String>) -> MqdbError {
@@ -240,7 +297,7 @@ fn file_header_body(
 ) -> Result<[u8; PAGE_BODY_SIZE], MqdbError> {
     let mut body = [0u8; PAGE_BODY_SIZE];
     body[0..4].copy_from_slice(&FILE_MAGIC.to_le_bytes());
-    body[4..8].copy_from_slice(&FILE_VERSION.to_le_bytes());
+    body[4..8].copy_from_slice(&FormatVersion::CURRENT.get().to_le_bytes());
     body[8..12].copy_from_slice(&(PAGE_SIZE as u32).to_le_bytes());
     body[12..16].copy_from_slice(&num_pages.to_le_bytes());
     body[16..20].copy_from_slice(&CATALOG_START_PAGE.to_le_bytes());
@@ -311,7 +368,7 @@ pub struct PageFile {
     /// the header; file length is authoritative.
     header_dirty: bool,
     /// File-format version from the header.
-    pub version: u32,
+    pub version: FormatVersion,
     /// Redo log every page write is copied to, when the store has one.
     wal: Option<crate::wal::Writer>,
     /// Ids of pages referenced, while the integrity check is collecting them.
@@ -337,7 +394,7 @@ impl PageFile {
             file,
             num_pages: 1,
             header_dirty: false,
-            version: FILE_VERSION,
+            version: FormatVersion::CURRENT,
             wal: None,
             read_log: None,
             branch: None,
@@ -366,7 +423,7 @@ impl PageFile {
             file,
             num_pages: 1,
             header_dirty: false,
-            version: FILE_VERSION,
+            version: FormatVersion::CURRENT,
             wal: None,
             read_log: None,
             branch: Some((record, Box::new(base))),
@@ -507,11 +564,11 @@ impl PageFile {
 
         let body = &page[PAGE_HEADER_SIZE..];
         let magic = u32::from_le_bytes(body[0..4].try_into().expect("magic slice"));
-        let version = u32::from_le_bytes(body[4..8].try_into().expect("version slice"));
+        let raw_version = u32::from_le_bytes(body[4..8].try_into().expect("version slice"));
         let page_size = u32::from_le_bytes(body[8..12].try_into().expect("page size slice"));
         let num_pages = u32::from_le_bytes(body[12..16].try_into().expect("num pages slice"));
         let catalog_start = u32::from_le_bytes(body[16..20].try_into().expect("catalog slice"));
-        let record = if version == FILE_VERSION {
+        let record = if raw_version == FILE_VERSION {
             BranchRecord::decode(body)?
         } else {
             None
@@ -520,11 +577,11 @@ impl PageFile {
         if magic != FILE_MAGIC {
             return Err(invalid_data("invalid MQDB magic number"));
         }
-        if version != FILE_VERSION && !LEGACY_VERSIONS.contains(&version) {
-            return Err(invalid_data(format!(
-                "unsupported file version {version} (expected {FILE_VERSION}); run `mq-db index` to recreate the store"
-            )));
-        }
+        let version = FormatVersion::from_raw(raw_version).ok_or_else(|| {
+            invalid_data(format!(
+                "unsupported file version {raw_version} (expected {FILE_VERSION}); run `mq-db index` to recreate the store"
+            ))
+        })?;
         if page_size != PAGE_SIZE as u32 {
             return Err(invalid_data(format!("unsupported page size: {page_size}")));
         }
@@ -540,7 +597,7 @@ impl PageFile {
         let file_len = file.metadata()?.len();
         // Since v8 a concurrent append may leave a partial tail page; legacy formats
         // require page alignment.
-        if version < SUPERBLOCK_VERSION && file_len % PAGE_SIZE as u64 != 0 {
+        if !version.has_superblocks() && file_len % PAGE_SIZE as u64 != 0 {
             return Err(invalid_data(
                 "database file size is not aligned to page size",
             ));
@@ -688,7 +745,7 @@ impl PageFile {
     /// Persists `num_pages` if it changed since the last write. Must run
     /// before the file is reopened from disk (see `Storage::flush_catalog`).
     pub fn sync_header(&mut self) -> Result<(), MqdbError> {
-        if self.version >= SUPERBLOCK_VERSION {
+        if self.version.has_superblocks() {
             // Still make data durable for direct `PageFile` users.
             fsio::sync_all(&self.file)?;
             return Ok(());

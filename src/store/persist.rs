@@ -386,7 +386,7 @@ impl DocumentStore {
         let mut storage = Storage::open(path.as_ref())?;
         // Later in-place writes are current-format only; mixing would corrupt a
         // legacy file.
-        if storage.file_version() != FILE_VERSION {
+        if !storage.file_version().is_current() {
             return Err(MqdbError::Storage(format!(
                 "store file is version {} (expected {FILE_VERSION}); run `DocumentStore::migrate` \
                  (or open it once via an interactive `mq-db` command, which offers to migrate) before opening it for writes",
@@ -622,7 +622,7 @@ impl DocumentStore {
     /// The file-format version at `path`, to decide whether to
     /// [`migrate`](DocumentStore::migrate).
     pub fn file_version(path: impl AsRef<Path>) -> Result<u32, MqdbError> {
-        Ok(Storage::open_read_only(path.as_ref())?.file_version())
+        Ok(Storage::open_read_only(path.as_ref())?.file_version().get())
     }
 
     /// Rewrites an older-format store in the current format, rebuilding indexes.
@@ -645,8 +645,8 @@ impl DocumentStore {
         // Hold the writer lock through the rename.
         let migration_lock = Storage::acquire_write_lock(path)?;
         let old_version = Storage::open_read_only(path)?.file_version();
-        if old_version == FILE_VERSION {
-            return Ok(old_version);
+        if old_version.is_current() {
+            return Ok(old_version.get());
         }
         let had_wal = crate::wal::path_for(path).exists();
         // A crash can leave one commit only in the log; fold it in first.
@@ -657,6 +657,6 @@ impl DocumentStore {
         if had_wal {
             Storage::restart_wal_after_migrate(path, migration_lock, replacement)?;
         }
-        Ok(old_version)
+        Ok(old_version.get())
     }
 }
