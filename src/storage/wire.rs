@@ -43,6 +43,7 @@ pub(crate) trait PutBytes {
     fn put_u32(&mut self, value: u32);
     fn put_u64(&mut self, value: u64);
     fn put_i64(&mut self, value: i64);
+    fn put_f32(&mut self, value: f32);
     fn put_f64(&mut self, value: f64);
     /// `0` or `1`.
     fn put_bool(&mut self, value: bool);
@@ -84,6 +85,10 @@ impl PutBytes for Vec<u8> {
     }
 
     fn put_i64(&mut self, value: i64) {
+        self.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_f32(&mut self, value: f32) {
         self.extend_from_slice(&value.to_le_bytes());
     }
 
@@ -200,6 +205,10 @@ impl<'a> Decoder<'a> {
 
     pub(crate) fn read_i64(&mut self) -> Result<i64, MqdbError> {
         Ok(i64::from_le_bytes(self.read_array()?))
+    }
+
+    pub(crate) fn read_f32(&mut self) -> Result<f32, MqdbError> {
+        Ok(f32::from_le_bytes(self.read_array()?))
     }
 
     pub(crate) fn read_f64(&mut self) -> Result<f64, MqdbError> {
