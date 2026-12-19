@@ -88,7 +88,7 @@ fn superblock() {
     let image = sb.encode(Slot::for_generation(Generation::new(5)));
     assert_eq!(
         hex(&image[..36]),
-        "070000005301000001000000000000004253514d0500000000000000070000000c000000"
+        "080000005401000001000000000000004253514d0500000000000000070000000c000000"
     );
 }
 
@@ -103,4 +103,34 @@ fn file_header() {
         "010000005201000000000000000000004244514d0b000000002000000100000001000000"
     );
     cleanup(&path);
+}
+
+/// Commit records written before the type was told apart from a table directory
+/// keep opening; nothing writes that type any more.
+#[test]
+fn a_superblock_with_the_legacy_page_type_still_decodes() {
+    use crate::storage::page::{
+        PAGE_HEADER_SIZE, PAGE_TYPE_INDEX, PAGE_TYPE_LEGACY_SUPERBLOCK, PAGE_TYPE_SUPERBLOCK,
+        PAGE_TYPE_TABLE_DIR,
+    };
+    let sb = Superblock {
+        generation: Generation::FIRST,
+        catalog_root: page(3),
+        committed_pages: 4,
+    };
+    let current = sb.encode(Slot::A);
+    let body = &current[PAGE_HEADER_SIZE..];
+    let legacy = make_page(PAGE_TYPE_LEGACY_SUPERBLOCK, Slot::A.page(), None, body);
+    assert_eq!(Superblock::decode(Slot::A, &legacy, 4), Some(sb));
+    assert_eq!(Superblock::decode(Slot::A, &current, 4), Some(sb));
+    assert_eq!(
+        parse_page_header(&current).page_type,
+        PAGE_TYPE_SUPERBLOCK,
+        "new commits are written with the distinct type"
+    );
+    assert_ne!(PAGE_TYPE_SUPERBLOCK, PAGE_TYPE_TABLE_DIR);
+
+    // Any other type in a slot is not a commit record.
+    let other = make_page(PAGE_TYPE_INDEX, Slot::A.page(), None, body);
+    assert_eq!(Superblock::decode(Slot::A, &other, 4), None);
 }

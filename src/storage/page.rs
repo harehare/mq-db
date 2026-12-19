@@ -161,8 +161,8 @@ impl std::fmt::Display for CatalogDigest {
     }
 }
 
-/// On-disk page kind (header bytes 0..4). A newtype, not an enum: `SUPERBLOCK`
-/// and `TABLE_DIR` share a value, so the kind alone doesn't identify a page.
+/// On-disk page kind (header bytes 0..4). A newtype, not an enum: a page read from
+/// disk can carry any value, including ones this build doesn't know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PageType(u32);
 
@@ -187,8 +187,11 @@ pub(crate) const PAGE_TYPE_INDEX: PageType = PageType(5);
 pub(crate) const PAGE_TYPE_TABLE_DATA: PageType = PageType(6);
 /// Head of a custom table's segment directory.
 pub(crate) const PAGE_TYPE_TABLE_DIR: PageType = PageType(7);
-/// Commit record in page slot 1 or 2; same value as `PAGE_TYPE_TABLE_DIR`.
-pub(crate) const PAGE_TYPE_SUPERBLOCK: PageType = PageType(7);
+/// Commit record in page slot 1 or 2.
+pub(crate) const PAGE_TYPE_SUPERBLOCK: PageType = PageType(8);
+/// How earlier builds wrote a commit record, sharing the value of
+/// `PAGE_TYPE_TABLE_DIR`. Still accepted when reading; never written.
+pub(crate) const PAGE_TYPE_LEGACY_SUPERBLOCK: PageType = PageType(7);
 
 const FILE_MAGIC: u32 = 0x4D51_4442;
 /// Version of the file format, from the file header. A version is bumped whenever

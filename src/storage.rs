@@ -18,9 +18,9 @@ use crate::{
         codec::{Cell, decode_block, decode_table_rows, encode_block, encode_table_rows},
         page::{
             BranchRecord, CatalogDigest, FormatVersion, Generation, PAGE_BODY_SIZE,
-            PAGE_HEADER_SIZE, PAGE_TYPE_BLOCK_DATA, PAGE_TYPE_INDEX, PAGE_TYPE_OVERFLOW,
-            PAGE_TYPE_SUPERBLOCK, PAGE_TYPE_TABLE_DATA, PAGE_TYPE_TABLE_DIR, PageFile, PageHeader,
-            PageId, PageType, make_page, parse_page_header,
+            PAGE_HEADER_SIZE, PAGE_TYPE_BLOCK_DATA, PAGE_TYPE_INDEX, PAGE_TYPE_LEGACY_SUPERBLOCK,
+            PAGE_TYPE_OVERFLOW, PAGE_TYPE_SUPERBLOCK, PAGE_TYPE_TABLE_DATA, PAGE_TYPE_TABLE_DIR,
+            PageFile, PageHeader, PageId, PageType, make_page, parse_page_header,
         },
     },
 };
@@ -299,8 +299,10 @@ impl Superblock {
     ) -> Option<Self> {
         let header = parse_page_header(page);
 
-        if header.page_type != PAGE_TYPE_SUPERBLOCK
-            || header.page_id != slot.page()
+        if !matches!(
+            header.page_type,
+            PAGE_TYPE_SUPERBLOCK | PAGE_TYPE_LEGACY_SUPERBLOCK
+        ) || header.page_id != slot.page()
             || header.next_page.is_some()
         {
             return None;
