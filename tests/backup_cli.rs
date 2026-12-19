@@ -85,6 +85,7 @@ fn put(addr: &str, path: &str, text: &str) {
     );
 }
 
+// Stored paths use the platform separator; compare with `/`.
 fn documents(db: &Path) -> Vec<String> {
     let o = run(&[
         "sql",
@@ -98,7 +99,7 @@ fn documents(db: &Path) -> Vec<String> {
     v.as_array()
         .unwrap()
         .iter()
-        .map(|r| r["path"].as_str().unwrap().to_owned())
+        .map(|r| r["path"].as_str().unwrap().replace('\\', "/"))
         .collect()
 }
 
@@ -302,4 +303,283 @@ fn wal_status_and_the_migration_flags() {
             .status
             .success()
     );
+}
+
+/// A store of `notes/*.md` with a log and a first base backup in `bk`.
+fn logged_store(dir: &Path) -> (PathBuf, PathBuf) {
+    std::fs::create_dir(dir.join("notes")).unwrap();
+    let db = dir.join("s.mq-db");
+    let bk = dir.join("bk");
+    for n in 1..=3 {
+        add_note(dir, n);
+    }
+    index(dir, &db);
+    assert!(
+        run(&["wal", "enable", "--db", db.to_str().unwrap()])
+            .status
+            .success()
+    );
+    assert!(
+        run(&[
+            "backup",
+            "--db",
+            db.to_str().unwrap(),
+            "--to",
+            bk.to_str().unwrap()
+        ])
+        .status
+        .success()
+    );
+    (db, bk)
+}
+
+fn add_note(dir: &Path, n: u32) {
+    std::fs::write(
+        dir.join(format!("notes/d{n}.md")),
+        format!("# D{n}\n\nbody {n}\n"),
+    )
+    .unwrap();
+}
+
+fn index(dir: &Path, db: &Path) {
+    let o = Command::new(BIN)
+        .current_dir(dir)
+        .args(["index", "notes", "-o"])
+        .arg(db)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+fn archive(db: &Path, bk: &Path) {
+    let o = run(&[
+        "wal",
+        "archive",
+        "--db",
+        db.to_str().unwrap(),
+        "--to",
+        bk.to_str().unwrap(),
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+fn restored(bk: &Path, out: &Path) -> (Vec<String>, String) {
+    let o = run(&[
+        "restore",
+        "--from",
+        bk.to_str().unwrap(),
+        "-o",
+        out.to_str().unwrap(),
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    (
+        documents(out),
+        String::from_utf8_lossy(&o.stderr).into_owned(),
+    )
+}
+
+fn notes(n: std::ops::RangeInclusive<u32>) -> Vec<String> {
+    n.map(|i| format!("notes/d{i}.md")).collect()
+}
+
+#[test]
+fn vacuum_warns_that_earlier_backups_no_longer_continue() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _bk) = logged_store(dir.path());
+    let o = run(&["vacuum", "--db", db.to_str().unwrap()]);
+    assert!(o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("new write-ahead log") && err.contains("--backup-to"),
+        "{err}"
+    );
+
+    // Without a log there is nothing to warn about.
+    let plain = tempfile::tempdir().unwrap();
+    let db = make_store(plain.path());
+    let o = run(&["vacuum", "--db", db.to_str().unwrap()]);
+    assert!(o.status.success());
+    assert!(!String::from_utf8_lossy(&o.stderr).contains("warning"));
+}
+
+#[test]
+fn commits_after_a_vacuum_are_not_restorable_until_a_new_base_is_taken() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, bk) = logged_store(dir.path());
+    add_note(dir.path(), 4);
+    index(dir.path(), &db);
+    assert!(
+        run(&["vacuum", "--db", db.to_str().unwrap()])
+            .status
+            .success()
+    );
+    add_note(dir.path(), 5);
+    index(dir.path(), &db);
+    archive(&db, &bk);
+
+    // The row written after the vacuum is missing, and the restore says why.
+    let (docs, warning) = restored(&bk, &dir.path().join("r1.mq-db"));
+    assert_eq!(docs, notes(1..=4));
+    assert!(warning.contains("no base backup continues"), "{warning}");
+
+    // A base taken now covers it, and the old log needs no warning any more.
+    assert!(
+        run(&[
+            "backup",
+            "--db",
+            db.to_str().unwrap(),
+            "--to",
+            bk.to_str().unwrap()
+        ])
+        .status
+        .success()
+    );
+    let (docs, warning) = restored(&bk, &dir.path().join("r2.mq-db"));
+    assert_eq!(docs, notes(1..=5));
+    assert!(warning.is_empty(), "{warning}");
+}
+
+#[test]
+fn vacuum_backup_to_keeps_later_commits_restorable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, bk) = logged_store(dir.path());
+    for n in 4..=40 {
+        add_note(dir.path(), n);
+    }
+    index(dir.path(), &db);
+    for n in 4..=40 {
+        std::fs::remove_file(dir.path().join(format!("notes/d{n}.md"))).unwrap();
+    }
+    let o = Command::new(BIN)
+        .current_dir(dir.path())
+        .args(["index", "notes", "--prune", "-o"])
+        .arg(&db)
+        .output()
+        .unwrap();
+    assert!(o.status.success());
+    let size = |p: &Path| std::fs::metadata(p).unwrap().len();
+    let before = size(&db);
+
+    let o = run(&[
+        "vacuum",
+        "--db",
+        db.to_str().unwrap(),
+        "--backup-to",
+        bk.to_str().unwrap(),
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!String::from_utf8_lossy(&o.stderr).contains("warning"));
+    assert!(size(&db) < before, "the store shrinks");
+    assert_eq!(documents(&db), notes(1..=3), "the data stays");
+
+    add_note(dir.path(), 41);
+    index(dir.path(), &db);
+    archive(&db, &bk);
+    let (docs, warning) = restored(&bk, &dir.path().join("r.mq-db"));
+    let mut want = notes(1..=3);
+    want.push("notes/d41.md".into());
+    assert_eq!(docs, want, "the row written after the vacuum is restored");
+    assert!(warning.is_empty(), "{warning}");
+}
+
+#[test]
+fn restoring_to_an_earlier_point_does_not_warn() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, bk) = logged_store(dir.path());
+    assert!(
+        run(&["vacuum", "--db", db.to_str().unwrap()])
+            .status
+            .success()
+    );
+    add_note(dir.path(), 4);
+    index(dir.path(), &db);
+    archive(&db, &bk);
+    let o = run(&[
+        "restore",
+        "--from",
+        bk.to_str().unwrap(),
+        "-o",
+        dir.path().join("r.mq-db").to_str().unwrap(),
+        "--to-generation",
+        "2",
+    ]);
+    assert!(o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).is_empty());
+}
+
+fn now_stamp() -> String {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    mq_db::accesslog::format_timestamp(std::time::UNIX_EPOCH + Duration::from_millis(ms))
+}
+
+fn restored_to_time(bk: &Path, out: &Path, t: &str) -> (Vec<String>, String) {
+    let o = run(&[
+        "restore",
+        "--from",
+        bk.to_str().unwrap(),
+        "--to-time",
+        t,
+        "-o",
+        out.to_str().unwrap(),
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    (
+        documents(out),
+        String::from_utf8_lossy(&o.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn time_restores_warn_only_past_the_first_unreachable_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, bk) = logged_store(dir.path());
+    let pause = || std::thread::sleep(Duration::from_millis(50));
+    pause();
+    assert!(
+        run(&["vacuum", "--db", db.to_str().unwrap()])
+            .status
+            .success()
+    );
+    pause();
+    let before_commit = now_stamp();
+    pause();
+    add_note(dir.path(), 4);
+    index(dir.path(), &db);
+    archive(&db, &bk);
+    pause();
+    let after_commit = now_stamp();
+    pause();
+
+    let (docs, warning) = restored_to_time(&bk, &dir.path().join("r1.mq-db"), &before_commit);
+    assert_eq!(docs, notes(1..=3));
+    assert!(warning.is_empty(), "{warning}");
+
+    let (docs, warning) = restored_to_time(&bk, &dir.path().join("r2.mq-db"), &after_commit);
+    assert_eq!(docs, notes(1..=3), "the post-vacuum commit has no base");
+    assert!(warning.contains("no base backup continues"), "{warning}");
+
+    // A base taken later cannot serve a time before it, so the warning stays.
+    assert!(
+        run(&[
+            "backup",
+            "--db",
+            db.to_str().unwrap(),
+            "--to",
+            bk.to_str().unwrap()
+        ])
+        .status
+        .success()
+    );
+    pause();
+    let after_base = now_stamp();
+
+    let (_, warning) = restored_to_time(&bk, &dir.path().join("r3.mq-db"), &after_commit);
+    assert!(warning.contains("no base backup continues"), "{warning}");
+
+    let (docs, warning) = restored_to_time(&bk, &dir.path().join("r4.mq-db"), &after_base);
+    assert_eq!(docs, notes(1..=4));
+    assert!(warning.is_empty(), "{warning}");
 }

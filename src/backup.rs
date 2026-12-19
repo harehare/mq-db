@@ -5,6 +5,7 @@
 //! (`wal/<timeline>.wal`). A base copy plus the log that continues it can be
 //! replayed to any commit made after the base was taken.
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -54,9 +55,11 @@ pub fn parse_timestamp(s: &str) -> Option<u64> {
         d.next()?.parse().ok()?,
         d.next()?.parse().ok()?,
     );
+
     if d.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&day) {
         return None;
     }
+
     let (clock, offset_secs) = if let Some(c) = rest.strip_suffix(['Z', 'z']) {
         (c, 0i64)
     } else {
@@ -76,9 +79,11 @@ pub fn parse_timestamp(s: &str) -> Option<u64> {
         t.next()?.parse().ok()?,
         t.next()?.parse().ok()?,
     );
+
     if t.next().is_some() || h > 23 || mi > 59 || sec > 60 {
         return None;
     }
+
     let ms: i64 = if frac.is_empty() {
         0
     } else if frac.bytes().all(|b| b.is_ascii_digit()) {
@@ -143,6 +148,7 @@ pub fn take_backup(db: &Path, dir: &Path) -> Result<BackupInfo, MqdbError> {
             let total = left;
             let mut h = Sha256::new();
             let mut buf = vec![0u8; 1 << 20];
+
             while left > 0 {
                 let n = buf.len().min(left as usize);
                 src.read_exact(&mut buf[..n])?;
@@ -180,7 +186,9 @@ pub fn take_backup(db: &Path, dir: &Path) -> Result<BackupInfo, MqdbError> {
             store_format: before.file_version,
             timeline,
         };
+
         fsio::rename(&tmp, &dir.join(&name))?;
+
         let json_tmp = dir.join(format!(".{name}.json.tmp"));
         let j = fsio::open(
             crate::wal::private_options()
@@ -197,6 +205,7 @@ pub fn take_backup(db: &Path, dir: &Path) -> Result<BackupInfo, MqdbError> {
         )?;
         fsio::sync_all(&j)?;
         fsio::rename(&json_tmp, &dir.join(format!("{name}.json")))?;
+
         sync_dir(dir)?;
         return Ok(info);
     }
@@ -221,6 +230,7 @@ pub struct ArchivedLog {
 fn log_sources(db: &Path) -> Vec<PathBuf> {
     let live = wal::path_for(db);
     let mut v = vec![live.clone()];
+
     if let (Some(dir), Some(name)) = (live.parent(), live.file_name()) {
         let prefix = format!("{}.", name.to_string_lossy());
         let dir = if dir.as_os_str().is_empty() {
@@ -244,8 +254,11 @@ fn log_sources(db: &Path) -> Vec<PathBuf> {
 /// Appends what is new in the store's logs (live and set aside) to `dir/wal/`.
 pub fn archive_wal(db: &Path, dir: &Path) -> Result<Vec<ArchivedLog>, MqdbError> {
     let wal_dir = dir.join("wal");
+
     fs::create_dir_all(&wal_dir)?;
+
     let mut done = Vec::new();
+
     for src in log_sources(db) {
         // One handle for scan and copy, so a replaced log can't be mixed in.
         let held = File::open(&src)?;
@@ -470,6 +483,63 @@ pub struct RestoreReport {
     pub restored_to: String,
     pub bytes: u64,
     pub sha256: String,
+    /// Things the restore could not reach, such as commits of a log no base
+    /// backup continues. Empty when everything archived was applied.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+fn unreachable_logs(listing: &Listing, target: Target) -> Vec<String> {
+    let cutoff = match target {
+        Target::Latest => u64::MAX,
+        Target::Time(t) => t,
+        Target::Generation(_) => return Vec::new(),
+    };
+    let bases: Vec<&BackupInfo> = listing
+        .bases
+        .iter()
+        .filter(|b| b.taken_unix_millis <= cutoff)
+        .collect();
+    let covered: HashSet<&str> = bases.iter().filter_map(|b| b.timeline.as_deref()).collect();
+
+    let newest_base = bases.iter().map(|b| b.taken_unix_millis).max().unwrap_or(0);
+
+    let generation = |g: Option<u64>| g.map_or_else(|| "?".into(), |g| g.to_string());
+
+    listing
+        .logs
+        .iter()
+        .filter(|l| l.commits > 0 && !covered.contains(l.timeline.as_str()))
+        .filter(|l| {
+            let first = l.first_taken_at.as_deref().and_then(parse_timestamp);
+            first.is_none_or(|t| t <= cutoff)
+        })
+        .filter(|l| {
+            let last = l.last_taken_at.as_deref().and_then(parse_timestamp);
+            last.is_none_or(|t| t.min(cutoff) > newest_base)
+        })
+        .map(|l| match target {
+            // The summary spans the whole log, so a time target cannot state
+            // a count or range without counting commits past the cutoff.
+            Target::Time(t) => format!(
+                "log {} holds commits made up to {} that no base backup continues, so they are \
+                 not in the restored store; a vacuum or migration starts a new log, and a base \
+                 backup taken afterwards would cover it",
+                l.timeline,
+                at(t),
+            ),
+            _ => format!(
+                "log {} holds {} commit(s) (generations {} to {}, up to {}) that no base backup \
+                 continues, so they are not in the restored store; a vacuum or migration starts \
+                 a new log, and a base backup taken afterwards would cover it",
+                l.timeline,
+                l.commits,
+                generation(l.first_generation),
+                generation(l.last_generation),
+                l.last_taken_at.as_deref().unwrap_or("?"),
+            ),
+        })
+        .collect()
 }
 
 struct Plan {
@@ -553,6 +623,7 @@ pub fn restore(dir: &Path, target: Target, output: &Path) -> Result<RestoreRepor
         )));
     }
     let plan = plan(dir, target)?;
+    let warnings = unreachable_logs(&list_backups(dir)?, target);
     let base_path = dir.join(&plan.base.file);
     if file_sha256(&base_path)? != plan.base.sha256 {
         return Err(err(format!(
@@ -640,6 +711,7 @@ pub fn restore(dir: &Path, target: Target, output: &Path) -> Result<RestoreRepor
         restored_to: at(last_millis),
         bytes,
         sha256: sha,
+        warnings,
     })
 }
 
@@ -791,6 +863,70 @@ mod tests {
     use std::cell::RefCell;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    fn log(timeline: &str, commits: u64, last: &str) -> ArchivedLog {
+        ArchivedLog {
+            timeline: timeline.into(),
+            base_generation: 2,
+            first_generation: Some(3),
+            last_generation: Some(2 + commits),
+            first_taken_at: Some(last.into()),
+            last_taken_at: Some(last.into()),
+            commits,
+            bytes: 0,
+        }
+    }
+
+    fn base(timeline: &str, taken: &str) -> BackupInfo {
+        BackupInfo {
+            file: "b".into(),
+            taken_at: taken.into(),
+            taken_unix_millis: parse_timestamp(taken).unwrap(),
+            generation: 2,
+            committed_pages: 1,
+            bytes: 0,
+            sha256: String::new(),
+            store_format: 11,
+            timeline: Some(timeline.into()),
+        }
+    }
+
+    #[test]
+    fn a_log_without_a_base_is_unreachable_unless_a_later_base_holds_it() {
+        let listing = |bases, logs| Listing { bases, logs };
+        let early = "2026-12-01T00:00:00Z";
+        let mid = "2026-12-02T00:00:00Z";
+        let late = "2026-12-03T00:00:00Z";
+
+        // Its own base: reachable.
+        let l = listing(vec![base("a", early)], vec![log("a", 2, mid)]);
+        assert!(unreachable_logs(&l, Target::Latest).is_empty());
+
+        // Commits after the only base, on a timeline it does not continue.
+        let l = listing(vec![base("a", early)], vec![log("b", 2, mid)]);
+        assert_eq!(unreachable_logs(&l, Target::Latest).len(), 1);
+
+        // A base taken afterwards already contains them.
+        let l = listing(
+            vec![base("a", early), base("c", late)],
+            vec![log("b", 2, mid)],
+        );
+        assert!(unreachable_logs(&l, Target::Latest).is_empty());
+
+        // A time target inside the log reports no whole-log count or range.
+        let mut spanning = log("b", 2, late);
+        spanning.first_taken_at = Some(mid.into());
+        let l = listing(vec![base("a", early)], vec![spanning]);
+        let cutoff = parse_timestamp(mid).unwrap();
+        let w = unreachable_logs(&l, Target::Time(cutoff));
+        assert_eq!(w.len(), 1);
+        assert!(!w[0].contains("commit(s)") && !w[0].contains("generations"));
+        assert!(w[0].contains(&at(cutoff)));
+
+        // No commits: nothing to lose.
+        let l = listing(vec![base("a", early)], vec![log("b", 0, mid)]);
+        assert!(unreachable_logs(&l, Target::Latest).is_empty());
+    }
 
     thread_local! {
         static AFTER_SCAN: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };

@@ -51,6 +51,14 @@ The log is ordinary append-only data; it is not shortened automatically. `mq-db 
 
 A **timeline** is one unbroken chain of commits. A new timeline begins when the chain cannot be continued: after `vacuum` (the file is rewritten with a new layout), or when the store file is not the one the log was written for. The previous log is kept as `<db>.wal.<timeline>.old` and is archived like the live one, so older backups still restore.
 
+A base backup belongs to the timeline it was taken on, because the log records page images, which only fit the layout they were written for. Commits made after a `vacuum` are on the new timeline, so a base taken **before** the vacuum cannot reach them. Take a new base after vacuuming, or let `vacuum` do it:
+
+```bash
+mq-db vacuum --db store.mq-db --backup-to backups/
+```
+
+`--backup-to` takes a base backup and archives the logs right after the rewrite. Without it, `vacuum` warns when the store has a log, and `restore` warns about archived commits that no base backup continues (they are not in the restored store).
+
 ## Restore
 
 `mq-db restore --from DIR --output NEW` writes a **new** store; it never overwrites a file and never changes `DIR`. With no other option it restores the latest archived commit. `--to-time T` (RFC 3339, e.g. `2026-12-06T09:05:03Z` or `2026-12-06T18:05:03+09:00`) restores the last commit made at or before `T`; `--to-generation N` restores that commit. Generations restart on each timeline, so prefer `--to-time` when the directory holds more than one.
