@@ -58,6 +58,7 @@ pub mod wal;
 #[cfg(feature = "watch")]
 pub mod watch;
 
+pub use block::DocumentId;
 pub use document::Document;
 pub use error::MqdbError;
 pub use sql::{QueryLimits, QueryOutput, SqlEngine};

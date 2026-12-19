@@ -42,7 +42,7 @@ fn sample_block(block_type: BlockType, id: u32) -> Block {
 
     Block {
         id,
-        document_id: 7,
+        document_id: crate::block::DocumentId::new(7),
         block_type,
         content: format!("content-{id}"),
         span: Some(Span {

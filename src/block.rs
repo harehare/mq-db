@@ -4,7 +4,29 @@ use rustc_hash::FxHashMap;
 pub type BlockId = u32;
 
 /// Unique identifier for a document within the store.
-pub type DocumentId = u32;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct DocumentId(u32);
+
+impl DocumentId {
+    pub const fn new(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
+    /// The id after this one.
+    pub const fn next(self) -> Self {
+        Self(self.0.saturating_add(1))
+    }
+}
+
+impl std::fmt::Display for DocumentId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
 
 /// Source span (1-based line/column).
 #[derive(Debug, Clone, PartialEq)]

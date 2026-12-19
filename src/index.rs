@@ -410,7 +410,7 @@ mod tests {
 
     fn parse_blocks(md: &str) -> Vec<Block> {
         let doc = md.parse::<Markdown>().unwrap();
-        build_blocks(0, &doc.nodes)
+        build_blocks(DocumentId::new(0), &doc.nodes)
     }
 
     #[test]

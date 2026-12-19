@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use crate::{
-    block::{Block, BlockType, Properties, PropertyValue, Span},
+    block::{Block, BlockType, DocumentId, Properties, PropertyValue, Span},
     document::ZoneMaps,
     error::MqdbError,
     storage::wire::{Decoder, PutBytes, usize_from_u32},
@@ -227,7 +227,7 @@ fn sorted_strings(set: &HashSet<String>) -> Vec<&str> {
 pub fn encode_block(block: &Block) -> Vec<u8> {
     let mut out = Vec::new();
     out.put_u32(block.id);
-    out.put_u32(block.document_id);
+    out.put_u32(block.document_id.get());
     out.put_u8(encode_block_type(&block.block_type));
     out.put_u32(block.pre);
     out.put_u32(block.post);
@@ -261,7 +261,7 @@ pub fn decode_block(data: &[u8]) -> Result<(Block, usize), MqdbError> {
     let mut decoder = Decoder::new(data);
 
     let id = decoder.read_u32()?;
-    let document_id = decoder.read_u32()?;
+    let document_id = DocumentId::new(decoder.read_u32()?);
     let block_type = decode_block_type(decoder.read_u8()?)?;
     let pre = decoder.read_u32()?;
     let post = decoder.read_u32()?;
@@ -528,7 +528,7 @@ mod prop_tests {
                     }
                     Block {
                         id,
-                        document_id,
+                        document_id: DocumentId::new(document_id),
                         block_type,
                         content,
                         span,
@@ -614,7 +614,7 @@ mod encodable_tests {
     fn a_property_key_longer_than_u8_is_rejected_not_a_panic() {
         let mut block = Block {
             id: 1,
-            document_id: 1,
+            document_id: DocumentId::new(1),
             block_type: BlockType::Paragraph,
             content: String::new(),
             span: None,

@@ -680,7 +680,7 @@ mod tests {
 
     fn blocks_from(md: &str) -> Vec<Block> {
         let doc = md.parse::<Markdown>().unwrap();
-        build_blocks(0, &doc.nodes)
+        build_blocks(crate::block::DocumentId::new(0), &doc.nodes)
     }
 
     #[test]
@@ -1134,7 +1134,7 @@ mod prop_tests {
             kind in kind(),
         ) {
             let md = Markdown::from_markdown_str(&parts.join("\n\n")).unwrap();
-            let blocks = crate::index::build_blocks(0, &md.nodes);
+            let blocks = crate::index::build_blocks(crate::block::DocumentId::new(0), &md.nodes);
             let bytes = DocumentIndex::build(&blocks, kind).to_bytes();
             let again = DocumentIndex::from_bytes(&bytes).unwrap().to_bytes();
             prop_assert_eq!(bytes, again);
@@ -1165,7 +1165,7 @@ mod golden {
     /// heading depths and terms.
     fn sample() -> DocumentIndex {
         let md = Markdown::from_markdown_str("# Hi\n\nab\n\n```rust\nfn\n```\n").unwrap();
-        let blocks = crate::index::build_blocks(0, &md.nodes);
+        let blocks = crate::index::build_blocks(crate::block::DocumentId::new(0), &md.nodes);
         DocumentIndex::build(&blocks, TokenizerKind::Word)
     }
 

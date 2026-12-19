@@ -326,7 +326,7 @@ pub(crate) fn export(args: ExportArgs) -> anyhow::Result<()> {
     }
     let store = load_store(&db)?;
     let doc = store
-        .get_document(doc_id)
+        .get_document(mq_db::DocumentId::new(doc_id))
         .ok_or_else(|| anyhow::anyhow!("Document {} not found", doc_id))?;
     let md = mq_db::export::document_to_markdown(doc);
     match output {
@@ -340,7 +340,7 @@ pub(crate) fn show(args: ShowArgs) -> anyhow::Result<()> {
     let ShowArgs { doc_id, db } = args;
     let store = load_store(&db)?;
     let doc = store
-        .get_document(doc_id)
+        .get_document(mq_db::DocumentId::new(doc_id))
         .ok_or_else(|| anyhow::anyhow!("Document {} not found", doc_id))?;
 
     let path = doc

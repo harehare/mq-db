@@ -9,7 +9,7 @@ fn recovery_uses_previous_superblock_when_latest_commit_is_torn() {
     // Generation 2 lives in superblock B and is our known-good state.
     storage.flush_catalog(&CatalogRef::default()).unwrap();
     let entry = CatalogEntry {
-        document_id: 42,
+        document_id: crate::block::DocumentId::new(42),
         path: None,
         first_block_page: None,
         num_blocks: 0,
@@ -79,7 +79,7 @@ fn writable_open_after_partial_tail_does_not_corrupt_next_commit() {
 
     let mut storage = Storage::open(&path).unwrap();
     let entry = CatalogEntry {
-        document_id: 7,
+        document_id: crate::block::DocumentId::new(7),
         path: None,
         first_block_page: None,
         num_blocks: 0,

@@ -14,7 +14,7 @@ fn storage_round_trip_multi_page_document() {
             block
         })
         .collect();
-    let document = Document::new(1, None, blocks.clone());
+    let document = Document::new(crate::block::DocumentId::new(1), None, blocks.clone());
 
     let mut storage = Storage::create(&path).unwrap();
     let first_page = storage.write_document(&document).unwrap();

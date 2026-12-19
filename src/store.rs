@@ -281,7 +281,7 @@ impl Default for DocumentStore {
     fn default() -> Self {
         Self {
             documents: Vec::new(),
-            next_doc_id: 0,
+            next_doc_id: DocumentId::new(0),
             store_spans: true,
             tokenizer: TokenizerKind::Word,
             storage: Mutex::new(None),
@@ -597,7 +597,7 @@ impl DocumentStore {
             .collect()
     }
 
-    fn content_hash_pairs(&self) -> Vec<(u32, u64)> {
+    fn content_hash_pairs(&self) -> Vec<(DocumentId, u64)> {
         self.content_hashes.iter().map(|(k, v)| (*k, *v)).collect()
     }
 

@@ -59,6 +59,7 @@
 use std::collections::HashSet;
 
 use crate::{
+    block::DocumentId,
     error::MqdbError,
     indexes::TokenizerKind,
     storage::page::{
@@ -70,7 +71,7 @@ use crate::{
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CatalogEntry {
-    pub document_id: u32,
+    pub document_id: DocumentId,
     pub path: Option<String>,
     pub first_block_page: Option<PageId>,
     pub num_blocks: u32,
@@ -123,7 +124,7 @@ pub struct CatalogRef<'a> {
     pub entries: &'a [CatalogEntry],
     pub custom_tables: &'a [CustomTableEntry],
     /// `(document id, content hash)` pairs used to skip unchanged documents.
-    pub content_hashes: &'a [(u32, u64)],
+    pub content_hashes: &'a [(DocumentId, u64)],
     pub views: &'a [ViewEntry],
     pub tokenizer: TokenizerKind,
     pub vector_indexes: &'a [VectorIndexEntry],
@@ -134,7 +135,7 @@ pub struct CatalogRef<'a> {
 pub struct CatalogData {
     pub entries: Vec<CatalogEntry>,
     pub custom_tables: Vec<CustomTableEntry>,
-    pub content_hashes: Vec<(u32, u64)>,
+    pub content_hashes: Vec<(DocumentId, u64)>,
     pub views: Vec<ViewEntry>,
     pub tokenizer: TokenizerKind,
     pub vector_indexes: Vec<VectorIndexEntry>,
@@ -145,7 +146,7 @@ fn invalid_data(message: impl Into<String>) -> MqdbError {
 }
 
 fn encode_entry(out: &mut Vec<u8>, entry: &CatalogEntry) {
-    out.put_u32(entry.document_id);
+    out.put_u32(entry.document_id.get());
     match &entry.path {
         Some(path) => {
             out.put_bool(true);
@@ -161,7 +162,7 @@ fn encode_entry(out: &mut Vec<u8>, entry: &CatalogEntry) {
 }
 
 fn decode_entry(decoder: &mut Decoder<'_>) -> Result<CatalogEntry, MqdbError> {
-    let document_id = decoder.read_u32()?;
+    let document_id = DocumentId::new(decoder.read_u32()?);
     let path = match decoder.read_u8()? {
         0 => None,
         1 => Some(decoder.read_str_u16()?),
@@ -217,7 +218,7 @@ fn serialize_tail(out: &mut Vec<u8>, catalog: &CatalogRef) {
     // Trailing optional sections, read only if bytes remain, so older blobs parse.
     out.put_len_u32(content_hashes.len(), "content hash count");
     for (document_id, hash) in content_hashes {
-        out.put_u32(*document_id);
+        out.put_u32(document_id.get());
         out.put_u64(*hash);
     }
 
@@ -372,7 +373,7 @@ pub fn append_catalog(
         return Ok((append_chain(pf, &bytes)?, Vec::new()));
     }
 
-    let mut hashes: std::collections::HashMap<u32, u64> =
+    let mut hashes: std::collections::HashMap<DocumentId, u64> =
         catalog.content_hashes.iter().copied().collect();
     let mut segments: Vec<CatalogSegment> = Vec::new();
     for (index, chunk) in entries.chunks(SEGMENT_ENTRIES).enumerate() {
@@ -387,7 +388,7 @@ pub fn append_catalog(
         }
         bytes.put_len_u32(chunk_hashes.len(), "segment hash count");
         for (id, h) in &chunk_hashes {
-            bytes.put_u32(*id);
+            bytes.put_u32(id.get());
             bytes.put_u64(*h);
         }
         match previous.get(index) {
@@ -400,7 +401,7 @@ pub fn append_catalog(
     }
 
     // Hashes of ids with no entry stay in the root, in a stable order.
-    let mut orphans: Vec<(u32, u64)> = hashes.into_iter().collect();
+    let mut orphans: Vec<(DocumentId, u64)> = hashes.into_iter().collect();
     orphans.sort_unstable();
 
     let mut root = Vec::new();
@@ -524,7 +525,7 @@ pub fn read_catalog_segments(
     let entry_count = decoder.read_u32()?;
     let mut segments = Vec::new();
     let mut entries = Vec::new();
-    let mut seg_hashes: Vec<(u32, u64)> = Vec::new();
+    let mut seg_hashes: Vec<(DocumentId, u64)> = Vec::new();
 
     if entry_count == SEGMENTED_MARKER {
         let seg_count = decoder.read_count_u32("catalog segment count")?;
@@ -541,7 +542,7 @@ pub fn read_catalog_segments(
             }
             let hash_count = seg.read_u32()?;
             for _ in 0..hash_count {
-                seg_hashes.push((seg.read_u32()?, seg.read_u64()?));
+                seg_hashes.push((DocumentId::new(seg.read_u32()?), seg.read_u64()?));
             }
             let used = seg.position();
             segments.push(CatalogSegment {
@@ -590,7 +591,7 @@ pub fn read_catalog_segments(
         let count = decoder.read_count_u32("content hash count")?;
         let mut hashes = Vec::with_capacity(count.min(decoder.remaining()));
         for _ in 0..count {
-            let document_id = decoder.read_u32()?;
+            let document_id = DocumentId::new(decoder.read_u32()?);
             let hash = decoder.read_u64()?;
             hashes.push((document_id, hash));
         }
@@ -692,7 +693,7 @@ mod tests {
             &crate::storage::wire::len_u32(entries.len(), "entry count").to_le_bytes(),
         );
         for entry in entries {
-            out.extend_from_slice(&entry.document_id.to_le_bytes());
+            out.extend_from_slice(&entry.document_id.get().to_le_bytes());
             match &entry.path {
                 Some(path) => {
                     out.push(1);
@@ -724,7 +725,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
 
         let entry = CatalogEntry {
-            document_id: 7,
+            document_id: DocumentId::new(7),
             path: Some("doc.md".to_string()),
             first_block_page: Some(PageId::new(3)),
             num_blocks: 5,
@@ -764,14 +765,17 @@ mod tests {
         let _ = std::fs::remove_file(&path);
 
         let entry = CatalogEntry {
-            document_id: 1,
+            document_id: DocumentId::new(1),
             path: Some("a.md".to_string()),
             first_block_page: Some(PageId::new(1)),
             num_blocks: 2,
             zone_map_bytes: vec![],
             index_start_page: None,
         };
-        let hashes = vec![(1u32, 0xDEAD_BEEFu64), (2u32, 42u64)];
+        let hashes = vec![
+            (DocumentId::new(1), 0xDEAD_BEEFu64),
+            (DocumentId::new(2), 42u64),
+        ];
 
         let mut pf = PageFile::create(&path).unwrap();
         // Reserve page 1 the same way `Storage::create` does.
@@ -818,7 +822,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
 
         let entry = CatalogEntry {
-            document_id: 1,
+            document_id: DocumentId::new(1),
             path: Some("a.md".to_string()),
             first_block_page: Some(PageId::new(1)),
             num_blocks: 2,
@@ -881,7 +885,7 @@ mod tests {
             let _ = std::fs::remove_file(&path);
 
             let entry = CatalogEntry {
-                document_id: 1,
+                document_id: DocumentId::new(1),
                 path: Some("a.md".to_string()),
                 first_block_page: Some(PageId::new(1)),
                 num_blocks: 2,
@@ -923,7 +927,7 @@ mod segment_tests {
 
     fn entry(id: u32) -> CatalogEntry {
         CatalogEntry {
-            document_id: id,
+            document_id: DocumentId::new(id),
             path: Some(format!("doc-{id}.md")),
             first_block_page: Some(PageId::new(id + 10)),
             num_blocks: 3,
@@ -943,7 +947,9 @@ mod segment_tests {
     fn unchanged_segments_are_reused_and_round_trip() {
         let (mut pf, path) = new_file("reuse");
         let entries: Vec<_> = (0..1000).map(entry).collect();
-        let hashes: Vec<_> = (0..1000u32).map(|i| (i, u64::from(i) * 3)).collect();
+        let hashes: Vec<_> = (0..1000u32)
+            .map(|i| (DocumentId::new(i), u64::from(i) * 3))
+            .collect();
         let t = TokenizerKind::Word;
 
         let (root, segs) = append_catalog(
@@ -1020,7 +1026,7 @@ mod segment_tests {
     fn orphan_hashes_survive_segmented_layout() {
         let (mut pf, path) = new_file("orphan");
         let entries: Vec<_> = (0..200).map(entry).collect();
-        let hashes = vec![(5u32, 1u64), (9999, 2)];
+        let hashes = vec![(DocumentId::new(5), 1u64), (DocumentId::new(9999), 2)];
         let (root, _) = append_catalog(
             &mut pf,
             &[],
@@ -1061,7 +1067,7 @@ mod golden {
         CatalogData {
             entries: vec![
                 CatalogEntry {
-                    document_id: 1,
+                    document_id: DocumentId::new(1),
                     path: Some("a.md".to_string()),
                     first_block_page: Some(page(3)),
                     num_blocks: 2,
@@ -1069,7 +1075,7 @@ mod golden {
                     index_start_page: Some(page(5)),
                 },
                 CatalogEntry {
-                    document_id: 2,
+                    document_id: DocumentId::new(2),
                     path: None,
                     first_block_page: None,
                     num_blocks: 0,
@@ -1086,7 +1092,7 @@ mod golden {
                 not_null: vec![0],
                 unique: vec![vec![0, 1]],
             }],
-            content_hashes: vec![(1, 0x0102_0304_0506_0708)],
+            content_hashes: vec![(DocumentId::new(1), 0x0102_0304_0506_0708)],
             views: vec![ViewEntry {
                 name: "v".to_string(),
                 sql: "SELECT 1".to_string(),
@@ -1127,7 +1133,7 @@ mod golden {
     fn segmented_root() {
         let entries: Vec<CatalogEntry> = (0..=SEGMENT_ENTRIES as u32)
             .map(|document_id| CatalogEntry {
-                document_id,
+                document_id: DocumentId::new(document_id),
                 path: None,
                 first_block_page: None,
                 num_blocks: 0,

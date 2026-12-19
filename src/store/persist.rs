@@ -448,7 +448,7 @@ impl DocumentStore {
         };
         Ok(Self {
             documents,
-            next_doc_id: max_doc_id.map_or(0, |id| id.saturating_add(1)),
+            next_doc_id: max_doc_id.map_or(DocumentId::new(0), DocumentId::next),
             store_spans: true,
             tokenizer,
             storage: Mutex::new(Some(storage)),
@@ -547,7 +547,7 @@ impl DocumentStore {
 
         Ok(Self {
             documents,
-            next_doc_id: max_doc_id.map_or(0, |id| id.saturating_add(1)),
+            next_doc_id: max_doc_id.map_or(DocumentId::new(0), DocumentId::next),
             store_spans: true,
             tokenizer,
             storage: Mutex::new(None),
@@ -599,7 +599,7 @@ impl DocumentStore {
 
         Ok(Self {
             documents,
-            next_doc_id: max_doc_id.map_or(0, |id| id.saturating_add(1)),
+            next_doc_id: max_doc_id.map_or(DocumentId::new(0), DocumentId::next),
             store_spans: true,
             tokenizer,
             storage: Mutex::new(None),

@@ -10,6 +10,7 @@ use std::{
 use proptest::prelude::*;
 
 use crate::{
+    block::DocumentId,
     indexes::TokenizerKind,
     storage::{
         Superblock,
@@ -75,7 +76,7 @@ pub(crate) fn arb_superblock() -> impl Strategy<Value = Superblock> {
     })
 }
 
-fn arb_entry(document_id: u32) -> impl Strategy<Value = CatalogEntry> {
+fn arb_entry(document_id: DocumentId) -> impl Strategy<Value = CatalogEntry> {
     (
         prop::option::of(arb_text()),
         arb_page_link(),
@@ -145,7 +146,7 @@ fn arb_entry_count() -> impl Strategy<Value = usize> {
 pub(crate) fn arb_catalog() -> impl Strategy<Value = CatalogData> {
     let entries = arb_entry_count().prop_flat_map(|n| {
         (0..n)
-            .map(|i| arb_entry(i as u32 * 7 + 1))
+            .map(|i| arb_entry(DocumentId::new(i as u32 * 7 + 1)))
             .collect::<Vec<_>>()
     });
     let custom_tables = (0usize..4).prop_flat_map(|n| {
@@ -171,11 +172,12 @@ pub(crate) fn arb_catalog() -> impl Strategy<Value = CatalogData> {
     // Keyed by document id, as the store keeps them. Many keys name a real document,
     // so the segmented layout files them with it; the rest are orphans.
     let entries_and_hashes = entries.prop_flat_map(|entries| {
-        let ids: Vec<u32> = entries.iter().map(|e| e.document_id).collect();
+        let ids: Vec<DocumentId> = entries.iter().map(|e| e.document_id).collect();
         let key = if ids.is_empty() {
-            any::<u32>().boxed()
+            any::<u32>().prop_map(DocumentId::new).boxed()
         } else {
-            prop_oneof![3 => prop::sample::select(ids), 1 => any::<u32>()].boxed()
+            prop_oneof![3 => prop::sample::select(ids), 1 => any::<u32>().prop_map(DocumentId::new)]
+                .boxed()
         };
         let max = entries.len().min(80) + 4;
         let hashes = prop::collection::btree_map(key, any::<u64>(), 0..max)

@@ -90,7 +90,11 @@ fn a_lazy_reader_survives_a_concurrent_writer_and_vacuum() {
     for round in 0..5 {
         for id in 0..6u32 {
             writer
-                .replace_document(id, &format!("# Changed {round}\n\nnew {id}\n"), None)
+                .replace_document(
+                    crate::block::DocumentId::new(id),
+                    &format!("# Changed {round}\n\nnew {id}\n"),
+                    None,
+                )
                 .unwrap();
         }
     }
