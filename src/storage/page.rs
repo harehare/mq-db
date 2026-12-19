@@ -47,6 +47,7 @@ use std::{
 
 use crate::error::MqdbError;
 use crate::fsio;
+use crate::storage::wire::{Decoder, PutBytes};
 
 pub const PAGE_SIZE: usize = 8192;
 pub const PAGE_HEADER_SIZE: usize = 16;
@@ -305,7 +306,11 @@ const LAYOUT_AT: usize = PAGE_BODY_SIZE - 8;
 const MAX_BRANCH_DEPTH: usize = 32;
 
 impl BranchRecord {
-    fn encode(&self, body: &mut [u8; PAGE_BODY_SIZE]) -> Result<(), MqdbError> {
+    /// Bytes before the base path: magic, pages, root, digest, layout, path length.
+    const FIXED: usize = 4 + 4 + 4 + 8 + 8 + 2;
+
+    /// The record as it follows the [`FileHeader`] in page 0's body.
+    fn encode(&self) -> Result<Vec<u8>, MqdbError> {
         let path = self
             .base
             .to_str()
@@ -313,46 +318,102 @@ impl BranchRecord {
             .as_bytes();
         let len = u16::try_from(path.len())
             .ok()
-            .filter(|l| 20 + 30 + usize::from(*l) <= LAYOUT_AT)
+            .filter(|l| FileHeader::LEN + Self::FIXED + usize::from(*l) <= LAYOUT_AT)
             .ok_or_else(|| invalid_data("the base path of a branch is too long"))?;
-        body[20..24].copy_from_slice(BRANCH_MAGIC);
-        body[24..28].copy_from_slice(&self.pages.to_le_bytes());
-        body[28..32].copy_from_slice(&self.root.get().to_le_bytes());
-        body[32..40].copy_from_slice(&self.digest.get().to_le_bytes());
-        body[40..48].copy_from_slice(&self.layout.to_le_bytes());
-        body[48..50].copy_from_slice(&len.to_le_bytes());
-        body[50..50 + path.len()].copy_from_slice(path);
-        Ok(())
+        let mut out = Vec::with_capacity(Self::FIXED + path.len());
+        out.extend_from_slice(BRANCH_MAGIC);
+        out.put_u32(self.pages);
+        out.put_page(self.root);
+        out.put_digest(self.digest);
+        out.put_u64(self.layout);
+        out.put_u16(len);
+        out.extend_from_slice(path);
+        Ok(out)
     }
 
+    /// `None` when the body has no branch record after its [`FileHeader`].
     fn decode(body: &[u8]) -> Result<Option<Self>, MqdbError> {
-        if &body[20..24] != BRANCH_MAGIC {
+        let damaged = || invalid_data("the branch record in the file header is damaged");
+        let mut d = Decoder::new(&body[FileHeader::LEN..LAYOUT_AT]);
+        if d.read_bytes(BRANCH_MAGIC.len())? != BRANCH_MAGIC {
             return Ok(None);
         }
-        let u32_at = |at: usize| u32::from_le_bytes(body[at..at + 4].try_into().expect("4 bytes"));
-        let len = usize::from(u16::from_le_bytes(
-            body[48..50].try_into().expect("2 bytes"),
-        ));
-        let path = body
-            .get(50..50 + len)
-            .filter(|_| 50 + len <= LAYOUT_AT)
+        let pages = d.read_u32().map_err(|_| damaged())?;
+        let root = d.read_page().map_err(|_| damaged())?;
+        let digest = d.read_digest().map_err(|_| damaged())?;
+        let layout = d.read_u64().map_err(|_| damaged())?;
+        let len = usize::from(d.read_u16().map_err(|_| damaged())?);
+        let path = d
+            .read_bytes(len)
+            .ok()
             .and_then(|b| std::str::from_utf8(b).ok())
-            .ok_or_else(|| invalid_data("the branch record in the file header is damaged"))?;
+            .ok_or_else(damaged)?;
         let record = Self {
             base: PathBuf::from(path),
-            pages: u32_at(24),
-            root: PageId::new(u32_at(28)),
-            digest: CatalogDigest::new(u64::from_le_bytes(
-                body[32..40].try_into().expect("8 bytes"),
-            )),
-            layout: u64::from_le_bytes(body[40..48].try_into().expect("8 bytes")),
+            pages,
+            root,
+            digest,
+            layout,
         };
         if record.pages <= FIRST_SHARED_PAGE || record.root.get() < FIRST_SHARED_PAGE {
-            return Err(invalid_data(
-                "the branch record in the file header is damaged",
-            ));
+            return Err(damaged());
         }
         Ok(Some(record))
+    }
+}
+
+/// The fixed start of page 0's body, laid out in the module docs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileHeader {
+    magic: u32,
+    /// Raw, so an unknown version can be reported rather than refused as damage.
+    version: u32,
+    page_size: u32,
+    num_pages: u32,
+    catalog_start: u32,
+}
+
+impl FileHeader {
+    /// Where a [`BranchRecord`] starts.
+    const LEN: usize = 20;
+
+    fn current(num_pages: u32) -> Self {
+        Self {
+            magic: FILE_MAGIC,
+            version: FILE_VERSION,
+            page_size: PAGE_SIZE as u32,
+            num_pages,
+            catalog_start: CATALOG_START_PAGE,
+        }
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::LEN);
+        out.put_u32(self.magic);
+        out.put_u32(self.version);
+        out.put_u32(self.page_size);
+        out.put_u32(self.num_pages);
+        out.put_u32(self.catalog_start);
+        out
+    }
+
+    /// Reads the fields without judging them.
+    fn decode(body: &[u8]) -> Result<Self, MqdbError> {
+        let mut d = Decoder::new(body);
+        Ok(Self {
+            magic: d.read_u32()?,
+            version: d.read_u32()?,
+            page_size: d.read_u32()?,
+            num_pages: d.read_u32()?,
+            catalog_start: d.read_u32()?,
+        })
+    }
+
+    fn check_magic(&self) -> Result<(), MqdbError> {
+        if self.magic != FILE_MAGIC {
+            return Err(invalid_data("invalid MQDB magic number"));
+        }
+        Ok(())
     }
 }
 
@@ -372,15 +433,12 @@ fn file_header_body(
     layout: u64,
     branch: Option<&BranchRecord>,
 ) -> Result<[u8; PAGE_BODY_SIZE], MqdbError> {
-    let mut body = [0u8; PAGE_BODY_SIZE];
-    body[0..4].copy_from_slice(&FILE_MAGIC.to_le_bytes());
-    body[4..8].copy_from_slice(&FormatVersion::CURRENT.get().to_le_bytes());
-    body[8..12].copy_from_slice(&(PAGE_SIZE as u32).to_le_bytes());
-    body[12..16].copy_from_slice(&num_pages.to_le_bytes());
-    body[16..20].copy_from_slice(&CATALOG_START_PAGE.to_le_bytes());
+    let mut bytes = FileHeader::current(num_pages).encode();
     if let Some(branch) = branch {
-        branch.encode(&mut body)?;
+        bytes.extend_from_slice(&branch.encode()?);
     }
+    let mut body = [0u8; PAGE_BODY_SIZE];
+    body[..bytes.len()].copy_from_slice(&bytes);
     body[LAYOUT_AT..].copy_from_slice(&layout.to_le_bytes());
     Ok(body)
 }
@@ -640,20 +698,21 @@ impl PageFile {
         }
 
         let body = &page[PAGE_HEADER_SIZE..];
-        let magic = u32::from_le_bytes(body[0..4].try_into().expect("magic slice"));
-        let raw_version = u32::from_le_bytes(body[4..8].try_into().expect("version slice"));
-        let page_size = u32::from_le_bytes(body[8..12].try_into().expect("page size slice"));
-        let num_pages = u32::from_le_bytes(body[12..16].try_into().expect("num pages slice"));
-        let catalog_start = u32::from_le_bytes(body[16..20].try_into().expect("catalog slice"));
-        let record = if raw_version == FILE_VERSION {
+        let header = FileHeader::decode(body)?;
+        let record = if header.version == FILE_VERSION {
             BranchRecord::decode(body)?
         } else {
             None
         };
 
-        if magic != FILE_MAGIC {
-            return Err(invalid_data("invalid MQDB magic number"));
-        }
+        header.check_magic()?;
+        let FileHeader {
+            version: raw_version,
+            page_size,
+            num_pages,
+            catalog_start,
+            ..
+        } = header;
         let version = FormatVersion::from_raw(raw_version).ok_or_else(|| {
             invalid_data(format!(
                 "unsupported file version {raw_version} (expected {FILE_VERSION}); run `mq-db index` to recreate the store"
@@ -906,5 +965,86 @@ impl PageFile {
         self.file.seek(SeekFrom::Start(0))?;
         fsio::write_all(&self.file, &page)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn branch(base: &str) -> BranchRecord {
+        BranchRecord {
+            base: PathBuf::from(base),
+            pages: 5,
+            root: PageId::new(4),
+            digest: CatalogDigest::new(0x0102_0304_0506_0708),
+            layout: 0x1112_1314_1516_1718,
+        }
+    }
+
+    #[test]
+    fn a_branch_header_is_laid_out_as_documented() {
+        let body = file_header_body(7, 0, Some(&branch("/b.x"))).unwrap();
+        assert_eq!(
+            hex(&body[..FileHeader::LEN + BranchRecord::FIXED + 4]),
+            concat!(
+                "4244514d",         // magic
+                "0b000000",         // version 11
+                "00200000",         // page size 8192
+                "07000000",         // num_pages
+                "01000000",         // catalog_start
+                "4d514252",         // "MQBR"
+                "05000000",         // pages
+                "04000000",         // root
+                "0807060504030201", // digest
+                "1817161514131211", // layout
+                "0400",             // path length
+                "2f622e78",         // "/b.x"
+            )
+        );
+    }
+
+    #[test]
+    fn a_header_without_a_branch_has_no_branch_record() {
+        let body = file_header_body(3, 0, None).unwrap();
+        assert_eq!(BranchRecord::decode(&body).unwrap(), None);
+    }
+
+    #[test]
+    fn a_branch_record_cut_short_is_damage() {
+        let mut body = file_header_body(7, 0, Some(&branch("/b.x"))).unwrap();
+        // Claim a path longer than the page.
+        let len_at = FileHeader::LEN + BranchRecord::FIXED - 2;
+        body[len_at..len_at + 2].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert!(BranchRecord::decode(&body).is_err());
+    }
+
+    proptest! {
+        #[test]
+        fn headers_round_trip(
+            num_pages in 1u32..,
+            pages in 4u32..,
+            root in 3u32..,
+            digest in any::<u64>(),
+            layout in any::<u64>(),
+            base in "[a-zA-Z0-9/._ -]{1,200}",
+        ) {
+            let record = BranchRecord {
+                base: PathBuf::from(&base),
+                pages,
+                root: PageId::new(root),
+                digest: CatalogDigest::new(digest),
+                layout,
+            };
+            let body = file_header_body(num_pages, layout, Some(&record)).unwrap();
+            let header = FileHeader::decode(&body).unwrap();
+            prop_assert_eq!(header, FileHeader::current(num_pages));
+            prop_assert_eq!(BranchRecord::decode(&body).unwrap(), Some(record));
+        }
     }
 }
