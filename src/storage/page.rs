@@ -536,7 +536,7 @@ impl PageFile {
             wal: None,
             read_log: None,
             branch: None,
-            layout: crate::wal::new_timeline_id(),
+            layout: crate::wal::new_timeline_id().get(),
         };
         page_file.write_file_header()?;
         Ok(page_file)
@@ -565,7 +565,7 @@ impl PageFile {
             wal: None,
             read_log: None,
             branch: Some((record, Box::new(base))),
-            layout: crate::wal::new_timeline_id(),
+            layout: crate::wal::new_timeline_id().get(),
         };
         // The file is ours from here on; a failed open above leaves `path` alone.
         if let Err(e) = page_file.write_file_header() {
