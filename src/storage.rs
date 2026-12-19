@@ -273,11 +273,13 @@ impl DatabaseLock {
     }
 }
 
-/// A table row page's body is `chunk_len u16 | chunk`.
-const TABLE_CHUNK_AT: usize = 2;
+/// A table row page's body is `chunk_size | chunk`; the width of `chunk_size`.
+const TABLE_CHUNK_SIZE_LEN: usize = 2;
 
-/// A segment directory entry: `first_page u32 | len u32`.
-const SEGMENT_ENTRY_LEN: usize = 4 + 4;
+const SEGMENT_FIRST_PAGE_LEN: usize = 4;
+const SEGMENT_ROWS_LEN: usize = 4;
+/// A segment directory entry: first_page | rows
+const SEGMENT_ENTRY_LEN: usize = SEGMENT_FIRST_PAGE_LEN + SEGMENT_ROWS_LEN;
 
 /// A commit record. Body layout, after the 16-byte page header:
 /// `magic u32 | generation u64 | catalog_root u32 | committed_pages u32`.
@@ -1346,7 +1348,7 @@ impl Storage {
             } else {
                 PAGE_TYPE_OVERFLOW
             };
-            let mut body = Vec::with_capacity(TABLE_CHUNK_AT + chunk.len());
+            let mut body = Vec::with_capacity(TABLE_CHUNK_SIZE_LEN + chunk.len());
             body.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
             body.extend_from_slice(chunk);
             let page = make_page(page_type, page_id, next_page, &body);
@@ -1575,12 +1577,12 @@ impl Storage {
             let body = &page[PAGE_HEADER_SIZE..];
             let chunk_len = usize::from(Decoder::new(body).read_u16()?);
             let chunk_end = chunk_len
-                .checked_add(TABLE_CHUNK_AT)
+                .checked_add(TABLE_CHUNK_SIZE_LEN)
                 .ok_or_else(|| invalid_data("table row page chunk length overflow"))?;
             if chunk_end > body.len() {
                 return Err(invalid_data("table row page chunk length out of bounds"));
             }
-            bytes.extend_from_slice(&body[TABLE_CHUNK_AT..chunk_end]);
+            bytes.extend_from_slice(&body[TABLE_CHUNK_SIZE_LEN..chunk_end]);
 
             let Some(next) = next_page else {
                 break;

@@ -33,19 +33,24 @@ use crate::storage::{
 };
 
 const MAGIC: &[u8; 8] = b"MQDBWAL2";
-// File header: `magic | timeline u64 | base_generation u64 | base_digest u64 |
-// page_size u32 | crc u32`. Each offset is the previous field's offset plus its width.
-const HEADER_TIMELINE_AT: usize = MAGIC.len();
-const HEADER_BASE_GENERATION_AT: usize = HEADER_TIMELINE_AT + 8;
-const HEADER_BASE_DIGEST_AT: usize = HEADER_BASE_GENERATION_AT + 8;
-const HEADER_PAGE_SIZE_AT: usize = HEADER_BASE_DIGEST_AT + 8;
-const HEADER_CRC_AT: usize = HEADER_PAGE_SIZE_AT + 4;
-const HEADER_LEN: u64 = (HEADER_CRC_AT + 4) as u64;
-// A record starts with `kind u8 | len u32`, ends with `crc u32`.
-const RECORD_LEN_AT: usize = 1;
-const RECORD_HEAD_LEN: usize = RECORD_LEN_AT + 4;
-/// Bytes of the checksum that closes a record.
+
+// Widths of the stored fields, in bytes.
+const TIMELINE_LEN: usize = 8;
+const GENERATION_LEN: usize = 8;
+const DIGEST_LEN: usize = 8;
+const PAGE_SIZE_LEN: usize = 4;
 const CRC_LEN: usize = 4;
+const KIND_LEN: usize = 1;
+const PAYLOAD_SIZE_LEN: usize = 4;
+const PAGE_ID_LEN: usize = 4;
+const UNIX_MILLIS_LEN: usize = 8;
+const COMMITTED_PAGES_LEN: usize = 4;
+
+/// magic | timeline | base_generation | base_digest | page_size | crc
+const HEADER_LEN: u64 =
+    (MAGIC.len() + TIMELINE_LEN + GENERATION_LEN + DIGEST_LEN + PAGE_SIZE_LEN + CRC_LEN) as u64;
+/// A record is `kind | payload_size | payload | crc`; this is what precedes the payload.
+const RECORD_HEAD_LEN: usize = KIND_LEN + PAYLOAD_SIZE_LEN;
 /// First byte of a record.
 #[derive(Clone, Copy)]
 #[repr(u8)]
@@ -58,8 +63,8 @@ impl Kind {
     /// The payload length every record of this kind has.
     const fn payload_len(self) -> usize {
         match self {
-            Kind::Page => PAGE_RECORD_IMAGE_AT + PAGE_SIZE,
-            Kind::Commit => COMMIT_IMAGE_AT + PAGE_SIZE,
+            Kind::Page => PAGE_FIXED + PAGE_SIZE,
+            Kind::Commit => COMMIT_FIXED + PAGE_SIZE,
         }
     }
 }
@@ -75,16 +80,15 @@ impl TryFrom<u8> for Kind {
         }
     }
 }
-/// A page record's payload is `page_id u32 | image`.
-const PAGE_RECORD_IMAGE_AT: usize = 4;
-// A commit record's payload is `generation u64 | unix_millis u64 | committed_pages u32 |
-// catalog_root u32 | slot u32 | root_digest u64 | superblock image`.
-const COMMIT_UNIX_MILLIS_AT: usize = 8;
-const COMMIT_COMMITTED_PAGES_AT: usize = COMMIT_UNIX_MILLIS_AT + 8;
-const COMMIT_CATALOG_ROOT_AT: usize = COMMIT_COMMITTED_PAGES_AT + 4;
-const COMMIT_SLOT_AT: usize = COMMIT_CATALOG_ROOT_AT + 4;
-const COMMIT_ROOT_DIGEST_AT: usize = COMMIT_SLOT_AT + 4;
-const COMMIT_IMAGE_AT: usize = COMMIT_ROOT_DIGEST_AT + 8;
+/// A page record's payload, before the page image: `page_id`.
+const PAGE_FIXED: usize = PAGE_ID_LEN;
+/// A commit record's payload, before the superblock image:
+/// generation | unix_millis | committed_pages | catalog_root | slot | root_digest
+const COMMIT_FIXED: usize =
+    GENERATION_LEN + UNIX_MILLIS_LEN + COMMITTED_PAGES_LEN + PAGE_ID_LEN + PAGE_ID_LEN + DIGEST_LEN;
+/// Where the slot sits in a commit's fixed part: after all but the last two fields.
+#[cfg(test)]
+const COMMIT_SLOT_AT: usize = GENERATION_LEN + UNIX_MILLIS_LEN + COMMITTED_PAGES_LEN + PAGE_ID_LEN;
 
 /// An owned page image.
 pub type PageImage = Box<[u8; PAGE_SIZE]>;
@@ -198,7 +202,7 @@ impl Header {
         let page_size = d.read_u32()?;
         let crc = d.read_u32()?;
         // The checksum covers everything before it.
-        if crc32(&b[..HEADER_CRC_AT]) != crc {
+        if crc32(&b[..HEADER_LEN as usize - CRC_LEN]) != crc {
             return Err(wal_err("header checksum mismatch"));
         }
         if page_size != PAGE_SIZE as u32 {
@@ -215,7 +219,7 @@ impl Header {
 impl Commit {
     /// The payload bytes before the superblock image; the image follows them.
     fn encode_fixed(&self) -> Vec<u8> {
-        let mut b = Vec::with_capacity(COMMIT_IMAGE_AT);
+        let mut b = Vec::with_capacity(COMMIT_FIXED);
         b.put_generation(self.generation);
         b.put_u64(self.unix_millis);
         b.put_u32(self.committed_pages);
@@ -227,7 +231,7 @@ impl Commit {
 
     /// `None` unless `payload` is a whole commit naming a real superblock slot.
     fn decode(payload: &[u8]) -> Option<Self> {
-        if payload.len() != COMMIT_IMAGE_AT + PAGE_SIZE {
+        if payload.len() != COMMIT_FIXED + PAGE_SIZE {
             return None;
         }
         let mut d = Decoder::new(payload);
@@ -429,7 +433,7 @@ impl Groups {
     /// Next record, or `None` at the end or on damage (sets `damaged`).
     fn record(&mut self) -> Option<(Record, u64)> {
         let mut head = [0u8; RECORD_HEAD_LEN];
-        match self.r.read(&mut head[..1]) {
+        match self.r.read(&mut head[..KIND_LEN]) {
             Ok(0) => return None,
             Ok(_) => {}
             Err(_) => {
@@ -437,11 +441,11 @@ impl Groups {
                 return None;
             }
         }
-        if self.r.read_exact(&mut head[1..]).is_err() {
+        if self.r.read_exact(&mut head[KIND_LEN..]).is_err() {
             self.damaged = true;
             return None;
         }
-        let len = Decoder::new(&head[1..])
+        let len = Decoder::new(&head[KIND_LEN..])
             .read_u32()
             .expect("a record head holds its length") as usize;
         // Checked before `len` sizes a buffer, so a damaged length costs nothing.
@@ -805,11 +809,11 @@ mod tests {
     /// check, every other field by the checksum.
     #[rstest::rstest]
     #[case::magic(0)]
-    #[case::timeline(HEADER_TIMELINE_AT)]
-    #[case::base_generation(HEADER_BASE_GENERATION_AT)]
-    #[case::base_digest(HEADER_BASE_DIGEST_AT)]
-    #[case::page_size(HEADER_PAGE_SIZE_AT)]
-    #[case::checksum(HEADER_CRC_AT)]
+    #[case::timeline(MAGIC.len())]
+    #[case::base_generation(MAGIC.len() + TIMELINE_LEN)]
+    #[case::base_digest(MAGIC.len() + TIMELINE_LEN + GENERATION_LEN)]
+    #[case::page_size(MAGIC.len() + TIMELINE_LEN + GENERATION_LEN + DIGEST_LEN)]
+    #[case::checksum(HEADER_LEN as usize - CRC_LEN)]
     fn a_damaged_header_field_is_rejected(#[case] offset: usize) {
         let (_d, p) = tmp();
         create(
@@ -953,7 +957,7 @@ mod tests {
         for kind in [Kind::Page, Kind::Commit] {
             assert_eq!(bytes[at], kind as u8);
             let len = u32::from_le_bytes(
-                bytes[at + RECORD_LEN_AT..at + RECORD_HEAD_LEN]
+                bytes[at + KIND_LEN..at + RECORD_HEAD_LEN]
                     .try_into()
                     .unwrap(),
             ) as usize;
@@ -965,7 +969,7 @@ mod tests {
 
     #[test]
     fn a_commit_encodes_to_exactly_its_fixed_length() {
-        assert_eq!(commit(2, 6).encode_fixed().len(), COMMIT_IMAGE_AT);
+        assert_eq!(commit(2, 6).encode_fixed().len(), COMMIT_FIXED);
     }
 
     #[test]
@@ -1016,7 +1020,8 @@ mod tests {
         w.commit(&good).unwrap();
         for bad_slot in [0u32, 3, 77] {
             let mut fixed = commit(3, 7).encode_fixed();
-            fixed[COMMIT_SLOT_AT..COMMIT_ROOT_DIGEST_AT].copy_from_slice(&bad_slot.to_le_bytes());
+            fixed[COMMIT_SLOT_AT..COMMIT_SLOT_AT + PAGE_ID_LEN]
+                .copy_from_slice(&bad_slot.to_le_bytes());
             w.push(Kind::Commit, &[&fixed, &page(3)[..]]);
             w.drain().unwrap();
         }
@@ -1180,7 +1185,7 @@ mod tests {
             let bytes = std::fs::read(&p).unwrap();
             let at = HEADER_LEN as usize;
             assert_eq!(
-                hex(&bytes[at..at + RECORD_HEAD_LEN + COMMIT_IMAGE_AT]),
+                hex(&bytes[at..at + RECORD_HEAD_LEN + COMMIT_FIXED]),
                 "0224200000050000000000000088130000000000000c00000003000000020000002300000000000000"
             );
         }
@@ -1203,7 +1208,7 @@ mod tests {
             let bytes = std::fs::read(&p).unwrap();
             let at = HEADER_LEN as usize;
             assert_eq!(
-                hex(&bytes[at..at + RECORD_HEAD_LEN + PAGE_RECORD_IMAGE_AT]),
+                hex(&bytes[at..at + RECORD_HEAD_LEN + PAGE_FIXED]),
                 "010420000006000000"
             );
         }

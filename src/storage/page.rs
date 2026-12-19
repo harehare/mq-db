@@ -358,14 +358,15 @@ const LAYOUT_AT: usize = PAGE_BODY_SIZE - LAYOUT_LEN;
 /// Longest chain of branches opened one through another.
 const MAX_BRANCH_DEPTH: usize = 32;
 
-// A branch record: `magic | pages u32 | root u32 | digest u64 | layout u64 |
-// path_len u16 | path`. Each offset is the previous field's offset plus its width.
-const BRANCH_PAGES_AT: usize = 4;
-const BRANCH_ROOT_AT: usize = BRANCH_PAGES_AT + 4;
-const BRANCH_DIGEST_AT: usize = BRANCH_ROOT_AT + 4;
-const BRANCH_LAYOUT_AT: usize = BRANCH_DIGEST_AT + 8;
-const BRANCH_PATH_LEN_AT: usize = BRANCH_LAYOUT_AT + 8;
-const BRANCH_PATH_AT: usize = BRANCH_PATH_LEN_AT + 2;
+// Widths of the fields stored in the header page, in bytes.
+const PAGE_COUNT_LEN: usize = 4;
+const PAGE_ID_LEN: usize = 4;
+const DIGEST_LEN: usize = 8;
+const PATH_SIZE_LEN: usize = 2;
+
+/// A branch record before the base path: magic | pages | root | digest | layout | path_size
+const BRANCH_FIXED: usize =
+    BRANCH_MAGIC.len() + PAGE_COUNT_LEN + PAGE_ID_LEN + DIGEST_LEN + LAYOUT_LEN + PATH_SIZE_LEN;
 
 impl BranchRecord {
     /// The record as it follows the [`FileHeader`] in page 0's body.
@@ -377,9 +378,9 @@ impl BranchRecord {
             .as_bytes();
         let len = u16::try_from(path.len())
             .ok()
-            .filter(|l| FileHeader::LEN + BRANCH_PATH_AT + usize::from(*l) <= LAYOUT_AT)
+            .filter(|l| FileHeader::LEN + BRANCH_FIXED + usize::from(*l) <= LAYOUT_AT)
             .ok_or_else(|| invalid_data("the base path of a branch is too long"))?;
-        let mut out = Vec::with_capacity(BRANCH_PATH_AT + path.len());
+        let mut out = Vec::with_capacity(BRANCH_FIXED + path.len());
         out.put_magic(BRANCH_MAGIC);
         out.put_u32(self.pages);
         out.put_page(self.root);
@@ -432,16 +433,17 @@ struct FileHeader {
     catalog_start: u32,
 }
 
-// The file header: `magic u32 | version u32 | page_size u32 | num_pages u32 |
-// catalog_start u32`. Each offset is the previous field's offset plus its width.
-const HEADER_VERSION_AT: usize = 4;
-const HEADER_PAGE_SIZE_AT: usize = HEADER_VERSION_AT + 4;
-const HEADER_NUM_PAGES_AT: usize = HEADER_PAGE_SIZE_AT + 4;
-const HEADER_CATALOG_START_AT: usize = HEADER_NUM_PAGES_AT + 4;
+// Widths of the file header fields, in bytes.
+const MAGIC_LEN: usize = 4;
+const VERSION_LEN: usize = 4;
+const PAGE_SIZE_LEN: usize = 4;
+const NUM_PAGES_LEN: usize = 4;
+const CATALOG_START_LEN: usize = 4;
 
 impl FileHeader {
     /// Where a [`BranchRecord`] starts.
-    const LEN: usize = HEADER_CATALOG_START_AT + 4;
+    /// magic | version | page_size | num_pages | catalog_start
+    const LEN: usize = MAGIC_LEN + VERSION_LEN + PAGE_SIZE_LEN + NUM_PAGES_LEN + CATALOG_START_LEN;
 
     fn current(num_pages: u32) -> Self {
         Self {
@@ -1089,7 +1091,7 @@ mod header_tests {
     fn a_branch_header_is_laid_out_as_documented() {
         let body = file_header_body(7, Layout::NONE, Some(&branch("/b.x"))).unwrap();
         assert_eq!(
-            hex(&body[..FileHeader::LEN + BRANCH_PATH_AT + 4]),
+            hex(&body[..FileHeader::LEN + BRANCH_FIXED + 4]),
             concat!(
                 "4244514d",         // magic
                 "0b000000",         // version 11
@@ -1117,7 +1119,7 @@ mod header_tests {
     fn a_branch_record_cut_short_is_damage() {
         let mut body = file_header_body(7, Layout::NONE, Some(&branch("/b.x"))).unwrap();
         // Claim a path longer than the page.
-        let len_at = FileHeader::LEN + BRANCH_PATH_LEN_AT;
+        let len_at = FileHeader::LEN + BRANCH_FIXED - PATH_SIZE_LEN;
         body[len_at..len_at + 2].copy_from_slice(&u16::MAX.to_le_bytes());
         assert!(BranchRecord::decode(&body).is_err());
     }

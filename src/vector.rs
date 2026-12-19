@@ -17,16 +17,25 @@ const MAGIC: &[u8; 4] = b"MQVI";
 const FORMAT_VERSION: u8 = 1;
 const NO_ENTRY: u32 = u32::MAX;
 const MAX_M: usize = 128;
-// The header: `magic | version u8 | dim u32 | m u32 | ef_construction u32 | n u32 |
-// entry u32 | max_level u32`. Each offset is the previous field's offset plus its width.
-const VERSION_AT: usize = MAGIC.len();
-const DIM_AT: usize = VERSION_AT + 1;
-const M_AT: usize = DIM_AT + 4;
-const EF_CONSTRUCTION_AT: usize = M_AT + 4;
-const NODE_COUNT_AT: usize = EF_CONSTRUCTION_AT + 4;
-const ENTRY_AT: usize = NODE_COUNT_AT + 4;
-const MAX_LEVEL_AT: usize = ENTRY_AT + 4;
-const HEADER_LEN: usize = MAX_LEVEL_AT + 4;
+
+// Widths of the header fields, in bytes.
+const VERSION_LEN: usize = 1;
+const DIM_LEN: usize = 4;
+const M_LEN: usize = 4;
+const EF_CONSTRUCTION_LEN: usize = 4;
+const NODE_COUNT_LEN: usize = 4;
+const ENTRY_LEN: usize = 4;
+const MAX_LEVEL_LEN: usize = 4;
+
+/// magic | version | dim | m | ef_construction | node_count | entry | max_level
+const HEADER_LEN: usize = MAGIC.len()
+    + VERSION_LEN
+    + DIM_LEN
+    + M_LEN
+    + EF_CONSTRUCTION_LEN
+    + NODE_COUNT_LEN
+    + ENTRY_LEN
+    + MAX_LEVEL_LEN;
 
 /// Build parameters. Larger values give better recall and bigger, slower
 /// builds.
@@ -644,7 +653,9 @@ mod tests {
         }
         // A header promising far more nodes than the buffer holds.
         let mut huge = good.clone();
-        huge[NODE_COUNT_AT..ENTRY_AT].copy_from_slice(&u32::MAX.to_le_bytes());
+        let node_count_at = MAGIC.len() + VERSION_LEN + DIM_LEN + M_LEN + EF_CONSTRUCTION_LEN;
+        huge[node_count_at..node_count_at + NODE_COUNT_LEN]
+            .copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(HnswIndex::from_bytes(&huge).is_err());
         // Flip bytes throughout: parsing may succeed or fail but a search on
         // whatever parses must not panic.
