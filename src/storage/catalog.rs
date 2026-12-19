@@ -66,7 +66,7 @@ use crate::{
         CatalogDigest, PAGE_BODY_SIZE, PAGE_HEADER_SIZE, PAGE_TYPE_CATALOG, PageFile, PageHeader,
         PageId, make_page, parse_page_header,
     },
-    storage::wire::{Decoder, PutBytes},
+    storage::wire::{Decoder, PutBytes, leading_u64},
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -450,9 +450,7 @@ pub(crate) fn catalog_fingerprint(
         hasher.update(&seg);
     }
     let d = hasher.finalize();
-    Ok(CatalogDigest::new(u64::from_le_bytes(
-        d[..8].try_into().expect("8 bytes"),
-    )))
+    Ok(CatalogDigest::new(leading_u64(&d)))
 }
 
 /// Reads the catalog chain rooted at `start_page`.
@@ -1158,7 +1156,8 @@ mod golden {
         assert_eq!(segments.len(), 2);
         let root_bytes = read_chain(&mut pf, root).unwrap();
         // Padding follows the root's real bytes; the tail here is 13 bytes.
-        let used = 4 + 4 + 2 * 4 + 13;
+        let (head, segment_count, segment_pages, tail) = (4, 4, 2 * 4, 13);
+        let used = head + segment_count + segment_pages + tail;
         assert_eq!(
             hex(&root_bytes[..used]),
             "ffffffff02000000020000000300000000000000000000000000000000"

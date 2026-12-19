@@ -36,6 +36,13 @@ pub(crate) fn usize_from_u32(value: u32, field: &str) -> Result<usize, MqdbError
     usize::try_from(value).map_err(|_| invalid_data(format!("{field} exceeds usize range")))
 }
 
+/// The first 8 bytes of a hash, as a `u64`.
+pub(crate) fn leading_u64(hash: &[u8]) -> u64 {
+    Decoder::new(hash)
+        .read_u64()
+        .expect("a hash is at least 8 bytes")
+}
+
 /// Writes fixed-width values and length-prefixed strings onto a byte buffer.
 pub(crate) trait PutBytes {
     fn put_u8(&mut self, value: u8);
