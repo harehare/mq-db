@@ -7,7 +7,10 @@
 //! [`PutBytes`] writes these and [`Decoder`] reads them back, so an encoder and its
 //! decoder can be read side by side, call for call.
 
-use crate::{error::MqdbError, storage::page::PageId};
+use crate::{
+    error::MqdbError,
+    storage::page::{CatalogDigest, Generation, PageId},
+};
 
 fn invalid_data(message: impl Into<String>) -> MqdbError {
     MqdbError::Storage(message.into())
@@ -57,6 +60,10 @@ pub(crate) trait PutBytes {
     fn put_page(&mut self, page: PageId);
     /// An optional page: `page u32`, 0 for `None`.
     fn put_page_link(&mut self, page: Option<PageId>);
+    /// `generation u64`
+    fn put_generation(&mut self, generation: Generation);
+    /// `digest u64`
+    fn put_digest(&mut self, digest: CatalogDigest);
 }
 
 impl PutBytes for Vec<u8> {
@@ -121,6 +128,14 @@ impl PutBytes for Vec<u8> {
 
     fn put_page_link(&mut self, page: Option<PageId>) {
         self.put_u32(PageId::raw_link(page));
+    }
+
+    fn put_generation(&mut self, generation: Generation) {
+        self.put_u64(generation.get());
+    }
+
+    fn put_digest(&mut self, digest: CatalogDigest) {
+        self.put_u64(digest.get());
     }
 }
 
@@ -193,6 +208,14 @@ impl<'a> Decoder<'a> {
 
     pub(crate) fn read_page(&mut self) -> Result<PageId, MqdbError> {
         Ok(PageId::new(self.read_u32()?))
+    }
+
+    pub(crate) fn read_generation(&mut self) -> Result<Generation, MqdbError> {
+        Ok(Generation::new(self.read_u64()?))
+    }
+
+    pub(crate) fn read_digest(&mut self) -> Result<CatalogDigest, MqdbError> {
+        Ok(CatalogDigest::new(self.read_u64()?))
     }
 
     pub(crate) fn read_page_link(&mut self) -> Result<Option<PageId>, MqdbError> {

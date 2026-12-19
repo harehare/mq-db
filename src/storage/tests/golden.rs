@@ -81,11 +81,11 @@ fn page_header_and_body() {
 #[test]
 fn superblock() {
     let sb = Superblock {
-        generation: 5,
+        generation: Generation::new(5),
         catalog_root: page(7),
         committed_pages: 12,
     };
-    let image = sb.encode(Slot::for_generation(5));
+    let image = sb.encode(Slot::for_generation(Generation::new(5)));
     assert_eq!(
         hex(&image[..36]),
         "070000005301000001000000000000004253514d0500000000000000070000000c000000"

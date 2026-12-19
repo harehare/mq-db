@@ -17,10 +17,10 @@ use crate::{
         },
         codec::{Cell, decode_block, decode_table_rows, encode_block, encode_table_rows},
         page::{
-            BranchRecord, FormatVersion, PAGE_BODY_SIZE, PAGE_HEADER_SIZE, PAGE_TYPE_BLOCK_DATA,
-            PAGE_TYPE_INDEX, PAGE_TYPE_OVERFLOW, PAGE_TYPE_SUPERBLOCK, PAGE_TYPE_TABLE_DATA,
-            PAGE_TYPE_TABLE_DIR, PageFile, PageHeader, PageId, PageType, make_page,
-            parse_page_header,
+            BranchRecord, CatalogDigest, FormatVersion, Generation, PAGE_BODY_SIZE,
+            PAGE_HEADER_SIZE, PAGE_TYPE_BLOCK_DATA, PAGE_TYPE_INDEX, PAGE_TYPE_OVERFLOW,
+            PAGE_TYPE_SUPERBLOCK, PAGE_TYPE_TABLE_DATA, PAGE_TYPE_TABLE_DIR, PageFile, PageHeader,
+            PageId, PageType, make_page, parse_page_header,
         },
     },
 };
@@ -76,7 +76,7 @@ pub struct Storage {
     _lock: Option<DatabaseLock>,
     path: PathBuf,
     catalog_root: PageId,
-    generation: u64,
+    generation: Generation,
     /// Document segments of the committed catalog, reused by the next commit.
     catalog_segments: Vec<CatalogSegment>,
     /// A commit may or may not be durable; publishing again could overwrite it.
@@ -109,8 +109,8 @@ impl Slot {
     }
 
     /// `A` for odd generations, `B` for even ones.
-    pub(crate) fn for_generation(generation: u64) -> Self {
-        if generation.is_multiple_of(2) {
+    pub(crate) fn for_generation(generation: Generation) -> Self {
+        if generation.get().is_multiple_of(2) {
             Slot::B
         } else {
             Slot::A
@@ -276,7 +276,7 @@ impl DatabaseLock {
 /// `magic u32 | generation u64 | catalog_root u32 | committed_pages u32`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Superblock {
-    pub generation: u64,
+    pub generation: Generation,
     pub catalog_root: PageId,
     pub committed_pages: u32,
 }
@@ -285,7 +285,7 @@ impl Superblock {
     pub(crate) fn encode(&self, slot: Slot) -> [u8; page::PAGE_SIZE] {
         let mut body = [0u8; PAGE_BODY_SIZE];
         body[0..4].copy_from_slice(&SUPERBLOCK_MAGIC.to_le_bytes());
-        body[4..12].copy_from_slice(&self.generation.to_le_bytes());
+        body[4..12].copy_from_slice(&self.generation.get().to_le_bytes());
         body[12..16].copy_from_slice(&self.catalog_root.get().to_le_bytes());
         body[16..20].copy_from_slice(&self.committed_pages.to_le_bytes());
         make_page(PAGE_TYPE_SUPERBLOCK, slot.page(), None, &body)
@@ -313,12 +313,12 @@ impl Superblock {
         }
 
         let sb = Self {
-            generation: u64::from_le_bytes(body[4..12].try_into().ok()?),
+            generation: Generation::new(u64::from_le_bytes(body[4..12].try_into().ok()?)),
             catalog_root: PageId::new(u32::from_le_bytes(body[12..16].try_into().ok()?)),
             committed_pages: u32::from_le_bytes(body[16..20].try_into().ok()?),
         };
 
-        if sb.generation == 0
+        if sb.generation == Generation::ZERO
             || sb.catalog_root.get() < 3
             || sb.catalog_root.get() >= sb.committed_pages
             || sb.committed_pages > physical_pages
@@ -343,7 +343,7 @@ fn invalid_data(message: impl Into<String>) -> MqdbError {
 /// The newest valid superblock: `(generation, slot, page image)`.
 fn newest_superblock(
     page_file: &mut PageFile,
-) -> Option<(u64, Slot, Box<[u8; crate::storage::page::PAGE_SIZE]>)> {
+) -> Option<(Generation, Slot, Box<[u8; crate::storage::page::PAGE_SIZE]>)> {
     let mut best = None;
     for slot in Slot::BOTH {
         if let Ok(page) = page_file.read_page(slot.page())
@@ -358,20 +358,20 @@ fn newest_superblock(
 
 /// Fingerprint of the file's current catalog (0 if it has none): what
 /// a log header records to say which file its first commit builds on.
-fn file_fingerprint(page_file: &mut PageFile) -> u64 {
+fn file_fingerprint(page_file: &mut PageFile) -> CatalogDigest {
     let db = newest_superblock(page_file);
     superblock_fingerprint(&db, page_file)
 }
 
 fn superblock_fingerprint(
-    db: &Option<(u64, Slot, Box<[u8; crate::storage::page::PAGE_SIZE]>)>,
+    db: &Option<(Generation, Slot, Box<[u8; crate::storage::page::PAGE_SIZE]>)>,
     page_file: &mut PageFile,
-) -> u64 {
+) -> CatalogDigest {
     let Some((_, _, image)) = db else {
-        return 0;
+        return CatalogDigest::NONE;
     };
     let root = Superblock::catalog_root_of(image);
-    crate::storage::catalog::catalog_fingerprint(page_file, root).unwrap_or(0)
+    crate::storage::catalog::catalog_fingerprint(page_file, root).unwrap_or(CatalogDigest::NONE)
 }
 
 /// Whether the file is at log commit `c`. Also compares the catalog root,
@@ -429,7 +429,7 @@ fn redo_pending_commit(
     wal_path: &Path,
     header: crate::wal::Header,
     last: &Option<crate::wal::Commit>,
-    db: &Option<(u64, Slot, Box<[u8; crate::storage::page::PAGE_SIZE]>)>,
+    db: &Option<(Generation, Slot, Box<[u8; crate::storage::page::PAGE_SIZE]>)>,
     page_file: &mut PageFile,
     allow_weak: bool,
 ) -> Result<Redo, MqdbError> {
@@ -451,13 +451,13 @@ fn pending_commit(
     wal_path: &Path,
     header: crate::wal::Header,
     last: &Option<crate::wal::Commit>,
-    db: &Option<(u64, Slot, Box<[u8; crate::storage::page::PAGE_SIZE]>)>,
+    db: &Option<(Generation, Slot, Box<[u8; crate::storage::page::PAGE_SIZE]>)>,
     page_file: &mut PageFile,
 ) -> Result<Option<(crate::wal::Group, bool)>, MqdbError> {
     use crate::wal;
-    let db_generation = db.as_ref().map_or(0, |(g, _, _)| *g);
+    let db_generation = db.as_ref().map_or(Generation::ZERO, |(g, _, _)| *g);
     let Some(c) = last else { return Ok(None) };
-    if c.generation != db_generation + 1 || db_generation == 0 {
+    if Some(c.generation) != db_generation.next() || db_generation == Generation::ZERO {
         return Ok(None);
     }
     let mut groups = wal::Groups::open(wal_path)?;
@@ -479,7 +479,7 @@ fn pending_commit(
 fn log_continuation(
     header: crate::wal::Header,
     at_store: Option<&crate::wal::Commit>,
-    db: &Option<(u64, Slot, Box<[u8; crate::storage::page::PAGE_SIZE]>)>,
+    db: &Option<(Generation, Slot, Box<[u8; crate::storage::page::PAGE_SIZE]>)>,
     page_file: &mut PageFile,
 ) -> Option<bool> {
     let (generation, slot, image) = db.as_ref()?;
@@ -540,7 +540,7 @@ fn recover_wal(
     let header = wal::read_header(&wal_path)?;
     let last = wal::repair(&wal_path)?;
     let db = newest_superblock(page_file);
-    let db_generation = db.as_ref().map_or(0, |(g, _, _)| *g);
+    let db_generation = db.as_ref().map_or(Generation::ZERO, |(g, _, _)| *g);
 
     let in_step = match (&last, &db) {
         (None, _) => {
@@ -574,7 +574,7 @@ fn recover_wal(
 /// The committed state a store file is in right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommitState {
-    pub generation: u64,
+    pub generation: Generation,
     pub committed_pages: u32,
     pub catalog_root: PageId,
     /// Pages physically in the file (committed ones plus any unreachable tail).
@@ -693,7 +693,7 @@ impl Storage {
                 "a branch has no write-ahead log; vacuum it into a standalone store first",
             ));
         }
-        if self.generation == 0 || !self.page_file.version.is_current() {
+        if self.generation == Generation::ZERO || !self.page_file.version.is_current() {
             return Err(invalid_data(
                 "the write-ahead log needs the current file format; run any command on it with `--yes` to migrate it first",
             ));
@@ -728,7 +728,7 @@ impl Storage {
         self.page_file.wal_header()
     }
 
-    pub fn generation(&self) -> u64 {
+    pub fn generation(&self) -> Generation {
         self.generation
     }
 
@@ -762,7 +762,7 @@ impl Storage {
             } else if page_file.version.has_superblocks() {
                 return Err(invalid_data("no valid superblock found"));
             } else {
-                (PageId::new(1), 0)
+                (PageId::new(1), Generation::ZERO)
             }
         };
         Ok(Self {
@@ -795,7 +795,7 @@ impl Storage {
         page_file.sync_all()?;
         let committed_pages = page_file.num_pages;
         let commit = Superblock {
-            generation: 1,
+            generation: Generation::FIRST,
             catalog_root,
             committed_pages,
         }
@@ -807,7 +807,7 @@ impl Storage {
             _lock: Some(lock),
             path: path.to_path_buf(),
             catalog_root,
-            generation: 1,
+            generation: Generation::FIRST,
             catalog_segments: Vec::new(),
             commit_uncertain: false,
             #[cfg(test)]
@@ -1107,7 +1107,7 @@ impl Storage {
         self.page_file.sync_all()?;
         let generation = self
             .generation
-            .checked_add(1)
+            .next()
             .ok_or_else(|| invalid_data("catalog generation overflow"))?;
         let slot = Slot::for_generation(generation);
         let commit = Superblock {
@@ -1162,7 +1162,7 @@ impl Storage {
 
     /// Read the catalog.
     pub fn load_catalog(&mut self) -> Result<CatalogData, MqdbError> {
-        if self.generation != 0 {
+        if self.generation != Generation::ZERO {
             let (data, segments) = read_catalog_segments(&mut self.page_file, self.catalog_root)?;
             self.catalog_segments = segments;
             Ok(data)

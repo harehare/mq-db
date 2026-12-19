@@ -85,6 +85,81 @@ impl std::fmt::Display for PageId {
     }
 }
 
+/// Commit counter: it rises by one with every commit, and the newest valid
+/// superblock is the one with the highest.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(transparent)]
+pub struct Generation(u64);
+
+impl Generation {
+    /// Before any commit: files older than the superblock format have no
+    /// generation, and no valid superblock carries this one.
+    pub const ZERO: Self = Self(0);
+    /// The commit `create` writes.
+    pub const FIRST: Self = Self(1);
+
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    /// The generation after this one; `None` on overflow.
+    pub const fn next(self) -> Option<Self> {
+        match self.0.checked_add(1) {
+            Some(n) => Some(Self(n)),
+            None => None,
+        }
+    }
+}
+
+impl std::fmt::Display for Generation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// Fingerprint of a file's catalog. A superblock alone can repeat across
+/// same-shaped files, so a log or branch is tied to this as well.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
+#[serde(transparent)]
+pub struct CatalogDigest(u64);
+
+impl CatalogDigest {
+    /// What a file with no readable catalog fingerprints as.
+    pub const NONE: Self = Self(0);
+
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for CatalogDigest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:016x}", self.0)
+    }
+}
+
 /// On-disk page kind (header bytes 0..4). A newtype, not an enum: `SUPERBLOCK`
 /// and `TABLE_DIR` share a value, so the kind alone doesn't identify a page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,7 +295,7 @@ pub(crate) struct BranchRecord {
     pub base: PathBuf,
     pub pages: u32,
     pub root: PageId,
-    pub digest: u64,
+    pub digest: CatalogDigest,
     pub layout: u64,
 }
 
@@ -243,7 +318,7 @@ impl BranchRecord {
         body[20..24].copy_from_slice(BRANCH_MAGIC);
         body[24..28].copy_from_slice(&self.pages.to_le_bytes());
         body[28..32].copy_from_slice(&self.root.get().to_le_bytes());
-        body[32..40].copy_from_slice(&self.digest.to_le_bytes());
+        body[32..40].copy_from_slice(&self.digest.get().to_le_bytes());
         body[40..48].copy_from_slice(&self.layout.to_le_bytes());
         body[48..50].copy_from_slice(&len.to_le_bytes());
         body[50..50 + path.len()].copy_from_slice(path);
@@ -267,7 +342,9 @@ impl BranchRecord {
             base: PathBuf::from(path),
             pages: u32_at(24),
             root: PageId::new(u32_at(28)),
-            digest: u64::from_le_bytes(body[32..40].try_into().expect("8 bytes")),
+            digest: CatalogDigest::new(u64::from_le_bytes(
+                body[32..40].try_into().expect("8 bytes"),
+            )),
             layout: u64::from_le_bytes(body[40..48].try_into().expect("8 bytes")),
         };
         if record.pages <= FIRST_SHARED_PAGE || record.root.get() < FIRST_SHARED_PAGE {
@@ -781,7 +858,7 @@ impl PageFile {
     /// The log record for a commit, or `None` without a redo log.
     pub(crate) fn wal_record(
         &mut self,
-        generation: u64,
+        generation: Generation,
         catalog_root: PageId,
         slot: crate::storage::Slot,
         superblock: &[u8; PAGE_SIZE],

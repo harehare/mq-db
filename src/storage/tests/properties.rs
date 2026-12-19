@@ -107,8 +107,8 @@ proptest! {
     #[test]
     fn consecutive_generations_alternate_slots(generation in 1u64..u64::MAX) {
         prop_assert_ne!(
-            Slot::for_generation(generation),
-            Slot::for_generation(generation + 1)
+            Slot::for_generation(Generation::new(generation)),
+            Slot::for_generation(Generation::new(generation + 1))
         );
     }
 
@@ -170,6 +170,6 @@ fn slots_map_to_pages_and_back() {
         assert_eq!(Slot::from_page(slot.page()), Some(slot));
         assert_eq!(Slot::BOTH[slot.index()], slot);
     }
-    assert_eq!(Slot::for_generation(1), Slot::A);
-    assert_eq!(Slot::for_generation(2), Slot::B);
+    assert_eq!(Slot::for_generation(Generation::FIRST), Slot::A);
+    assert_eq!(Slot::for_generation(Generation::new(2)), Slot::B);
 }

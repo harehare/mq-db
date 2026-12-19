@@ -111,7 +111,7 @@ fn inspect_superblocks(page_file: &mut PageFile, out: &mut Inspection) -> Option
         }
     }
     if let Some(newest) = newest
-        && newest.generation > 1
+        && newest.generation > Generation::new(1)
         && states.contains(&"unused")
     {
         out.warnings
@@ -302,7 +302,7 @@ fn compare_zone_maps(name: &str, mut stored: ZoneMaps, built: ZoneMaps, out: &mu
 /// What [`inspect_wal`] found.
 pub(crate) struct WalInspection {
     pub header: wal::Header,
-    pub last_generation: Option<u64>,
+    pub last_generation: Option<Generation>,
     /// `in_sync`, `redo_pending` or `out_of_step`.
     pub state: &'static str,
     pub problems: Vec<String>,
@@ -313,7 +313,7 @@ pub(crate) struct WalInspection {
 pub(crate) fn inspect_wal(path: &Path, wal_path: &Path) -> Result<WalInspection, MqdbError> {
     let mut page_file = PageFile::open_read_only(path)?;
     let db = newest_superblock(&mut page_file);
-    let generation = db.as_ref().map_or(0, |(g, _, _)| *g);
+    let generation = db.as_ref().map_or(Generation::default(), |(g, _, _)| *g);
 
     let mut groups = wal::Groups::open(wal_path)?;
     let header = groups.header;
@@ -326,7 +326,7 @@ pub(crate) fn inspect_wal(path: &Path, wal_path: &Path) -> Result<WalInspection,
             .as_ref()
             .map_or(header.base_generation, |l| l.generation);
         let retry = last.is_some() && c.generation == previous;
-        if c.generation != previous + 1 && !retry {
+        if Some(c.generation) != previous.next() && !retry {
             problems.push(format!(
                 "the log jumps from generation {previous} to {}",
                 c.generation
@@ -346,7 +346,7 @@ pub(crate) fn inspect_wal(path: &Path, wal_path: &Path) -> Result<WalInspection,
         last = Some(c);
     }
     let last_generation = last.as_ref().map(|l| l.generation);
-    if last_generation.is_some_and(|g| g > generation + 1)
+    if last_generation.is_some_and(|g| Some(g) > generation.next())
         && Storage::peek_commit(path).is_ok_and(|c| c.generation > generation)
     {
         last = at_store.clone();
@@ -369,7 +369,7 @@ pub(crate) fn inspect_wal(path: &Path, wal_path: &Path) -> Result<WalInspection,
     };
     let state = if in_sync {
         "in_sync"
-    } else if matches!((&last, &db), (Some(c), Some((g, ..))) if c.generation == g + 1)
+    } else if matches!((&last, &db), (Some(c), Some((g, ..))) if Some(c.generation) == g.next())
         // From the scan above: a second one could outlast the deadline.
         && log_continuation(header, at_store.as_ref(), &db, &mut page_file).is_some()
     {

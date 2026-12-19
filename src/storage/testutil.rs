@@ -14,7 +14,7 @@ use crate::{
     storage::{
         Superblock,
         catalog::{CatalogData, CatalogEntry, CustomTableEntry, VectorIndexEntry, ViewEntry},
-        page::PageId,
+        page::{Generation, PageId},
     },
 };
 
@@ -68,7 +68,7 @@ pub(crate) fn arb_superblock() -> impl Strategy<Value = Superblock> {
     // superblocks, or the superblock is invalid by definition.
     (1u64..u64::MAX, 4u32..1_000_000).prop_flat_map(|(generation, committed_pages)| {
         (3u32..committed_pages).prop_map(move |root| Superblock {
-            generation,
+            generation: Generation::new(generation),
             catalog_root: PageId::new(root),
             committed_pages,
         })

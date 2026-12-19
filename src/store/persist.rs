@@ -361,7 +361,7 @@ impl DocumentStore {
 
     /// The generation of the last committed state, or `None` for a store
     /// with no backing file.
-    pub fn generation(&self) -> Option<u64> {
+    pub fn generation(&self) -> Option<crate::storage::page::Generation> {
         self.storage
             .lock()
             .unwrap()

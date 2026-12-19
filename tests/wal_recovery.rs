@@ -1,5 +1,6 @@
 //! Crash recovery and continuity of the write-ahead log.
 
+use mq_db::storage::page::Generation;
 use mq_db::{DocumentStore, wal};
 use std::path::{Path, PathBuf};
 
@@ -20,7 +21,7 @@ fn paths(db: &Path) -> Vec<String> {
         .collect()
 }
 
-fn commits(db: &Path) -> Vec<u64> {
+fn commits(db: &Path) -> Vec<Generation> {
     let mut g = wal::Groups::open(&wal::path_for(db)).unwrap();
     let mut v = Vec::new();
     while let Some(group) = g.next_group() {
@@ -47,7 +48,9 @@ fn every_commit_after_enabling_is_logged_with_rising_generations() {
     drop(s);
     assert_eq!(
         commits(&db),
-        (h.base_generation + 1..=g).collect::<Vec<_>>()
+        (h.base_generation.get() + 1..=g.get())
+            .map(Generation::new)
+            .collect::<Vec<_>>()
     );
     assert_eq!(wal::read_header(&wal::path_for(&db)).unwrap(), h);
 }
@@ -65,7 +68,7 @@ fn the_log_is_picked_up_again_after_a_reopen() {
     drop(s);
     let c = commits(&db);
     assert_eq!(c.len(), 2);
-    assert_eq!(c[1], c[0] + 1);
+    assert_eq!(c[1], c[0].next().unwrap());
     assert_eq!(paths(&db), ["a.md", "b.md", "c.md"]);
 }
 

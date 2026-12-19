@@ -62,7 +62,7 @@ pub(crate) fn restore(args: RestoreArgs) -> anyhow::Result<()> {
         (Some(t), _) => Target::Time(mq_db::backup::parse_timestamp(&t).ok_or_else(|| {
             anyhow::anyhow!("Cannot read time {t:?}; use RFC 3339, e.g. 2026-12-06T09:05:03Z")
         })?),
-        (None, Some(g)) => Target::Generation(g),
+        (None, Some(g)) => Target::Generation(mq_db::storage::page::Generation::new(g)),
         (None, None) => Target::Latest,
     };
     let report = mq_db::backup::restore(&from, target, &output)?;

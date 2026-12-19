@@ -28,7 +28,7 @@ use crate::fsio;
 use crate::stats;
 use crate::storage::{
     Slot,
-    page::{PAGE_SIZE, PageId},
+    page::{CatalogDigest, Generation, PAGE_SIZE, PageId},
     wire::{Decoder, PutBytes},
 };
 
@@ -87,22 +87,22 @@ fn crc32(data: &[u8]) -> u32 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Header {
     pub timeline: u64,
-    pub base_generation: u64,
+    pub base_generation: Generation,
     /// Catalog root [`digest`] of the base file, binding the log to it.
-    pub base_digest: u64,
+    pub base_digest: CatalogDigest,
 }
 
 /// What a commit record says about the store after the commit.
 #[derive(Clone)]
 pub struct Commit {
-    pub generation: u64,
+    pub generation: Generation,
     pub unix_millis: u64,
     pub committed_pages: u32,
     pub catalog_root: PageId,
     /// Superblock slot this commit's superblock occupies.
     pub slot: Slot,
     /// Catalog fingerprint; the superblock alone doesn't identify the contents.
-    pub root_digest: u64,
+    pub root_digest: CatalogDigest,
     pub superblock: PageImage,
 }
 
@@ -111,8 +111,8 @@ impl Header {
         let mut b = Vec::with_capacity(HEADER_LEN as usize);
         b.extend_from_slice(MAGIC);
         b.put_u64(self.timeline);
-        b.put_u64(self.base_generation);
-        b.put_u64(self.base_digest);
+        b.put_generation(self.base_generation);
+        b.put_digest(self.base_digest);
         b.put_u32(PAGE_SIZE as u32);
         let crc = crc32(&b);
         b.put_u32(crc);
@@ -125,8 +125,8 @@ impl Header {
         }
         let mut d = Decoder::new(&b[MAGIC.len()..HEADER_LEN as usize]);
         let timeline = d.read_u64()?;
-        let base_generation = d.read_u64()?;
-        let base_digest = d.read_u64()?;
+        let base_generation = d.read_generation()?;
+        let base_digest = d.read_digest()?;
         let page_size = d.read_u32()?;
         let crc = d.read_u32()?;
         // The checksum covers everything before it.
@@ -148,12 +148,12 @@ impl Commit {
     /// The payload bytes before the superblock image; the image follows them.
     fn encode_fixed(&self) -> Vec<u8> {
         let mut b = Vec::with_capacity(COMMIT_FIXED);
-        b.put_u64(self.generation);
+        b.put_generation(self.generation);
         b.put_u64(self.unix_millis);
         b.put_u32(self.committed_pages);
         b.put_page(self.catalog_root);
         b.put_page(self.slot.page());
-        b.put_u64(self.root_digest);
+        b.put_digest(self.root_digest);
         b
     }
 
@@ -163,12 +163,12 @@ impl Commit {
             return None;
         }
         let mut d = Decoder::new(payload);
-        let generation = d.read_u64().ok()?;
+        let generation = d.read_generation().ok()?;
         let unix_millis = d.read_u64().ok()?;
         let committed_pages = d.read_u32().ok()?;
         let catalog_root = d.read_page().ok()?;
         let slot = Slot::from_page(d.read_page().ok()?)?;
-        let root_digest = d.read_u64().ok()?;
+        let root_digest = d.read_digest().ok()?;
         let mut superblock = Box::new([0u8; PAGE_SIZE]);
         superblock.copy_from_slice(d.read_bytes(PAGE_SIZE).ok()?);
         Some(Self {
@@ -551,12 +551,12 @@ mod tests {
 
     fn commit(gen_: u64, pages: u32) -> Commit {
         Commit {
-            generation: gen_,
+            generation: Generation::new(gen_),
             unix_millis: 1_000 * gen_,
             committed_pages: pages,
             catalog_root: PageId::new(3),
             slot: Slot::BOTH[(gen_ % 2) as usize],
-            root_digest: gen_ * 7,
+            root_digest: CatalogDigest::new(gen_ * 7),
             superblock: page(gen_ as u8),
         }
     }
@@ -589,8 +589,8 @@ mod tests {
             &p,
             Header {
                 timeline: 7,
-                base_generation: 4,
-                base_digest: 0,
+                base_generation: Generation::new(4),
+                base_digest: CatalogDigest::new(0),
             },
         )
         .unwrap();
@@ -615,8 +615,8 @@ mod tests {
             &p,
             Header {
                 timeline: 7,
-                base_generation: 4,
-                base_digest: 0,
+                base_generation: Generation::new(4),
+                base_digest: CatalogDigest::new(0),
             },
         )
         .unwrap();
@@ -632,8 +632,8 @@ mod tests {
             g.header,
             Header {
                 timeline: 7,
-                base_generation: 4,
-                base_digest: 0,
+                base_generation: Generation::new(4),
+                base_digest: CatalogDigest::new(0),
             }
         );
         let a = g.next_group().unwrap();
@@ -650,12 +650,15 @@ mod tests {
                 a.commit.committed_pages,
                 a.commit.unix_millis
             ),
-            (5, 12, 5000)
+            (Generation::new(5), 12, 5000)
         );
         assert_eq!(a.commit.superblock[7], 5);
-        assert_eq!(a.commit.root_digest, 35);
+        assert_eq!(a.commit.root_digest, CatalogDigest::new(35));
         let b = g.next_group().unwrap();
-        assert_eq!((b.pages.len(), b.commit.generation), (1, 6));
+        assert_eq!(
+            (b.pages.len(), b.commit.generation),
+            (1, Generation::new(6))
+        );
         assert!(g.next_group().is_none());
         assert!(!g.damaged);
         assert_eq!(g.committed_end, std::fs::metadata(&p).unwrap().len());
@@ -668,8 +671,8 @@ mod tests {
             &p,
             Header {
                 timeline: 1,
-                base_generation: 1,
-                base_digest: 0,
+                base_generation: Generation::new(1),
+                base_digest: CatalogDigest::new(0),
             },
         )
         .unwrap();
@@ -685,7 +688,7 @@ mod tests {
         assert!(g.next_group().is_some());
         assert!(g.next_group().is_none());
         assert_eq!(g.committed_end, good);
-        assert_eq!(repair(&p).unwrap().unwrap().generation, 2);
+        assert_eq!(repair(&p).unwrap().unwrap().generation, Generation::new(2));
         assert_eq!(std::fs::metadata(&p).unwrap().len(), good);
     }
 
@@ -696,8 +699,8 @@ mod tests {
             &p,
             Header {
                 timeline: 1,
-                base_generation: 1,
-                base_digest: 0,
+                base_generation: Generation::new(1),
+                base_digest: CatalogDigest::new(0),
             },
         )
         .unwrap();
@@ -710,10 +713,16 @@ mod tests {
         bytes[n - 100] ^= 0xff; // inside the last commit's superblock image
         std::fs::write(&p, &bytes).unwrap();
         let mut g = Groups::open(&p).unwrap();
-        assert_eq!(g.next_group().unwrap().commit.generation, 2);
+        assert_eq!(
+            g.next_group().unwrap().commit.generation,
+            Generation::new(2)
+        );
         assert!(g.next_group().is_none());
         assert!(g.damaged);
-        assert_eq!(last_commit(&p).unwrap().unwrap().generation, 2);
+        assert_eq!(
+            last_commit(&p).unwrap().unwrap().generation,
+            Generation::new(2)
+        );
     }
 
     /// Flipping a byte anywhere in the header is caught: the magic by its own
@@ -731,8 +740,8 @@ mod tests {
             &p,
             Header {
                 timeline: 1,
-                base_generation: 1,
-                base_digest: 0,
+                base_generation: Generation::new(1),
+                base_digest: CatalogDigest::new(0),
             },
         )
         .unwrap();
@@ -756,8 +765,8 @@ mod tests {
                 &p,
                 Header {
                     timeline: 1,
-                    base_generation: 1,
-                    base_digest: 0,
+                    base_generation: Generation::new(1),
+                    base_digest: CatalogDigest::new(0),
                 }
             )
             .is_err(),
@@ -772,8 +781,8 @@ mod tests {
             &p,
             Header {
                 timeline: 1,
-                base_generation: 1,
-                base_digest: 0,
+                base_generation: Generation::new(1),
+                base_digest: CatalogDigest::new(0),
             },
         )
         .unwrap();
@@ -801,8 +810,8 @@ mod tests {
             &p,
             Header {
                 timeline: 1,
-                base_generation: 1,
-                base_digest: 0,
+                base_generation: Generation::new(1),
+                base_digest: CatalogDigest::new(0),
             },
         )
         .unwrap();
@@ -817,7 +826,10 @@ mod tests {
             w.drain().unwrap();
         }
         let mut g = Groups::open(&p).unwrap();
-        assert_eq!(g.next_group().unwrap().commit.generation, 2);
+        assert_eq!(
+            g.next_group().unwrap().commit.generation,
+            Generation::new(2)
+        );
         assert!(g.next_group().is_none());
         assert!(g.damaged);
     }
@@ -839,8 +851,8 @@ mod tests {
                 path,
                 Header {
                     timeline: 9,
-                    base_generation: 9,
-                    base_digest: 0,
+                    base_generation: Generation::new(9),
+                    base_digest: CatalogDigest::new(0),
                 },
             )
             .unwrap();
@@ -864,7 +876,7 @@ mod tests {
                         .map(|(id, im)| (id.get(), im[0]))
                         .collect(),
                 );
-                generations.push(group.commit.generation);
+                generations.push(group.commit.generation.get());
             }
             (pages, generations)
         }
@@ -942,8 +954,8 @@ mod tests {
                 &p,
                 Header {
                     timeline: 1,
-                    base_generation: 2,
-                    base_digest: 3,
+                    base_generation: Generation::new(2),
+                    base_digest: CatalogDigest::new(3),
                 },
             )
             .unwrap();
@@ -964,8 +976,8 @@ mod tests {
                 &p,
                 Header {
                     timeline: 1,
-                    base_generation: 2,
-                    base_digest: 3,
+                    base_generation: Generation::new(2),
+                    base_digest: CatalogDigest::new(3),
                 },
             )
             .unwrap();
@@ -985,8 +997,8 @@ mod tests {
                 &p,
                 Header {
                     timeline: 1,
-                    base_generation: 2,
-                    base_digest: 3,
+                    base_generation: Generation::new(2),
+                    base_digest: CatalogDigest::new(3),
                 },
             )
             .unwrap();

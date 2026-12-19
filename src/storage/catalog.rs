@@ -62,8 +62,8 @@ use crate::{
     error::MqdbError,
     indexes::TokenizerKind,
     storage::page::{
-        PAGE_BODY_SIZE, PAGE_HEADER_SIZE, PAGE_TYPE_CATALOG, PageFile, PageHeader, PageId,
-        make_page, parse_page_header,
+        CatalogDigest, PAGE_BODY_SIZE, PAGE_HEADER_SIZE, PAGE_TYPE_CATALOG, PageFile, PageHeader,
+        PageId, make_page, parse_page_header,
     },
     storage::wire::{Decoder, PutBytes},
 };
@@ -421,7 +421,10 @@ pub fn append_catalog(
 
 /// Catalog fingerprint recorded in the redo log. For a segmented root it also
 /// covers every segment's bytes.
-pub(crate) fn catalog_fingerprint(pf: &mut PageFile, root: PageId) -> Result<u64, MqdbError> {
+pub(crate) fn catalog_fingerprint(
+    pf: &mut PageFile,
+    root: PageId,
+) -> Result<CatalogDigest, MqdbError> {
     use sha2::{Digest, Sha256};
     let first = pf.read_page(root)?;
     let count = u32::from_le_bytes(
@@ -430,7 +433,7 @@ pub(crate) fn catalog_fingerprint(pf: &mut PageFile, root: PageId) -> Result<u64
             .expect("4 bytes"),
     );
     if count != SEGMENTED_MARKER {
-        return Ok(crate::wal::digest(&first));
+        return Ok(CatalogDigest::new(crate::wal::digest(&first)));
     }
     let root_bytes = read_chain(pf, root)?;
     let mut decoder = Decoder::new(&root_bytes);
@@ -446,7 +449,9 @@ pub(crate) fn catalog_fingerprint(pf: &mut PageFile, root: PageId) -> Result<u64
         hasher.update(&seg);
     }
     let d = hasher.finalize();
-    Ok(u64::from_le_bytes(d[..8].try_into().expect("8 bytes")))
+    Ok(CatalogDigest::new(u64::from_le_bytes(
+        d[..8].try_into().expect("8 bytes"),
+    )))
 }
 
 /// Reads the catalog chain rooted at `start_page`.
