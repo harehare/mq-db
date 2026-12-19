@@ -3,14 +3,6 @@ pub mod codec;
 pub(crate) mod integrity;
 pub mod page;
 
-use std::{
-    collections::HashSet,
-    fs::{File, OpenOptions},
-    path::{Path, PathBuf},
-};
-
-use fs2::FileExt;
-
 use crate::{
     block::Block,
     document::Document,
@@ -19,15 +11,22 @@ use crate::{
     storage::{
         catalog::{
             CatalogData, CatalogEntry, CatalogSegment, CustomTableEntry, VectorIndexEntry,
-            ViewEntry, append_catalog, read_catalog, read_catalog_segments, write_catalog,
+            ViewEntry, append_catalog, catalog_fingerprint, read_catalog, read_catalog_segments,
+            write_catalog,
         },
         codec::{Cell, decode_block, decode_table_rows, encode_block, encode_table_rows},
         page::{
-            FILE_VERSION, PAGE_BODY_SIZE, PAGE_HEADER_SIZE, PAGE_TYPE_BLOCK_DATA, PAGE_TYPE_INDEX,
-            PAGE_TYPE_OVERFLOW, PAGE_TYPE_TABLE_DATA, PAGE_TYPE_TABLE_DIR, PageFile, make_page,
-            parse_page_header,
+            BranchRecord, FILE_VERSION, PAGE_BODY_SIZE, PAGE_HEADER_SIZE, PAGE_TYPE_BLOCK_DATA,
+            PAGE_TYPE_INDEX, PAGE_TYPE_OVERFLOW, PAGE_TYPE_TABLE_DATA, PAGE_TYPE_TABLE_DIR,
+            PageFile, make_page, parse_page_header,
         },
     },
+};
+use fs2::FileExt;
+use std::{
+    collections::HashSet,
+    fs::{File, OpenOptions},
+    path::{Path, PathBuf},
 };
 
 /// Usable bytes per table-row page, reserving 2 bytes for the page's real
@@ -252,16 +251,21 @@ fn decode_superblock(
     physical_pages: u32,
 ) -> Option<(u64, u32)> {
     let (page_type, _, stored_page_id, next_page) = parse_page_header(page);
+
     if page_type != PAGE_TYPE_SUPERBLOCK || stored_page_id != page_id || next_page != 0 {
         return None;
     }
+
     let body = &page[PAGE_HEADER_SIZE..];
+
     if u32::from_le_bytes(body[0..4].try_into().ok()?) != SUPERBLOCK_MAGIC {
         return None;
     }
+
     let generation = u64::from_le_bytes(body[4..12].try_into().ok()?);
     let catalog_root = u32::from_le_bytes(body[12..16].try_into().ok()?);
     let committed_pages = u32::from_le_bytes(body[16..20].try_into().ok()?);
+
     if generation == 0
         || catalog_root < 3
         || catalog_root >= committed_pages
@@ -270,11 +274,6 @@ fn decode_superblock(
         return None;
     }
     Some((generation, catalog_root))
-}
-
-#[cfg(test)]
-thread_local! {
-    pub(crate) static FAIL_SETTLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn invalid_data(message: impl Into<String>) -> MqdbError {
@@ -643,6 +642,11 @@ impl Storage {
         if self._lock.is_none() {
             return Err(invalid_data("the write-ahead log needs a writable store"));
         }
+        if self.page_file.branch_record().is_some() {
+            return Err(invalid_data(
+                "a branch has no write-ahead log; vacuum it into a standalone store first",
+            ));
+        }
         if self.generation == 0 || self.page_file.version != FILE_VERSION {
             return Err(invalid_data(
                 "the write-ahead log needs the current file format; run any command on it with `--yes` to migrate it first",
@@ -772,6 +776,104 @@ impl Storage {
             #[cfg(test)]
             fail_superblock_sync: false,
         })
+    }
+
+    /// Creates `path` as a branch of the store at `base`: it starts at the
+    /// base's newest commit and reads that commit's pages from the base file
+    /// instead of copying them. Only its own later commits take space. The base
+    /// must stay in place and unchanged below that commit, which commits to it
+    /// keep true; `vacuum`, `restore` and migration of the base do not.
+    pub fn create_branch(base: &Path, path: &Path) -> Result<Self, MqdbError> {
+        if path.exists() {
+            return Err(invalid_data(format!("{} already exists", path.display())));
+        }
+        let mut base_file = PageFile::open_as_branch_base(base, path)?;
+        if base_file.version != FILE_VERSION {
+            return Err(invalid_data(
+                "a branch needs the current file format; run any command on the base with `--yes` to migrate it first",
+            ));
+        }
+        if base_file.layout() == 0 {
+            return Err(invalid_data(
+                "the base predates branch support; vacuum it first to make it branchable",
+            ));
+        }
+        let (generation, slot, image) = newest_superblock(&mut base_file)
+            .ok_or_else(|| invalid_data("no valid superblock found"))?;
+        let u32_at = |at: usize| {
+            u32::from_le_bytes(
+                image[PAGE_HEADER_SIZE + at..PAGE_HEADER_SIZE + at + 4]
+                    .try_into()
+                    .expect("4 bytes"),
+            )
+        };
+        let (root, pages) = (u32_at(12), u32_at(16));
+        let record = BranchRecord {
+            base: base.canonicalize()?,
+            pages,
+            root,
+            digest: catalog_fingerprint(&mut base_file, root)?,
+            layout: base_file.layout(),
+        };
+        // The captured commit goes in its own slot, as the base may have
+        // published newer ones since. The other slot keeps an older commit.
+        let superblocks = [SUPERBLOCK_A, SUPERBLOCK_B].map(|page_id| {
+            if page_id == slot {
+                return *image;
+            }
+            match base_file.read_page(page_id) {
+                Ok(page)
+                    if decode_superblock(page_id, &page, pages)
+                        .is_some_and(|(g, _)| g < generation) =>
+                {
+                    page
+                }
+                _ => make_page(PAGE_TYPE_SUPERBLOCK, page_id, 0, &[]),
+            }
+        });
+        let mut lock = DatabaseLock::acquire(path)?;
+        let mut page_file = PageFile::create_branch(path, record, base_file)?;
+        let init = (|| {
+            lock.acquire_inode_lock(path)?;
+            for page_id in [SUPERBLOCK_A, SUPERBLOCK_B] {
+                let page = superblocks[page_id as usize - 1];
+                if page_file.append_page(&page)? != page_id {
+                    return Err(invalid_data("superblock page allocation failed"));
+                }
+            }
+            page_file.share_base_pages()?;
+            page_file.sync_all()?;
+            // The new name is durable only once its directory is synced.
+            let dir = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            crate::fsio::sync_dir(dir)?;
+            Ok::<(), MqdbError>(())
+        })();
+        if let Err(e) = init {
+            drop(page_file);
+            let _ = crate::fsio::remove_file(path);
+            return Err(e);
+        }
+        Ok(Self {
+            page_file,
+            _lock: Some(lock),
+            path: path.to_path_buf(),
+            catalog_root: root,
+            generation,
+            catalog_segments: Vec::new(),
+            commit_uncertain: false,
+            #[cfg(test)]
+            fail_superblock_write: false,
+            #[cfg(test)]
+            fail_superblock_sync: false,
+        })
+    }
+
+    /// The store this one was branched from, if it is a branch.
+    pub fn branch_base(path: &Path) -> Result<Option<PathBuf>, MqdbError> {
+        Ok(page::read_branch_record(path)?.map(|r| r.base))
     }
 
     /// Opens an existing file, including legacy versions (see [`Storage::file_version`]).
@@ -1312,7 +1414,9 @@ impl Storage {
         if first_page == 0 || num_rows == 0 {
             return Ok((Vec::new(), Vec::new()));
         }
+
         let (head_type, _, _, _) = parse_page_header(&self.page_file.probe_page(first_page)?);
+
         if head_type != PAGE_TYPE_TABLE_DIR {
             let bytes = self.read_len_prefixed_chain(first_page, PAGE_TYPE_TABLE_DATA)?;
             return Ok((
@@ -1322,12 +1426,14 @@ impl Storage {
         }
 
         let dir = self.read_len_prefixed_chain(first_page, PAGE_TYPE_TABLE_DIR)?;
+
         if !dir.len().is_multiple_of(8) {
             return Err(invalid_data("table segment directory length"));
         }
         // A row is at least one byte per column on disk, in some page.
         let mut rows = Vec::with_capacity(num_rows.min(1 << 16) as usize);
         let mut segments = Vec::with_capacity(dir.len() / 8);
+
         for entry in dir.as_chunks::<8>().0 {
             let first_page = u32::from_le_bytes(entry[..4].try_into().expect("4 bytes"));
             let len = u32::from_le_bytes(entry[4..].try_into().expect("4 bytes"));
@@ -1338,9 +1444,11 @@ impl Storage {
             rows.extend(decode_table_rows(&bytes, len as usize, num_cols)?);
             segments.push(RowSegment { first_page, len });
         }
+
         if rows.len() != num_rows as usize {
             return Err(invalid_data("table segment row count mismatch"));
         }
+
         Ok((rows, segments))
     }
 
@@ -1391,6 +1499,11 @@ impl Storage {
         }
         Ok(bytes)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_SETTLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]

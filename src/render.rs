@@ -94,3 +94,30 @@ pub(crate) fn block_type_icon(bt: &BlockType) -> &'static str {
 pub(crate) fn digits(n: u32) -> usize {
     if n == 0 { 1 } else { n.ilog10() as usize + 1 }
 }
+
+/// Prints `label` and value pairs as aligned rows, the value starting `width` columns in.
+pub(crate) fn print_fields<V: std::fmt::Display>(width: usize, fields: &[(&str, V)]) {
+    let mut out = String::new();
+    for (label, value) in fields {
+        out.push_str(&format!("  {label:<width$}{value}\n", width = width - 2));
+    }
+    print!("{out}");
+}
+
+/// Prints what a reindex changed to stderr, one `+`, `~`, `-` or `✗` line per path.
+pub(crate) fn print_changes(report: &mq_db::ReindexReport) {
+    let mut out = String::new();
+    for (mark, paths) in [
+        ('+', &report.added),
+        ('~', &report.updated),
+        ('-', &report.removed),
+    ] {
+        for path in paths {
+            out.push_str(&format!("  {mark} {}\n", path.display()));
+        }
+    }
+    for (path, err) in &report.failed {
+        out.push_str(&format!("  ✗ {}: {err}\n", path.display()));
+    }
+    eprint!("{out}");
+}

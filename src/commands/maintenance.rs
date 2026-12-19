@@ -30,8 +30,10 @@ pub(crate) fn stats(args: StatsArgs) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    println!("  Documents  {}", stats.documents);
-    println!("  Blocks     {}", stats.blocks);
+    print_fields(
+        13,
+        &[("Documents", stats.documents), ("Blocks", stats.blocks)],
+    );
 
     let max_type = stats
         .block_type_counts
@@ -80,43 +82,36 @@ pub(crate) fn check(args: CheckArgs) -> anyhow::Result<()> {
     match format {
         StatsFormat::Json => println!("{}", serde_json::to_string(&report)?),
         StatsFormat::Table => {
-            println!("  Store         {}", report.path);
-
             let show = |v: Option<String>| v.unwrap_or_else(|| "-".into());
 
-            println!(
-                "  Format        {}",
-                show(report.store_format.map(|v| format!("v{v}")))
-            );
-            println!(
-                "  Generation    {}",
-                show(report.generation.map(|v| v.to_string()))
-            );
-            println!(
-                "  Documents     {}",
-                show(report.documents.map(|v| v.to_string()))
-            );
-            println!(
-                "  Blocks        {}",
-                show(report.blocks.map(|v| v.to_string()))
-            );
-            println!(
-                "  Pages         {} committed, {} in file",
-                show(report.committed_pages.map(|v| v.to_string())),
-                show(report.physical_pages.map(|v| v.to_string()))
-            );
-
+            let mut fields = vec![
+                ("Store", report.path.clone()),
+                ("Format", show(report.store_format.map(|v| format!("v{v}")))),
+                ("Generation", show(report.generation.map(|v| v.to_string()))),
+                ("Documents", show(report.documents.map(|v| v.to_string()))),
+                ("Blocks", show(report.blocks.map(|v| v.to_string()))),
+                (
+                    "Pages",
+                    format!(
+                        "{} committed, {} in file",
+                        show(report.committed_pages.map(|v| v.to_string())),
+                        show(report.physical_pages.map(|v| v.to_string()))
+                    ),
+                ),
+            ];
             if let Some([a, b]) = report.superblocks {
-                println!("  Superblocks   A {a}, B {b}");
+                fields.push(("Superblocks", format!("A {a}, B {b}")));
             }
 
             if let Some(n) = report.unreachable_pages {
-                println!("  Unreachable   {n}");
+                fields.push(("Unreachable", n.to_string()));
             }
 
             if let Some(w) = &report.wal {
-                println!("  Log           timeline {} ({})", w.timeline, w.state);
+                fields.push(("Log", format!("timeline {} ({})", w.timeline, w.state)));
             }
+
+            print_fields(16, &fields);
 
             for w in &report.warnings {
                 println!("  WARNING  {w}");
@@ -139,6 +134,22 @@ pub(crate) fn check(args: CheckArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub(crate) fn branch(args: BranchArgs) -> anyhow::Result<()> {
+    let BranchArgs { db, to } = args;
+    let storage = mq_db::storage::Storage::create_branch(&db, &to)
+        .map_err(|e| anyhow::anyhow!("Failed to create branch: {}", e))?;
+    print_fields(
+        17,
+        &[
+            ("Branch", to.display().to_string()),
+            ("Base", db.display().to_string()),
+            ("Generation", storage.generation().to_string()),
+            ("Shared pages", storage.num_pages().to_string()),
+        ],
+    );
+    Ok(())
+}
+
 pub(crate) fn vacuum(args: VacuumArgs) -> anyhow::Result<()> {
     let VacuumArgs { db, backup_to } = args;
     let mut store = open_store_for_sql(&db)?;
@@ -148,9 +159,14 @@ pub(crate) fn vacuum(args: VacuumArgs) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("Failed to vacuum store: {}", e))?;
     let reclaimed = report.bytes_reclaimed();
 
-    println!("  Pages before   {}", report.pages_before);
-    println!("  Pages after    {}", report.pages_after);
-    println!("  Reclaimed      {}", format_bytes(reclaimed));
+    print_fields(
+        17,
+        &[
+            ("Pages before", report.pages_before.to_string()),
+            ("Pages after", report.pages_after.to_string()),
+            ("Reclaimed", format_bytes(reclaimed)),
+        ],
+    );
 
     let logged = mq_db::wal::path_for(&db).exists();
 

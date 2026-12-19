@@ -32,6 +32,34 @@ pub(crate) fn open(options: &OpenOptions, path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// Creates `tmp` with `existing`'s permissions and group before writing data,
+/// so a replaced store never becomes more readable.
+pub(crate) fn create_like(tmp: &Path, existing: &Path) -> std::io::Result<()> {
+    let Ok(meta) = std::fs::metadata(existing) else {
+        return Ok(());
+    };
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        opts.mode(meta.permissions().mode() & 0o7777);
+    }
+    open(&opts, tmp)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // A setgid directory gives `tmp` its own group; restore the original.
+        // If that is not allowed, drop group/other access instead.
+        if std::os::unix::fs::chown(tmp, None, Some(meta.gid())).is_err() {
+            let mode = meta.permissions().mode() & 0o700;
+            return std::fs::set_permissions(tmp, std::fs::Permissions::from_mode(mode));
+        }
+    }
+    // After chown: it can clear setuid/setgid bits.
+    std::fs::set_permissions(tmp, meta.permissions())
+}
+
 pub(crate) fn write_all(mut file: &File, buf: &[u8]) -> io::Result<()> {
     file.write_all(buf)?;
     #[cfg(test)]

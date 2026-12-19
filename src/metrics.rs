@@ -306,6 +306,7 @@ pub fn route_label(path: &str) -> &'static str {
         "/sql" => "sql",
         "/sql/transaction" => "sql_transaction",
         "/documents" => "documents",
+        "/branches" => "branches",
         "/health" | "/health/live" | "/health/ready" | "/healthz" | "/readyz" => "health",
         "/version" => "version",
         "/metrics" => "metrics",

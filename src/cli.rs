@@ -70,6 +70,10 @@ pub(crate) enum Commands {
     /// Compact the store file, reclaiming dead space left by write-back
     /// edits, DROP TABLE/VIEW, and re-indexing changed files
     Vacuum(VacuumArgs),
+    /// Create a branch of the store: a new store file that starts as the
+    /// current state of this one without copying its pages. Changes to
+    /// either do not affect the other; `vacuum` makes a branch standalone
+    Branch(BranchArgs),
     /// Compute embeddings for blocks that have none yet, using an
     /// OpenAI-compatible `/embeddings` endpoint, and store them in a table
     /// for `cosine_similarity()` search. Re-running only embeds new or
@@ -352,6 +356,17 @@ pub(crate) struct VacuumArgs {
     /// commits made after it cannot be restored.
     #[arg(long, value_name = "DIR")]
     pub(crate) backup_to: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub(crate) struct BranchArgs {
+    /// Path to the .mq-db store to branch from
+    #[arg(short, long, default_value = "store.mq-db")]
+    pub(crate) db: PathBuf,
+
+    /// Path of the new branch file (must not exist)
+    #[arg(long, value_name = "FILE")]
+    pub(crate) to: PathBuf,
 }
 
 #[cfg(feature = "embed")]

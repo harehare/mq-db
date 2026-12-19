@@ -43,6 +43,8 @@ pub(crate) struct ServeState {
     pub(crate) metrics: Arc<mq_db::metrics::Metrics>,
     /// The store is being reopened, or could not be.
     pub(crate) recovering: Arc<AtomicBool>,
+    /// The served store's file; branches are created beside it.
+    pub(crate) db: PathBuf,
 }
 
 #[derive(Deserialize)]
@@ -672,6 +674,61 @@ pub(crate) async fn serve_delete_document(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CreateBranch {
+    pub(crate) name: String,
+}
+
+const MAX_BRANCH_NAME: usize = 64;
+
+/// The branch file for `name`, beside `db`: `main.mq-db` and `exp` give `main.exp.mq-db`.
+fn branch_file(db: &std::path::Path, name: &str) -> Result<PathBuf, String> {
+    let valid = !name.is_empty()
+        && name.len() <= MAX_BRANCH_NAME
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if !valid {
+        return Err(format!(
+            "a branch name is 1 to {MAX_BRANCH_NAME} letters, digits, '-' or '_'"
+        ));
+    }
+    let stem = db
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or("the served store has no usable file name")?;
+    Ok(db.with_file_name(format!("{stem}.{name}.mq-db")))
+}
+
+pub(crate) async fn serve_create_branch(
+    State(state): State<ServeState>,
+    Extension(access): Extension<Access>,
+    Json(req): Json<CreateBranch>,
+) -> ApiResult {
+    require(&access, Scope::Schema)?;
+    require_writable(&state)?;
+    let to = branch_file(&state.db, &req.name).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    if to.exists() {
+        return Err(err(
+            StatusCode::CONFLICT,
+            format!("a branch named {} already exists", req.name),
+        ));
+    }
+    let base = state.db.clone();
+    let target = to.clone();
+    let generation = tokio::task::spawn_blocking(move || {
+        mq_db::storage::Storage::create_branch(&base, &target).map(|s| s.generation())
+    })
+    .await
+    .map_err(panicked)?
+    .map_err(|e| err(failure_status(&e), e))?;
+    let file = to.file_name().map(|f| f.to_string_lossy().into_owned());
+    Ok(Json(
+        serde_json::json!({ "name": req.name, "file": file, "generation": generation }),
+    ))
+}
+
 pub(crate) fn err(
     status: StatusCode,
     e: impl std::fmt::Display,
@@ -693,6 +750,7 @@ mod tests {
             max_intermediate_rows: None,
             metrics: Default::default(),
             recovering: Default::default(),
+            db: PathBuf::from("test.mq-db"),
         };
         let held = Arc::clone(&store).read_owned().await;
         let request = serve_sql(
@@ -735,6 +793,7 @@ mod tests {
                 max_intermediate_rows: None,
                 metrics: Default::default(),
                 recovering: Default::default(),
+                db: PathBuf::from("test.mq-db"),
             };
             let held = Arc::clone(&store).write_owned().await;
             // The statement queues for the lock ahead of the document changes.

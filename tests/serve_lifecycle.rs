@@ -2479,3 +2479,92 @@ fn watch_needs_writable_and_an_existing_path() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("cannot watch"));
 }
+
+#[test]
+fn a_branch_is_cut_and_served_while_its_base_is_being_served_writable() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let main = start(&db, |c| {
+        c.args(["--port", "0", "--writable"]);
+    });
+    let (code, _) = put_doc(&main.addr, "before.md", "# before\n");
+    assert_eq!(code, 200);
+
+    // No write lock on the base is needed to branch it.
+    let branch = dir.path().join("exp.mq-db");
+    let out = Command::new(BIN)
+        .args(["branch", "--db"])
+        .arg(&db)
+        .arg("--to")
+        .arg(&branch)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let exp = start(&branch, |c| {
+        c.args(["--port", "0", "--writable"]);
+    });
+    assert!(paths_in(&exp.addr).contains(&"before.md".to_string()));
+
+    // Each side takes writes the other does not see.
+    assert_eq!(put_doc(&exp.addr, "branch-only.md", "# b\n").0, 200);
+    assert_eq!(put_doc(&main.addr, "main-only.md", "# m\n").0, 200);
+    let (in_exp, in_main) = (paths_in(&exp.addr), paths_in(&main.addr));
+    assert!(in_exp.contains(&"branch-only.md".to_string()));
+    assert!(!in_exp.contains(&"main-only.md".to_string()));
+    assert!(in_main.contains(&"main-only.md".to_string()));
+    assert!(!in_main.contains(&"branch-only.md".to_string()));
+}
+
+#[test]
+fn a_branch_is_created_over_http_from_a_name_and_can_be_served() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let main = start(&db, |c| {
+        c.args(["--port", "0", "--writable"]);
+    });
+    let create = |name: &str| {
+        send(
+            &main.addr,
+            "POST",
+            "/branches",
+            Some(serde_json::json!({ "name": name })),
+        )
+    };
+    let (code, body) = create("exp");
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["file"], "s.exp.mq-db");
+    assert!(dir.path().join("s.exp.mq-db").exists());
+
+    assert_eq!(create("exp").0, 409);
+    for bad in ["", "../x", "a/b", "a.b", &"x".repeat(65)] {
+        assert_eq!(create(bad).0, 400, "{bad:?}");
+    }
+
+    let exp = start(&dir.path().join("s.exp.mq-db"), |c| {
+        c.args(["--port", "0", "--writable"]);
+    });
+    assert_eq!(put_doc(&exp.addr, "branch-only.md", "# b\n").0, 200);
+    assert!(!paths_in(&main.addr).contains(&"branch-only.md".to_string()));
+}
+
+#[test]
+fn a_read_only_server_does_not_create_branches() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let srv = start(&db, |c| {
+        c.args(["--port", "0"]);
+    });
+    let (code, _) = send(
+        &srv.addr,
+        "POST",
+        "/branches",
+        Some(serde_json::json!({ "name": "exp" })),
+    );
+    assert_eq!(code, 403);
+    assert!(!dir.path().join("s.exp.mq-db").exists());
+}

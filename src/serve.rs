@@ -131,6 +131,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         )),
         max_intermediate_rows: max_intermediate_rows.map(Into::into),
         recovering: recovering.clone(),
+        db: db.clone(),
     };
     let addr: SocketAddr = format!("{}:{}", host, port)
         .parse()
@@ -195,6 +196,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         .route("/sql", post(serve_sql))
         .route("/sql/transaction", post(serve_transaction))
         .route("/health", get(serve_health))
+        .route("/branches", post(serve_create_branch))
         .route(
             "/documents",
             axum::routing::put(serve_put_document).delete(serve_delete_document),

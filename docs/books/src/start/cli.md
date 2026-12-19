@@ -154,6 +154,21 @@ mq-db vacuum --db store.mq-db
 
 `VACUUM` as a SQL statement is recognized but redirects to this command rather than doing something different or silently failing: mq-db's compaction operates on the whole store file, not per-table, so it doesn't fit the `--write-back`/`execute_sql_mut` path the way `UPDATE`/`DELETE` do.
 
+## `branch`
+
+`branch` creates a new store that starts as the base's newest commit. It does not copy the base's pages: the branch file holds only the pages it writes itself, so it is created at once whatever the size of the base, and changes in either store stay out of the other.
+
+```bash
+mq-db branch --db main.mq-db --to experiment.mq-db
+mq-db sql --db experiment.mq-db --write "DELETE FROM ..."   # main.mq-db is untouched
+```
+
+Any command works on a branch, and a branch can itself be branched. A few rules follow from the shared pages:
+
+- The base has to stay where it is. Commits to it are fine, but `vacuum`, `restore` and migration replace its pages, and a branch whose base was replaced refuses to open (an error names the base).
+- A branch cannot be backed up or get a write-ahead log, since its file does not hold the base's pages.
+- `mq-db vacuum --db experiment.mq-db` rewrites a branch as a standalone store with no base.
+
 ## `show`
 
 Show the full block structure of one document by ID (see `list` for IDs).
