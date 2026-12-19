@@ -1,3 +1,44 @@
+//! The page file: a store is a sequence of [`PAGE_SIZE`]-byte pages, addressed by
+//! [`PageId`] (page `n` starts at byte `n * PAGE_SIZE`). All integers are little-endian.
+//!
+//! ## Page
+//!
+//! ```text
+//! offset  size  field
+//!      0     4  page_type   (see PAGE_TYPE_*)
+//!      4     4  checksum    sum of bytes 0..4 and 8..PAGE_SIZE; verified on every read
+//!      8     4  page_id     the page's own id; a mismatch means a misplaced page
+//!     12     4  next_page   next page of the chain, 0 = last
+//!     16  8176  body       (PAGE_BODY_SIZE)
+//! ```
+//!
+//! ## File layout
+//!
+//! ```text
+//! page 0      file header (FILE_HEADER)
+//! page 1, 2   superblocks A and B: commit records (see `storage::Superblock`)
+//! page 3..    catalog, document, index and table pages, appended by commits;
+//!             a commit never overwrites a page the previous commit refers to
+//! ```
+//!
+//! Before format v8 page 1 was the catalog root and there were no superblocks.
+//!
+//! ## File header body (page 0)
+//!
+//! ```text
+//! offset  size  field
+//!      0     4  magic          FILE_MAGIC, 0x4D514442 ("MQDB" as a big-endian number)
+//!      4     4  version        FILE_VERSION, or a LEGACY_VERSIONS entry
+//!      8     4  page_size      must equal PAGE_SIZE
+//!     12     4  num_pages      pages in the file (authoritative only before v8; later
+//!                              the file length is)
+//!     16     4  catalog_start  must equal CATALOG_START_PAGE
+//!     20  ...   branch record  only in a branch, see [`BranchRecord`]
+//! ```
+//!
+//! A page's chain is followed through `next_page`; `PageId::link` turns the stored
+//! 0 into `None`.
+
 use std::{
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom},
@@ -104,6 +145,19 @@ const FIRST_SHARED_PAGE: u32 = 3;
 /// Where a branch's shared pages live: pages `3..pages` of its file are read
 /// from `base`, which must still hold the catalog `digest` at `root` and carry
 /// the page-layout id `layout`.
+///
+/// Stored in the file header body, after the fixed fields:
+///
+/// ```text
+/// offset  size  field
+///     20     4  magic   the bytes "MQBR" (BRANCH_MAGIC)
+///     24     4  pages   the base's committed pages when the branch was made
+///     28     4  root    catalog root in the base
+///     32     8  digest  catalog fingerprint of the base at `root`
+///     40     8  layout  page-layout id of the base
+///     48     2  len     byte length of the path
+///     50   len  base    path of the base store, UTF-8
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BranchRecord {
     pub base: PathBuf,
