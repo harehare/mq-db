@@ -18,7 +18,8 @@ use crate::{
         page::{
             BranchRecord, FILE_VERSION, PAGE_BODY_SIZE, PAGE_HEADER_SIZE, PAGE_TYPE_BLOCK_DATA,
             PAGE_TYPE_INDEX, PAGE_TYPE_OVERFLOW, PAGE_TYPE_SUPERBLOCK, PAGE_TYPE_TABLE_DATA,
-            PAGE_TYPE_TABLE_DIR, PageFile, PageHeader, PageType, make_page, parse_page_header,
+            PAGE_TYPE_TABLE_DIR, PageFile, PageHeader, PageId, PageType, make_page,
+            parse_page_header,
         },
     },
 };
@@ -34,10 +35,10 @@ use std::{
 const TABLE_ROW_PAGE_CAPACITY: usize = PAGE_BODY_SIZE - 2;
 
 /// One independently stored slice of a custom table's rows.
-/// `first_page == 0` marks a slice whose rows changed since it was written.
+/// `first_page == None` marks a slice whose rows changed since it was written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RowSegment {
-    pub first_page: u32,
+    pub first_page: Option<PageId>,
     pub len: u32,
 }
 
@@ -53,7 +54,7 @@ impl RowSegment {
             let end = covered + seg.len as usize;
             if end > rows {
                 *seg = RowSegment {
-                    first_page: 0,
+                    first_page: None,
                     len: (rows - covered) as u32,
                 };
             }
@@ -73,7 +74,7 @@ pub struct Storage {
     /// Lock on a sidecar, which unlike an inode lock survives `save()`'s rename.
     _lock: Option<DatabaseLock>,
     path: PathBuf,
-    catalog_root: u32,
+    catalog_root: PageId,
     generation: u64,
     /// Document segments of the committed catalog, reused by the next commit.
     catalog_segments: Vec<CatalogSegment>,
@@ -86,8 +87,8 @@ pub struct Storage {
 }
 
 const SUPERBLOCK_MAGIC: u32 = 0x4D51_5342; // "MQSB"
-const SUPERBLOCK_A: u32 = 1;
-const SUPERBLOCK_B: u32 = 2;
+const SUPERBLOCK_A: PageId = PageId::new(1);
+const SUPERBLOCK_B: PageId = PageId::new(2);
 
 pub(crate) struct DatabaseLock {
     _file: File,
@@ -235,13 +236,13 @@ impl DatabaseLock {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Superblock {
     pub generation: u64,
-    pub catalog_root: u32,
+    pub catalog_root: PageId,
     pub committed_pages: u32,
 }
 
 impl Superblock {
     /// Slot that generation `generation` is written to; slots alternate.
-    pub(crate) fn slot_for(generation: u64) -> u32 {
+    pub(crate) fn slot_for(generation: u64) -> PageId {
         if generation.is_multiple_of(2) {
             SUPERBLOCK_B
         } else {
@@ -249,18 +250,18 @@ impl Superblock {
         }
     }
 
-    pub(crate) fn encode(&self, slot: u32) -> [u8; page::PAGE_SIZE] {
+    pub(crate) fn encode(&self, slot: PageId) -> [u8; page::PAGE_SIZE] {
         let mut body = [0u8; PAGE_BODY_SIZE];
         body[0..4].copy_from_slice(&SUPERBLOCK_MAGIC.to_le_bytes());
         body[4..12].copy_from_slice(&self.generation.to_le_bytes());
-        body[12..16].copy_from_slice(&self.catalog_root.to_le_bytes());
+        body[12..16].copy_from_slice(&self.catalog_root.get().to_le_bytes());
         body[16..20].copy_from_slice(&self.committed_pages.to_le_bytes());
-        make_page(PAGE_TYPE_SUPERBLOCK, slot, 0, &body)
+        make_page(PAGE_TYPE_SUPERBLOCK, slot, None, &body)
     }
 
     /// `None` unless `page` is a valid superblock for `slot` that fits in `physical_pages`.
     pub(crate) fn decode(
-        slot: u32,
+        slot: PageId,
         page: &[u8; page::PAGE_SIZE],
         physical_pages: u32,
     ) -> Option<Self> {
@@ -268,7 +269,7 @@ impl Superblock {
 
         if header.page_type != PAGE_TYPE_SUPERBLOCK
             || header.page_id != slot
-            || header.next_page != 0
+            || header.next_page.is_some()
         {
             return None;
         }
@@ -281,13 +282,13 @@ impl Superblock {
 
         let sb = Self {
             generation: u64::from_le_bytes(body[4..12].try_into().ok()?),
-            catalog_root: u32::from_le_bytes(body[12..16].try_into().ok()?),
+            catalog_root: PageId::new(u32::from_le_bytes(body[12..16].try_into().ok()?)),
             committed_pages: u32::from_le_bytes(body[16..20].try_into().ok()?),
         };
 
         if sb.generation == 0
-            || sb.catalog_root < 3
-            || sb.catalog_root >= sb.committed_pages
+            || sb.catalog_root.get() < 3
+            || sb.catalog_root.get() >= sb.committed_pages
             || sb.committed_pages > physical_pages
         {
             return None;
@@ -295,9 +296,11 @@ impl Superblock {
         Some(sb)
     }
 
-    fn catalog_root_of(image: &[u8; page::PAGE_SIZE]) -> u32 {
+    fn catalog_root_of(image: &[u8; page::PAGE_SIZE]) -> PageId {
         let at = PAGE_HEADER_SIZE + 12;
-        u32::from_le_bytes(image[at..at + 4].try_into().expect("4 bytes"))
+        PageId::new(u32::from_le_bytes(
+            image[at..at + 4].try_into().expect("4 bytes"),
+        ))
     }
 }
 
@@ -308,7 +311,7 @@ fn invalid_data(message: impl Into<String>) -> MqdbError {
 /// The newest valid superblock: `(generation, slot, page image)`.
 fn newest_superblock(
     page_file: &mut PageFile,
-) -> Option<(u64, u32, Box<[u8; crate::storage::page::PAGE_SIZE]>)> {
+) -> Option<(u64, PageId, Box<[u8; crate::storage::page::PAGE_SIZE]>)> {
     let mut best = None;
     for slot in [SUPERBLOCK_A, SUPERBLOCK_B] {
         if let Ok(page) = page_file.read_page(slot)
@@ -329,7 +332,7 @@ fn file_fingerprint(page_file: &mut PageFile) -> u64 {
 }
 
 fn superblock_fingerprint(
-    db: &Option<(u64, u32, Box<[u8; crate::storage::page::PAGE_SIZE]>)>,
+    db: &Option<(u64, PageId, Box<[u8; crate::storage::page::PAGE_SIZE]>)>,
     page_file: &mut PageFile,
 ) -> u64 {
     let Some((_, _, image)) = db else {
@@ -343,7 +346,7 @@ fn superblock_fingerprint(
 /// since superblocks alone repeat across same-shaped files.
 fn commit_matches_file(
     c: &crate::wal::Commit,
-    slot: u32,
+    slot: PageId,
     image: &crate::wal::PageImage,
     page_file: &mut PageFile,
 ) -> bool {
@@ -394,7 +397,7 @@ fn redo_pending_commit(
     wal_path: &Path,
     header: crate::wal::Header,
     last: &Option<crate::wal::Commit>,
-    db: &Option<(u64, u32, Box<[u8; crate::storage::page::PAGE_SIZE]>)>,
+    db: &Option<(u64, PageId, Box<[u8; crate::storage::page::PAGE_SIZE]>)>,
     page_file: &mut PageFile,
     allow_weak: bool,
 ) -> Result<Redo, MqdbError> {
@@ -416,7 +419,7 @@ fn pending_commit(
     wal_path: &Path,
     header: crate::wal::Header,
     last: &Option<crate::wal::Commit>,
-    db: &Option<(u64, u32, Box<[u8; crate::storage::page::PAGE_SIZE]>)>,
+    db: &Option<(u64, PageId, Box<[u8; crate::storage::page::PAGE_SIZE]>)>,
     page_file: &mut PageFile,
 ) -> Result<Option<(crate::wal::Group, bool)>, MqdbError> {
     use crate::wal;
@@ -444,7 +447,7 @@ fn pending_commit(
 fn log_continuation(
     header: crate::wal::Header,
     at_store: Option<&crate::wal::Commit>,
-    db: &Option<(u64, u32, Box<[u8; crate::storage::page::PAGE_SIZE]>)>,
+    db: &Option<(u64, PageId, Box<[u8; crate::storage::page::PAGE_SIZE]>)>,
     page_file: &mut PageFile,
 ) -> Option<bool> {
     let (generation, slot, image) = db.as_ref()?;
@@ -541,7 +544,7 @@ fn recover_wal(
 pub struct CommitState {
     pub generation: u64,
     pub committed_pages: u32,
-    pub catalog_root: u32,
+    pub catalog_root: PageId,
     /// Pages physically in the file (committed ones plus any unreachable tail).
     pub physical_pages: u32,
     pub file_version: u32,
@@ -727,7 +730,7 @@ impl Storage {
             } else if page_file.version >= page::SUPERBLOCK_VERSION {
                 return Err(invalid_data("no valid superblock found"));
             } else {
-                (1, 0)
+                (PageId::new(1), 0)
             }
         };
         Ok(Self {
@@ -751,7 +754,7 @@ impl Storage {
         lock.acquire_inode_lock(path)?;
         // Reserve both superblock pages; zero-magic pages are never selected.
         for page_id in [SUPERBLOCK_A, SUPERBLOCK_B] {
-            let page = make_page(PAGE_TYPE_SUPERBLOCK, page_id, 0, &[]);
+            let page = make_page(PAGE_TYPE_SUPERBLOCK, page_id, None, &[]);
             if page_file.append_page(&page)? != page_id {
                 return Err(invalid_data("superblock page allocation failed"));
             }
@@ -813,14 +816,12 @@ impl Storage {
         }
         let (generation, slot, image) = newest_superblock(&mut base_file)
             .ok_or_else(|| invalid_data("no valid superblock found"))?;
-        let u32_at = |at: usize| {
-            u32::from_le_bytes(
-                image[PAGE_HEADER_SIZE + at..PAGE_HEADER_SIZE + at + 4]
-                    .try_into()
-                    .expect("4 bytes"),
-            )
-        };
-        let (root, pages) = (u32_at(12), u32_at(16));
+        let Superblock {
+            catalog_root: root,
+            committed_pages: pages,
+            ..
+        } = Superblock::decode(slot, &image, u32::MAX)
+            .ok_or_else(|| invalid_data("no valid superblock found"))?;
         let record = BranchRecord {
             base: base.canonicalize()?,
             pages,
@@ -841,7 +842,7 @@ impl Storage {
                 {
                     page
                 }
-                _ => make_page(PAGE_TYPE_SUPERBLOCK, page_id, 0, &[]),
+                _ => make_page(PAGE_TYPE_SUPERBLOCK, page_id, None, &[]),
             }
         });
         let mut lock = DatabaseLock::acquire(path)?;
@@ -849,7 +850,7 @@ impl Storage {
         let init = (|| {
             lock.acquire_inode_lock(path)?;
             for page_id in [SUPERBLOCK_A, SUPERBLOCK_B] {
-                let page = superblocks[page_id as usize - 1];
+                let page = superblocks[page_id.get() as usize - 1];
                 if page_file.append_page(&page)? != page_id {
                     return Err(invalid_data("superblock page allocation failed"));
                 }
@@ -958,7 +959,7 @@ impl Storage {
     }
 
     /// Write one document's blocks to the page file. Returns the first_block_page.
-    pub fn write_document(&mut self, doc: &Document) -> Result<u32, MqdbError> {
+    pub fn write_document(&mut self, doc: &Document) -> Result<PageId, MqdbError> {
         self.check_commit_certain()?;
         let mut bytes = Vec::new();
         for block in &doc.blocks {
@@ -975,7 +976,7 @@ impl Storage {
 
         for (index, chunk) in chunks.iter().enumerate() {
             let page_id = page_ids[index];
-            let next_page = page_ids.get(index + 1).copied().unwrap_or(0);
+            let next_page = page_ids.get(index + 1).copied();
             let page_type = if index == 0 {
                 PAGE_TYPE_BLOCK_DATA
             } else {
@@ -994,13 +995,15 @@ impl Storage {
     /// Read all blocks for a document given its first_block_page and num_blocks.
     pub fn read_blocks(
         &mut self,
-        first_page: u32,
+        first_page: Option<PageId>,
         num_blocks: u32,
     ) -> Result<Vec<Block>, MqdbError> {
         if num_blocks == 0 {
             return Ok(Vec::new());
         }
 
+        let first_page =
+            first_page.ok_or_else(|| invalid_data("a document with blocks has no block page"))?;
         let bytes = self.read_block_chain(first_page)?;
         let mut blocks = Vec::with_capacity((num_blocks as usize).min(bytes.len()));
         let mut offset = 0usize;
@@ -1015,7 +1018,7 @@ impl Storage {
         Ok(blocks)
     }
 
-    fn read_block_chain(&mut self, first_page: u32) -> Result<Vec<u8>, MqdbError> {
+    fn read_block_chain(&mut self, first_page: PageId) -> Result<Vec<u8>, MqdbError> {
         let mut bytes = Vec::new();
         let mut page_id = first_page;
         let mut visited = HashSet::new();
@@ -1051,10 +1054,10 @@ impl Storage {
 
             bytes.extend_from_slice(&page[PAGE_HEADER_SIZE..]);
 
-            if next_page == 0 {
+            let Some(next) = next_page else {
                 break;
-            }
-            page_id = next_page;
+            };
+            page_id = next;
             first = false;
         }
 
@@ -1131,7 +1134,7 @@ impl Storage {
     fn write_commit(
         &mut self,
         record: Option<crate::wal::Commit>,
-        slot: u32,
+        slot: PageId,
         superblock: &[u8; page::PAGE_SIZE],
     ) -> Result<(), MqdbError> {
         // Write-ahead: the log has the commit durably before the store file does.
@@ -1169,7 +1172,7 @@ impl Storage {
     }
 
     /// Write raw index bytes as a chained page sequence. Returns the first page id.
-    pub fn write_index(&mut self, bytes: &[u8]) -> Result<u32, MqdbError> {
+    pub fn write_index(&mut self, bytes: &[u8]) -> Result<PageId, MqdbError> {
         self.check_commit_certain()?;
         let chunks: Vec<&[u8]> = if bytes.is_empty() {
             vec![&[]]
@@ -1181,7 +1184,7 @@ impl Storage {
 
         for (i, chunk) in chunks.iter().enumerate() {
             let page_id = page_ids[i];
-            let next_page = page_ids.get(i + 1).copied().unwrap_or(0);
+            let next_page = page_ids.get(i + 1).copied();
             let page_type = if i == 0 {
                 PAGE_TYPE_INDEX
             } else {
@@ -1198,7 +1201,7 @@ impl Storage {
     }
 
     /// Read all bytes from an index page chain starting at `first_page`.
-    pub fn read_index_bytes(&mut self, first_page: u32) -> Result<Vec<u8>, MqdbError> {
+    pub fn read_index_bytes(&mut self, first_page: PageId) -> Result<Vec<u8>, MqdbError> {
         let mut bytes = Vec::new();
         let mut page_id = first_page;
         let mut visited = HashSet::new();
@@ -1235,10 +1238,10 @@ impl Storage {
 
             bytes.extend_from_slice(&page[PAGE_HEADER_SIZE..]);
 
-            if next_page == 0 {
+            let Some(next) = next_page else {
                 break;
-            }
-            page_id = next_page;
+            };
+            page_id = next;
             first = false;
         }
 
@@ -1246,9 +1249,11 @@ impl Storage {
     }
 
     /// Write a fresh chain of table-row pages, starting a brand-new table.
-    /// Returns `(first_page, last_page)`, or `(0, 0)` if `rows` is empty
-    /// (nothing written; 0 is never a valid page id).
-    pub fn write_table_rows(&mut self, rows: &[Vec<Cell>]) -> Result<(u32, u32), MqdbError> {
+    /// Returns `(first_page, last_page)`, or `None` if `rows` is empty (nothing written).
+    pub fn write_table_rows(
+        &mut self,
+        rows: &[Vec<Cell>],
+    ) -> Result<Option<(PageId, PageId)>, MqdbError> {
         self.write_table_row_chunks(rows, PAGE_TYPE_TABLE_DATA)
     }
 
@@ -1257,16 +1262,17 @@ impl Storage {
     /// Returns the new tail page id (unchanged if `rows` is empty).
     pub fn append_table_rows(
         &mut self,
-        tail_page: u32,
+        tail_page: PageId,
         rows: &[Vec<Cell>],
-    ) -> Result<u32, MqdbError> {
+    ) -> Result<PageId, MqdbError> {
         if rows.is_empty() {
             return Ok(tail_page);
         }
 
         // Appended pages are all OVERFLOW; only a table's head is TABLE_DATA.
-        let (first_new, last_new) = self.write_table_row_chunks(rows, PAGE_TYPE_OVERFLOW)?;
-        self.relink_next(tail_page, first_new)?;
+        let (first_new, last_new) =
+            self.write_len_prefixed_chain(&encode_table_rows(rows), PAGE_TYPE_OVERFLOW)?;
+        self.relink_next(tail_page, Some(first_new))?;
         Ok(last_new)
     }
 
@@ -1276,25 +1282,26 @@ impl Storage {
         &mut self,
         rows: &[Vec<Cell>],
         head_page_type: PageType,
-    ) -> Result<(u32, u32), MqdbError> {
+    ) -> Result<Option<(PageId, PageId)>, MqdbError> {
         if rows.is_empty() {
-            return Ok((0, 0));
+            return Ok(None);
         }
         self.write_len_prefixed_chain(&encode_table_rows(rows), head_page_type)
+            .map(Some)
     }
 
     fn write_len_prefixed_chain(
         &mut self,
         bytes: &[u8],
         head_page_type: PageType,
-    ) -> Result<(u32, u32), MqdbError> {
+    ) -> Result<(PageId, PageId), MqdbError> {
         self.check_commit_certain()?;
         let chunks: Vec<&[u8]> = bytes.chunks(TABLE_ROW_PAGE_CAPACITY).collect();
         let page_ids = self.reserve_page_ids(chunks.len())?;
 
         for (index, chunk) in chunks.iter().enumerate() {
             let page_id = page_ids[index];
-            let next_page = page_ids.get(index + 1).copied().unwrap_or(0);
+            let next_page = page_ids.get(index + 1).copied();
             let page_type = if index == 0 {
                 head_page_type
             } else {
@@ -1313,15 +1320,15 @@ impl Storage {
     }
 
     /// Persists rows as segments plus a directory. Segments of `old` with
-    /// `first_page != 0` are reused; dirty and new rows are re-cut. Returns the
-    /// directory page (0 if empty) and the segments.
+    /// `first_page.is_some()` are reused; dirty and new rows are re-cut. Returns the
+    /// directory page (`None` if empty) and the segments.
     pub(crate) fn write_table_segments(
         &mut self,
         rows: &[Vec<Cell>],
         old: &[RowSegment],
-    ) -> Result<(u32, Vec<RowSegment>), MqdbError> {
+    ) -> Result<(Option<PageId>, Vec<RowSegment>), MqdbError> {
         if rows.is_empty() {
-            return Ok((0, Vec::new()));
+            return Ok((None, Vec::new()));
         }
         let covered: usize = old.iter().map(|s| s.len as usize).sum();
         let old = if covered > rows.len() { &[] } else { old };
@@ -1333,7 +1340,7 @@ impl Storage {
         let mut pos = 0usize;
         for seg in old {
             let end = pos + seg.len as usize;
-            if seg.first_page == 0 {
+            if seg.first_page.is_none() {
                 run_start.get_or_insert(pos);
             } else {
                 if let Some(start) = run_start.take() {
@@ -1360,11 +1367,11 @@ impl Storage {
 
         let mut dir = Vec::with_capacity(out.len() * 8);
         for seg in &out {
-            dir.extend_from_slice(&seg.first_page.to_le_bytes());
+            dir.extend_from_slice(&PageId::raw_link(seg.first_page).to_le_bytes());
             dir.extend_from_slice(&seg.len.to_le_bytes());
         }
         let (dir_first, _) = self.write_len_prefixed_chain(&dir, PAGE_TYPE_TABLE_DIR)?;
-        Ok((dir_first, out))
+        Ok((Some(dir_first), out))
     }
 
     /// Cut `rows` into segments of about `SEGMENT_TARGET_BYTES` and write each.
@@ -1382,10 +1389,12 @@ impl Storage {
                 .sum::<usize>();
             let count = i + 1 - start;
             if bytes >= SEGMENT_TARGET_BYTES || count >= MAX_SEGMENT_ROWS || i + 1 == rows.len() {
-                let (first, _) =
-                    self.write_table_row_chunks(&rows[start..=i], PAGE_TYPE_TABLE_DATA)?;
+                let (first, _) = self.write_len_prefixed_chain(
+                    &encode_table_rows(&rows[start..=i]),
+                    PAGE_TYPE_TABLE_DATA,
+                )?;
                 out.push(RowSegment {
-                    first_page: first,
+                    first_page: Some(first),
                     len: count as u32,
                 });
                 start = i + 1;
@@ -1397,19 +1406,20 @@ impl Storage {
 
     /// Page ids the next `count` `append_page` calls will get, so a chain can be
     /// written in one pass.
-    fn reserve_page_ids(&self, count: usize) -> Result<Vec<u32>, MqdbError> {
+    fn reserve_page_ids(&self, count: usize) -> Result<Vec<PageId>, MqdbError> {
         let start = self.page_file.num_pages;
         (0..count as u32)
             .map(|i| {
                 start
                     .checked_add(i)
+                    .map(PageId::new)
                     .ok_or_else(|| invalid_data("page count overflow"))
             })
             .collect()
     }
 
     /// Rewrites only a page's `next_page` pointer.
-    fn relink_next(&mut self, page_id: u32, next_page: u32) -> Result<(), MqdbError> {
+    fn relink_next(&mut self, page_id: PageId, next_page: Option<PageId>) -> Result<(), MqdbError> {
         let page = self.page_file.read_page(page_id)?;
         let PageHeader {
             page_type,
@@ -1424,7 +1434,7 @@ impl Storage {
     /// Read all rows for a table given its chain head, row count, and column count.
     pub fn read_table_rows(
         &mut self,
-        first_page: u32,
+        first_page: Option<PageId>,
         num_rows: u32,
         num_cols: usize,
     ) -> Result<Vec<Vec<Cell>>, MqdbError> {
@@ -1435,13 +1445,13 @@ impl Storage {
     /// table's segments (empty for the legacy single-chain layout).
     pub(crate) fn read_table(
         &mut self,
-        first_page: u32,
+        first_page: Option<PageId>,
         num_rows: u32,
         num_cols: usize,
     ) -> Result<(Vec<Vec<Cell>>, Vec<RowSegment>), MqdbError> {
-        if first_page == 0 || num_rows == 0 {
+        let Some(first_page) = first_page.filter(|_| num_rows > 0) else {
             return Ok((Vec::new(), Vec::new()));
-        }
+        };
 
         let PageHeader {
             page_type: head_type,
@@ -1466,14 +1476,20 @@ impl Storage {
         let mut segments = Vec::with_capacity(dir.len() / 8);
 
         for entry in dir.as_chunks::<8>().0 {
-            let first_page = u32::from_le_bytes(entry[..4].try_into().expect("4 bytes"));
+            let first_page =
+                PageId::link(u32::from_le_bytes(entry[..4].try_into().expect("4 bytes")));
             let len = u32::from_le_bytes(entry[4..].try_into().expect("4 bytes"));
-            if first_page == 0 || len == 0 || rows.len() + len as usize > num_rows as usize {
+            let Some(first_page) =
+                first_page.filter(|_| len != 0 && rows.len() + len as usize <= num_rows as usize)
+            else {
                 return Err(invalid_data("table segment directory entry"));
-            }
+            };
             let bytes = self.read_len_prefixed_chain(first_page, PAGE_TYPE_TABLE_DATA)?;
             rows.extend(decode_table_rows(&bytes, len as usize, num_cols)?);
-            segments.push(RowSegment { first_page, len });
+            segments.push(RowSegment {
+                first_page: Some(first_page),
+                len,
+            });
         }
 
         if rows.len() != num_rows as usize {
@@ -1485,7 +1501,7 @@ impl Storage {
 
     fn read_len_prefixed_chain(
         &mut self,
-        first_page: u32,
+        first_page: PageId,
         head_type: PageType,
     ) -> Result<Vec<u8>, MqdbError> {
         let mut bytes = Vec::new();
@@ -1527,10 +1543,10 @@ impl Storage {
             }
             bytes.extend_from_slice(&body[2..chunk_end]);
 
-            if next_page == 0 {
+            let Some(next) = next_page else {
                 break;
-            }
-            page_id = next_page;
+            };
+            page_id = next;
             first = false;
         }
         Ok(bytes)

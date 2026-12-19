@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use crate::error::MqdbError;
 use crate::fsio;
 use crate::stats;
-use crate::storage::page::PAGE_SIZE;
+use crate::storage::page::{PAGE_SIZE, PageId};
 
 const MAGIC: &[u8; 8] = b"MQDBWAL2";
 const HEADER_LEN: u64 = 40;
@@ -89,9 +89,9 @@ pub struct Commit {
     pub generation: u64,
     pub unix_millis: u64,
     pub committed_pages: u32,
-    pub catalog_root: u32,
-    /// Superblock slot (page id) this commit's superblock occupies.
-    pub slot: u32,
+    pub catalog_root: PageId,
+    /// Superblock slot this commit's superblock occupies.
+    pub slot: PageId,
     /// Catalog fingerprint; the superblock alone doesn't identify the contents.
     pub root_digest: u64,
     pub superblock: PageImage,
@@ -116,7 +116,7 @@ impl std::fmt::Debug for Commit {
 
 /// The pages written for one commit, in write order, and the commit itself.
 pub struct Group {
-    pub pages: Vec<(u32, PageImage)>,
+    pub pages: Vec<(PageId, PageImage)>,
     pub commit: Commit,
 }
 
@@ -323,7 +323,7 @@ impl Groups {
         &mut self,
         mut poll: impl FnMut() -> Result<(), MqdbError>,
     ) -> Result<Option<Group>, MqdbError> {
-        let mut pages: Vec<(u32, PageImage)> = Vec::new();
+        let mut pages: Vec<(PageId, PageImage)> = Vec::new();
         let mut consumed = 0u64;
         loop {
             poll()?;
@@ -333,7 +333,7 @@ impl Groups {
             consumed += 5 + p.len() as u64 + 4;
             match kind {
                 KIND_PAGE if p.len() == 4 + PAGE_SIZE => {
-                    let id = u32::from_le_bytes(p[0..4].try_into().expect("4 bytes"));
+                    let id = PageId::new(u32::from_le_bytes(p[0..4].try_into().expect("4 bytes")));
                     let mut img = Box::new([0u8; PAGE_SIZE]);
                     img.copy_from_slice(&p[4..]);
                     pages.push((id, img));
@@ -345,8 +345,12 @@ impl Groups {
                         generation: u64::from_le_bytes(p[0..8].try_into().expect("8 bytes")),
                         unix_millis: u64::from_le_bytes(p[8..16].try_into().expect("8 bytes")),
                         committed_pages: u32::from_le_bytes(p[16..20].try_into().expect("4 bytes")),
-                        catalog_root: u32::from_le_bytes(p[20..24].try_into().expect("4 bytes")),
-                        slot: u32::from_le_bytes(p[24..28].try_into().expect("4 bytes")),
+                        catalog_root: PageId::new(u32::from_le_bytes(
+                            p[20..24].try_into().expect("4 bytes"),
+                        )),
+                        slot: PageId::new(u32::from_le_bytes(
+                            p[24..28].try_into().expect("4 bytes"),
+                        )),
                         root_digest: u64::from_le_bytes(p[28..36].try_into().expect("8 bytes")),
                         superblock: sb,
                     };
@@ -449,8 +453,8 @@ impl Writer {
         Ok(())
     }
 
-    pub fn log_page(&mut self, page_id: u32, image: &[u8; PAGE_SIZE]) -> Result<(), MqdbError> {
-        self.push(KIND_PAGE, &[&page_id.to_le_bytes(), image]);
+    pub fn log_page(&mut self, page_id: PageId, image: &[u8; PAGE_SIZE]) -> Result<(), MqdbError> {
+        self.push(KIND_PAGE, &[&page_id.get().to_le_bytes(), image]);
         if self.buf.len() >= 4 << 20 {
             self.drain()?;
         }
@@ -465,8 +469,8 @@ impl Writer {
                 &c.generation.to_le_bytes(),
                 &c.unix_millis.to_le_bytes(),
                 &c.committed_pages.to_le_bytes(),
-                &c.catalog_root.to_le_bytes(),
-                &c.slot.to_le_bytes(),
+                &c.catalog_root.get().to_le_bytes(),
+                &c.slot.get().to_le_bytes(),
                 &c.root_digest.to_le_bytes(),
                 &c.superblock[..],
             ],
@@ -497,8 +501,8 @@ mod tests {
             generation: gen_,
             unix_millis: 1_000 * gen_,
             committed_pages: pages,
-            catalog_root: 3,
-            slot: 1 + (gen_ % 2) as u32,
+            catalog_root: PageId::new(3),
+            slot: PageId::new(1 + (gen_ % 2) as u32),
             root_digest: gen_ * 7,
             superblock: page(gen_ as u8),
         }
@@ -514,7 +518,7 @@ mod tests {
         let mut w = Writer::open(path).unwrap();
         for (pages, c) in groups {
             for (id, fill) in pages {
-                w.log_page(*id, &page(*fill)).unwrap();
+                w.log_page(PageId::new(*id), &page(*fill)).unwrap();
             }
             w.commit(c).unwrap();
         }
@@ -583,7 +587,7 @@ mod tests {
         assert_eq!(
             a.pages
                 .iter()
-                .map(|(i, im)| (*i, im[0]))
+                .map(|(i, im)| (i.get(), im[0]))
                 .collect::<Vec<_>>(),
             [(10, 1), (11, 2)]
         );
@@ -620,7 +624,7 @@ mod tests {
         let good = std::fs::metadata(&p).unwrap().len();
         // Page records with no commit after them: a crash mid-commit.
         let mut w = Writer::open(&p).unwrap();
-        w.log_page(6, &page(7)).unwrap();
+        w.log_page(PageId::new(6), &page(7)).unwrap();
         w.drain().unwrap();
         drop(w);
         assert!(std::fs::metadata(&p).unwrap().len() > good);
@@ -708,13 +712,13 @@ mod tests {
         )
         .unwrap();
         let mut w = Writer::open(&p).unwrap();
-        w.log_page(9, &page(1)).unwrap();
+        w.log_page(PageId::new(9), &page(1)).unwrap();
         w.discard_pending();
-        w.log_page(10, &page(2)).unwrap();
+        w.log_page(PageId::new(10), &page(2)).unwrap();
         w.commit(&commit(2, 11)).unwrap();
         let g = Groups::open(&p).unwrap().next_group().unwrap();
         assert_eq!(g.pages.len(), 1);
-        assert_eq!(g.pages[0].0, 10);
+        assert_eq!(g.pages[0].0.get(), 10);
     }
 
     #[test]

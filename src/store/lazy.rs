@@ -94,8 +94,10 @@ impl LazySource {
         let loaded = {
             let mut storage = self.storage.lock().unwrap();
             let blocks = storage.read_blocks(doc.first_block_page, doc.block_count)?;
-            let index = if self.persisted_index && doc.index_start_page > 0 {
-                DocumentIndex::from_bytes(&storage.read_index_bytes(doc.index_start_page)?)?
+            let index = if self.persisted_index
+                && let Some(index_start_page) = doc.index_start_page
+            {
+                DocumentIndex::from_bytes(&storage.read_index_bytes(index_start_page)?)?
             } else {
                 DocumentIndex::build(&blocks, tokenizer)
             };

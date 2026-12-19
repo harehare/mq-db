@@ -11,6 +11,39 @@ pub const PAGE_SIZE: usize = 8192;
 pub const PAGE_HEADER_SIZE: usize = 16;
 pub const PAGE_BODY_SIZE: usize = PAGE_SIZE - PAGE_HEADER_SIZE;
 
+/// Position of a page in the file. Page 0 is the file header, so 0 is a real
+/// id; "no page" is an `Option<PageId>`, stored on disk as 0 (see [`PageId::link`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PageId(u32);
+
+impl PageId {
+    pub const fn new(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
+    /// A chain pointer as stored on disk: 0 ends the chain.
+    pub const fn link(raw: u32) -> Option<Self> {
+        if raw == 0 { None } else { Some(Self(raw)) }
+    }
+
+    pub const fn raw_link(link: Option<Self>) -> u32 {
+        match link {
+            Some(id) => id.0,
+            None => 0,
+        }
+    }
+}
+
+impl std::fmt::Display for PageId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 /// On-disk page kind (header bytes 0..4). A newtype, not an enum: `SUPERBLOCK`
 /// and `TABLE_DIR` share a value, so the kind alone doesn't identify a page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,7 +108,7 @@ const FIRST_SHARED_PAGE: u32 = 3;
 pub(crate) struct BranchRecord {
     pub base: PathBuf,
     pub pages: u32,
-    pub root: u32,
+    pub root: PageId,
     pub digest: u64,
     pub layout: u64,
 }
@@ -98,7 +131,7 @@ impl BranchRecord {
             .ok_or_else(|| invalid_data("the base path of a branch is too long"))?;
         body[20..24].copy_from_slice(BRANCH_MAGIC);
         body[24..28].copy_from_slice(&self.pages.to_le_bytes());
-        body[28..32].copy_from_slice(&self.root.to_le_bytes());
+        body[28..32].copy_from_slice(&self.root.get().to_le_bytes());
         body[32..40].copy_from_slice(&self.digest.to_le_bytes());
         body[40..48].copy_from_slice(&self.layout.to_le_bytes());
         body[48..50].copy_from_slice(&len.to_le_bytes());
@@ -122,11 +155,11 @@ impl BranchRecord {
         let record = Self {
             base: PathBuf::from(path),
             pages: u32_at(24),
-            root: u32_at(28),
+            root: PageId::new(u32_at(28)),
             digest: u64::from_le_bytes(body[32..40].try_into().expect("8 bytes")),
             layout: u64::from_le_bytes(body[40..48].try_into().expect("8 bytes")),
         };
-        if record.pages <= FIRST_SHARED_PAGE || record.root < FIRST_SHARED_PAGE {
+        if record.pages <= FIRST_SHARED_PAGE || record.root.get() < FIRST_SHARED_PAGE {
             return Err(invalid_data(
                 "the branch record in the file header is damaged",
             ));
@@ -184,8 +217,8 @@ pub fn verify_checksum(page: &[u8; PAGE_SIZE]) -> bool {
 pub struct PageHeader {
     pub page_type: PageType,
     pub checksum: u32,
-    pub page_id: u32,
-    pub next_page: u32,
+    pub page_id: PageId,
+    pub next_page: Option<PageId>,
 }
 
 pub fn parse_page_header(page: &[u8; PAGE_SIZE]) -> PageHeader {
@@ -193,21 +226,21 @@ pub fn parse_page_header(page: &[u8; PAGE_SIZE]) -> PageHeader {
     PageHeader {
         page_type: PageType(word(0)),
         checksum: word(4),
-        page_id: word(8),
-        next_page: word(12),
+        page_id: PageId(word(8)),
+        next_page: PageId::link(word(12)),
     }
 }
 
 pub fn make_page(
     page_type: PageType,
-    page_id: u32,
-    next_page: u32,
+    page_id: PageId,
+    next_page: Option<PageId>,
     body: &[u8],
 ) -> [u8; PAGE_SIZE] {
     let mut page = [0u8; PAGE_SIZE];
     page[0..4].copy_from_slice(&page_type.raw().to_le_bytes());
-    page[8..12].copy_from_slice(&page_id.to_le_bytes());
-    page[12..16].copy_from_slice(&next_page.to_le_bytes());
+    page[8..12].copy_from_slice(&page_id.get().to_le_bytes());
+    page[12..16].copy_from_slice(&PageId::raw_link(next_page).to_le_bytes());
 
     let copy_len = body.len().min(PAGE_BODY_SIZE);
     page[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + copy_len].copy_from_slice(&body[..copy_len]);
@@ -228,7 +261,7 @@ pub struct PageFile {
     /// Redo log every page write is copied to, when the store has one.
     wal: Option<crate::wal::Writer>,
     /// Ids of pages referenced, while the integrity check is collecting them.
-    pub(crate) read_log: Option<Vec<u32>>,
+    pub(crate) read_log: Option<Vec<PageId>>,
     /// For a branch: where its shared pages are and the file they are read from.
     branch: Option<(BranchRecord, Box<PageFile>)>,
     /// Identifies this file's page layout. Commits append and keep it; every
@@ -316,7 +349,8 @@ impl PageFile {
 
     /// Where `page_id` sits in this file. A branch keeps pages 0 to 2 and then
     /// its own pages, closed up behind them, so it costs no space for the rest.
-    fn offset(&self, page_id: u32) -> u64 {
+    fn offset(&self, page_id: PageId) -> u64 {
+        let page_id = page_id.get();
         let slot = if page_id < FIRST_SHARED_PAGE {
             page_id
         } else {
@@ -334,10 +368,10 @@ impl PageFile {
     }
 
     /// Whether `page_id` is read from the base rather than from this file.
-    fn is_shared(&self, page_id: u32) -> bool {
+    fn is_shared(&self, page_id: PageId) -> bool {
         self.branch
             .as_ref()
-            .is_some_and(|(r, _)| (FIRST_SHARED_PAGE..r.pages).contains(&page_id))
+            .is_some_and(|(r, _)| (FIRST_SHARED_PAGE..r.pages).contains(&page_id.get()))
     }
 
     /// Opens the base of a branch and checks it is still the file the branch
@@ -413,7 +447,7 @@ impl PageFile {
         let PageHeader {
             page_type, page_id, ..
         } = parse_page_header(&page);
-        if page_type != PAGE_TYPE_FILE_HEADER || page_id != 0 {
+        if page_type != PAGE_TYPE_FILE_HEADER || page_id != PageId::new(0) {
             return Err(invalid_data("page 0 is not a valid file header page"));
         }
 
@@ -503,7 +537,7 @@ impl PageFile {
         Ok(())
     }
 
-    pub fn read_page(&mut self, page_id: u32) -> Result<[u8; PAGE_SIZE], MqdbError> {
+    pub fn read_page(&mut self, page_id: PageId) -> Result<[u8; PAGE_SIZE], MqdbError> {
         let page = self.probe_page(page_id)?;
         if let Some(log) = &mut self.read_log {
             log.push(page_id);
@@ -512,8 +546,8 @@ impl PageFile {
     }
 
     /// [`read_page`](Self::read_page) for a look that is not a reference.
-    pub(crate) fn probe_page(&mut self, page_id: u32) -> Result<[u8; PAGE_SIZE], MqdbError> {
-        if page_id >= self.num_pages {
+    pub(crate) fn probe_page(&mut self, page_id: PageId) -> Result<[u8; PAGE_SIZE], MqdbError> {
+        if page_id.get() >= self.num_pages {
             return Err(invalid_data(format!("page out of bounds: {page_id}")));
         }
 
@@ -546,8 +580,8 @@ impl PageFile {
         Ok(page)
     }
 
-    pub fn write_page(&mut self, page_id: u32, data: &[u8; PAGE_SIZE]) -> Result<(), MqdbError> {
-        if page_id >= self.num_pages {
+    pub fn write_page(&mut self, page_id: PageId, data: &[u8; PAGE_SIZE]) -> Result<(), MqdbError> {
+        if page_id.get() >= self.num_pages {
             return Err(invalid_data(format!("page out of bounds: {page_id}")));
         }
         if self.is_shared(page_id) {
@@ -565,10 +599,10 @@ impl PageFile {
     /// carries the superblock itself).
     pub(crate) fn write_page_unlogged(
         &mut self,
-        page_id: u32,
+        page_id: PageId,
         data: &[u8; PAGE_SIZE],
     ) -> Result<(), MqdbError> {
-        if page_id >= self.num_pages {
+        if page_id.get() >= self.num_pages {
             return Err(invalid_data(format!("page out of bounds: {page_id}")));
         }
         if self.is_shared(page_id) {
@@ -581,8 +615,8 @@ impl PageFile {
         Ok(())
     }
 
-    pub fn append_page(&mut self, data: &[u8; PAGE_SIZE]) -> Result<u32, MqdbError> {
-        let page_id = self.num_pages;
+    pub fn append_page(&mut self, data: &[u8; PAGE_SIZE]) -> Result<PageId, MqdbError> {
+        let page_id = PageId(self.num_pages);
         if let Some(wal) = &mut self.wal {
             wal.log_page(page_id, data)?;
         }
@@ -616,12 +650,12 @@ impl PageFile {
     /// file), for replaying the redo log.
     pub(crate) fn redo_page(
         &mut self,
-        page_id: u32,
+        page_id: PageId,
         data: &[u8; PAGE_SIZE],
     ) -> Result<(), MqdbError> {
         self.file.seek(SeekFrom::Start(self.offset(page_id)))?;
         fsio::write_all(&self.file, data)?;
-        self.num_pages = self.num_pages.max(page_id + 1);
+        self.num_pages = self.num_pages.max(page_id.get() + 1);
         Ok(())
     }
 
@@ -637,8 +671,8 @@ impl PageFile {
     pub(crate) fn wal_record(
         &mut self,
         generation: u64,
-        catalog_root: u32,
-        slot: u32,
+        catalog_root: PageId,
+        slot: PageId,
         superblock: &[u8; PAGE_SIZE],
     ) -> Result<Option<crate::wal::Commit>, MqdbError> {
         if self.wal.is_none() {
@@ -680,7 +714,7 @@ impl PageFile {
             self.layout,
             self.branch.as_ref().map(|(r, _)| r),
         )?;
-        let page = make_page(PAGE_TYPE_FILE_HEADER, 0, 0, &body);
+        let page = make_page(PAGE_TYPE_FILE_HEADER, PageId::new(0), None, &body);
         self.file.seek(SeekFrom::Start(0))?;
         fsio::write_all(&self.file, &page)?;
         Ok(())

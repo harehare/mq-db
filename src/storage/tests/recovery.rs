@@ -13,10 +13,10 @@ fn recovery_uses_previous_superblock_when_latest_commit_is_torn() {
     let entry = CatalogEntry {
         document_id: 42,
         path: None,
-        first_block_page: 0,
+        first_block_page: None,
         num_blocks: 0,
         zone_map_bytes: vec![],
-        index_start_page: 0,
+        index_start_page: None,
     };
     // Generation 3 is published through superblock A.
     storage
@@ -41,13 +41,13 @@ fn recovery_uses_previous_superblock_when_latest_commit_is_torn() {
         .open(&path)
         .unwrap();
     file.seek(SeekFrom::Start(
-        u64::from(SUPERBLOCK_A) * PAGE_SIZE as u64 + 4,
+        u64::from(SUPERBLOCK_A.get()) * PAGE_SIZE as u64 + 4,
     ))
     .unwrap();
     let mut byte = [0u8; 1];
     file.read_exact(&mut byte).unwrap();
     file.seek(SeekFrom::Start(
-        u64::from(SUPERBLOCK_A) * PAGE_SIZE as u64 + 4,
+        u64::from(SUPERBLOCK_A.get()) * PAGE_SIZE as u64 + 4,
     ))
     .unwrap();
     file.write_all(&[byte[0] ^ 0xFF]).unwrap();
@@ -89,10 +89,10 @@ fn writable_open_after_partial_tail_does_not_corrupt_next_commit() {
     let entry = CatalogEntry {
         document_id: 7,
         path: None,
-        first_block_page: 0,
+        first_block_page: None,
         num_blocks: 0,
         zone_map_bytes: vec![],
-        index_start_page: 0,
+        index_start_page: None,
     };
     storage
         .flush_catalog(

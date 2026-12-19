@@ -1,6 +1,7 @@
 use std::{collections::HashSet, path::PathBuf};
 
 use crate::block::{Block, BlockType, DocumentId, PropertyValue};
+use crate::storage::page::PageId;
 
 /// Per-document statistics (zone maps) used to skip documents.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -35,9 +36,9 @@ pub struct Document {
     pub block_count: u32,
     pub zone_maps: ZoneMaps,
     /// First page of this document's block chain. Used for on-demand block loading.
-    pub(crate) first_block_page: u32,
-    /// First page of the persisted secondary index. 0 = not stored.
-    pub(crate) index_start_page: u32,
+    pub(crate) first_block_page: Option<PageId>,
+    /// First page of the persisted secondary index, if stored.
+    pub(crate) index_start_page: Option<PageId>,
 }
 
 impl Document {
@@ -59,8 +60,8 @@ impl Document {
             blocks,
             block_count,
             zone_maps,
-            first_block_page: 0,
-            index_start_page: 0,
+            first_block_page: None,
+            index_start_page: None,
         }
     }
 
@@ -77,8 +78,8 @@ impl Document {
             blocks: Vec::new(),
             block_count,
             zone_maps,
-            first_block_page: 0,
-            index_start_page: 0,
+            first_block_page: None,
+            index_start_page: None,
         }
     }
 
@@ -88,8 +89,8 @@ impl Document {
         path: Option<PathBuf>,
         block_count: u32,
         zone_maps: ZoneMaps,
-        first_block_page: u32,
-        index_start_page: u32,
+        first_block_page: Option<PageId>,
+        index_start_page: Option<PageId>,
     ) -> Self {
         Self {
             id,

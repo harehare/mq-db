@@ -232,7 +232,7 @@ fn surviving_segments(old: &[RowSegment], fates: &[Fate]) -> Vec<RowSegment> {
         let survivors = rows.iter().filter(|f| **f != Fate::Deleted).count();
         if survivors > 0 {
             out.push(RowSegment {
-                first_page: 0,
+                first_page: None,
                 len: survivors as u32,
             });
         }

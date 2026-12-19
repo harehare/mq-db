@@ -9,15 +9,15 @@ use rustc_hash::FxHashMap;
 
 /// In-memory state for a user-defined table.
 ///
-/// `first_row_page` (the segment directory, 0 = not persisted), `last_row_page`
+/// `first_row_page` (the segment directory, `None` = not persisted), `last_row_page`
 /// and `segments` track the on-disk rows, so commits rewrite only what changed.
 /// `segments` that don't sum to `rows.len()` mean "rewrite everything".
 #[derive(Clone)]
 pub(crate) struct CustomTableState {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<crate::storage::codec::Cell>>,
-    pub first_row_page: u32,
-    pub last_row_page: u32,
+    pub first_row_page: Option<PageId>,
+    pub last_row_page: Option<PageId>,
     pub segments: Vec<crate::storage::RowSegment>,
     pub not_null: Vec<usize>,
     pub unique: Vec<Vec<usize>>,
@@ -95,7 +95,7 @@ use crate::{
         Storage,
         catalog::{CatalogEntry, CustomTableEntry, ViewEntry},
         codec::{decode_zone_map, encode_zone_map},
-        page::{FILE_VERSION, PAGE_SIZE},
+        page::{FILE_VERSION, PAGE_SIZE, PageId},
     },
 };
 
@@ -106,7 +106,7 @@ fn persist_unsaved_table_rows(
 ) -> Result<Vec<CustomTableEntry>, MqdbError> {
     let mut guard = custom_tables.write().unwrap();
     for state in guard.values_mut() {
-        if state.first_row_page == 0 && !state.rows.is_empty() {
+        if state.first_row_page.is_none() && !state.rows.is_empty() {
             let (first, segments) = storage.write_table_segments(&state.rows, &state.segments)?;
             state.first_row_page = first;
             state.last_row_page = first;
@@ -421,8 +421,8 @@ impl DocumentStore {
                     .into_iter()
                     .map(|r| r.into_iter().map(Some).collect())
                     .collect(),
-                first_row_page: 0,
-                last_row_page: 0,
+                first_row_page: None,
+                last_row_page: None,
                 segments: vec![],
                 not_null: vec![],
                 unique: vec![],
@@ -548,7 +548,7 @@ impl DocumentStore {
     fn build_or_load_index_at(&mut self, i: usize) -> Result<DocumentIndex, MqdbError> {
         let index_start_page = self.documents[i].index_start_page;
 
-        if index_start_page > 0 {
+        if let Some(index_start_page) = index_start_page {
             let mut guard = self.storage.lock().unwrap();
             if let Some(storage) = guard.as_mut()
                 && storage.file_version() == FILE_VERSION

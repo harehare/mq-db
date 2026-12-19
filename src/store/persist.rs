@@ -5,9 +5,9 @@ use crate::fsio;
 /// A fully written replacement file, already renamed into place.
 struct Replacement {
     storage: Storage,
-    documents: FxHashMap<DocumentId, (u32, u32)>,
-    tables: Vec<(String, u32, Vec<crate::storage::RowSegment>)>,
-    vectors: Vec<(String, u32)>,
+    documents: FxHashMap<DocumentId, (Option<PageId>, Option<PageId>)>,
+    tables: Vec<(String, Option<PageId>, Vec<crate::storage::RowSegment>)>,
+    vectors: Vec<(String, PageId)>,
     /// The directory sync after the rename failed.
     sync_error: Option<MqdbError>,
 }
@@ -87,10 +87,10 @@ impl DocumentStore {
                 entries.push(CatalogEntry {
                     document_id: doc.id,
                     path: doc.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
-                    first_block_page,
+                    first_block_page: Some(first_block_page),
                     num_blocks: doc.block_count,
                     zone_map_bytes: encode_zone_map(&doc.zone_maps),
-                    index_start_page: 0,
+                    index_start_page: None,
                 });
                 if let std::borrow::Cow::Owned(full) = doc {
                     unloaded.insert(i, full.blocks);
@@ -106,7 +106,7 @@ impl DocumentStore {
                     std::borrow::Cow::Owned(DocumentIndex::build(blocks, self.tokenizer))
                 };
                 let bytes = idx.to_bytes();
-                entries[i].index_start_page = storage.write_index(&bytes)?;
+                entries[i].index_start_page = Some(storage.write_index(&bytes)?);
             }
 
             // Rows are written fresh: `first_row_page` points into the old file.
@@ -303,7 +303,7 @@ impl DocumentStore {
             let mut vi = self.vector_indexes.write().unwrap();
             for (name, first_page) in vectors {
                 if let Some(state) = vi.get_mut(&name) {
-                    state.first_page = first_page;
+                    state.first_page = Some(first_page);
                 }
             }
         }
@@ -533,8 +533,11 @@ impl DocumentStore {
         // A read-only load drops the file handle, so read the indexes now.
         let mut vector_states = states_from_entries(vector_index_entries);
         for state in vector_states.values_mut() {
+            let first_page = state
+                .first_page
+                .ok_or_else(|| MqdbError::Storage("vector index has no stored pages".into()))?;
             state.index = Some(std::sync::Arc::new(crate::vector::HnswIndex::from_bytes(
-                &storage.read_index_bytes(state.first_page)?,
+                &storage.read_index_bytes(first_page)?,
             )?));
         }
 

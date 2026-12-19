@@ -30,7 +30,7 @@ pub(crate) struct Inspection {
 }
 
 struct Owners {
-    pages: HashMap<u32, String>,
+    pages: HashMap<PageId, String>,
     committed: u32,
 }
 
@@ -47,7 +47,7 @@ impl Owners {
         let mut ids = storage.page_file.read_log.take().unwrap_or_default();
         ids.sort_unstable();
         for id in ids {
-            if id >= self.committed {
+            if id.get() >= self.committed {
                 out.problems
                     .push(format!("{name}: page {id} is past the committed end"));
             }
@@ -168,22 +168,25 @@ pub(crate) fn inspect(path: &Path) -> Result<Inspection, MqdbError> {
             }
             let blocks = owners.track(&mut storage, &name, &mut out, |s| {
                 // An empty document still owns a page, which `read_blocks` skips.
-                if entry.num_blocks == 0 && entry.first_block_page != 0 {
-                    s.read_block_chain(entry.first_block_page)?;
+                if entry.num_blocks == 0
+                    && let Some(first) = entry.first_block_page
+                {
+                    s.read_block_chain(first)?;
                 }
                 s.read_blocks(entry.first_block_page, entry.num_blocks)
             });
             let zone_map = decode_zone_map(&entry.zone_map_bytes)
                 .map_err(|e| out.problems.push(format!("{name}: zone map: {e}")))
                 .ok();
-            let index = (entry.index_start_page > 0)
-                .then(|| {
+            let index = entry
+                .index_start_page
+                .and_then(|index_start_page| {
                     owners.track(
                         &mut storage,
                         &format!("the index of {name}"),
                         &mut out,
                         |s| {
-                            let bytes = s.read_index_bytes(entry.index_start_page)?;
+                            let bytes = s.read_index_bytes(index_start_page)?;
                             // Older layouts are never used: indexes are rebuilt from blocks.
                             (version == FILE_VERSION)
                                 .then(|| DocumentIndex::from_bytes(&bytes))
@@ -191,7 +194,6 @@ pub(crate) fn inspect(path: &Path) -> Result<Inspection, MqdbError> {
                         },
                     )
                 })
-                .flatten()
                 .flatten();
             let Some(blocks) = blocks else { continue };
             out.blocks += blocks.len();
@@ -249,12 +251,12 @@ pub(crate) fn inspect(path: &Path) -> Result<Inspection, MqdbError> {
     }
 
     let first_data_page = if version >= SUPERBLOCK_VERSION {
-        SUPERBLOCK_B + 1
+        PageId::new(SUPERBLOCK_B.get() + 1)
     } else {
-        1
+        PageId::new(1)
     };
     let mut damaged = Vec::new();
-    for id in first_data_page..storage.page_file.num_pages {
+    for id in (first_data_page.get()..storage.page_file.num_pages).map(PageId::new) {
         if owners.pages.contains_key(&id) {
             continue;
         }
@@ -388,12 +390,13 @@ mod tests {
         let mut storage = Storage::create(&db).unwrap();
         let (first, _) = storage
             .write_table_rows(&[vec![Some("a".to_string())]])
+            .unwrap()
             .unwrap();
         let table = |name: &str| CustomTableEntry {
             name: name.into(),
             columns: vec!["c".into()],
-            first_row_page: first,
-            last_row_page: first,
+            first_row_page: Some(first),
+            last_row_page: Some(first),
             num_rows: 1,
             not_null: vec![],
             unique: vec![],
@@ -415,7 +418,7 @@ mod tests {
         );
     }
 
-    fn table(name: &str, first_row_page: u32, num_rows: u32) -> CustomTableEntry {
+    fn table(name: &str, first_row_page: Option<PageId>, num_rows: u32) -> CustomTableEntry {
         CustomTableEntry {
             name: name.into(),
             columns: vec!["c".into()],
@@ -439,7 +442,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut storage = Storage::create(&dir.path().join("s.mq-db")).unwrap();
         assert_eq!(
-            inspect_table(&mut storage, table("t", 0, 100)),
+            inspect_table(&mut storage, table("t", None, 100)),
             ["table t records 100 rows but holds 0"]
         );
     }
@@ -450,13 +453,14 @@ mod tests {
         let mut storage = Storage::create(&dir.path().join("s.mq-db")).unwrap();
         let (segment, _) = storage
             .write_table_rows(&[vec![Some("a".to_string())]])
+            .unwrap()
             .unwrap();
-        let entry = [segment.to_le_bytes(), 1u32.to_le_bytes()].concat();
+        let entry = [segment.get().to_le_bytes(), 1u32.to_le_bytes()].concat();
         let (directory, _) = storage
             .write_len_prefixed_chain(&entry.repeat(2), PAGE_TYPE_TABLE_DIR)
             .unwrap();
         assert_eq!(
-            inspect_table(&mut storage, table("t", directory, 2)),
+            inspect_table(&mut storage, table("t", Some(directory), 2)),
             [format!("page {segment} is referenced twice by table t")]
         );
     }
@@ -474,14 +478,16 @@ mod tests {
             .load_catalog()
             .unwrap();
         assert_eq!(entries[0].num_blocks, 0);
-        let page = entries[0].first_block_page;
+        let page = entries[0]
+            .first_block_page
+            .expect("an empty document owns a page");
         let healthy = inspect(&db).unwrap();
         assert!(healthy.problems.is_empty(), "{:?}", healthy.problems);
         // Only the catalog `Storage::create` wrote.
         assert_eq!(healthy.unreachable_pages, 1);
 
         let mut bytes = std::fs::read(&db).unwrap();
-        bytes[page as usize * PAGE_SIZE + 100] ^= 0xff;
+        bytes[page.get() as usize * PAGE_SIZE + 100] ^= 0xff;
         std::fs::write(&db, bytes).unwrap();
         assert_eq!(
             inspect(&db).unwrap().problems,

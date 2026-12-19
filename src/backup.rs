@@ -664,11 +664,11 @@ pub fn restore(dir: &Path, target: Target, output: &Path) -> Result<RestoreRepor
                     continue;
                 }
                 for (id, image) in &group.pages {
-                    f.seek(SeekFrom::Start(u64::from(*id) * PAGE_SIZE as u64))?;
+                    f.seek(SeekFrom::Start(u64::from(id.get()) * PAGE_SIZE as u64))?;
                     fsio::write_all(&f, &image[..])?;
                 }
                 f.seek(SeekFrom::Start(
-                    u64::from(group.commit.slot) * PAGE_SIZE as u64,
+                    u64::from(group.commit.slot.get()) * PAGE_SIZE as u64,
                 ))?;
                 fsio::write_all(&f, &group.commit.superblock[..])?;
                 last_millis = group.commit.unix_millis;

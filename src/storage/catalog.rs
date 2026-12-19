@@ -4,8 +4,8 @@ use crate::{
     error::MqdbError,
     indexes::TokenizerKind,
     storage::page::{
-        PAGE_BODY_SIZE, PAGE_HEADER_SIZE, PAGE_TYPE_CATALOG, PageFile, PageHeader, make_page,
-        parse_page_header,
+        PAGE_BODY_SIZE, PAGE_HEADER_SIZE, PAGE_TYPE_CATALOG, PageFile, PageHeader, PageId,
+        make_page, parse_page_header,
     },
 };
 
@@ -13,11 +13,11 @@ use crate::{
 pub struct CatalogEntry {
     pub document_id: u32,
     pub path: Option<String>,
-    pub first_block_page: u32,
+    pub first_block_page: Option<PageId>,
     pub num_blocks: u32,
     pub zone_map_bytes: Vec<u8>,
-    /// First page of the persisted secondary index chain. 0 = not stored.
-    pub index_start_page: u32,
+    /// First page of the persisted secondary index chain, if stored.
+    pub index_start_page: Option<PageId>,
 }
 
 /// A custom table's catalog entry. Rows live in their own page chain, so
@@ -26,10 +26,10 @@ pub struct CatalogEntry {
 pub struct CustomTableEntry {
     pub name: String,
     pub columns: Vec<String>,
-    /// First page of the row chain. 0 = no rows persisted yet.
-    pub first_row_page: u32,
+    /// First page of the row chain; `None` until rows are persisted.
+    pub first_row_page: Option<PageId>,
     /// Last page of the row chain; new rows are appended after this page.
-    pub last_row_page: u32,
+    pub last_row_page: Option<PageId>,
     pub num_rows: u32,
     /// Columns declared `NOT NULL`, by position.
     pub not_null: Vec<usize>,
@@ -52,7 +52,7 @@ pub struct VectorIndexEntry {
     pub table: String,
     pub column: String,
     /// First page of the index blob.
-    pub first_page: u32,
+    pub first_page: PageId,
     /// Rows the table had when the index was built. A different count later
     /// means the table changed and the index is stale.
     pub table_rows: u32,
@@ -154,11 +154,11 @@ fn encode_entry(out: &mut Vec<u8>, entry: &CatalogEntry) {
         }
         None => out.push(0),
     }
-    out.extend_from_slice(&entry.first_block_page.to_le_bytes());
+    out.extend_from_slice(&PageId::raw_link(entry.first_block_page).to_le_bytes());
     out.extend_from_slice(&entry.num_blocks.to_le_bytes());
     out.extend_from_slice(&as_u32(entry.zone_map_bytes.len(), "zone map length").to_le_bytes());
     out.extend_from_slice(&entry.zone_map_bytes);
-    out.extend_from_slice(&entry.index_start_page.to_le_bytes());
+    out.extend_from_slice(&PageId::raw_link(entry.index_start_page).to_le_bytes());
 }
 
 fn decode_entry(decoder: &mut Decoder<'_>) -> Result<CatalogEntry, MqdbError> {
@@ -168,12 +168,12 @@ fn decode_entry(decoder: &mut Decoder<'_>) -> Result<CatalogEntry, MqdbError> {
         1 => Some(decoder.read_string_u16()?),
         value => return Err(invalid_data(format!("invalid path presence tag: {value}"))),
     };
-    let first_block_page = decoder.read_u32()?;
+    let first_block_page = PageId::link(decoder.read_u32()?);
     let num_blocks = decoder.read_u32()?;
     let zone_map_len = usize::try_from(decoder.read_u32()?)
         .map_err(|_| invalid_data("zone map length exceeds usize range"))?;
     let zone_map_bytes = decoder.read_exact(zone_map_len)?.to_vec();
-    let index_start_page = decoder.read_u32()?;
+    let index_start_page = PageId::link(decoder.read_u32()?);
     Ok(CatalogEntry {
         document_id,
         path,
@@ -226,8 +226,8 @@ fn serialize_tail(
             out.extend_from_slice(&as_u16(col.len(), "column name length").to_le_bytes());
             out.extend_from_slice(col.as_bytes());
         }
-        out.extend_from_slice(&ct.first_row_page.to_le_bytes());
-        out.extend_from_slice(&ct.last_row_page.to_le_bytes());
+        out.extend_from_slice(&PageId::raw_link(ct.first_row_page).to_le_bytes());
+        out.extend_from_slice(&PageId::raw_link(ct.last_row_page).to_le_bytes());
         out.extend_from_slice(&ct.num_rows.to_le_bytes());
     }
 
@@ -265,7 +265,7 @@ fn serialize_tail(
                 );
                 out.extend_from_slice(text.as_bytes());
             }
-            out.extend_from_slice(&vi.first_page.to_le_bytes());
+            out.extend_from_slice(&vi.first_page.get().to_le_bytes());
             out.extend_from_slice(&vi.table_rows.to_le_bytes());
         }
     }
@@ -331,17 +331,17 @@ pub fn write_catalog(
     };
 
     let mut page_ids = Vec::with_capacity(chunks.len());
-    page_ids.push(1);
+    page_ids.push(PageId::new(1));
 
     for _ in 1..chunks.len() {
-        let placeholder = make_page(PAGE_TYPE_CATALOG, 0, 0, &[]);
+        let placeholder = make_page(PAGE_TYPE_CATALOG, PageId::new(0), None, &[]);
         let page_id = pf.append_page(&placeholder)?;
         page_ids.push(page_id);
     }
 
     for (index, chunk) in chunks.iter().enumerate() {
         let page_id = page_ids[index];
-        let next_page = page_ids.get(index + 1).copied().unwrap_or(0);
+        let next_page = page_ids.get(index + 1).copied();
         let page = make_page(PAGE_TYPE_CATALOG, page_id, next_page, chunk);
         pf.write_page(page_id, &page)?;
     }
@@ -358,30 +358,34 @@ const SEGMENT_ENTRIES: usize = 64;
 /// A committed document segment (bytes exclude page padding).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CatalogSegment {
-    pub first_page: u32,
+    pub first_page: PageId,
     pub bytes: Vec<u8>,
 }
 
 /// Appends `bytes` as a contiguous chain and returns its first page id.
-fn append_chain(pf: &mut PageFile, bytes: &[u8]) -> Result<u32, MqdbError> {
+fn append_chain(pf: &mut PageFile, bytes: &[u8]) -> Result<PageId, MqdbError> {
     let chunks: Vec<&[u8]> = if bytes.is_empty() {
         vec![&[]]
     } else {
         bytes.chunks(PAGE_BODY_SIZE).collect()
     };
-    let first_page = pf.num_pages;
+    let first_page = PageId::new(pf.num_pages);
     for (index, chunk) in chunks.iter().enumerate() {
         let page_id = first_page
+            .get()
             .checked_add(
                 u32::try_from(index).map_err(|_| invalid_data("catalog page count overflow"))?,
             )
+            .map(PageId::new)
             .ok_or_else(|| invalid_data("catalog page id overflow"))?;
         let next_page = if index + 1 < chunks.len() {
-            page_id
+            let next = page_id
+                .get()
                 .checked_add(1)
-                .ok_or_else(|| invalid_data("catalog next page overflow"))?
+                .ok_or_else(|| invalid_data("catalog next page overflow"))?;
+            Some(PageId::new(next))
         } else {
-            0
+            None
         };
         let page = make_page(PAGE_TYPE_CATALOG, page_id, next_page, chunk);
         let appended = pf.append_page(&page)?;
@@ -405,7 +409,7 @@ pub fn append_catalog(
     views: &[ViewEntry],
     tokenizer: TokenizerKind,
     vector_indexes: &[VectorIndexEntry],
-) -> Result<(u32, Vec<CatalogSegment>), MqdbError> {
+) -> Result<(PageId, Vec<CatalogSegment>), MqdbError> {
     if entries.len() <= SEGMENT_ENTRIES {
         let bytes = serialize_catalog(
             entries,
@@ -452,7 +456,7 @@ pub fn append_catalog(
     root.extend_from_slice(&SEGMENTED_MARKER.to_le_bytes());
     root.extend_from_slice(&as_u32(segments.len(), "catalog segment count").to_le_bytes());
     for seg in &segments {
-        root.extend_from_slice(&seg.first_page.to_le_bytes());
+        root.extend_from_slice(&seg.first_page.get().to_le_bytes());
     }
     serialize_tail(
         &mut root,
@@ -467,7 +471,7 @@ pub fn append_catalog(
 
 /// Catalog fingerprint recorded in the redo log. For a segmented root it also
 /// covers every segment's bytes.
-pub(crate) fn catalog_fingerprint(pf: &mut PageFile, root: u32) -> Result<u64, MqdbError> {
+pub(crate) fn catalog_fingerprint(pf: &mut PageFile, root: PageId) -> Result<u64, MqdbError> {
     use sha2::{Digest, Sha256};
     let first = pf.read_page(root)?;
     let count = u32::from_le_bytes(
@@ -487,7 +491,7 @@ pub(crate) fn catalog_fingerprint(pf: &mut PageFile, root: u32) -> Result<u64, M
     hasher.update((root_bytes.len() as u64).to_le_bytes());
     hasher.update(&root_bytes);
     for _ in 0..seg_count {
-        let seg = read_chain(pf, decoder.read_u32()?)?;
+        let seg = read_chain(pf, PageId::new(decoder.read_u32()?))?;
         hasher.update((seg.len() as u64).to_le_bytes());
         hasher.update(&seg);
     }
@@ -496,8 +500,8 @@ pub(crate) fn catalog_fingerprint(pf: &mut PageFile, root: u32) -> Result<u64, M
 }
 
 /// Reads the catalog chain rooted at `start_page`.
-pub fn read_catalog_at(pf: &mut PageFile, start_page: u32) -> Result<CatalogData, MqdbError> {
-    if start_page == 0 || start_page >= pf.num_pages {
+pub fn read_catalog_at(pf: &mut PageFile, start_page: PageId) -> Result<CatalogData, MqdbError> {
+    if start_page.get() == 0 || start_page.get() >= pf.num_pages {
         return Err(invalid_data("catalog start page is missing"));
     }
 
@@ -509,10 +513,10 @@ pub fn read_catalog(pf: &mut PageFile) -> Result<CatalogData, MqdbError> {
         return Err(invalid_data("catalog start page is missing"));
     }
 
-    read_catalog_from(pf, 1)
+    read_catalog_from(pf, PageId::new(1))
 }
 
-fn read_chain(pf: &mut PageFile, start_page: u32) -> Result<Vec<u8>, MqdbError> {
+fn read_chain(pf: &mut PageFile, start_page: PageId) -> Result<Vec<u8>, MqdbError> {
     let mut bytes = Vec::new();
     let mut page_id = start_page;
     let mut visited = HashSet::new();
@@ -542,15 +546,15 @@ fn read_chain(pf: &mut PageFile, start_page: u32) -> Result<Vec<u8>, MqdbError> 
 
         bytes.extend_from_slice(&page[PAGE_HEADER_SIZE..]);
 
-        if next_page == 0 {
+        let Some(next) = next_page else {
             break;
-        }
-        page_id = next_page;
+        };
+        page_id = next;
     }
     Ok(bytes)
 }
 
-fn read_catalog_from(pf: &mut PageFile, start_page: u32) -> Result<CatalogData, MqdbError> {
+fn read_catalog_from(pf: &mut PageFile, start_page: PageId) -> Result<CatalogData, MqdbError> {
     read_catalog_segments(pf, start_page).map(|(data, _)| data)
 }
 
@@ -558,7 +562,7 @@ fn read_catalog_from(pf: &mut PageFile, start_page: u32) -> Result<CatalogData, 
 /// references so the writer can reuse them.
 pub fn read_catalog_segments(
     pf: &mut PageFile,
-    start_page: u32,
+    start_page: PageId,
 ) -> Result<(CatalogData, Vec<CatalogSegment>), MqdbError> {
     let bytes = read_chain(pf, start_page)?;
     let mut decoder = Decoder::new(&bytes);
@@ -572,7 +576,7 @@ pub fn read_catalog_segments(
             .map_err(|_| invalid_data("catalog segment count exceeds usize range"))?;
         let mut pages = Vec::new();
         for _ in 0..seg_count {
-            pages.push(decoder.read_u32()?);
+            pages.push(PageId::new(decoder.read_u32()?));
         }
         for first_page in pages {
             let seg_bytes = read_chain(pf, first_page)?;
@@ -611,8 +615,8 @@ pub fn read_catalog_segments(
             for _ in 0..num_cols {
                 columns.push(decoder.read_string_u16()?);
             }
-            let first_row_page = decoder.read_u32()?;
-            let last_row_page = decoder.read_u32()?;
+            let first_row_page = PageId::link(decoder.read_u32()?);
+            let last_row_page = PageId::link(decoder.read_u32()?);
             let num_rows = decoder.read_u32()?;
             tables.push(CustomTableEntry {
                 name,
@@ -678,7 +682,7 @@ pub fn read_catalog_segments(
             let name = decoder.read_string_u16()?;
             let table = decoder.read_string_u16()?;
             let column = decoder.read_string_u16()?;
-            let first_page = decoder.read_u32()?;
+            let first_page = PageId::new(decoder.read_u32()?);
             let table_rows = decoder.read_u32()?;
             vector_indexes.push(VectorIndexEntry {
                 name,
@@ -760,13 +764,13 @@ mod tests {
                 }
                 None => out.push(0),
             }
-            out.extend_from_slice(&entry.first_block_page.to_le_bytes());
+            out.extend_from_slice(&PageId::raw_link(entry.first_block_page).to_le_bytes());
             out.extend_from_slice(&entry.num_blocks.to_le_bytes());
             out.extend_from_slice(
                 &as_u32(entry.zone_map_bytes.len(), "zone map len").to_le_bytes(),
             );
             out.extend_from_slice(&entry.zone_map_bytes);
-            out.extend_from_slice(&entry.index_start_page.to_le_bytes());
+            out.extend_from_slice(&PageId::raw_link(entry.index_start_page).to_le_bytes());
         }
         // Pre-migration files always had a (possibly empty) custom-table
         // count here, but no bytes at all after it.
@@ -782,15 +786,15 @@ mod tests {
         let entry = CatalogEntry {
             document_id: 7,
             path: Some("doc.md".to_string()),
-            first_block_page: 3,
+            first_block_page: Some(PageId::new(3)),
             num_blocks: 5,
             zone_map_bytes: vec![1, 2, 3],
-            index_start_page: 9,
+            index_start_page: Some(PageId::new(9)),
         };
         let bytes = serialize_catalog_pre_hash_format(std::slice::from_ref(&entry));
 
         let mut pf = PageFile::create(&path).unwrap();
-        let page = make_page(PAGE_TYPE_CATALOG, 1, 0, &bytes);
+        let page = make_page(PAGE_TYPE_CATALOG, PageId::new(1), None, &bytes);
         pf.append_page(&page).unwrap();
         pf.sync_header().unwrap();
         drop(pf);
@@ -816,16 +820,16 @@ mod tests {
         let entry = CatalogEntry {
             document_id: 1,
             path: Some("a.md".to_string()),
-            first_block_page: 1,
+            first_block_page: Some(PageId::new(1)),
             num_blocks: 2,
             zone_map_bytes: vec![],
-            index_start_page: 0,
+            index_start_page: None,
         };
         let hashes = vec![(1u32, 0xDEAD_BEEFu64), (2u32, 42u64)];
 
         let mut pf = PageFile::create(&path).unwrap();
         // Reserve page 1 the same way `Storage::create` does.
-        let placeholder = make_page(PAGE_TYPE_CATALOG, 1, 0, &0u32.to_le_bytes());
+        let placeholder = make_page(PAGE_TYPE_CATALOG, PageId::new(1), None, &0u32.to_le_bytes());
         pf.append_page(&placeholder).unwrap();
         write_catalog(
             &mut pf,
@@ -865,10 +869,10 @@ mod tests {
         let entry = CatalogEntry {
             document_id: 1,
             path: Some("a.md".to_string()),
-            first_block_page: 1,
+            first_block_page: Some(PageId::new(1)),
             num_blocks: 2,
             zone_map_bytes: vec![],
-            index_start_page: 0,
+            index_start_page: None,
         };
         let views = vec![
             ViewEntry {
@@ -882,7 +886,7 @@ mod tests {
         ];
 
         let mut pf = PageFile::create(&path).unwrap();
-        let placeholder = make_page(PAGE_TYPE_CATALOG, 1, 0, &0u32.to_le_bytes());
+        let placeholder = make_page(PAGE_TYPE_CATALOG, PageId::new(1), None, &0u32.to_le_bytes());
         pf.append_page(&placeholder).unwrap();
         write_catalog(
             &mut pf,
@@ -923,14 +927,15 @@ mod tests {
             let entry = CatalogEntry {
                 document_id: 1,
                 path: Some("a.md".to_string()),
-                first_block_page: 1,
+                first_block_page: Some(PageId::new(1)),
                 num_blocks: 2,
                 zone_map_bytes: vec![],
-                index_start_page: 0,
+                index_start_page: None,
             };
 
             let mut pf = PageFile::create(&path).unwrap();
-            let placeholder = make_page(PAGE_TYPE_CATALOG, 1, 0, &0u32.to_le_bytes());
+            let placeholder =
+                make_page(PAGE_TYPE_CATALOG, PageId::new(1), None, &0u32.to_le_bytes());
             pf.append_page(&placeholder).unwrap();
             write_catalog(
                 &mut pf,
@@ -962,10 +967,10 @@ mod segment_tests {
         CatalogEntry {
             document_id: id,
             path: Some(format!("doc-{id}.md")),
-            first_block_page: id + 10,
+            first_block_page: Some(PageId::new(id + 10)),
             num_blocks: 3,
             zone_map_bytes: vec![7; 40],
-            index_start_page: 0,
+            index_start_page: None,
         }
     }
 

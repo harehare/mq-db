@@ -21,10 +21,10 @@ fn storage_round_trip_multi_page_document() {
     let catalog_entry = CatalogEntry {
         document_id: document.id,
         path: None,
-        first_block_page: first_page,
+        first_block_page: Some(first_page),
         num_blocks: document.blocks.len() as u32,
         zone_map_bytes: encode_zone_map(&document.zone_maps),
-        index_start_page: 0,
+        index_start_page: None,
     };
     storage
         .flush_catalog(&[catalog_entry], &[], &[], &[], TokenizerKind::Word, &[])
@@ -39,7 +39,7 @@ fn storage_round_trip_multi_page_document() {
         document.zone_maps
     );
     let decoded_blocks = reopened
-        .read_blocks(first_page, document.blocks.len() as u32)
+        .read_blocks(Some(first_page), document.blocks.len() as u32)
         .unwrap();
     assert_eq!(decoded_blocks, blocks);
 
