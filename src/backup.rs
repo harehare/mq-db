@@ -518,8 +518,17 @@ fn unreachable_logs(listing: &Listing, target: Target) -> Vec<String> {
             let last = l.last_taken_at.as_deref().and_then(parse_timestamp);
             last.is_none_or(|t| t.min(cutoff) > newest_base)
         })
-        .map(|l| {
-            format!(
+        .map(|l| match target {
+            // The summary spans the whole log, so a time target cannot state
+            // a count or range without counting commits past the cutoff.
+            Target::Time(t) => format!(
+                "log {} holds commits made up to {} that no base backup continues, so they are \
+                 not in the restored store; a vacuum or migration starts a new log, and a base \
+                 backup taken afterwards would cover it",
+                l.timeline,
+                at(t),
+            ),
+            _ => format!(
                 "log {} holds {} commit(s) (generations {} to {}, up to {}) that no base backup \
                  continues, so they are not in the restored store; a vacuum or migration starts \
                  a new log, and a base backup taken afterwards would cover it",
@@ -528,7 +537,7 @@ fn unreachable_logs(listing: &Listing, target: Target) -> Vec<String> {
                 generation(l.first_generation),
                 generation(l.last_generation),
                 l.last_taken_at.as_deref().unwrap_or("?"),
-            )
+            ),
         })
         .collect()
 }
@@ -903,6 +912,16 @@ mod tests {
             vec![log("b", 2, mid)],
         );
         assert!(unreachable_logs(&l, Target::Latest).is_empty());
+
+        // A time target inside the log reports no whole-log count or range.
+        let mut spanning = log("b", 2, late);
+        spanning.first_taken_at = Some(mid.into());
+        let l = listing(vec![base("a", early)], vec![spanning]);
+        let cutoff = parse_timestamp(mid).unwrap();
+        let w = unreachable_logs(&l, Target::Time(cutoff));
+        assert_eq!(w.len(), 1);
+        assert!(!w[0].contains("commit(s)") && !w[0].contains("generations"));
+        assert!(w[0].contains(&at(cutoff)));
 
         // No commits: nothing to lose.
         let l = listing(vec![base("a", early)], vec![log("b", 0, mid)]);
