@@ -673,24 +673,9 @@ pub fn read_catalog_segments(
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        path::{Path, PathBuf},
-        sync::atomic::{AtomicU64, Ordering},
-    };
-
     use super::*;
     use crate::storage::page::{PAGE_TYPE_CATALOG, PageFile, make_page};
-
-    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    fn test_file_path(name: &str) -> PathBuf {
-        let unique = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("mq-db-catalog-tests");
-        std::fs::create_dir_all(&dir).unwrap();
-        dir.join(format!("{name}-{unique}.mq-db"))
-    }
+    use crate::storage::testutil::test_file_path;
 
     /// Encodes catalog bytes in the format that predates content-hash
     /// tracking (entries + custom tables, no trailing hash section); this
@@ -1049,5 +1034,124 @@ mod segment_tests {
         assert_eq!(got, hashes);
         drop(pf);
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// The bytes of the catalog, pinned for a fixed input. A change here is a change to
+/// the file format; see `storage::tests::golden`.
+#[cfg(test)]
+mod golden {
+    use super::*;
+    use crate::storage::testutil::{cleanup, test_file_path};
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn page(n: u32) -> PageId {
+        PageId::new(n)
+    }
+
+    fn fixed_catalog() -> CatalogData {
+        CatalogData {
+            entries: vec![
+                CatalogEntry {
+                    document_id: 1,
+                    path: Some("a.md".to_string()),
+                    first_block_page: Some(page(3)),
+                    num_blocks: 2,
+                    zone_map_bytes: vec![9, 8],
+                    index_start_page: Some(page(5)),
+                },
+                CatalogEntry {
+                    document_id: 2,
+                    path: None,
+                    first_block_page: None,
+                    num_blocks: 0,
+                    zone_map_bytes: vec![],
+                    index_start_page: None,
+                },
+            ],
+            custom_tables: vec![CustomTableEntry {
+                name: "t".to_string(),
+                columns: vec!["id".to_string(), "name".to_string()],
+                first_row_page: Some(page(6)),
+                last_row_page: Some(page(6)),
+                num_rows: 4,
+                not_null: vec![0],
+                unique: vec![vec![0, 1]],
+            }],
+            content_hashes: vec![(1, 0x0102_0304_0506_0708)],
+            views: vec![ViewEntry {
+                name: "v".to_string(),
+                sql: "SELECT 1".to_string(),
+            }],
+            tokenizer: TokenizerKind::Bigram,
+            vector_indexes: vec![VectorIndexEntry {
+                name: "ix".to_string(),
+                table: "t".to_string(),
+                column: "name".to_string(),
+                first_page: page(8),
+                table_rows: 4,
+            }],
+        }
+    }
+
+    fn borrowed(data: &CatalogData) -> CatalogRef<'_> {
+        CatalogRef {
+            entries: &data.entries,
+            custom_tables: &data.custom_tables,
+            content_hashes: &data.content_hashes,
+            views: &data.views,
+            tokenizer: data.tokenizer,
+            vector_indexes: &data.vector_indexes,
+        }
+    }
+
+    #[test]
+    fn inline_catalog() {
+        let data = fixed_catalog();
+        assert_eq!(
+            hex(&serialize_catalog(&borrowed(&data))),
+            "0200000001000000010400612e6d640300000002000000020000000908050000000200000000000000000000000000000000000000000100000001007402000200696404006e616d650600000006000000040000000100000001000000080706050403020101000000010076080053454c454354203101010000000200697801007404006e616d65080000000400000001000000010074010000000100020000000100"
+        );
+    }
+
+    /// Past [`SEGMENT_ENTRIES`] documents the root holds only the segments' pages.
+    #[test]
+    fn segmented_root() {
+        let entries: Vec<CatalogEntry> = (0..=SEGMENT_ENTRIES as u32)
+            .map(|document_id| CatalogEntry {
+                document_id,
+                path: None,
+                first_block_page: None,
+                num_blocks: 0,
+                zone_map_bytes: vec![],
+                index_start_page: None,
+            })
+            .collect();
+        let path = test_file_path("golden-segmented");
+        cleanup(&path);
+        let mut pf = PageFile::create(&path).unwrap();
+        pf.append_page(&make_page(PAGE_TYPE_CATALOG, page(1), None, &[]))
+            .unwrap();
+        let (root, segments) = append_catalog(
+            &mut pf,
+            &[],
+            &CatalogRef {
+                entries: &entries,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(segments.len(), 2);
+        let root_bytes = read_chain(&mut pf, root).unwrap();
+        // Padding follows the root's real bytes; the tail here is 13 bytes.
+        let used = 4 + 4 + 2 * 4 + 13;
+        assert_eq!(
+            hex(&root_bytes[..used]),
+            "ffffffff02000000020000000300000000000000000000000000000000"
+        );
+        cleanup(&path);
     }
 }

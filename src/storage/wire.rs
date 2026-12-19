@@ -288,4 +288,127 @@ mod tests {
     fn a_length_wider_than_its_field_panics() {
         Vec::new().put_len_u16(70_000, "count");
     }
+
+    mod properties {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        /// One value in a stream, so a mixed sequence can be written and read back.
+        #[derive(Debug, Clone, PartialEq)]
+        enum Value {
+            U8(u8),
+            U16(u16),
+            U32(u32),
+            U64(u64),
+            I64(i64),
+            F64(f64),
+            Bool(bool),
+            Str8(String),
+            Str16(String),
+            Str32(String),
+            Page(u32),
+            Link(Option<u32>),
+        }
+
+        fn short(max: usize) -> impl Strategy<Value = String> {
+            prop::string::string_regex(&format!("\\PC{{0,{max}}}")).expect("valid regex")
+        }
+
+        fn arb_value() -> impl Strategy<Value = Value> {
+            prop_oneof![
+                any::<u8>().prop_map(Value::U8),
+                any::<u16>().prop_map(Value::U16),
+                any::<u32>().prop_map(Value::U32),
+                any::<u64>().prop_map(Value::U64),
+                any::<i64>().prop_map(Value::I64),
+                any::<f64>()
+                    .prop_filter("NaN != NaN", |f| !f.is_nan())
+                    .prop_map(Value::F64),
+                any::<bool>().prop_map(Value::Bool),
+                // The u8 prefix holds 255 bytes, and a char is up to 4.
+                short(40).prop_map(Value::Str8),
+                short(60).prop_map(Value::Str16),
+                short(60).prop_map(Value::Str32),
+                any::<u32>().prop_map(Value::Page),
+                prop::option::of(1..u32::MAX).prop_map(Value::Link),
+            ]
+        }
+
+        fn put(out: &mut Vec<u8>, value: &Value) {
+            match value {
+                Value::U8(v) => out.put_u8(*v),
+                Value::U16(v) => out.put_u16(*v),
+                Value::U32(v) => out.put_u32(*v),
+                Value::U64(v) => out.put_u64(*v),
+                Value::I64(v) => out.put_i64(*v),
+                Value::F64(v) => out.put_f64(*v),
+                Value::Bool(v) => out.put_bool(*v),
+                Value::Str8(v) => out.put_str_u8(v, "text"),
+                Value::Str16(v) => out.put_str_u16(v, "text"),
+                Value::Str32(v) => out.put_str_u32(v, "text"),
+                Value::Page(v) => out.put_page(PageId::new(*v)),
+                Value::Link(v) => out.put_page_link(v.map(PageId::new)),
+            }
+        }
+
+        fn read(d: &mut Decoder<'_>, like: &Value) -> Result<Value, MqdbError> {
+            Ok(match like {
+                Value::U8(_) => Value::U8(d.read_u8()?),
+                Value::U16(_) => Value::U16(d.read_u16()?),
+                Value::U32(_) => Value::U32(d.read_u32()?),
+                Value::U64(_) => Value::U64(d.read_u64()?),
+                Value::I64(_) => Value::I64(d.read_i64()?),
+                Value::F64(_) => Value::F64(d.read_f64()?),
+                Value::Bool(_) => Value::Bool(d.read_u8()? == 1),
+                Value::Str8(_) => Value::Str8(d.read_str_u8()?),
+                Value::Str16(_) => Value::Str16(d.read_str_u16()?),
+                Value::Str32(_) => Value::Str32(d.read_str_u32()?),
+                Value::Page(_) => Value::Page(d.read_page()?.get()),
+                Value::Link(_) => Value::Link(d.read_page_link()?.map(PageId::get)),
+            })
+        }
+
+        proptest! {
+            /// A stream of any mix of values reads back in order, using every byte.
+            #[test]
+            fn a_stream_reads_back_what_was_put(values in prop::collection::vec(arb_value(), 0..24)) {
+                let mut out = Vec::new();
+                for v in &values {
+                    put(&mut out, v);
+                }
+                let mut d = Decoder::new(&out);
+                for v in &values {
+                    prop_assert_eq!(&read(&mut d, v).unwrap(), v);
+                }
+                prop_assert!(d.is_empty());
+            }
+
+            /// Cutting a stream anywhere short of its end fails cleanly at some value.
+            #[test]
+            fn a_cut_stream_is_an_error_not_a_panic(
+                values in prop::collection::vec(arb_value(), 1..12),
+                cut in any::<prop::sample::Index>(),
+            ) {
+                let mut out = Vec::new();
+                for v in &values {
+                    put(&mut out, v);
+                }
+                let at = cut.index(out.len());
+                let mut d = Decoder::new(&out[..at]);
+                let failed = values.iter().any(|v| read(&mut d, v).is_err());
+                prop_assert!(failed || at == out.len());
+            }
+
+            #[test]
+            fn decoding_arbitrary_bytes_never_panics(data in prop::collection::vec(any::<u8>(), 0..64)) {
+                let mut d = Decoder::new(&data);
+                let _ = d.read_str_u8();
+                let _ = d.read_str_u16();
+                let _ = d.read_str_u32();
+                let _ = d.read_page_link();
+                let _ = d.read_f64();
+            }
+        }
+    }
 }

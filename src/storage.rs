@@ -2,6 +2,8 @@ pub mod catalog;
 pub mod codec;
 pub(crate) mod integrity;
 pub mod page;
+#[cfg(test)]
+pub(crate) mod testutil;
 pub(crate) mod wire;
 
 use crate::{

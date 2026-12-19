@@ -725,4 +725,181 @@ mod tests {
     fn timeline_ids_differ() {
         assert_ne!(new_timeline_id(), new_timeline_id());
     }
+
+    mod properties {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        /// Page writes for each group; group `i` ends with the commit of generation `10 + i`.
+        type Written = Vec<Vec<(u32, u8)>>;
+
+        fn arb_written() -> impl Strategy<Value = Written> {
+            prop::collection::vec(prop::collection::vec((1u32..64, any::<u8>()), 0..4), 1..5)
+        }
+
+        fn write_log(path: &Path, written: &Written) {
+            create(
+                path,
+                Header {
+                    timeline: 9,
+                    base_generation: 9,
+                    base_digest: 0,
+                },
+            )
+            .unwrap();
+            let groups: Vec<_> = written
+                .iter()
+                .enumerate()
+                .map(|(i, pages)| (pages.clone(), commit(10 + i as u64, 50)))
+                .collect();
+            write_groups(path, &groups);
+        }
+
+        /// What `Groups` reads, in the shape of [`Written`], plus the generations.
+        fn read_log(path: &Path) -> (Written, Vec<u64>) {
+            let mut groups = Groups::open(path).unwrap();
+            let (mut pages, mut generations) = (Vec::new(), Vec::new());
+            while let Some(group) = groups.next_group() {
+                pages.push(
+                    group
+                        .pages
+                        .iter()
+                        .map(|(id, im)| (id.get(), im[0]))
+                        .collect(),
+                );
+                generations.push(group.commit.generation);
+            }
+            (pages, generations)
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(48))]
+
+            #[test]
+            fn every_group_reads_back_in_order(written in arb_written()) {
+                let (_dir, path) = tmp();
+                write_log(&path, &written);
+                let (pages, generations) = read_log(&path);
+                prop_assert_eq!(&pages, &written);
+                let expected: Vec<u64> = (0..written.len() as u64).map(|i| 10 + i).collect();
+                prop_assert_eq!(generations, expected);
+            }
+
+            /// A log cut anywhere after its header (a crash mid-write) yields the groups
+            /// that were complete, and nothing after them.
+            #[test]
+            fn a_truncated_log_reads_a_prefix(
+                written in arb_written(),
+                cut in any::<prop::sample::Index>(),
+            ) {
+                let (_dir, path) = tmp();
+                write_log(&path, &written);
+                let len = std::fs::metadata(&path).unwrap().len();
+                let at = HEADER_LEN + cut.index((len - HEADER_LEN + 1) as usize) as u64;
+                std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(at).unwrap();
+
+                let (pages, _) = read_log(&path);
+                prop_assert!(pages.len() <= written.len());
+                prop_assert_eq!(&pages[..], &written[..pages.len()]);
+                if at == len {
+                    prop_assert_eq!(pages.len(), written.len());
+                }
+            }
+
+            /// One damaged byte anywhere after the header stops reading at that group:
+            /// what was read before it is intact and nothing after it is trusted.
+            #[test]
+            fn a_damaged_byte_reads_a_prefix(
+                written in arb_written(),
+                at in any::<prop::sample::Index>(),
+                flip in 1u8..=255,
+            ) {
+                let (_dir, path) = tmp();
+                write_log(&path, &written);
+                let mut bytes = std::fs::read(&path).unwrap();
+                let body = bytes.len() - HEADER_LEN as usize;
+                let i = HEADER_LEN as usize + at.index(body);
+                bytes[i] ^= flip;
+                std::fs::write(&path, &bytes).unwrap();
+
+                let (pages, _) = read_log(&path);
+                prop_assert!(pages.len() < written.len());
+                prop_assert_eq!(&pages[..], &written[..pages.len()]);
+            }
+        }
+    }
+
+    /// The log's bytes, pinned for fixed input. A change here is a change to the log
+    /// format; bump `MAGIC` instead of editing an expected value.
+    mod golden {
+        use super::*;
+
+        fn hex(bytes: &[u8]) -> String {
+            bytes.iter().map(|b| format!("{b:02x}")).collect()
+        }
+
+        #[test]
+        fn header() {
+            let (_d, p) = tmp();
+            create(
+                &p,
+                Header {
+                    timeline: 1,
+                    base_generation: 2,
+                    base_digest: 3,
+                },
+            )
+            .unwrap();
+            let bytes = std::fs::read(&p).unwrap();
+            assert_eq!(bytes.len() as u64, HEADER_LEN);
+            assert_eq!(
+                hex(&bytes),
+                "4d51444257414c320100000000000000020000000000000003000000000000000020000039003a4a"
+            );
+        }
+
+        /// `kind u8 | len u32 | generation .. root_digest`; the superblock image after
+        /// the fixed fields is a page, pinned by `storage::tests::golden`.
+        #[test]
+        fn commit_record() {
+            let (_d, p) = tmp();
+            create(
+                &p,
+                Header {
+                    timeline: 1,
+                    base_generation: 2,
+                    base_digest: 3,
+                },
+            )
+            .unwrap();
+            write_groups(&p, &[(vec![], commit(5, 12))]);
+            let bytes = std::fs::read(&p).unwrap();
+            let at = HEADER_LEN as usize;
+            assert_eq!(
+                hex(&bytes[at..at + 5 + COMMIT_FIXED]),
+                "0224200000050000000000000088130000000000000c00000003000000020000002300000000000000"
+            );
+        }
+
+        #[test]
+        fn page_record() {
+            let (_d, p) = tmp();
+            create(
+                &p,
+                Header {
+                    timeline: 1,
+                    base_generation: 2,
+                    base_digest: 3,
+                },
+            )
+            .unwrap();
+            let mut w = Writer::open(&p).unwrap();
+            w.log_page(PageId::new(6), &page(0xAB)).unwrap();
+            w.commit(&commit(5, 12)).unwrap();
+            let bytes = std::fs::read(&p).unwrap();
+            let at = HEADER_LEN as usize;
+            assert_eq!(hex(&bytes[at..at + 5 + 4]), "010420000006000000");
+        }
+    }
 }
