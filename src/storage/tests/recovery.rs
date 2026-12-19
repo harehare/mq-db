@@ -35,13 +35,13 @@ fn recovery_uses_previous_superblock_when_latest_commit_is_torn() {
         .open(&path)
         .unwrap();
     file.seek(SeekFrom::Start(
-        u64::from(SUPERBLOCK_A.get()) * PAGE_SIZE as u64 + 4,
+        u64::from(Slot::A.page().get()) * PAGE_SIZE as u64 + 4,
     ))
     .unwrap();
     let mut byte = [0u8; 1];
     file.read_exact(&mut byte).unwrap();
     file.seek(SeekFrom::Start(
-        u64::from(SUPERBLOCK_A.get()) * PAGE_SIZE as u64 + 4,
+        u64::from(Slot::A.page().get()) * PAGE_SIZE as u64 + 4,
     ))
     .unwrap();
     file.write_all(&[byte[0] ^ 0xFF]).unwrap();

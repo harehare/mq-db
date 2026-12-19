@@ -5,7 +5,7 @@ use proptest::prelude::*;
 
 use super::*;
 use crate::storage::{
-    Superblock,
+    Slot, Superblock,
     catalog::{CatalogData, CatalogRef},
     page::{
         PAGE_BODY_SIZE, PAGE_HEADER_SIZE, PAGE_SIZE, PAGE_TYPE_BLOCK_DATA, PAGE_TYPE_CATALOG,
@@ -89,10 +89,10 @@ proptest! {
 
     #[test]
     fn a_superblock_decodes_only_in_its_own_slot(sb in arb_superblock()) {
-        for slot in [SUPERBLOCK_A, SUPERBLOCK_B] {
+        for slot in Slot::BOTH {
             let page = sb.encode(slot);
             prop_assert_eq!(Superblock::decode(slot, &page, sb.committed_pages), Some(sb));
-            let other = if slot == SUPERBLOCK_A { SUPERBLOCK_B } else { SUPERBLOCK_A };
+            let other = Slot::BOTH[1 - slot.index()];
             prop_assert_eq!(Superblock::decode(other, &page, sb.committed_pages), None);
         }
     }
@@ -100,21 +100,32 @@ proptest! {
     /// A superblock claiming more pages than the file holds is not trusted.
     #[test]
     fn a_superblock_past_the_end_of_the_file_is_rejected(sb in arb_superblock()) {
-        let page = sb.encode(SUPERBLOCK_A);
-        prop_assert_eq!(Superblock::decode(SUPERBLOCK_A, &page, sb.committed_pages - 1), None);
+        let page = sb.encode(Slot::A);
+        prop_assert_eq!(Superblock::decode(Slot::A, &page, sb.committed_pages - 1), None);
     }
 
     #[test]
     fn consecutive_generations_alternate_slots(generation in 1u64..u64::MAX) {
         prop_assert_ne!(
-            Superblock::slot_for(generation),
-            Superblock::slot_for(generation + 1)
+            Slot::for_generation(generation),
+            Slot::for_generation(generation + 1)
         );
     }
 
     #[test]
+    fn only_the_two_superblock_pages_are_slots(page in arb_page_id()) {
+        match Slot::from_page(page) {
+            Some(slot) => {
+                prop_assert_eq!(slot.page(), page);
+                prop_assert!(page == Slot::A.page() || page == Slot::B.page());
+            }
+            None => prop_assert!(page != Slot::A.page() && page != Slot::B.page()),
+        }
+    }
+
+    #[test]
     fn superblock_decoding_never_panics(page in arb_page_image(), physical in any::<u32>()) {
-        for slot in [SUPERBLOCK_A, SUPERBLOCK_B] {
+        for slot in Slot::BOTH {
             let _ = Superblock::decode(slot, &page, physical);
         }
     }
@@ -151,4 +162,14 @@ proptest! {
     fn a_page_link_round_trips_through_its_stored_form(link in arb_page_link()) {
         prop_assert_eq!(PageId::link(PageId::raw_link(link)), link);
     }
+}
+
+#[test]
+fn slots_map_to_pages_and_back() {
+    for slot in Slot::BOTH {
+        assert_eq!(Slot::from_page(slot.page()), Some(slot));
+        assert_eq!(Slot::BOTH[slot.index()], slot);
+    }
+    assert_eq!(Slot::for_generation(1), Slot::A);
+    assert_eq!(Slot::for_generation(2), Slot::B);
 }

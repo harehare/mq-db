@@ -611,7 +611,7 @@ impl PageFile {
         // Use the physical length: a crash may leave pages past the last commit.
         let physical_pages = u32::try_from(file_len / PAGE_SIZE as u64)
             .map_err(|_| invalid_data("database file has too many pages"))?;
-        let layout = if version == FILE_VERSION {
+        let layout = if version == FormatVersion::CURRENT {
             u64::from_le_bytes(body[LAYOUT_AT..].try_into().expect("8 bytes"))
         } else {
             0
@@ -783,7 +783,7 @@ impl PageFile {
         &mut self,
         generation: u64,
         catalog_root: PageId,
-        slot: PageId,
+        slot: crate::storage::Slot,
         superblock: &[u8; PAGE_SIZE],
     ) -> Result<Option<crate::wal::Commit>, MqdbError> {
         if self.wal.is_none() {

@@ -68,9 +68,9 @@ impl Owners {
 fn inspect_superblocks(page_file: &mut PageFile, out: &mut Inspection) -> Option<Superblock> {
     let mut slots: [Option<Superblock>; 2] = [None; 2];
     let mut states = ["damaged"; 2];
-    for (i, slot) in [SUPERBLOCK_A, SUPERBLOCK_B].into_iter().enumerate() {
+    for (i, slot) in Slot::BOTH.into_iter().enumerate() {
         let name = ["A", "B"][i];
-        let page = page_file.read_page(slot);
+        let page = page_file.read_page(slot.page());
         let _ = page_file.refresh_len();
         let Ok(page) = page else {
             out.warnings
@@ -83,7 +83,7 @@ fn inspect_superblocks(page_file: &mut PageFile, out: &mut Inspection) -> Option
             states[i] = "unused";
         } else if let Some(sb) = Superblock::decode(slot, &page, page_file.num_pages) {
             let generation = sb.generation;
-            if slot != Superblock::slot_for(generation) {
+            if slot != Slot::for_generation(generation) {
                 out.problems.push(format!(
                     "superblock {name} holds generation {generation}, which belongs in the other slot"
                 ));
@@ -258,7 +258,7 @@ pub(crate) fn inspect(path: &Path) -> Result<Inspection, MqdbError> {
     }
 
     let first_data_page = if version.has_superblocks() {
-        PageId::new(SUPERBLOCK_B.get() + 1)
+        PageId::new(Slot::B.page().get() + 1)
     } else {
         PageId::new(1)
     };

@@ -8,7 +8,7 @@ use super::*;
 use crate::{
     document::ZoneMaps,
     storage::{
-        Superblock,
+        Slot, Superblock,
         codec::{encode_table_rows, encode_zone_map},
         page::{PAGE_TYPE_BLOCK_DATA, PageFile, PageId, make_page, parse_page_header},
     },
@@ -85,7 +85,7 @@ fn superblock() {
         catalog_root: page(7),
         committed_pages: 12,
     };
-    let image = sb.encode(Superblock::slot_for(5));
+    let image = sb.encode(Slot::for_generation(5));
     assert_eq!(
         hex(&image[..36]),
         "070000005301000001000000000000004253514d0500000000000000070000000c000000"

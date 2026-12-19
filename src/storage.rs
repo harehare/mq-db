@@ -88,8 +88,48 @@ pub struct Storage {
 }
 
 const SUPERBLOCK_MAGIC: u32 = 0x4D51_5342; // "MQSB"
-const SUPERBLOCK_A: PageId = PageId::new(1);
-const SUPERBLOCK_B: PageId = PageId::new(2);
+
+/// One of the two pages (1 and 2) that hold commit records. Commits alternate
+/// between them, so a torn write leaves the previous commit intact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slot {
+    A,
+    B,
+}
+
+impl Slot {
+    pub(crate) const BOTH: [Slot; 2] = [Slot::A, Slot::B];
+
+    /// The page this slot lives on.
+    pub const fn page(self) -> PageId {
+        match self {
+            Slot::A => PageId::new(1),
+            Slot::B => PageId::new(2),
+        }
+    }
+
+    /// `A` for odd generations, `B` for even ones.
+    pub(crate) fn for_generation(generation: u64) -> Self {
+        if generation.is_multiple_of(2) {
+            Slot::B
+        } else {
+            Slot::A
+        }
+    }
+
+    /// `None` for any page that is not a superblock slot.
+    pub(crate) fn from_page(page: PageId) -> Option<Self> {
+        Self::BOTH.into_iter().find(|slot| slot.page() == page)
+    }
+
+    /// Position in [`Slot::BOTH`].
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Slot::A => 0,
+            Slot::B => 1,
+        }
+    }
+}
 
 pub(crate) struct DatabaseLock {
     _file: File,
@@ -242,34 +282,25 @@ pub(crate) struct Superblock {
 }
 
 impl Superblock {
-    /// Slot that generation `generation` is written to; slots alternate.
-    pub(crate) fn slot_for(generation: u64) -> PageId {
-        if generation.is_multiple_of(2) {
-            SUPERBLOCK_B
-        } else {
-            SUPERBLOCK_A
-        }
-    }
-
-    pub(crate) fn encode(&self, slot: PageId) -> [u8; page::PAGE_SIZE] {
+    pub(crate) fn encode(&self, slot: Slot) -> [u8; page::PAGE_SIZE] {
         let mut body = [0u8; PAGE_BODY_SIZE];
         body[0..4].copy_from_slice(&SUPERBLOCK_MAGIC.to_le_bytes());
         body[4..12].copy_from_slice(&self.generation.to_le_bytes());
         body[12..16].copy_from_slice(&self.catalog_root.get().to_le_bytes());
         body[16..20].copy_from_slice(&self.committed_pages.to_le_bytes());
-        make_page(PAGE_TYPE_SUPERBLOCK, slot, None, &body)
+        make_page(PAGE_TYPE_SUPERBLOCK, slot.page(), None, &body)
     }
 
     /// `None` unless `page` is a valid superblock for `slot` that fits in `physical_pages`.
     pub(crate) fn decode(
-        slot: PageId,
+        slot: Slot,
         page: &[u8; page::PAGE_SIZE],
         physical_pages: u32,
     ) -> Option<Self> {
         let header = parse_page_header(page);
 
         if header.page_type != PAGE_TYPE_SUPERBLOCK
-            || header.page_id != slot
+            || header.page_id != slot.page()
             || header.next_page.is_some()
         {
             return None;
@@ -312,10 +343,10 @@ fn invalid_data(message: impl Into<String>) -> MqdbError {
 /// The newest valid superblock: `(generation, slot, page image)`.
 fn newest_superblock(
     page_file: &mut PageFile,
-) -> Option<(u64, PageId, Box<[u8; crate::storage::page::PAGE_SIZE]>)> {
+) -> Option<(u64, Slot, Box<[u8; crate::storage::page::PAGE_SIZE]>)> {
     let mut best = None;
-    for slot in [SUPERBLOCK_A, SUPERBLOCK_B] {
-        if let Ok(page) = page_file.read_page(slot)
+    for slot in Slot::BOTH {
+        if let Ok(page) = page_file.read_page(slot.page())
             && let Some(sb) = Superblock::decode(slot, &page, page_file.num_pages)
             && best.as_ref().is_none_or(|(g, _, _)| sb.generation > *g)
         {
@@ -333,7 +364,7 @@ fn file_fingerprint(page_file: &mut PageFile) -> u64 {
 }
 
 fn superblock_fingerprint(
-    db: &Option<(u64, PageId, Box<[u8; crate::storage::page::PAGE_SIZE]>)>,
+    db: &Option<(u64, Slot, Box<[u8; crate::storage::page::PAGE_SIZE]>)>,
     page_file: &mut PageFile,
 ) -> u64 {
     let Some((_, _, image)) = db else {
@@ -347,7 +378,7 @@ fn superblock_fingerprint(
 /// since superblocks alone repeat across same-shaped files.
 fn commit_matches_file(
     c: &crate::wal::Commit,
-    slot: PageId,
+    slot: Slot,
     image: &crate::wal::PageImage,
     page_file: &mut PageFile,
 ) -> bool {
@@ -398,7 +429,7 @@ fn redo_pending_commit(
     wal_path: &Path,
     header: crate::wal::Header,
     last: &Option<crate::wal::Commit>,
-    db: &Option<(u64, PageId, Box<[u8; crate::storage::page::PAGE_SIZE]>)>,
+    db: &Option<(u64, Slot, Box<[u8; crate::storage::page::PAGE_SIZE]>)>,
     page_file: &mut PageFile,
     allow_weak: bool,
 ) -> Result<Redo, MqdbError> {
@@ -411,7 +442,7 @@ fn redo_pending_commit(
     for (id, image) in &g.pages {
         page_file.redo_page(*id, image)?;
     }
-    page_file.redo_page(g.commit.slot, &g.commit.superblock)?;
+    page_file.redo_page(g.commit.slot.page(), &g.commit.superblock)?;
     page_file.sync_all()?;
     Ok(Redo::Done)
 }
@@ -420,7 +451,7 @@ fn pending_commit(
     wal_path: &Path,
     header: crate::wal::Header,
     last: &Option<crate::wal::Commit>,
-    db: &Option<(u64, PageId, Box<[u8; crate::storage::page::PAGE_SIZE]>)>,
+    db: &Option<(u64, Slot, Box<[u8; crate::storage::page::PAGE_SIZE]>)>,
     page_file: &mut PageFile,
 ) -> Result<Option<(crate::wal::Group, bool)>, MqdbError> {
     use crate::wal;
@@ -448,7 +479,7 @@ fn pending_commit(
 fn log_continuation(
     header: crate::wal::Header,
     at_store: Option<&crate::wal::Commit>,
-    db: &Option<(u64, PageId, Box<[u8; crate::storage::page::PAGE_SIZE]>)>,
+    db: &Option<(u64, Slot, Box<[u8; crate::storage::page::PAGE_SIZE]>)>,
     page_file: &mut PageFile,
 ) -> Option<bool> {
     let (generation, slot, image) = db.as_ref()?;
@@ -603,7 +634,7 @@ impl Storage {
         let (_, slot, image) = newest_superblock(&mut self.page_file)
             .filter(|(generation, ..)| *generation == self.generation)
             .ok_or_else(|| invalid_data("the commit record changed during recovery"))?;
-        self.page_file.write_page_unlogged(slot, &image)?;
+        self.page_file.write_page_unlogged(slot.page(), &image)?;
         // Lets server tests stall recovery while the named file exists.
         #[cfg(debug_assertions)]
         if let Some(f) = std::env::var_os("MQ_DB_TEST_HANG_RECOVERY")
@@ -632,8 +663,8 @@ impl Storage {
         let mut page_file = PageFile::open_read_only(path)?;
         let physical_pages = page_file.num_pages;
         let mut best: Option<CommitState> = None;
-        for slot in [SUPERBLOCK_A, SUPERBLOCK_B] {
-            if let Ok(page) = page_file.read_page(slot)
+        for slot in Slot::BOTH {
+            if let Ok(page) = page_file.read_page(slot.page())
                 && let Some(sb) = Superblock::decode(slot, &page, physical_pages)
                 && best.is_none_or(|b| sb.generation > b.generation)
             {
@@ -719,9 +750,9 @@ impl Storage {
         }
         let (catalog_root, generation) = {
             let mut candidates = Vec::new();
-            for page_id in [SUPERBLOCK_A, SUPERBLOCK_B] {
-                if let Ok(page) = page_file.read_page(page_id)
-                    && let Some(candidate) = Superblock::decode(page_id, &page, page_file.num_pages)
+            for slot in Slot::BOTH {
+                if let Ok(page) = page_file.read_page(slot.page())
+                    && let Some(candidate) = Superblock::decode(slot, &page, page_file.num_pages)
                 {
                     candidates.push(candidate);
                 }
@@ -754,9 +785,9 @@ impl Storage {
         let mut page_file = PageFile::create(path)?;
         lock.acquire_inode_lock(path)?;
         // Reserve both superblock pages; zero-magic pages are never selected.
-        for page_id in [SUPERBLOCK_A, SUPERBLOCK_B] {
-            let page = make_page(PAGE_TYPE_SUPERBLOCK, page_id, None, &[]);
-            if page_file.append_page(&page)? != page_id {
+        for slot in Slot::BOTH {
+            let page = make_page(PAGE_TYPE_SUPERBLOCK, slot.page(), None, &[]);
+            if page_file.append_page(&page)? != slot.page() {
                 return Err(invalid_data("superblock page allocation failed"));
             }
         }
@@ -768,8 +799,8 @@ impl Storage {
             catalog_root,
             committed_pages,
         }
-        .encode(SUPERBLOCK_A);
-        page_file.write_page(SUPERBLOCK_A, &commit)?;
+        .encode(Slot::A);
+        page_file.write_page(Slot::A.page(), &commit)?;
         page_file.sync_all()?;
         Ok(Self {
             page_file,
@@ -823,27 +854,27 @@ impl Storage {
         };
         // The captured commit goes in its own slot, as the base may have
         // published newer ones since. The other slot keeps an older commit.
-        let superblocks = [SUPERBLOCK_A, SUPERBLOCK_B].map(|page_id| {
-            if page_id == slot {
+        let superblocks = Slot::BOTH.map(|other| {
+            if other == slot {
                 return *image;
             }
-            match base_file.read_page(page_id) {
+            match base_file.read_page(other.page()) {
                 Ok(page)
-                    if Superblock::decode(page_id, &page, pages)
+                    if Superblock::decode(other, &page, pages)
                         .is_some_and(|sb| sb.generation < generation) =>
                 {
                     page
                 }
-                _ => make_page(PAGE_TYPE_SUPERBLOCK, page_id, None, &[]),
+                _ => make_page(PAGE_TYPE_SUPERBLOCK, other.page(), None, &[]),
             }
         });
         let mut lock = DatabaseLock::acquire(path)?;
         let mut page_file = PageFile::create_branch(path, record, base_file)?;
         let init = (|| {
             lock.acquire_inode_lock(path)?;
-            for page_id in [SUPERBLOCK_A, SUPERBLOCK_B] {
-                let page = superblocks[page_id.get() as usize - 1];
-                if page_file.append_page(&page)? != page_id {
+            for slot in Slot::BOTH {
+                let page = superblocks[slot.index()];
+                if page_file.append_page(&page)? != slot.page() {
                     return Err(invalid_data("superblock page allocation failed"));
                 }
             }
@@ -1078,7 +1109,7 @@ impl Storage {
             .generation
             .checked_add(1)
             .ok_or_else(|| invalid_data("catalog generation overflow"))?;
-        let slot = Superblock::slot_for(generation);
+        let slot = Slot::for_generation(generation);
         let commit = Superblock {
             generation,
             catalog_root,
@@ -1102,7 +1133,7 @@ impl Storage {
     fn write_commit(
         &mut self,
         record: Option<crate::wal::Commit>,
-        slot: PageId,
+        slot: Slot,
         superblock: &[u8; page::PAGE_SIZE],
     ) -> Result<(), MqdbError> {
         // Write-ahead: the log has the commit durably before the store file does.
@@ -1120,7 +1151,8 @@ impl Storage {
         if self.fail_superblock_write {
             return Err(std::io::Error::other("injected superblock write failure").into());
         }
-        self.page_file.write_page_unlogged(slot, superblock)?;
+        self.page_file
+            .write_page_unlogged(slot.page(), superblock)?;
         #[cfg(test)]
         if self.fail_superblock_sync {
             return Err(std::io::Error::other("injected superblock sync failure").into());

@@ -26,12 +26,21 @@ use std::path::{Path, PathBuf};
 use crate::error::MqdbError;
 use crate::fsio;
 use crate::stats;
-use crate::storage::page::{PAGE_SIZE, PageId};
+use crate::storage::{
+    Slot,
+    page::{PAGE_SIZE, PageId},
+    wire::{Decoder, PutBytes},
+};
 
 const MAGIC: &[u8; 8] = b"MQDBWAL2";
 const HEADER_LEN: u64 = 40;
-const KIND_PAGE: u8 = 1;
-const KIND_COMMIT: u8 = 2;
+/// First byte of a record.
+mod kind {
+    pub const PAGE: u8 = 1;
+    pub const COMMIT: u8 = 2;
+}
+/// Bytes of a commit payload before its superblock image: generation, unix_millis,
+/// committed_pages, catalog_root, slot, root_digest.
 const COMMIT_FIXED: usize = 8 + 8 + 4 + 4 + 4 + 8;
 
 /// An owned page image.
@@ -91,10 +100,112 @@ pub struct Commit {
     pub committed_pages: u32,
     pub catalog_root: PageId,
     /// Superblock slot this commit's superblock occupies.
-    pub slot: PageId,
+    pub slot: Slot,
     /// Catalog fingerprint; the superblock alone doesn't identify the contents.
     pub root_digest: u64,
     pub superblock: PageImage,
+}
+
+impl Header {
+    fn encode(&self) -> [u8; HEADER_LEN as usize] {
+        let mut b = Vec::with_capacity(HEADER_LEN as usize);
+        b.extend_from_slice(MAGIC);
+        b.put_u64(self.timeline);
+        b.put_u64(self.base_generation);
+        b.put_u64(self.base_digest);
+        b.put_u32(PAGE_SIZE as u32);
+        let crc = crc32(&b);
+        b.put_u32(crc);
+        b.try_into().expect("a header is HEADER_LEN bytes")
+    }
+
+    fn decode(b: &[u8]) -> Result<Self, MqdbError> {
+        if b.len() < HEADER_LEN as usize || &b[..MAGIC.len()] != MAGIC {
+            return Err(wal_err("not a write-ahead log"));
+        }
+        let mut d = Decoder::new(&b[MAGIC.len()..HEADER_LEN as usize]);
+        let timeline = d.read_u64()?;
+        let base_generation = d.read_u64()?;
+        let base_digest = d.read_u64()?;
+        let page_size = d.read_u32()?;
+        let crc = d.read_u32()?;
+        // The checksum covers everything before it.
+        if crc32(&b[..HEADER_LEN as usize - 4]) != crc {
+            return Err(wal_err("header checksum mismatch"));
+        }
+        if page_size != PAGE_SIZE as u32 {
+            return Err(wal_err("unsupported page size"));
+        }
+        Ok(Self {
+            timeline,
+            base_generation,
+            base_digest,
+        })
+    }
+}
+
+impl Commit {
+    /// The payload bytes before the superblock image; the image follows them.
+    fn encode_fixed(&self) -> Vec<u8> {
+        let mut b = Vec::with_capacity(COMMIT_FIXED);
+        b.put_u64(self.generation);
+        b.put_u64(self.unix_millis);
+        b.put_u32(self.committed_pages);
+        b.put_page(self.catalog_root);
+        b.put_page(self.slot.page());
+        b.put_u64(self.root_digest);
+        b
+    }
+
+    /// `None` unless `payload` is a whole commit naming a real superblock slot.
+    fn decode(payload: &[u8]) -> Option<Self> {
+        if payload.len() != COMMIT_FIXED + PAGE_SIZE {
+            return None;
+        }
+        let mut d = Decoder::new(payload);
+        let generation = d.read_u64().ok()?;
+        let unix_millis = d.read_u64().ok()?;
+        let committed_pages = d.read_u32().ok()?;
+        let catalog_root = d.read_page().ok()?;
+        let slot = Slot::from_page(d.read_page().ok()?)?;
+        let root_digest = d.read_u64().ok()?;
+        let mut superblock = Box::new([0u8; PAGE_SIZE]);
+        superblock.copy_from_slice(d.read_bytes(PAGE_SIZE).ok()?);
+        Some(Self {
+            generation,
+            unix_millis,
+            committed_pages,
+            catalog_root,
+            slot,
+            root_digest,
+            superblock,
+        })
+    }
+}
+
+/// One framed record of the log, decoded. On disk a record is
+/// `kind u8 | len u32 | payload | crc u32`; the payload is
+/// `page_id u32 | image` for a page and [`Commit::encode_fixed`] then the image for a commit.
+enum Record {
+    Page { id: PageId, image: PageImage },
+    Commit(Commit),
+}
+
+impl Record {
+    /// `None` for an unknown kind or a payload that does not fit its kind.
+    fn decode(kind: u8, payload: &[u8]) -> Option<Self> {
+        match kind {
+            kind::PAGE if payload.len() == 4 + PAGE_SIZE => {
+                let mut d = Decoder::new(payload);
+                let id = d.read_page().ok()?;
+                let mut image = Box::new([0u8; PAGE_SIZE]);
+                image.copy_from_slice(d.read_bytes(PAGE_SIZE).ok()?);
+                Some(Self::Page { id, image })
+            }
+            kind::COMMIT => Commit::decode(payload).map(Self::Commit),
+            _ => None,
+        }
+    }
 }
 
 /// A short content fingerprint of a page image.
@@ -137,35 +248,6 @@ pub fn new_timeline_id() -> u64 {
     h.update(N.fetch_add(1, Ordering::SeqCst).to_le_bytes());
     let d = h.finalize();
     u64::from_le_bytes(d[..8].try_into().expect("8 bytes")).max(1)
-}
-
-fn encode_header(h: &Header) -> [u8; HEADER_LEN as usize] {
-    let mut b = [0u8; HEADER_LEN as usize];
-    b[0..8].copy_from_slice(MAGIC);
-    b[8..16].copy_from_slice(&h.timeline.to_le_bytes());
-    b[16..24].copy_from_slice(&h.base_generation.to_le_bytes());
-    b[24..32].copy_from_slice(&h.base_digest.to_le_bytes());
-    b[32..36].copy_from_slice(&(PAGE_SIZE as u32).to_le_bytes());
-    let crc = crc32(&b[..36]);
-    b[36..40].copy_from_slice(&crc.to_le_bytes());
-    b
-}
-
-fn decode_header(b: &[u8]) -> Result<Header, MqdbError> {
-    if b.len() < HEADER_LEN as usize || &b[0..8] != MAGIC {
-        return Err(wal_err("not a write-ahead log"));
-    }
-    if crc32(&b[..36]) != u32::from_le_bytes(b[36..40].try_into().expect("4 bytes")) {
-        return Err(wal_err("header checksum mismatch"));
-    }
-    if u32::from_le_bytes(b[32..36].try_into().expect("4 bytes")) != PAGE_SIZE as u32 {
-        return Err(wal_err("unsupported page size"));
-    }
-    Ok(Header {
-        timeline: u64::from_le_bytes(b[8..16].try_into().expect("8 bytes")),
-        base_generation: u64::from_le_bytes(b[16..24].try_into().expect("8 bytes")),
-        base_digest: u64::from_le_bytes(b[24..32].try_into().expect("8 bytes")),
-    })
 }
 
 fn sync_dir(path: &Path) -> Result<(), MqdbError> {
@@ -211,7 +293,7 @@ fn start(path: &Path, header: Header) -> Result<(), MqdbError> {
         fsio::remove_file(&tmp)?;
     }
     let f = fsio::open(private_options().write(true).create_new(true), &tmp)?;
-    fsio::write_all(&f, &encode_header(&header))?;
+    fsio::write_all(&f, &header.encode())?;
     fsio::sync_all(&f)?;
     fsio::rename(&tmp, path)?;
     sync_dir(path)
@@ -242,7 +324,7 @@ pub fn read_header(path: &Path) -> Result<Header, MqdbError> {
     File::open(path)?
         .read_exact(&mut b)
         .map_err(|_| wal_err("truncated header"))?;
-    decode_header(&b)
+    Header::decode(&b)
 }
 
 /// Streams the complete groups of a log, stopping at the first unfinished or
@@ -270,14 +352,14 @@ impl Groups {
             .map_err(|_| wal_err("truncated header"))?;
         Ok(Self {
             r,
-            header: decode_header(&b)?,
+            header: Header::decode(&b)?,
             committed_end: HEADER_LEN,
             damaged: false,
         })
     }
 
     /// Next record, or `None` at the end or on damage (sets `damaged`).
-    fn record(&mut self) -> Option<(u8, Vec<u8>)> {
+    fn record(&mut self) -> Option<(Record, u64)> {
         let mut head = [0u8; 5];
         match self.r.read(&mut head[..1]) {
             Ok(0) => return None,
@@ -309,7 +391,11 @@ impl Groups {
             self.damaged = true;
             return None;
         }
-        Some((head[0], payload))
+        let Some(record) = Record::decode(head[0], &payload) else {
+            self.damaged = true;
+            return None;
+        };
+        Some((record, 5 + payload.len() as u64 + 4))
     }
 
     /// The next complete group, or `None` at the end of the usable log.
@@ -327,39 +413,15 @@ impl Groups {
         let mut consumed = 0u64;
         loop {
             poll()?;
-            let Some((kind, p)) = self.record() else {
+            let Some((record, framed)) = self.record() else {
                 return Ok(None);
             };
-            consumed += 5 + p.len() as u64 + 4;
-            match kind {
-                KIND_PAGE if p.len() == 4 + PAGE_SIZE => {
-                    let id = PageId::new(u32::from_le_bytes(p[0..4].try_into().expect("4 bytes")));
-                    let mut img = Box::new([0u8; PAGE_SIZE]);
-                    img.copy_from_slice(&p[4..]);
-                    pages.push((id, img));
-                }
-                KIND_COMMIT if p.len() == COMMIT_FIXED + PAGE_SIZE => {
-                    let mut sb = Box::new([0u8; PAGE_SIZE]);
-                    sb.copy_from_slice(&p[COMMIT_FIXED..]);
-                    let commit = Commit {
-                        generation: u64::from_le_bytes(p[0..8].try_into().expect("8 bytes")),
-                        unix_millis: u64::from_le_bytes(p[8..16].try_into().expect("8 bytes")),
-                        committed_pages: u32::from_le_bytes(p[16..20].try_into().expect("4 bytes")),
-                        catalog_root: PageId::new(u32::from_le_bytes(
-                            p[20..24].try_into().expect("4 bytes"),
-                        )),
-                        slot: PageId::new(u32::from_le_bytes(
-                            p[24..28].try_into().expect("4 bytes"),
-                        )),
-                        root_digest: u64::from_le_bytes(p[28..36].try_into().expect("8 bytes")),
-                        superblock: sb,
-                    };
+            consumed += framed;
+            match record {
+                Record::Page { id, image } => pages.push((id, image)),
+                Record::Commit(commit) => {
                     self.committed_end += consumed;
                     return Ok(Some(Group { pages, commit }));
-                }
-                _ => {
-                    self.damaged = true;
-                    return Ok(None);
                 }
             }
         }
@@ -454,7 +516,9 @@ impl Writer {
     }
 
     pub fn log_page(&mut self, page_id: PageId, image: &[u8; PAGE_SIZE]) -> Result<(), MqdbError> {
-        self.push(KIND_PAGE, &[&page_id.get().to_le_bytes(), image]);
+        let mut id = Vec::with_capacity(4);
+        id.put_page(page_id);
+        self.push(kind::PAGE, &[&id, image]);
         if self.buf.len() >= 4 << 20 {
             self.drain()?;
         }
@@ -463,18 +527,7 @@ impl Writer {
 
     /// Ends the group and makes it durable.
     pub fn commit(&mut self, c: &Commit) -> Result<(), MqdbError> {
-        self.push(
-            KIND_COMMIT,
-            &[
-                &c.generation.to_le_bytes(),
-                &c.unix_millis.to_le_bytes(),
-                &c.committed_pages.to_le_bytes(),
-                &c.catalog_root.get().to_le_bytes(),
-                &c.slot.get().to_le_bytes(),
-                &c.root_digest.to_le_bytes(),
-                &c.superblock[..],
-            ],
-        );
+        self.push(kind::COMMIT, &[&c.encode_fixed(), &c.superblock[..]]);
         stats::WAL_COMMIT.time(|| {
             self.drain()?;
             fsio::sync_data(&self.file)?;
@@ -502,7 +555,7 @@ mod tests {
             unix_millis: 1_000 * gen_,
             committed_pages: pages,
             catalog_root: PageId::new(3),
-            slot: PageId::new(1 + (gen_ % 2) as u32),
+            slot: Slot::BOTH[(gen_ % 2) as usize],
             root_digest: gen_ * 7,
             superblock: page(gen_ as u8),
         }
@@ -724,6 +777,36 @@ mod tests {
     #[test]
     fn timeline_ids_differ() {
         assert_ne!(new_timeline_id(), new_timeline_id());
+    }
+
+    /// A commit that names a page other than a superblock slot is damage, not
+    /// something to redo: replaying it would write a superblock over a data page.
+    #[test]
+    fn a_commit_naming_no_superblock_slot_is_damage() {
+        let (_d, p) = tmp();
+        create(
+            &p,
+            Header {
+                timeline: 1,
+                base_generation: 1,
+                base_digest: 0,
+            },
+        )
+        .unwrap();
+        let good = commit(2, 6);
+        let mut w = Writer::open(&p).unwrap();
+        w.commit(&good).unwrap();
+        for bad_slot in [0u32, 3, 77] {
+            let mut fixed = commit(3, 7).encode_fixed();
+            // generation 8 | unix_millis 8 | committed_pages 4 | catalog_root 4 | slot 4
+            fixed[24..28].copy_from_slice(&bad_slot.to_le_bytes());
+            w.push(kind::COMMIT, &[&fixed, &page(3)[..]]);
+            w.drain().unwrap();
+        }
+        let mut g = Groups::open(&p).unwrap();
+        assert_eq!(g.next_group().unwrap().commit.generation, 2);
+        assert!(g.next_group().is_none());
+        assert!(g.damaged);
     }
 
     mod properties {

@@ -668,7 +668,7 @@ pub fn restore(dir: &Path, target: Target, output: &Path) -> Result<RestoreRepor
                     fsio::write_all(&f, &image[..])?;
                 }
                 f.seek(SeekFrom::Start(
-                    u64::from(group.commit.slot.get()) * PAGE_SIZE as u64,
+                    u64::from(group.commit.slot.page().get()) * PAGE_SIZE as u64,
                 ))?;
                 fsio::write_all(&f, &group.commit.superblock[..])?;
                 last_millis = group.commit.unix_millis;
