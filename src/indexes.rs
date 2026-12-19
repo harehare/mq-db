@@ -17,6 +17,7 @@ use rustc_hash::FxHashMap;
 use crate::{
     block::{Block, BlockType},
     error::MqdbError,
+    storage::wire::{Decoder, PutBytes},
 };
 
 /// Sorted block positions per [`BlockType`].
@@ -433,210 +434,146 @@ impl DocumentIndex {
     }
 
     /// Serialize the index to bytes for persistent storage.
+    ///
+    /// Every section is a `u32` entry count followed by its entries, in this
+    /// order. Each entry ends in a list of block indices (`count u32 | u32 ...`):
+    ///
+    /// ```text
+    /// bitmap   block_type u8 | indices
+    /// by_pre   pre u32 | block index u32
+    /// by_post  post u32 | block index u32
+    /// content  key u64 | indices
+    /// lang     len u32 | utf-8 | indices
+    /// depth    depth u8 | indices
+    /// terms    len u32 | utf-8 | indices
+    /// then     block_count u32 | total_token_count u64
+    /// ```
+    ///
+    /// Entries are sorted so the same index always produces the same bytes. The
+    /// terms and the two counts were appended after the rest, so older readers
+    /// of the first five sections still work.
     pub fn to_bytes(&self) -> Vec<u8> {
+        fn put_indices(out: &mut Vec<u8>, indices: &[u32]) {
+            out.put_len_u32(indices.len(), "block index list");
+            for &idx in indices {
+                out.put_u32(idx);
+            }
+        }
+
         let mut out = Vec::new();
 
         let mut bitmap_entries: Vec<(&BlockType, &Vec<u32>)> = self.bitmap.map.iter().collect();
         bitmap_entries.sort_by_key(|(bt, _)| block_type_ord(bt));
-        out.extend_from_slice(&(bitmap_entries.len() as u32).to_le_bytes());
+        out.put_len_u32(bitmap_entries.len(), "bitmap entries");
         for (bt, indices) in &bitmap_entries {
-            out.push(block_type_ord(bt));
-            out.extend_from_slice(&(indices.len() as u32).to_le_bytes());
-            for &idx in indices.iter() {
-                out.extend_from_slice(&idx.to_le_bytes());
+            out.put_u8(block_type_ord(bt));
+            put_indices(&mut out, indices);
+        }
+
+        for order in [&self.btree.by_pre, &self.btree.by_post] {
+            out.put_len_u32(order.len(), "order entries");
+            for (&position, &idx) in order {
+                out.put_u32(position);
+                out.put_u32(idx);
             }
-        }
-
-        out.extend_from_slice(&(self.btree.by_pre.len() as u32).to_le_bytes());
-        for (&pre, &idx) in &self.btree.by_pre {
-            out.extend_from_slice(&pre.to_le_bytes());
-            out.extend_from_slice(&idx.to_le_bytes());
-        }
-
-        out.extend_from_slice(&(self.btree.by_post.len() as u32).to_le_bytes());
-        for (&post, &idx) in &self.btree.by_post {
-            out.extend_from_slice(&post.to_le_bytes());
-            out.extend_from_slice(&idx.to_le_bytes());
         }
 
         let mut content_entries: Vec<(&u64, &Vec<u32>)> = self.hash.by_content.iter().collect();
         content_entries.sort_by_key(|&(&k, _)| k);
-        out.extend_from_slice(&(content_entries.len() as u32).to_le_bytes());
+        out.put_len_u32(content_entries.len(), "content entries");
         for (key, indices) in &content_entries {
-            out.extend_from_slice(&key.to_le_bytes());
-            out.extend_from_slice(&(indices.len() as u32).to_le_bytes());
-            for &idx in indices.iter() {
-                out.extend_from_slice(&idx.to_le_bytes());
-            }
+            out.put_u64(**key);
+            put_indices(&mut out, indices);
         }
 
         let mut lang_entries: Vec<(&String, &Vec<u32>)> = self.hash.by_lang.iter().collect();
         lang_entries.sort_by_key(|(k, _)| k.as_str());
-        out.extend_from_slice(&(lang_entries.len() as u32).to_le_bytes());
+        out.put_len_u32(lang_entries.len(), "language entries");
         for (key, indices) in &lang_entries {
-            let kb = key.as_bytes();
-            out.extend_from_slice(&(kb.len() as u32).to_le_bytes());
-            out.extend_from_slice(kb);
-            out.extend_from_slice(&(indices.len() as u32).to_le_bytes());
-            for &idx in indices.iter() {
-                out.extend_from_slice(&idx.to_le_bytes());
-            }
+            out.put_str_u32(key, "language");
+            put_indices(&mut out, indices);
         }
 
         let mut depth_entries: Vec<(&u8, &Vec<u32>)> = self.hash.by_depth.iter().collect();
         depth_entries.sort_by_key(|&(&d, _)| d);
-        out.extend_from_slice(&(depth_entries.len() as u32).to_le_bytes());
+        out.put_len_u32(depth_entries.len(), "depth entries");
         for &(&depth, indices) in &depth_entries {
-            out.push(depth);
-            out.extend_from_slice(&(indices.len() as u32).to_le_bytes());
-            for &idx in indices.iter() {
-                out.extend_from_slice(&idx.to_le_bytes());
-            }
+            out.put_u8(depth);
+            put_indices(&mut out, indices);
         }
 
-        // Term postings, appended last to keep the earlier layout.
         let mut term_entries: Vec<(&String, &Vec<u32>)> = self.term.postings.iter().collect();
         term_entries.sort_by_key(|(k, _)| k.as_str());
-        out.extend_from_slice(&(term_entries.len() as u32).to_le_bytes());
+        out.put_len_u32(term_entries.len(), "term entries");
         for (term, indices) in &term_entries {
-            let tb = term.as_bytes();
-            out.extend_from_slice(&(tb.len() as u32).to_le_bytes());
-            out.extend_from_slice(tb);
-            out.extend_from_slice(&(indices.len() as u32).to_le_bytes());
-            for &idx in indices.iter() {
-                out.extend_from_slice(&idx.to_le_bytes());
-            }
+            out.put_str_u32(term, "term");
+            put_indices(&mut out, indices);
         }
 
-        out.extend_from_slice(&self.term.block_count.to_le_bytes());
-        out.extend_from_slice(&self.term.total_token_count.to_le_bytes());
+        out.put_u32(self.term.block_count);
+        out.put_u64(self.term.total_token_count);
 
         out
     }
 
     /// Deserialize an index from bytes previously produced by [`Self::to_bytes`].
     pub fn from_bytes(data: &[u8]) -> Result<Self, MqdbError> {
-        let mut pos = 0usize;
+        let mut d = Decoder::new(data);
 
-        macro_rules! read_u8 {
-            () => {{
-                if pos >= data.len() {
-                    return Err(MqdbError::Storage("unexpected end of index data".into()));
-                }
-                let v = data[pos];
-                pos += 1;
-                v
-            }};
+        // A claimed count can't exceed what the remaining bytes could hold.
+        fn read_indices(d: &mut Decoder) -> Result<Vec<u32>, MqdbError> {
+            let count = d.read_count_u32("block index list")?;
+            let mut indices = Vec::with_capacity(count.min(d.remaining() / 4));
+            for _ in 0..count {
+                indices.push(d.read_u32()?);
+            }
+            Ok(indices)
         }
-        macro_rules! read_u32 {
-            () => {{
-                let end = pos + 4;
-                if end > data.len() {
-                    return Err(MqdbError::Storage("unexpected end of index data".into()));
-                }
-                let v = u32::from_le_bytes(data[pos..end].try_into().unwrap());
-                pos = end;
-                v
-            }};
-        }
-        macro_rules! read_str {
-            ($len:expr) => {{
-                let end = pos + $len;
-                if end > data.len() {
-                    return Err(MqdbError::Storage("unexpected end of index data".into()));
-                }
-                let s = String::from_utf8(data[pos..end].to_vec())
-                    .map_err(|_| MqdbError::Storage("invalid UTF-8 in index".into()))?;
-                pos = end;
-                s
-            }};
+        fn read_order(d: &mut Decoder) -> Result<BTreeMap<u32, u32>, MqdbError> {
+            let count = d.read_count_u32("order entries")?;
+            let mut order = BTreeMap::new();
+            for _ in 0..count {
+                let position = d.read_u32()?;
+                order.insert(position, d.read_u32()?);
+            }
+            Ok(order)
         }
 
-        let num_bitmap = read_u32!() as usize;
         let mut bitmap_map: FxHashMap<BlockType, Vec<u32>> = FxHashMap::default();
-        for _ in 0..num_bitmap {
-            let bt = block_type_from_ord(read_u8!())?;
-            let count = read_u32!() as usize;
-            let mut indices = Vec::with_capacity(count.min((data.len() - pos) / 4));
-            for _ in 0..count {
-                indices.push(read_u32!());
-            }
-            bitmap_map.insert(bt, indices);
+        for _ in 0..d.read_count_u32("bitmap entries")? {
+            let bt = block_type_from_ord(d.read_u8()?)?;
+            bitmap_map.insert(bt, read_indices(&mut d)?);
         }
 
-        let num_pre = read_u32!() as usize;
-        let mut by_pre = BTreeMap::new();
-        for _ in 0..num_pre {
-            let pre = read_u32!();
-            let idx = read_u32!();
-            by_pre.insert(pre, idx);
-        }
+        let by_pre = read_order(&mut d)?;
+        let by_post = read_order(&mut d)?;
 
-        let num_post = read_u32!() as usize;
-        let mut by_post = BTreeMap::new();
-        for _ in 0..num_post {
-            let post = read_u32!();
-            let idx = read_u32!();
-            by_post.insert(post, idx);
-        }
-
-        let num_content = read_u32!() as usize;
         let mut by_content: FxHashMap<u64, Vec<u32>> = FxHashMap::default();
-        for _ in 0..num_content {
-            let low = u64::from(read_u32!());
-            let key = low | u64::from(read_u32!()) << 32;
-            let count = read_u32!() as usize;
-            let mut indices = Vec::with_capacity(count.min((data.len() - pos) / 4));
-            for _ in 0..count {
-                indices.push(read_u32!());
-            }
-            by_content.insert(key, indices);
+        for _ in 0..d.read_count_u32("content entries")? {
+            let key = d.read_u64()?;
+            by_content.insert(key, read_indices(&mut d)?);
         }
 
-        let num_lang = read_u32!() as usize;
         let mut by_lang: FxHashMap<String, Vec<u32>> = FxHashMap::default();
-        for _ in 0..num_lang {
-            let key_len = read_u32!() as usize;
-            let key = read_str!(key_len);
-            let count = read_u32!() as usize;
-            let mut indices = Vec::with_capacity(count.min((data.len() - pos) / 4));
-            for _ in 0..count {
-                indices.push(read_u32!());
-            }
-            by_lang.insert(key, indices);
+        for _ in 0..d.read_count_u32("language entries")? {
+            let key = d.read_str_u32()?;
+            by_lang.insert(key, read_indices(&mut d)?);
         }
 
-        let num_depth = read_u32!() as usize;
         let mut by_depth: FxHashMap<u8, Vec<u32>> = FxHashMap::default();
-        for _ in 0..num_depth {
-            let depth = read_u8!();
-            let count = read_u32!() as usize;
-            let mut indices = Vec::with_capacity(count.min((data.len() - pos) / 4));
-            for _ in 0..count {
-                indices.push(read_u32!());
-            }
-            by_depth.insert(depth, indices);
+        for _ in 0..d.read_count_u32("depth entries")? {
+            let depth = d.read_u8()?;
+            by_depth.insert(depth, read_indices(&mut d)?);
         }
 
-        let num_terms = read_u32!() as usize;
         let mut postings: FxHashMap<String, Vec<u32>> = FxHashMap::default();
-        for _ in 0..num_terms {
-            let term_len = read_u32!() as usize;
-            let term = read_str!(term_len);
-            let count = read_u32!() as usize;
-            let mut indices = Vec::with_capacity(count.min((data.len() - pos) / 4));
-            for _ in 0..count {
-                indices.push(read_u32!());
-            }
-            postings.insert(term, indices);
+        for _ in 0..d.read_count_u32("term entries")? {
+            let term = d.read_str_u32()?;
+            postings.insert(term, read_indices(&mut d)?);
         }
 
-        let block_count = read_u32!();
-        let end = pos + 8;
-        if end > data.len() {
-            return Err(MqdbError::Storage("unexpected end of index data".into()));
-        }
-        let total_token_count = u64::from_le_bytes(data[pos..end].try_into().unwrap());
+        let block_count = d.read_u32()?;
+        let total_token_count = d.read_u64()?;
 
         Ok(DocumentIndex {
             bitmap: BitmapIndex { map: bitmap_map },
@@ -743,7 +680,7 @@ mod tests {
 
     fn blocks_from(md: &str) -> Vec<Block> {
         let doc = md.parse::<Markdown>().unwrap();
-        build_blocks(0, &doc.nodes)
+        build_blocks(crate::block::DocumentId::new(0), &doc.nodes)
     }
 
     #[test]
@@ -1197,7 +1134,7 @@ mod prop_tests {
             kind in kind(),
         ) {
             let md = Markdown::from_markdown_str(&parts.join("\n\n")).unwrap();
-            let blocks = crate::index::build_blocks(0, &md.nodes);
+            let blocks = crate::index::build_blocks(crate::block::DocumentId::new(0), &md.nodes);
             let bytes = DocumentIndex::build(&blocks, kind).to_bytes();
             let again = DocumentIndex::from_bytes(&bytes).unwrap().to_bytes();
             prop_assert_eq!(bytes, again);
@@ -1212,5 +1149,43 @@ mod prop_tests {
         fn tokens_are_never_empty_and_tokenize_never_panics(text in "\\PC{0,40}", kind in kind()) {
             prop_assert!(tokenize(&text, kind).iter().all(|t| !t.is_empty()));
         }
+    }
+}
+
+#[cfg(test)]
+mod golden {
+    use super::*;
+    use mq_markdown::Markdown;
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Covers every section: block types, pre/post order, content keys, languages,
+    /// heading depths and terms.
+    fn sample() -> DocumentIndex {
+        let md = Markdown::from_markdown_str("# Hi\n\nab\n\n```rust\nfn\n```\n").unwrap();
+        let blocks = crate::index::build_blocks(crate::block::DocumentId::new(0), &md.nodes);
+        DocumentIndex::build(&blocks, TokenizerKind::Word)
+    }
+
+    /// The layout is pinned above, so decoding and writing back must be lossless.
+    #[test]
+    fn a_decoded_index_writes_back_the_same_bytes() {
+        let pinned = sample().to_bytes();
+        let decoded = DocumentIndex::from_bytes(&pinned).unwrap();
+        assert_eq!(decoded.to_bytes(), pinned);
+        assert_eq!(decoded.hash.by_lang["rust"], [2]);
+        assert_eq!(decoded.hash.by_depth[&1], [0]);
+        assert_eq!(decoded.term.block_count, 3);
+        assert!(DocumentIndex::from_bytes(&pinned[..pinned.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn index_bytes_are_pinned() {
+        assert_eq!(
+            hex(&sample().to_bytes()),
+            "03000000000100000000000000010100000001000000020100000002000000030000000100000000000000020000000100000004000000020000000300000003000000010000000500000002000000060000000000000003000000f5d441b5075a980801000000020000006a9845b507449c080100000001000000dac35eb5075fba08010000000000000001000000040000007275737401000000020000000100000001010000000000000003000000020000006162010000000100000002000000666e01000000020000000200000068690100000000000000030000000300000000000000"
+        );
     }
 }

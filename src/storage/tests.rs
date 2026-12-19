@@ -1,15 +1,14 @@
 mod codec;
+mod golden;
 mod migration;
+mod properties;
 mod recovery;
 mod round_trip;
 mod tables;
 
-use std::{
-    path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::path::Path;
 
+use super::testutil::{cleanup, test_file_path};
 use crate::storage::*;
 use rstest::rstest;
 
@@ -22,27 +21,6 @@ use crate::{
         codec::{decode_block, decode_zone_map, encode_block, encode_zone_map},
     },
 };
-
-static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-fn test_file_path(name: &str) -> PathBuf {
-    let unique = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system time before UNIX_EPOCH")
-        .as_nanos();
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join("mq-db-storage-tests");
-    std::fs::create_dir_all(&dir).unwrap();
-    dir.join(format!("{name}-{timestamp}-{unique}.mq-db"))
-}
-
-fn cleanup(path: &Path) {
-    let _ = std::fs::remove_file(path);
-    let tmp_path = PathBuf::from(format!("{}.tmp", path.to_string_lossy()));
-    let _ = std::fs::remove_file(tmp_path);
-}
 
 fn sample_block(block_type: BlockType, id: u32) -> Block {
     let mut properties = Properties::new();
@@ -63,8 +41,8 @@ fn sample_block(block_type: BlockType, id: u32) -> Block {
     );
 
     Block {
-        id,
-        document_id: 7,
+        id: crate::block::BlockId::new(id),
+        document_id: crate::block::DocumentId::new(7),
         block_type,
         content: format!("content-{id}"),
         span: Some(Span {

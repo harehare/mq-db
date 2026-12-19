@@ -6,14 +6,14 @@ use crate::storage::catalog::VectorIndexEntry;
 use crate::vector::{HnswIndex, HnswParams, normalized, parse_vector_text};
 use std::sync::Arc;
 
-/// One named index; `index` is loaded lazily, `first_page` 0 means unwritten.
+/// One named index; `index` is loaded lazily, `first_page` of `None` means unwritten.
 #[derive(Clone)]
 pub(crate) struct VectorIndexState {
     pub table: String,
     pub column: String,
     /// Row count of the table when the index was built.
     pub table_rows: u32,
-    pub first_page: u32,
+    pub first_page: Option<PageId>,
     pub index: Option<Arc<HnswIndex>>,
 }
 
@@ -25,10 +25,10 @@ pub(super) fn persist_unsaved_vector_indexes(
 ) -> Result<Vec<VectorIndexEntry>, MqdbError> {
     let mut guard = indexes.write().unwrap();
     for state in guard.values_mut() {
-        if state.first_page == 0
+        if state.first_page.is_none()
             && let Some(index) = &state.index
         {
-            state.first_page = storage.write_index(&index.to_bytes())?;
+            state.first_page = Some(storage.write_index(&index.to_bytes())?);
         }
     }
     Ok(entries_of(&guard))
@@ -37,13 +37,14 @@ pub(super) fn persist_unsaved_vector_indexes(
 fn entries_of(map: &FxHashMap<String, VectorIndexState>) -> Vec<VectorIndexEntry> {
     let mut entries: Vec<VectorIndexEntry> = map
         .iter()
-        .filter(|(_, s)| s.first_page != 0)
-        .map(|(name, s)| VectorIndexEntry {
-            name: name.clone(),
-            table: s.table.clone(),
-            column: s.column.clone(),
-            first_page: s.first_page,
-            table_rows: s.table_rows,
+        .filter_map(|(name, s)| {
+            Some(VectorIndexEntry {
+                name: name.clone(),
+                table: s.table.clone(),
+                column: s.column.clone(),
+                first_page: s.first_page?,
+                table_rows: s.table_rows,
+            })
         })
         .collect();
     entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -63,7 +64,7 @@ pub(super) fn states_from_entries(
                     table: e.table,
                     column: e.column,
                     table_rows: e.table_rows,
-                    first_page: e.first_page,
+                    first_page: Some(e.first_page),
                     index: None,
                 },
             )
@@ -83,7 +84,9 @@ impl DocumentStore {
             if let Some(index) = &state.index {
                 return Ok(Some(index.clone()));
             }
-            state.first_page
+            state.first_page.ok_or_else(|| {
+                MqdbError::Storage(format!("vector index '{name}' has no stored pages"))
+            })?
         };
         let mut storage_guard = self.storage.lock().unwrap();
         let storage = storage_guard.as_mut().ok_or_else(|| {
@@ -202,7 +205,7 @@ impl DocumentStore {
                 table,
                 column,
                 table_rows,
-                first_page: 0,
+                first_page: None,
                 index: Some(Arc::new(index)),
             },
         );
@@ -259,7 +262,7 @@ impl DocumentStore {
             }
             state.index = Some(index);
             state.table_rows = (first_new_row + new_rows.len()) as u32;
-            state.first_page = 0;
+            state.first_page = None;
         }
     }
 
@@ -548,7 +551,7 @@ mod tests {
             name: "n".into(),
             table: "t".into(),
             column: "c".into(),
-            first_page: 7,
+            first_page: crate::storage::page::PageId::new(7),
             table_rows: 3,
         };
         let mut states = FxHashMap::default();

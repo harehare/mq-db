@@ -246,7 +246,10 @@ fn migrating_through_a_symlink_keeps_the_link_and_the_log() {
 
     assert_eq!(DocumentStore::migrate(&alias).unwrap(), 8);
     assert!(std::fs::symlink_metadata(&alias).unwrap().is_symlink());
-    assert_eq!(DocumentStore::file_version(&path).unwrap(), FILE_VERSION);
+    assert_eq!(
+        DocumentStore::file_version(&path).unwrap(),
+        crate::storage::page::FILE_VERSION
+    );
 
     let wal = crate::wal::path_for(&alias);
     let mut s = DocumentStore::open(&alias).unwrap();
@@ -354,9 +357,7 @@ fn older_store_reads_but_is_not_written_until_migrated(#[case] version: u32) {
     assert!(DocumentStore::open(&path).is_err());
     let before = std::fs::read(&path).unwrap();
     let mut storage = Storage::open(&path).unwrap();
-    let err = storage
-        .flush_catalog(&[], &[], &[], &[], TokenizerKind::Word, &[])
-        .unwrap_err();
+    let err = storage.flush_catalog(&CatalogRef::default()).unwrap_err();
     assert!(
         err.to_string().contains(&format!("format v{version}")),
         "{err}"
@@ -420,9 +421,7 @@ fn open_read_only_tolerates_a_partial_trailing_page_on_v8() {
     cleanup(&path);
 
     let mut storage = Storage::create(&path).unwrap();
-    storage
-        .flush_catalog(&[], &[], &[], &[], TokenizerKind::Word, &[])
-        .unwrap();
+    storage.flush_catalog(&CatalogRef::default()).unwrap();
     drop(storage);
 
     // Simulate a concurrent writer mid-append: extra bytes past the
@@ -483,4 +482,46 @@ fn migrating_v9_keeps_constraints_and_moves_past_older_writers() {
     engine.execute("INSERT INTO users VALUES ('1')").unwrap();
     assert!(engine.execute("INSERT INTO users VALUES ('1')").is_err());
     cleanup(&path);
+}
+
+/// Every version this build reads is readable with `load`, and only the current
+/// one is opened for writing in place; the rest are told to migrate.
+#[rstest::rstest]
+fn only_the_current_version_opens_for_writing(
+    #[values(
+        FormatVersion::V4,
+        FormatVersion::V5,
+        FormatVersion::V6,
+        FormatVersion::V7,
+        FormatVersion::V8,
+        FormatVersion::V9,
+        FormatVersion::V10,
+        FormatVersion::V11
+    )]
+    version: FormatVersion,
+) {
+    let path = test_file_path(&format!("readable-v{version}"));
+    cleanup(&path);
+    let mut store = DocumentStore::new();
+    store.add_str("# A\n").unwrap();
+    store.save(&path).unwrap();
+    patch_version(&path, version.get());
+
+    assert_eq!(DocumentStore::file_version(&path).unwrap(), version.get());
+    assert_eq!(DocumentStore::load(&path).unwrap().documents().len(), 1);
+    match DocumentStore::open(&path) {
+        Ok(_) => assert!(version.is_current(), "v{version} must not open for writing"),
+        Err(e) => {
+            assert!(!version.is_current(), "{e}");
+            assert!(e.to_string().contains("migrate"), "{e}");
+        }
+    }
+    cleanup(&path);
+}
+
+/// The values above must cover every readable version, so a new one is not
+/// silently left untested.
+#[test]
+fn the_version_sweep_covers_every_readable_version() {
+    assert_eq!(FormatVersion::readable().len(), 8);
 }

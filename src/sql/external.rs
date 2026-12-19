@@ -349,7 +349,7 @@ impl SqlEngine<'_> {
             .into();
         let mut rows = Vec::new();
         for (i, d) in self.store.documents().iter().enumerate() {
-            if only.is_some_and(|id| i64::from(d.id) != id) {
+            if only.is_some_and(|id| i64::from(d.id.get()) != id) {
                 continue;
             }
             let view = self.doc_view(i)?;
@@ -361,7 +361,7 @@ impl SqlEngine<'_> {
                 Row {
                     columns: columns.clone(),
                     values: vec![
-                        Value::Int(i64::from(d.id)),
+                        Value::Int(i64::from(d.id.get())),
                         path,
                         Value::str(crate::export::blocks_to_markdown(view.blocks())),
                     ],

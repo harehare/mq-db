@@ -90,7 +90,11 @@ fn a_lazy_reader_survives_a_concurrent_writer_and_vacuum() {
     for round in 0..5 {
         for id in 0..6u32 {
             writer
-                .replace_document(id, &format!("# Changed {round}\n\nnew {id}\n"), None)
+                .replace_document(
+                    crate::block::DocumentId::new(id),
+                    &format!("# Changed {round}\n\nnew {id}\n"),
+                    None,
+                )
                 .unwrap();
         }
     }
@@ -202,9 +206,10 @@ fn a_legacy_file_rebuilds_indexes_instead_of_trusting_stored_ones() {
         &DocumentStore::load(&path).unwrap(),
         "SELECT id, content FROM blocks",
     );
-    let index_page =
-        DocumentStore::open_lazy(&path).unwrap().documents()[1].index_start_page as usize;
-    assert!(index_page > 0);
+    let index_page = DocumentStore::open_lazy(&path).unwrap().documents()[1]
+        .index_start_page
+        .expect("the index is stored")
+        .get() as usize;
     let zap = |bytes: &mut Vec<u8>| {
         let at = index_page * crate::storage::page::PAGE_SIZE;
         bytes[at..at + 64].fill(0xAB);
@@ -236,7 +241,7 @@ fn a_damaged_block_page_is_an_error_not_wrong_rows() {
     let dir = tempfile::tempdir().unwrap();
     let path = saved_store(&dir, 3);
     let lazy = DocumentStore::open_lazy(&path).unwrap();
-    let page = lazy.documents()[1].first_block_page as usize;
+    let page = lazy.documents()[1].first_block_page.unwrap().get() as usize;
     let mut bytes = std::fs::read(&path).unwrap();
     let start = page * crate::storage::page::PAGE_SIZE;
     bytes[start..start + 64].fill(0xAB);

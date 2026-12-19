@@ -14,32 +14,37 @@ fn storage_round_trip_multi_page_document() {
             block
         })
         .collect();
-    let document = Document::new(1, None, blocks.clone());
+    let document = Document::new(crate::block::DocumentId::new(1), None, blocks.clone());
 
     let mut storage = Storage::create(&path).unwrap();
     let first_page = storage.write_document(&document).unwrap();
     let catalog_entry = CatalogEntry {
         document_id: document.id,
         path: None,
-        first_block_page: first_page,
+        first_block_page: Some(first_page),
         num_blocks: document.blocks.len() as u32,
         zone_map_bytes: encode_zone_map(&document.zone_maps),
-        index_start_page: 0,
+        index_start_page: None,
     };
     storage
-        .flush_catalog(&[catalog_entry], &[], &[], &[], TokenizerKind::Word, &[])
+        .flush_catalog(&CatalogRef {
+            entries: &[catalog_entry],
+            ..Default::default()
+        })
         .unwrap();
     drop(storage);
 
     let mut reopened = Storage::open(&path).unwrap();
-    let (catalog, _, _, _, _, _) = reopened.load_catalog().unwrap();
+    let CatalogData {
+        entries: catalog, ..
+    } = reopened.load_catalog().unwrap();
     assert_eq!(catalog.len(), 1);
     assert_eq!(
         decode_zone_map(&catalog[0].zone_map_bytes).unwrap(),
         document.zone_maps
     );
     let decoded_blocks = reopened
-        .read_blocks(first_page, document.blocks.len() as u32)
+        .read_blocks(Some(first_page), document.blocks.len() as u32)
         .unwrap();
     assert_eq!(decoded_blocks, blocks);
 
@@ -107,7 +112,7 @@ fn persisted_index_round_trip() {
     // Index round-trip: verify the loaded index matches a freshly built one
     for (i, doc) in opened.documents().iter().enumerate() {
         let from_file = opened.get_doc_index(i).unwrap().clone();
-        let from_blocks = DocumentIndex::build(&doc.blocks, TokenizerKind::Word);
+        let from_blocks = DocumentIndex::build(&doc.blocks, crate::indexes::TokenizerKind::Word);
         assert_eq!(
             from_file.to_bytes(),
             from_blocks.to_bytes(),
@@ -171,7 +176,7 @@ fn persisted_index_round_trip_large_block_content() {
 
     let doc = &opened.documents()[0];
     let from_file = opened.get_doc_index(0).unwrap().clone();
-    let from_blocks = DocumentIndex::build(&doc.blocks, TokenizerKind::Word);
+    let from_blocks = DocumentIndex::build(&doc.blocks, crate::indexes::TokenizerKind::Word);
     assert_eq!(from_file.to_bytes(), from_blocks.to_bytes());
 
     cleanup(&path);

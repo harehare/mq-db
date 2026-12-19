@@ -242,8 +242,8 @@ impl<'a> SqlEngine<'a> {
                 CustomTableState {
                     rows,
                     columns: result.columns,
-                    first_row_page: 0,
-                    last_row_page: 0,
+                    first_row_page: None,
+                    last_row_page: None,
                     segments: vec![],
                     not_null: vec![],
                     unique: vec![],
@@ -298,8 +298,8 @@ impl<'a> SqlEngine<'a> {
             CustomTableState {
                 columns,
                 rows: vec![],
-                first_row_page: 0,
-                last_row_page: 0,
+                first_row_page: None,
+                last_row_page: None,
                 segments: vec![],
                 not_null,
                 unique,

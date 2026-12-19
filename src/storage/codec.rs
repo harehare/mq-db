@@ -1,25 +1,14 @@
 use std::collections::HashSet;
 
 use crate::{
-    block::{Block, BlockType, Properties, PropertyValue, Span},
+    block::{Block, BlockId, BlockType, DocumentId, Properties, PropertyValue, Span},
     document::ZoneMaps,
     error::MqdbError,
+    storage::wire::{Decoder, PutBytes, usize_from_u32},
 };
 
 fn invalid_data(message: impl Into<String>) -> MqdbError {
     MqdbError::Storage(message.into())
-}
-
-fn as_u8(value: usize, field: &str) -> u8 {
-    u8::try_from(value).unwrap_or_else(|_| panic!("{field} exceeds u8 range"))
-}
-
-fn as_u16(value: usize, field: &str) -> u16 {
-    u16::try_from(value).unwrap_or_else(|_| panic!("{field} exceeds u16 range"))
-}
-
-fn as_u32(value: usize, field: &str) -> u32 {
-    u32::try_from(value).unwrap_or_else(|_| panic!("{field} exceeds u32 range"))
 }
 
 fn too_big(field: &str) -> MqdbError {
@@ -98,99 +87,18 @@ pub fn check_zone_map_encodable(zm: &ZoneMaps) -> Result<(), MqdbError> {
     Ok(())
 }
 
-fn usize_from_u32(value: u32, field: &str) -> Result<usize, MqdbError> {
-    usize::try_from(value).map_err(|_| invalid_data(format!("{field} exceeds usize range")))
+fn read_cell(decoder: &mut Decoder<'_>) -> Result<Cell, MqdbError> {
+    let len = decoder.read_u32()?;
+    if len == NULL_CELL_LEN {
+        return Ok(None);
+    }
+    let bytes = decoder.read_bytes(usize_from_u32(len, "string length")?)?;
+    String::from_utf8(bytes.to_vec())
+        .map(Some)
+        .map_err(|e| invalid_data(format!("invalid UTF-8 string: {e}")))
 }
 
-struct Decoder<'a> {
-    data: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Decoder<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
-    }
-
-    fn read_exact(&mut self, len: usize) -> Result<&'a [u8], MqdbError> {
-        let end = self
-            .pos
-            .checked_add(len)
-            .ok_or_else(|| invalid_data("byte offset overflow"))?;
-        if end > self.data.len() {
-            return Err(invalid_data("unexpected end of input"));
-        }
-        let bytes = &self.data[self.pos..end];
-        self.pos = end;
-        Ok(bytes)
-    }
-
-    fn is_empty(&self) -> bool {
-        self.pos >= self.data.len()
-    }
-
-    fn read_u8(&mut self) -> Result<u8, MqdbError> {
-        Ok(self.read_exact(1)?[0])
-    }
-
-    fn read_u16(&mut self) -> Result<u16, MqdbError> {
-        let bytes: [u8; 2] = self
-            .read_exact(2)?
-            .try_into()
-            .map_err(|_| invalid_data("failed to read u16"))?;
-        Ok(u16::from_le_bytes(bytes))
-    }
-
-    fn read_u32(&mut self) -> Result<u32, MqdbError> {
-        let bytes: [u8; 4] = self
-            .read_exact(4)?
-            .try_into()
-            .map_err(|_| invalid_data("failed to read u32"))?;
-        Ok(u32::from_le_bytes(bytes))
-    }
-
-    fn read_i64(&mut self) -> Result<i64, MqdbError> {
-        let bytes: [u8; 8] = self
-            .read_exact(8)?
-            .try_into()
-            .map_err(|_| invalid_data("failed to read i64"))?;
-        Ok(i64::from_le_bytes(bytes))
-    }
-
-    fn read_f64(&mut self) -> Result<f64, MqdbError> {
-        let bytes: [u8; 8] = self
-            .read_exact(8)?
-            .try_into()
-            .map_err(|_| invalid_data("failed to read f64"))?;
-        Ok(f64::from_le_bytes(bytes))
-    }
-
-    fn read_string_u16(&mut self) -> Result<String, MqdbError> {
-        let len = usize::from(self.read_u16()?);
-        let bytes = self.read_exact(len)?;
-        String::from_utf8(bytes.to_vec())
-            .map_err(|e| invalid_data(format!("invalid UTF-8 string: {e}")))
-    }
-
-    fn read_cell(&mut self) -> Result<Cell, MqdbError> {
-        let len = self.read_u32()?;
-        if len == NULL_CELL_LEN {
-            return Ok(None);
-        }
-        let bytes = self.read_exact(usize_from_u32(len, "string length")?)?;
-        String::from_utf8(bytes.to_vec())
-            .map(Some)
-            .map_err(|e| invalid_data(format!("invalid UTF-8 string: {e}")))
-    }
-
-    fn read_string_u32(&mut self) -> Result<String, MqdbError> {
-        let len = usize_from_u32(self.read_u32()?, "string length")?;
-        let bytes = self.read_exact(len)?;
-        String::from_utf8(bytes.to_vec())
-            .map_err(|e| invalid_data(format!("invalid UTF-8 string: {e}")))
-    }
-}
-
+/// The `block_type` byte of an encoded block; values are part of the format.
 fn encode_block_type(block_type: &BlockType) -> u8 {
     match block_type {
         BlockType::Heading => 0,
@@ -232,29 +140,65 @@ fn decode_block_type(value: u8) -> Result<BlockType, MqdbError> {
     }
 }
 
+/// Tag byte that starts an encoded [`PropertyValue`].
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum PropTag {
+    Null = 0x00,
+    String = 0x01,
+    Int = 0x02,
+    Float = 0x03,
+    Bool = 0x04,
+    Array = 0x05,
+}
+
+impl TryFrom<u8> for PropTag {
+    type Error = u8;
+
+    fn try_from(v: u8) -> Result<Self, u8> {
+        match v {
+            0x00 => Ok(Self::Null),
+            0x01 => Ok(Self::String),
+            0x02 => Ok(Self::Int),
+            0x03 => Ok(Self::Float),
+            0x04 => Ok(Self::Bool),
+            0x05 => Ok(Self::Array),
+            other => Err(other),
+        }
+    }
+}
+
+/// ```text
+/// tag u8, then by tag:
+///   NULL   (0x00)  nothing
+///   STRING (0x01)  len u32 | utf-8
+///   INT    (0x02)  i64
+///   FLOAT  (0x03)  f64
+///   BOOL   (0x04)  0 | 1
+///   ARRAY  (0x05)  count u16 | count x property value
+/// ```
 fn encode_property_value(value: &PropertyValue, out: &mut Vec<u8>) {
     match value {
-        PropertyValue::Null => out.push(0x00),
+        PropertyValue::Null => out.put_u8(PropTag::Null as u8),
         PropertyValue::String(s) => {
-            out.push(0x01);
-            out.extend_from_slice(&as_u32(s.len(), "string length").to_le_bytes());
-            out.extend_from_slice(s.as_bytes());
+            out.put_u8(PropTag::String as u8);
+            out.put_str_u32(s, "string length");
         }
         PropertyValue::Int(i) => {
-            out.push(0x02);
-            out.extend_from_slice(&i.to_le_bytes());
+            out.put_u8(PropTag::Int as u8);
+            out.put_i64(*i);
         }
         PropertyValue::Float(f) => {
-            out.push(0x03);
-            out.extend_from_slice(&f.to_le_bytes());
+            out.put_u8(PropTag::Float as u8);
+            out.put_f64(*f);
         }
         PropertyValue::Bool(b) => {
-            out.push(0x04);
-            out.push(u8::from(*b));
+            out.put_u8(PropTag::Bool as u8);
+            out.put_bool(*b);
         }
         PropertyValue::Array(values) => {
-            out.push(0x05);
-            out.extend_from_slice(&as_u16(values.len(), "array length").to_le_bytes());
+            out.put_u8(PropTag::Array as u8);
+            out.put_len_u16(values.len(), "array length");
             for value in values {
                 encode_property_value(value, out);
             }
@@ -263,17 +207,20 @@ fn encode_property_value(value: &PropertyValue, out: &mut Vec<u8>) {
 }
 
 fn decode_property_value(decoder: &mut Decoder<'_>) -> Result<PropertyValue, MqdbError> {
-    match decoder.read_u8()? {
-        0x00 => Ok(PropertyValue::Null),
-        0x01 => Ok(PropertyValue::String(decoder.read_string_u32()?)),
-        0x02 => Ok(PropertyValue::Int(decoder.read_i64()?)),
-        0x03 => Ok(PropertyValue::Float(decoder.read_f64()?)),
-        0x04 => match decoder.read_u8()? {
+    let tag = decoder.read_u8()?;
+    match PropTag::try_from(tag)
+        .map_err(|t| invalid_data(format!("unknown property value tag: {t}")))?
+    {
+        PropTag::Null => Ok(PropertyValue::Null),
+        PropTag::String => Ok(PropertyValue::String(decoder.read_str_u32()?)),
+        PropTag::Int => Ok(PropertyValue::Int(decoder.read_i64()?)),
+        PropTag::Float => Ok(PropertyValue::Float(decoder.read_f64()?)),
+        PropTag::Bool => match decoder.read_u8()? {
             0 => Ok(PropertyValue::Bool(false)),
             1 => Ok(PropertyValue::Bool(true)),
             value => Err(invalid_data(format!("invalid bool tag: {value}"))),
         },
-        0x05 => {
+        PropTag::Array => {
             let count = usize::from(decoder.read_u16()?);
             let mut values = Vec::with_capacity(count);
             for _ in 0..count {
@@ -281,13 +228,7 @@ fn decode_property_value(decoder: &mut Decoder<'_>) -> Result<PropertyValue, Mqd
             }
             Ok(PropertyValue::Array(values))
         }
-        value => Err(invalid_data(format!("unknown property value tag: {value}"))),
     }
-}
-
-fn encode_len_prefixed_u16(value: &str, out: &mut Vec<u8>) {
-    out.extend_from_slice(&as_u16(value.len(), "string length").to_le_bytes());
-    out.extend_from_slice(value.as_bytes());
 }
 
 fn sorted_strings(set: &HashSet<String>) -> Vec<&str> {
@@ -296,35 +237,40 @@ fn sorted_strings(set: &HashSet<String>) -> Vec<&str> {
     values
 }
 
+/// ```text
+/// id u32 | document_id u32 | block_type u8 | pre u32 | post u32
+/// span:       0 | 1 start_line u32 start_col u32 end_line u32 end_col u32
+/// content:    len u32 | utf-8
+/// properties: count u16 | count x (key: len u8 | utf-8, value: property value),
+///             sorted by key
+/// ```
 pub fn encode_block(block: &Block) -> Vec<u8> {
     let mut out = Vec::new();
-    out.extend_from_slice(&block.id.to_le_bytes());
-    out.extend_from_slice(&block.document_id.to_le_bytes());
-    out.push(encode_block_type(&block.block_type));
-    out.extend_from_slice(&block.pre.to_le_bytes());
-    out.extend_from_slice(&block.post.to_le_bytes());
+    out.put_u32(block.id.get());
+    out.put_u32(block.document_id.get());
+    out.put_u8(encode_block_type(&block.block_type));
+    out.put_u32(block.pre);
+    out.put_u32(block.post);
 
     match &block.span {
         Some(span) => {
-            out.push(1);
-            out.extend_from_slice(&as_u32(span.start_line, "span.start_line").to_le_bytes());
-            out.extend_from_slice(&as_u32(span.start_col, "span.start_col").to_le_bytes());
-            out.extend_from_slice(&as_u32(span.end_line, "span.end_line").to_le_bytes());
-            out.extend_from_slice(&as_u32(span.end_col, "span.end_col").to_le_bytes());
+            out.put_bool(true);
+            out.put_len_u32(span.start_line, "span.start_line");
+            out.put_len_u32(span.start_col, "span.start_col");
+            out.put_len_u32(span.end_line, "span.end_line");
+            out.put_len_u32(span.end_col, "span.end_col");
         }
-        None => out.push(0),
+        None => out.put_bool(false),
     }
 
-    out.extend_from_slice(&as_u32(block.content.len(), "content length").to_le_bytes());
-    out.extend_from_slice(block.content.as_bytes());
+    out.put_str_u32(&block.content, "content length");
 
     let mut properties: Vec<(&String, &PropertyValue)> = block.properties.iter().collect();
     properties.sort_unstable_by_key(|(left, _)| *left);
 
-    out.extend_from_slice(&as_u16(properties.len(), "property count").to_le_bytes());
+    out.put_len_u16(properties.len(), "property count");
     for (key, value) in properties {
-        out.push(as_u8(key.len(), "property key length"));
-        out.extend_from_slice(key.as_bytes());
+        out.put_str_u8(key, "property key length");
         encode_property_value(value, &mut out);
     }
 
@@ -334,8 +280,8 @@ pub fn encode_block(block: &Block) -> Vec<u8> {
 pub fn decode_block(data: &[u8]) -> Result<(Block, usize), MqdbError> {
     let mut decoder = Decoder::new(data);
 
-    let id = decoder.read_u32()?;
-    let document_id = decoder.read_u32()?;
+    let id = BlockId::new(decoder.read_u32()?);
+    let document_id = DocumentId::new(decoder.read_u32()?);
     let block_type = decode_block_type(decoder.read_u8()?)?;
     let pre = decoder.read_u32()?;
     let post = decoder.read_u32()?;
@@ -350,14 +296,12 @@ pub fn decode_block(data: &[u8]) -> Result<(Block, usize), MqdbError> {
         value => return Err(invalid_data(format!("invalid span presence tag: {value}"))),
     };
 
-    let content = decoder.read_string_u32()?;
+    let content = decoder.read_str_u32()?;
 
     let prop_count = usize::from(decoder.read_u16()?);
     let mut properties = Properties::new();
     for _ in 0..prop_count {
-        let key_len = usize::from(decoder.read_u8()?);
-        let key = String::from_utf8(decoder.read_exact(key_len)?.to_vec())
-            .map_err(|e| invalid_data(format!("invalid property key UTF-8: {e}")))?;
+        let key = decoder.read_str_u8()?;
         let value = decode_property_value(&mut decoder)?;
         properties.set(key, value);
     }
@@ -373,7 +317,7 @@ pub fn decode_block(data: &[u8]) -> Result<(Block, usize), MqdbError> {
             post,
             properties,
         },
-        decoder.pos,
+        decoder.position(),
     ))
 }
 
@@ -383,17 +327,16 @@ pub type Cell = Option<String>;
 /// Length prefix that marks a NULL cell; no text cell can be that long.
 const NULL_CELL_LEN: u32 = u32::MAX;
 
-/// Encodes rows as u32-length-prefixed cells, NULL as [`NULL_CELL_LEN`]; decoding needs the column count.
+/// Rows back to back, each cell `len u32 | utf-8`, or `len = 0xFFFF_FFFF` for NULL
+/// ([`NULL_CELL_LEN`]) with no bytes after it. No row or column counts are stored;
+/// decoding needs them from the catalog.
 pub fn encode_table_rows(rows: &[Vec<Cell>]) -> Vec<u8> {
     let mut out = Vec::new();
     for row in rows {
         for cell in row {
             match cell {
-                Some(text) => {
-                    out.extend_from_slice(&as_u32(text.len(), "cell length").to_le_bytes());
-                    out.extend_from_slice(text.as_bytes());
-                }
-                None => out.extend_from_slice(&NULL_CELL_LEN.to_le_bytes()),
+                Some(text) => out.put_str_u32(text, "cell length"),
+                None => out.put_u32(NULL_CELL_LEN),
             }
         }
     }
@@ -411,57 +354,65 @@ pub fn decode_table_rows(
     for _ in 0..num_rows {
         let mut row = Vec::with_capacity(num_cols.min(data.len()));
         for _ in 0..num_cols {
-            row.push(decoder.read_cell()?);
+            row.push(read_cell(&mut decoder)?);
         }
         rows.push(row);
     }
     Ok(rows)
 }
 
+/// ```text
+/// max_heading_depth u8
+/// heading_slugs, heading_contents, code_languages, frontmatter_keys:
+///             each count u16 | count x (len u16 | utf-8), sorted
+/// title:      0 | 1 len u16 | utf-8
+/// tags:       count u16 | count x (len u16 | utf-8)
+/// frontmatter: count u16 | count x (key: len u16 | utf-8, value: property value)
+/// ```
 pub fn encode_zone_map(zm: &ZoneMaps) -> Vec<u8> {
     let mut out = Vec::new();
-    out.push(zm.max_heading_depth);
+    out.put_u8(zm.max_heading_depth);
 
     let heading_slugs = sorted_strings(&zm.heading_slugs);
-    out.extend_from_slice(&as_u16(heading_slugs.len(), "heading slug count").to_le_bytes());
+    out.put_len_u16(heading_slugs.len(), "heading slug count");
     for value in heading_slugs {
-        encode_len_prefixed_u16(value, &mut out);
+        out.put_str_u16(value, "string length");
     }
 
     let heading_contents = sorted_strings(&zm.heading_contents);
-    out.extend_from_slice(&as_u16(heading_contents.len(), "heading content count").to_le_bytes());
+    out.put_len_u16(heading_contents.len(), "heading content count");
     for value in heading_contents {
-        encode_len_prefixed_u16(value, &mut out);
+        out.put_str_u16(value, "string length");
     }
 
     let code_languages = sorted_strings(&zm.code_languages);
-    out.extend_from_slice(&as_u16(code_languages.len(), "code language count").to_le_bytes());
+    out.put_len_u16(code_languages.len(), "code language count");
     for value in code_languages {
-        encode_len_prefixed_u16(value, &mut out);
+        out.put_str_u16(value, "string length");
     }
 
     let frontmatter_keys = sorted_strings(&zm.frontmatter_keys);
-    out.extend_from_slice(&as_u16(frontmatter_keys.len(), "frontmatter key count").to_le_bytes());
+    out.put_len_u16(frontmatter_keys.len(), "frontmatter key count");
     for value in frontmatter_keys {
-        encode_len_prefixed_u16(value, &mut out);
+        out.put_str_u16(value, "string length");
     }
 
     match &zm.title {
         Some(title) => {
-            out.push(1);
-            encode_len_prefixed_u16(title, &mut out);
+            out.put_bool(true);
+            out.put_str_u16(title, "string length");
         }
-        None => out.push(0),
+        None => out.put_bool(false),
     }
 
-    out.extend_from_slice(&as_u16(zm.tags.len(), "tag count").to_le_bytes());
+    out.put_len_u16(zm.tags.len(), "tag count");
     for tag in &zm.tags {
-        encode_len_prefixed_u16(tag, &mut out);
+        out.put_str_u16(tag, "string length");
     }
 
-    out.extend_from_slice(&as_u16(zm.frontmatter.len(), "frontmatter entry count").to_le_bytes());
+    out.put_len_u16(zm.frontmatter.len(), "frontmatter entry count");
     for (key, value) in &zm.frontmatter {
-        encode_len_prefixed_u16(key, &mut out);
+        out.put_str_u16(key, "string length");
         encode_property_value(value, &mut out);
     }
 
@@ -476,37 +427,37 @@ pub fn decode_zone_map(data: &[u8]) -> Result<ZoneMaps, MqdbError> {
     let heading_slug_count = usize::from(decoder.read_u16()?);
     let mut heading_slugs = HashSet::with_capacity(heading_slug_count);
     for _ in 0..heading_slug_count {
-        heading_slugs.insert(decoder.read_string_u16()?);
+        heading_slugs.insert(decoder.read_str_u16()?);
     }
 
     let heading_content_count = usize::from(decoder.read_u16()?);
     let mut heading_contents = HashSet::with_capacity(heading_content_count);
     for _ in 0..heading_content_count {
-        heading_contents.insert(decoder.read_string_u16()?);
+        heading_contents.insert(decoder.read_str_u16()?);
     }
 
     let code_language_count = usize::from(decoder.read_u16()?);
     let mut code_languages = HashSet::with_capacity(code_language_count);
     for _ in 0..code_language_count {
-        code_languages.insert(decoder.read_string_u16()?);
+        code_languages.insert(decoder.read_str_u16()?);
     }
 
     let frontmatter_key_count = usize::from(decoder.read_u16()?);
     let mut frontmatter_keys = HashSet::with_capacity(frontmatter_key_count);
     for _ in 0..frontmatter_key_count {
-        frontmatter_keys.insert(decoder.read_string_u16()?);
+        frontmatter_keys.insert(decoder.read_str_u16()?);
     }
 
     let title = match decoder.read_u8()? {
         0 => None,
-        1 => Some(decoder.read_string_u16()?),
+        1 => Some(decoder.read_str_u16()?),
         value => return Err(invalid_data(format!("invalid title presence tag: {value}"))),
     };
 
     let tag_count = usize::from(decoder.read_u16()?);
     let mut tags = Vec::with_capacity(tag_count);
     for _ in 0..tag_count {
-        tags.push(decoder.read_string_u16()?);
+        tags.push(decoder.read_str_u16()?);
     }
 
     // Absent in zone maps written before front-matter values were persisted.
@@ -515,7 +466,7 @@ pub fn decode_zone_map(data: &[u8]) -> Result<ZoneMaps, MqdbError> {
         let count = usize::from(decoder.read_u16()?);
         frontmatter.reserve(count);
         for _ in 0..count {
-            let key = decoder.read_string_u16()?;
+            let key = decoder.read_str_u16()?;
             frontmatter.push((key, decode_property_value(&mut decoder)?));
         }
     }
@@ -596,8 +547,8 @@ mod prop_tests {
                         properties.set(k, v);
                     }
                     Block {
-                        id,
-                        document_id,
+                        id: BlockId::new(id),
+                        document_id: DocumentId::new(document_id),
                         block_type,
                         content,
                         span,
@@ -682,8 +633,8 @@ mod encodable_tests {
     #[test]
     fn a_property_key_longer_than_u8_is_rejected_not_a_panic() {
         let mut block = Block {
-            id: 1,
-            document_id: 1,
+            id: BlockId::new(1),
+            document_id: DocumentId::new(1),
             block_type: BlockType::Paragraph,
             content: String::new(),
             span: None,
@@ -693,6 +644,62 @@ mod encodable_tests {
         };
         block.properties.set("k".repeat(300), PropertyValue::Null);
         assert!(check_block_encodable(&block).is_err());
+    }
+}
+
+#[cfg(test)]
+mod prop_tag_tests {
+    use super::*;
+
+    fn decode(bytes: &[u8]) -> Result<PropertyValue, MqdbError> {
+        decode_property_value(&mut Decoder::new(bytes))
+    }
+
+    fn message(err: MqdbError) -> String {
+        err.to_string()
+    }
+
+    #[rstest::rstest]
+    #[case::just_past_array(0x06)]
+    #[case::high_bit(0x80)]
+    #[case::max(0xff)]
+    fn an_unknown_tag_is_rejected(#[case] tag: u8) {
+        let err = decode(&[tag]).unwrap_err();
+        assert!(
+            message(err).contains(&format!("unknown property value tag: {tag}")),
+            "unexpected message"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case(2)]
+    #[case(0xff)]
+    fn a_bool_other_than_zero_or_one_is_rejected(#[case] byte: u8) {
+        let err = decode(&[0x04, byte]).unwrap_err();
+        assert!(message(err).contains("invalid bool tag"));
+    }
+
+    #[test]
+    fn each_tag_byte_is_stable() {
+        let tag = |v: PropertyValue| {
+            let mut out = Vec::new();
+            encode_property_value(&v, &mut out);
+            out[0]
+        };
+        assert_eq!(tag(PropertyValue::Null), 0x00);
+        assert_eq!(tag(PropertyValue::String(String::new())), 0x01);
+        assert_eq!(tag(PropertyValue::Int(0)), 0x02);
+        assert_eq!(tag(PropertyValue::Float(0.0)), 0x03);
+        assert_eq!(tag(PropertyValue::Bool(false)), 0x04);
+        assert_eq!(tag(PropertyValue::Array(Vec::new())), 0x05);
+    }
+
+    #[test]
+    fn a_value_cut_short_is_an_error_not_a_panic() {
+        // An int tag without its 8 bytes, and an array promising an element.
+        assert!(decode(&[0x02, 1, 2]).is_err());
+        assert!(decode(&[0x05, 1, 0]).is_err());
+        assert!(decode(&[]).is_err());
     }
 }
 
