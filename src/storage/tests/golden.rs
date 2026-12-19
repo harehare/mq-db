@@ -98,9 +98,17 @@ fn file_header() {
     cleanup(&path);
     drop(PageFile::create(&path).unwrap());
     let bytes = std::fs::read(&path).unwrap();
+    // The checksum (bytes 4..8) covers the random page-layout id, so it varies.
+    assert_eq!(hex(&bytes[..4]), "01000000");
     assert_eq!(
-        hex(&bytes[..36]),
-        "010000005201000000000000000000004244514d0b000000002000000100000001000000"
+        hex(&bytes[8..36]),
+        "00000000000000004244514d0b000000002000000100000001000000"
+    );
+    let image: [u8; crate::storage::page::PAGE_SIZE] =
+        bytes[..crate::storage::page::PAGE_SIZE].try_into().unwrap();
+    assert_eq!(
+        u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+        crate::storage::page::compute_checksum(&image)
     );
     cleanup(&path);
 }
