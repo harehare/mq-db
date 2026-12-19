@@ -166,14 +166,14 @@ impl DocumentStore {
             if !publish {
                 return Ok(());
             }
-            storage.flush_catalog(
-                &entries,
-                &custom,
-                &self.content_hash_pairs(),
-                &self.views_entries(),
-                self.tokenizer,
-                &vector,
-            )?;
+            storage.flush_catalog(&CatalogRef {
+                entries: &entries,
+                custom_tables: &custom,
+                content_hashes: &self.content_hash_pairs(),
+                views: &self.views_entries(),
+                tokenizer: self.tokenizer,
+                vector_indexes: &vector,
+            })?;
         }
         Ok(())
     }
@@ -248,14 +248,14 @@ impl DocumentStore {
         if !publish {
             return Ok(());
         }
-        storage.flush_catalog(
-            &entries,
-            &custom,
-            &self.content_hash_pairs(),
-            &self.views_entries(),
-            self.tokenizer,
-            &vector,
-        )?;
+        storage.flush_catalog(&CatalogRef {
+            entries: &entries,
+            custom_tables: &custom,
+            content_hashes: &self.content_hash_pairs(),
+            views: &self.views_entries(),
+            tokenizer: self.tokenizer,
+            vector_indexes: &vector,
+        })?;
         Ok(())
     }
 

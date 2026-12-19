@@ -157,7 +157,13 @@ pub(crate) fn inspect(path: &Path) -> Result<Inspection, MqdbError> {
     };
     if let Some(catalog) = owners.track(&mut storage, "the catalog", &mut out, |s| s.load_catalog())
     {
-        let (documents, tables, _, _, tokenizer, vector_indexes) = catalog;
+        let CatalogData {
+            entries: documents,
+            custom_tables: tables,
+            tokenizer,
+            vector_indexes,
+            ..
+        } = catalog;
         out.documents = documents.len();
         let mut seen = HashSet::new();
         for entry in &documents {
@@ -382,6 +388,7 @@ pub(crate) fn inspect_wal(path: &Path, wal_path: &Path) -> Result<WalInspection,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::catalog::CustomTableEntry;
 
     #[test]
     fn a_page_referenced_twice_is_a_problem() {
@@ -402,14 +409,10 @@ mod tests {
             unique: vec![],
         };
         storage
-            .flush_catalog(
-                &[],
-                &[table("a"), table("b")],
-                &[],
-                &[],
-                TokenizerKind::Word,
-                &[],
-            )
+            .flush_catalog(&CatalogRef {
+                custom_tables: &[table("a"), table("b")],
+                ..Default::default()
+            })
             .unwrap();
         let found = inspect(&db).unwrap();
         assert_eq!(
@@ -432,7 +435,10 @@ mod tests {
 
     fn inspect_table(storage: &mut Storage, table: CustomTableEntry) -> Vec<String> {
         storage
-            .flush_catalog(&[], &[table], &[], &[], TokenizerKind::Word, &[])
+            .flush_catalog(&CatalogRef {
+                custom_tables: &[table],
+                ..Default::default()
+            })
             .unwrap();
         inspect(&storage.path).unwrap().problems
     }
@@ -473,7 +479,7 @@ mod tests {
         store.upsert_document(Path::new("empty.md"), "").unwrap();
         store.save(&db).unwrap();
 
-        let (entries, ..) = Storage::open_read_only(&db)
+        let CatalogData { entries, .. } = Storage::open_read_only(&db)
             .unwrap()
             .load_catalog()
             .unwrap();

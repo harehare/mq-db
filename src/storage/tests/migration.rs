@@ -354,9 +354,7 @@ fn older_store_reads_but_is_not_written_until_migrated(#[case] version: u32) {
     assert!(DocumentStore::open(&path).is_err());
     let before = std::fs::read(&path).unwrap();
     let mut storage = Storage::open(&path).unwrap();
-    let err = storage
-        .flush_catalog(&[], &[], &[], &[], TokenizerKind::Word, &[])
-        .unwrap_err();
+    let err = storage.flush_catalog(&CatalogRef::default()).unwrap_err();
     assert!(
         err.to_string().contains(&format!("format v{version}")),
         "{err}"
@@ -420,9 +418,7 @@ fn open_read_only_tolerates_a_partial_trailing_page_on_v8() {
     cleanup(&path);
 
     let mut storage = Storage::create(&path).unwrap();
-    storage
-        .flush_catalog(&[], &[], &[], &[], TokenizerKind::Word, &[])
-        .unwrap();
+    storage.flush_catalog(&CatalogRef::default()).unwrap();
     drop(storage);
 
     // Simulate a concurrent writer mid-append: extra bytes past the

@@ -7,12 +7,10 @@ use crate::{
     block::Block,
     document::Document,
     error::MqdbError,
-    indexes::TokenizerKind,
     storage::{
         catalog::{
-            CatalogData, CatalogEntry, CatalogSegment, CustomTableEntry, VectorIndexEntry,
-            ViewEntry, append_catalog, catalog_fingerprint, read_catalog, read_catalog_segments,
-            write_catalog,
+            CatalogData, CatalogRef, CatalogSegment, append_catalog, catalog_fingerprint,
+            read_catalog, read_catalog_segments, write_catalog,
         },
         codec::{Cell, decode_block, decode_table_rows, encode_block, encode_table_rows},
         page::{
@@ -759,16 +757,7 @@ impl Storage {
                 return Err(invalid_data("superblock page allocation failed"));
             }
         }
-        let (catalog_root, _) = append_catalog(
-            &mut page_file,
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-            TokenizerKind::Word,
-            &[],
-        )?;
+        let (catalog_root, _) = append_catalog(&mut page_file, &[], &CatalogRef::default())?;
         page_file.sync_all()?;
         let committed_pages = page_file.num_pages;
         let commit = Superblock {
@@ -1065,15 +1054,7 @@ impl Storage {
     }
 
     /// Save catalog (call after all write_document calls).
-    pub fn flush_catalog(
-        &mut self,
-        entries: &[CatalogEntry],
-        custom_tables: &[CustomTableEntry],
-        content_hashes: &[(u32, u64)],
-        views: &[ViewEntry],
-        tokenizer: TokenizerKind,
-        vector_indexes: &[VectorIndexEntry],
-    ) -> Result<(), MqdbError> {
+    pub fn flush_catalog(&mut self, catalog: &CatalogRef) -> Result<(), MqdbError> {
         self.check_commit_certain()?;
         let version = self.page_file.version;
         if version >= page::SUPERBLOCK_VERSION && version != FILE_VERSION {
@@ -1082,28 +1063,12 @@ impl Storage {
             )));
         }
         if version != FILE_VERSION {
-            write_catalog(
-                &mut self.page_file,
-                entries,
-                custom_tables,
-                content_hashes,
-                views,
-                tokenizer,
-                vector_indexes,
-            )?;
+            write_catalog(&mut self.page_file, catalog)?;
             return self.page_file.sync_header();
         }
 
-        let (catalog_root, segments) = append_catalog(
-            &mut self.page_file,
-            &self.catalog_segments,
-            entries,
-            custom_tables,
-            content_hashes,
-            views,
-            tokenizer,
-            vector_indexes,
-        )?;
+        let (catalog_root, segments) =
+            append_catalog(&mut self.page_file, &self.catalog_segments, catalog)?;
         // A commit record must never point at unsynced catalog pages.
         self.page_file.sync_all()?;
         let generation = self

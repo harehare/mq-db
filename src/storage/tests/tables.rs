@@ -12,9 +12,7 @@ fn table_row_chain_round_trip_across_multiple_appends() {
     cleanup(&path);
 
     let mut storage = Storage::create(&path).unwrap();
-    storage
-        .flush_catalog(&[], &[], &[], &[], TokenizerKind::Word, &[])
-        .unwrap();
+    storage.flush_catalog(&CatalogRef::default()).unwrap();
 
     let batch1 = vec![
         vec![Some("1".to_string()), Some("a".to_string())],

@@ -155,16 +155,18 @@ impl DocumentStore {
             }
             vector_entries.sort_by(|a, b| a.name.cmp(&b.name));
 
-            storage.flush_catalog(
-                &entries,
-                &custom,
-                &self.content_hash_pairs(),
-                &self.views_entries(),
-                self.tokenizer,
-                &vector_entries,
-            )?;
+            storage.flush_catalog(&CatalogRef {
+                entries: &entries,
+                custom_tables: &custom,
+                content_hashes: &self.content_hash_pairs(),
+                views: &self.views_entries(),
+                tokenizer: self.tokenizer,
+                vector_indexes: &vector_entries,
+            })?;
             // Validate the new file before the rename publishes it.
-            let (written, ..) = storage.load_catalog()?;
+            let CatalogData {
+                entries: written, ..
+            } = storage.load_catalog()?;
             let documents = written
                 .into_iter()
                 .map(|e| (e.document_id, (e.first_block_page, e.index_start_page)))
@@ -391,14 +393,15 @@ impl DocumentStore {
                 storage.file_version()
             )));
         }
-        let (
+        let CatalogData {
             entries,
-            custom_table_entries,
+            custom_tables: custom_table_entries,
             content_hashes,
-            view_entries,
+            views: view_entries,
             tokenizer,
-            vector_index_entries,
-        ) = storage.load_catalog()?;
+            vector_indexes: vector_index_entries,
+            ..
+        } = storage.load_catalog()?;
         let cap = entries.len();
         let mut documents = Vec::with_capacity(cap);
         let mut max_doc_id = None;
@@ -475,14 +478,15 @@ impl DocumentStore {
     /// with `lazy`, block data stays on disk and the read handle is kept.
     pub(super) fn load_catalog_with(path: &Path, lazy: bool) -> Result<Self, MqdbError> {
         let mut storage = Storage::open_read_only(path)?;
-        let (
+        let CatalogData {
             entries,
-            custom_table_entries,
+            custom_tables: custom_table_entries,
             content_hashes,
-            view_entries,
+            views: view_entries,
             tokenizer,
-            vector_index_entries,
-        ) = storage.load_catalog()?;
+            vector_indexes: vector_index_entries,
+            ..
+        } = storage.load_catalog()?;
         let cap = entries.len();
         let mut documents = Vec::with_capacity(cap);
         let mut max_doc_id = None;
@@ -566,14 +570,15 @@ impl DocumentStore {
     /// Loads catalog metadata only; `blocks` stays empty.
     pub fn load_catalog_only(path: impl AsRef<Path>) -> Result<Self, MqdbError> {
         let mut storage = Storage::open_read_only(path.as_ref())?;
-        let (
+        let CatalogData {
             entries,
-            _custom_table_entries,
+            custom_tables: _custom_table_entries,
             content_hashes,
-            _view_entries,
+            views: _view_entries,
             tokenizer,
-            _vector_indexes,
-        ) = storage.load_catalog()?;
+            vector_indexes: _vector_indexes,
+            ..
+        } = storage.load_catalog()?;
         let cap = entries.len();
         let mut documents = Vec::with_capacity(cap);
         let mut max_doc_id = None;

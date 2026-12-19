@@ -58,16 +58,28 @@ pub struct VectorIndexEntry {
     pub table_rows: u32,
 }
 
-/// Catalog entries, custom tables, content hashes, views, the store's
-/// tokenizer kind, and vector indexes, read from a page file.
-pub type CatalogData = (
-    Vec<CatalogEntry>,
-    Vec<CustomTableEntry>,
-    Vec<(u32, u64)>,
-    Vec<ViewEntry>,
-    TokenizerKind,
-    Vec<VectorIndexEntry>,
-);
+/// Everything a catalog commit holds, borrowed from the caller for writing.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CatalogRef<'a> {
+    pub entries: &'a [CatalogEntry],
+    pub custom_tables: &'a [CustomTableEntry],
+    /// `(document id, content hash)` pairs used to skip unchanged documents.
+    pub content_hashes: &'a [(u32, u64)],
+    pub views: &'a [ViewEntry],
+    pub tokenizer: TokenizerKind,
+    pub vector_indexes: &'a [VectorIndexEntry],
+}
+
+/// A catalog read from a page file; see [`CatalogRef`] for the fields.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatalogData {
+    pub entries: Vec<CatalogEntry>,
+    pub custom_tables: Vec<CustomTableEntry>,
+    pub content_hashes: Vec<(u32, u64)>,
+    pub views: Vec<ViewEntry>,
+    pub tokenizer: TokenizerKind,
+    pub vector_indexes: Vec<VectorIndexEntry>,
+}
 
 fn invalid_data(message: impl Into<String>) -> MqdbError {
     MqdbError::Storage(message.into())
@@ -184,39 +196,26 @@ fn decode_entry(decoder: &mut Decoder<'_>) -> Result<CatalogEntry, MqdbError> {
     })
 }
 
-fn serialize_catalog(
-    entries: &[CatalogEntry],
-    custom_tables: &[CustomTableEntry],
-    content_hashes: &[(u32, u64)],
-    views: &[ViewEntry],
-    tokenizer: TokenizerKind,
-    vector_indexes: &[VectorIndexEntry],
-) -> Vec<u8> {
+fn serialize_catalog(catalog: &CatalogRef) -> Vec<u8> {
     let mut out = Vec::new();
-    out.extend_from_slice(&as_u32(entries.len(), "catalog entry count").to_le_bytes());
-    for entry in entries {
+    out.extend_from_slice(&as_u32(catalog.entries.len(), "catalog entry count").to_le_bytes());
+    for entry in catalog.entries {
         encode_entry(&mut out, entry);
     }
-    serialize_tail(
-        &mut out,
+    serialize_tail(&mut out, catalog);
+    out
+}
+
+/// Everything after the document entries.
+fn serialize_tail(out: &mut Vec<u8>, catalog: &CatalogRef) {
+    let CatalogRef {
         custom_tables,
         content_hashes,
         views,
         tokenizer,
         vector_indexes,
-    );
-    out
-}
-
-/// Everything after the document entries.
-fn serialize_tail(
-    out: &mut Vec<u8>,
-    custom_tables: &[CustomTableEntry],
-    content_hashes: &[(u32, u64)],
-    views: &[ViewEntry],
-    tokenizer: TokenizerKind,
-    vector_indexes: &[VectorIndexEntry],
-) {
+        ..
+    } = *catalog;
     out.extend_from_slice(&as_u32(custom_tables.len(), "custom table count").to_le_bytes());
     for ct in custom_tables {
         out.extend_from_slice(&as_u16(ct.name.len(), "table name length").to_le_bytes());
@@ -303,27 +302,12 @@ fn decode_columns(decoder: &mut Decoder<'_>, width: usize) -> Result<Vec<usize>,
     Ok(columns)
 }
 
-pub fn write_catalog(
-    pf: &mut PageFile,
-    entries: &[CatalogEntry],
-    custom_tables: &[CustomTableEntry],
-    content_hashes: &[(u32, u64)],
-    views: &[ViewEntry],
-    tokenizer: TokenizerKind,
-    vector_indexes: &[VectorIndexEntry],
-) -> Result<(), MqdbError> {
+pub fn write_catalog(pf: &mut PageFile, catalog: &CatalogRef) -> Result<(), MqdbError> {
     if pf.num_pages < 2 {
         return Err(invalid_data("catalog start page is missing"));
     }
 
-    let bytes = serialize_catalog(
-        entries,
-        custom_tables,
-        content_hashes,
-        views,
-        tokenizer,
-        vector_indexes,
-    );
+    let bytes = serialize_catalog(catalog);
     let chunks: Vec<&[u8]> = if bytes.is_empty() {
         vec![&[]]
     } else {
@@ -399,30 +383,19 @@ fn append_chain(pf: &mut PageFile, bytes: &[u8]) -> Result<PageId, MqdbError> {
 /// Appends an immutable catalog and returns its root page and segments. Large
 /// catalogs are segmented, and segments unchanged from `previous` are reused.
 /// The caller must sync before publishing the root.
-#[allow(clippy::too_many_arguments)]
 pub fn append_catalog(
     pf: &mut PageFile,
     previous: &[CatalogSegment],
-    entries: &[CatalogEntry],
-    custom_tables: &[CustomTableEntry],
-    content_hashes: &[(u32, u64)],
-    views: &[ViewEntry],
-    tokenizer: TokenizerKind,
-    vector_indexes: &[VectorIndexEntry],
+    catalog: &CatalogRef,
 ) -> Result<(PageId, Vec<CatalogSegment>), MqdbError> {
+    let entries = catalog.entries;
     if entries.len() <= SEGMENT_ENTRIES {
-        let bytes = serialize_catalog(
-            entries,
-            custom_tables,
-            content_hashes,
-            views,
-            tokenizer,
-            vector_indexes,
-        );
+        let bytes = serialize_catalog(catalog);
         return Ok((append_chain(pf, &bytes)?, Vec::new()));
     }
 
-    let mut hashes: std::collections::HashMap<u32, u64> = content_hashes.iter().copied().collect();
+    let mut hashes: std::collections::HashMap<u32, u64> =
+        catalog.content_hashes.iter().copied().collect();
     let mut segments: Vec<CatalogSegment> = Vec::new();
     for (index, chunk) in entries.chunks(SEGMENT_ENTRIES).enumerate() {
         let mut bytes = Vec::new();
@@ -460,11 +433,10 @@ pub fn append_catalog(
     }
     serialize_tail(
         &mut root,
-        custom_tables,
-        &orphans,
-        views,
-        tokenizer,
-        vector_indexes,
+        &CatalogRef {
+            content_hashes: &orphans,
+            ..*catalog
+        },
     );
     Ok((append_chain(pf, &root)?, segments))
 }
@@ -714,14 +686,14 @@ pub fn read_catalog_segments(
     }
 
     Ok((
-        (
+        CatalogData {
             entries,
             custom_tables,
             content_hashes,
             views,
             tokenizer,
             vector_indexes,
-        ),
+        },
         segments,
     ))
 }
@@ -800,8 +772,14 @@ mod tests {
         drop(pf);
 
         let mut reopened = PageFile::open(&path).unwrap();
-        let (entries, custom_tables, content_hashes, views, tokenizer, _) =
-            read_catalog(&mut reopened).unwrap();
+        let CatalogData {
+            entries,
+            custom_tables,
+            content_hashes,
+            views,
+            tokenizer,
+            ..
+        } = read_catalog(&mut reopened).unwrap();
 
         assert_eq!(entries, vec![entry]);
         assert!(custom_tables.is_empty());
@@ -833,20 +811,25 @@ mod tests {
         pf.append_page(&placeholder).unwrap();
         write_catalog(
             &mut pf,
-            std::slice::from_ref(&entry),
-            &[],
-            &hashes,
-            &[],
-            TokenizerKind::Word,
-            &[],
+            &CatalogRef {
+                entries: std::slice::from_ref(&entry),
+                content_hashes: &hashes,
+                ..Default::default()
+            },
         )
         .unwrap();
         pf.sync_header().unwrap();
         drop(pf);
 
         let mut reopened = PageFile::open(&path).unwrap();
-        let (entries, custom_tables, read_hashes, views, tokenizer, _) =
-            read_catalog(&mut reopened).unwrap();
+        let CatalogData {
+            entries,
+            custom_tables,
+            content_hashes: read_hashes,
+            views,
+            tokenizer,
+            ..
+        } = read_catalog(&mut reopened).unwrap();
 
         assert_eq!(entries, vec![entry]);
         assert!(custom_tables.is_empty());
@@ -890,20 +873,25 @@ mod tests {
         pf.append_page(&placeholder).unwrap();
         write_catalog(
             &mut pf,
-            std::slice::from_ref(&entry),
-            &[],
-            &[],
-            &views,
-            TokenizerKind::Word,
-            &[],
+            &CatalogRef {
+                entries: std::slice::from_ref(&entry),
+                views: &views,
+                ..Default::default()
+            },
         )
         .unwrap();
         pf.sync_header().unwrap();
         drop(pf);
 
         let mut reopened = PageFile::open(&path).unwrap();
-        let (entries, custom_tables, content_hashes, read_views, tokenizer, _) =
-            read_catalog(&mut reopened).unwrap();
+        let CatalogData {
+            entries,
+            custom_tables,
+            content_hashes,
+            views: read_views,
+            tokenizer,
+            ..
+        } = read_catalog(&mut reopened).unwrap();
 
         assert_eq!(entries, vec![entry]);
         assert!(custom_tables.is_empty());
@@ -939,19 +927,21 @@ mod tests {
             pf.append_page(&placeholder).unwrap();
             write_catalog(
                 &mut pf,
-                std::slice::from_ref(&entry),
-                &[],
-                &[],
-                &[],
-                kind,
-                &[],
+                &CatalogRef {
+                    entries: std::slice::from_ref(&entry),
+                    tokenizer: kind,
+                    ..Default::default()
+                },
             )
             .unwrap();
             pf.sync_header().unwrap();
             drop(pf);
 
             let mut reopened = PageFile::open(&path).unwrap();
-            let (_, _, _, _, read_kind, _) = read_catalog(&mut reopened).unwrap();
+            let CatalogData {
+                tokenizer: read_kind,
+                ..
+            } = read_catalog(&mut reopened).unwrap();
             assert_eq!(read_kind, kind);
 
             let _ = std::fs::remove_file(&path);
@@ -988,12 +978,21 @@ mod segment_tests {
         let hashes: Vec<_> = (0..1000u32).map(|i| (i, u64::from(i) * 3)).collect();
         let t = TokenizerKind::Word;
 
-        let (root, segs) =
-            append_catalog(&mut pf, &[], &entries, &[], &hashes, &[], t, &[]).unwrap();
+        let (root, segs) = append_catalog(
+            &mut pf,
+            &[],
+            &CatalogRef {
+                entries: &entries,
+                content_hashes: &hashes,
+                tokenizer: t,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert!(segs.len() > 1);
         let (data, read_segs) = read_catalog_segments(&mut pf, root).unwrap();
-        assert_eq!(data.0, entries);
-        let mut got = data.2.clone();
+        assert_eq!(data.entries, entries);
+        let mut got = data.content_hashes.clone();
         got.sort_unstable();
         assert_eq!(got, hashes);
         assert_eq!(read_segs, segs);
@@ -1002,24 +1001,48 @@ mod segment_tests {
         let mut more = entries.clone();
         more.push(entry(1000));
         let before = pf.num_pages;
-        let (root2, segs2) =
-            append_catalog(&mut pf, &segs, &more, &[], &hashes, &[], t, &[]).unwrap();
+        let (root2, segs2) = append_catalog(
+            &mut pf,
+            &segs,
+            &CatalogRef {
+                entries: &more,
+                content_hashes: &hashes,
+                tokenizer: t,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let written = pf.num_pages - before;
         assert!(
             written <= 4,
             "wrote {written} pages for one appended document"
         );
-        assert_eq!(read_catalog_segments(&mut pf, root2).unwrap().0.0, more);
+        assert_eq!(
+            read_catalog_segments(&mut pf, root2).unwrap().0.entries,
+            more
+        );
         assert_eq!(segs2[0], segs[0]);
 
         // Change one document in the middle: one segment is rewritten.
         let mut edited = more.clone();
         edited[500].num_blocks = 9;
         let before = pf.num_pages;
-        let (root3, _) =
-            append_catalog(&mut pf, &segs2, &edited, &[], &hashes, &[], t, &[]).unwrap();
+        let (root3, _) = append_catalog(
+            &mut pf,
+            &segs2,
+            &CatalogRef {
+                entries: &edited,
+                content_hashes: &hashes,
+                tokenizer: t,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert!(pf.num_pages - before <= 4);
-        assert_eq!(read_catalog_segments(&mut pf, root3).unwrap().0.0, edited);
+        assert_eq!(
+            read_catalog_segments(&mut pf, root3).unwrap().0.entries,
+            edited
+        );
 
         drop(pf);
         let _ = std::fs::remove_file(&path);
@@ -1033,15 +1056,17 @@ mod segment_tests {
         let (root, _) = append_catalog(
             &mut pf,
             &[],
-            &entries,
-            &[],
-            &hashes,
-            &[],
-            TokenizerKind::Word,
-            &[],
+            &CatalogRef {
+                entries: &entries,
+                content_hashes: &hashes,
+                ..Default::default()
+            },
         )
         .unwrap();
-        let mut got = read_catalog_segments(&mut pf, root).unwrap().0.2;
+        let mut got = read_catalog_segments(&mut pf, root)
+            .unwrap()
+            .0
+            .content_hashes;
         got.sort_unstable();
         assert_eq!(got, hashes);
         drop(pf);

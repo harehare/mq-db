@@ -93,7 +93,7 @@ use crate::{
     indexes::{DocumentIndex, TokenizerKind},
     storage::{
         Storage,
-        catalog::{CatalogEntry, CustomTableEntry, ViewEntry},
+        catalog::{CatalogData, CatalogEntry, CatalogRef, CustomTableEntry, ViewEntry},
         codec::{decode_zone_map, encode_zone_map},
         page::{FILE_VERSION, PAGE_SIZE, PageId},
     },

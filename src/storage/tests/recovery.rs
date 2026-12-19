@@ -7,9 +7,7 @@ fn recovery_uses_previous_superblock_when_latest_commit_is_torn() {
 
     let mut storage = Storage::create(&path).unwrap();
     // Generation 2 lives in superblock B and is our known-good state.
-    storage
-        .flush_catalog(&[], &[], &[], &[], TokenizerKind::Word, &[])
-        .unwrap();
+    storage.flush_catalog(&CatalogRef::default()).unwrap();
     let entry = CatalogEntry {
         document_id: 42,
         path: None,
@@ -20,14 +18,10 @@ fn recovery_uses_previous_superblock_when_latest_commit_is_torn() {
     };
     // Generation 3 is published through superblock A.
     storage
-        .flush_catalog(
-            std::slice::from_ref(&entry),
-            &[],
-            &[],
-            &[],
-            TokenizerKind::Word,
-            &[],
-        )
+        .flush_catalog(&CatalogRef {
+            entries: std::slice::from_ref(&entry),
+            ..Default::default()
+        })
         .unwrap();
     drop(storage);
 
@@ -55,7 +49,7 @@ fn recovery_uses_previous_superblock_when_latest_commit_is_torn() {
     drop(file);
 
     let mut recovered = Storage::open(&path).unwrap();
-    let (entries, _, _, _, _, _) = recovered.load_catalog().unwrap();
+    let CatalogData { entries, .. } = recovered.load_catalog().unwrap();
     assert!(
         entries.is_empty(),
         "must retain the previous committed root"
@@ -73,9 +67,7 @@ fn writable_open_after_partial_tail_does_not_corrupt_next_commit() {
     cleanup(&path);
 
     let mut storage = Storage::create(&path).unwrap();
-    storage
-        .flush_catalog(&[], &[], &[], &[], TokenizerKind::Word, &[])
-        .unwrap();
+    storage.flush_catalog(&CatalogRef::default()).unwrap();
     drop(storage);
 
     // A crash mid-append leaves extra bytes past the committed length,
@@ -95,19 +87,15 @@ fn writable_open_after_partial_tail_does_not_corrupt_next_commit() {
         index_start_page: None,
     };
     storage
-        .flush_catalog(
-            std::slice::from_ref(&entry),
-            &[],
-            &[],
-            &[],
-            TokenizerKind::Word,
-            &[],
-        )
+        .flush_catalog(&CatalogRef {
+            entries: std::slice::from_ref(&entry),
+            ..Default::default()
+        })
         .unwrap();
     drop(storage);
 
     let mut reopened = Storage::open_read_only(&path).unwrap();
-    let (entries, _, _, _, _, _) = reopened.load_catalog().unwrap();
+    let CatalogData { entries, .. } = reopened.load_catalog().unwrap();
     assert_eq!(
         entries.len(),
         1,
