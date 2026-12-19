@@ -12,34 +12,6 @@ struct Replacement {
     sync_error: Option<MqdbError>,
 }
 
-/// Creates `tmp` with `existing`'s permissions and group before writing data,
-/// so a replaced store never becomes more readable.
-fn create_like(tmp: &Path, existing: &Path) -> std::io::Result<()> {
-    let Ok(meta) = std::fs::metadata(existing) else {
-        return Ok(());
-    };
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        opts.mode(meta.permissions().mode() & 0o7777);
-    }
-    crate::fsio::open(&opts, tmp)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        // A setgid directory gives `tmp` its own group; restore the original.
-        // If that is not allowed, drop group/other access instead.
-        if std::os::unix::fs::chown(tmp, None, Some(meta.gid())).is_err() {
-            let mode = meta.permissions().mode() & 0o700;
-            return std::fs::set_permissions(tmp, std::fs::Permissions::from_mode(mode));
-        }
-    }
-    // After chown: it can clear setuid/setgid bits.
-    std::fs::set_permissions(tmp, meta.permissions())
-}
-
 impl DocumentStore {
     /// Atomically persists all documents and indexes to `path` via `path.tmp`.
     /// Errors for the store's own backing file; use [`vacuum`](Self::vacuum).
@@ -92,7 +64,7 @@ impl DocumentStore {
         }
 
         let write_result = (|| -> Result<Replacement, MqdbError> {
-            create_like(&tmp_path, path)?;
+            fsio::create_like(&tmp_path, path)?;
             let mut storage = Storage::create(&tmp_path)?;
             let mut entries = Vec::with_capacity(self.documents.len());
 

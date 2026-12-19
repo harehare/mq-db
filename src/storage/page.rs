@@ -50,14 +50,21 @@ const BRANCH_MAGIC: &[u8; 4] = b"MQBR";
 const FIRST_SHARED_PAGE: u32 = 3;
 
 /// Where a branch's shared pages live: pages `3..pages` of its file are read
-/// from `base`, which must still hold the catalog `digest` at `root`.
+/// from `base`, which must still hold the catalog `digest` at `root` and carry
+/// the page-layout id `layout`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BranchRecord {
     pub base: PathBuf,
     pub pages: u32,
     pub root: u32,
     pub digest: u64,
+    pub layout: u64,
 }
+
+/// Where a file header keeps its page-layout id.
+const LAYOUT_AT: usize = PAGE_BODY_SIZE - 8;
+/// Longest chain of branches opened one through another.
+const MAX_BRANCH_DEPTH: usize = 32;
 
 impl BranchRecord {
     fn encode(&self, body: &mut [u8; PAGE_BODY_SIZE]) -> Result<(), MqdbError> {
@@ -68,14 +75,15 @@ impl BranchRecord {
             .as_bytes();
         let len = u16::try_from(path.len())
             .ok()
-            .filter(|l| 20 + 22 + usize::from(*l) <= PAGE_BODY_SIZE)
+            .filter(|l| 20 + 30 + usize::from(*l) <= LAYOUT_AT)
             .ok_or_else(|| invalid_data("the base path of a branch is too long"))?;
         body[20..24].copy_from_slice(BRANCH_MAGIC);
         body[24..28].copy_from_slice(&self.pages.to_le_bytes());
         body[28..32].copy_from_slice(&self.root.to_le_bytes());
         body[32..40].copy_from_slice(&self.digest.to_le_bytes());
-        body[40..42].copy_from_slice(&len.to_le_bytes());
-        body[42..42 + path.len()].copy_from_slice(path);
+        body[40..48].copy_from_slice(&self.layout.to_le_bytes());
+        body[48..50].copy_from_slice(&len.to_le_bytes());
+        body[50..50 + path.len()].copy_from_slice(path);
         Ok(())
     }
 
@@ -85,10 +93,11 @@ impl BranchRecord {
         }
         let u32_at = |at: usize| u32::from_le_bytes(body[at..at + 4].try_into().expect("4 bytes"));
         let len = usize::from(u16::from_le_bytes(
-            body[40..42].try_into().expect("2 bytes"),
+            body[48..50].try_into().expect("2 bytes"),
         ));
         let path = body
-            .get(42..42 + len)
+            .get(50..50 + len)
+            .filter(|_| 50 + len <= LAYOUT_AT)
             .and_then(|b| std::str::from_utf8(b).ok())
             .ok_or_else(|| invalid_data("the branch record in the file header is damaged"))?;
         let record = Self {
@@ -96,6 +105,7 @@ impl BranchRecord {
             pages: u32_at(24),
             root: u32_at(28),
             digest: u64::from_le_bytes(body[32..40].try_into().expect("8 bytes")),
+            layout: u64::from_le_bytes(body[40..48].try_into().expect("8 bytes")),
         };
         if record.pages <= FIRST_SHARED_PAGE || record.root < FIRST_SHARED_PAGE {
             return Err(invalid_data(
@@ -119,6 +129,7 @@ pub(crate) fn read_branch_record(path: &Path) -> Result<Option<BranchRecord>, Mq
 
 fn file_header_body(
     num_pages: u32,
+    layout: u64,
     branch: Option<&BranchRecord>,
 ) -> Result<[u8; PAGE_BODY_SIZE], MqdbError> {
     let mut body = [0u8; PAGE_BODY_SIZE];
@@ -130,6 +141,7 @@ fn file_header_body(
     if let Some(branch) = branch {
         branch.encode(&mut body)?;
     }
+    body[LAYOUT_AT..].copy_from_slice(&layout.to_le_bytes());
     Ok(body)
 }
 
@@ -185,6 +197,9 @@ pub struct PageFile {
     pub(crate) read_log: Option<Vec<u32>>,
     /// For a branch: where its shared pages are and the file they are read from.
     branch: Option<(BranchRecord, Box<PageFile>)>,
+    /// Identifies this file's page layout. Commits append and keep it; every
+    /// rewrite draws a new one. 0 for files that predate it.
+    layout: u64,
 }
 
 impl PageFile {
@@ -205,6 +220,7 @@ impl PageFile {
             wal: None,
             read_log: None,
             branch: None,
+            layout: crate::wal::new_timeline_id(),
         };
         page_file.write_file_header()?;
         Ok(page_file)
@@ -218,10 +234,9 @@ impl PageFile {
         record: BranchRecord,
         base: PageFile,
     ) -> Result<Self, MqdbError> {
-        let file = fsio::open(
-            OpenOptions::new().read(true).write(true).create_new(true),
-            path,
-        )?;
+        // Same mode and group as the base, so the branch is no more readable.
+        fsio::create_like(path, &record.base)?;
+        let file = fsio::open(OpenOptions::new().read(true).write(true), path)?;
         let mut page_file = Self {
             file,
             num_pages: 1,
@@ -230,6 +245,7 @@ impl PageFile {
             wal: None,
             read_log: None,
             branch: Some((record, Box::new(base))),
+            layout: crate::wal::new_timeline_id(),
         };
         page_file.write_file_header()?;
         Ok(page_file)
@@ -266,6 +282,10 @@ impl PageFile {
         u64::from(slot) * PAGE_SIZE as u64
     }
 
+    pub(crate) fn layout(&self) -> u64 {
+        self.layout
+    }
+
     pub(crate) fn branch_record(&self) -> Option<&BranchRecord> {
         self.branch.as_ref().map(|(record, _)| record)
     }
@@ -279,7 +299,7 @@ impl PageFile {
 
     /// Opens the base of a branch and checks it is still the file the branch
     /// was cut from.
-    fn open_base(record: &BranchRecord) -> Result<Box<PageFile>, MqdbError> {
+    fn open_base(record: &BranchRecord, chain: &[PathBuf]) -> Result<Box<PageFile>, MqdbError> {
         let gone = |why: &str| {
             invalid_data(format!(
                 "the base of this branch ({}) {why}; the branch cannot be read. \
@@ -287,8 +307,11 @@ impl PageFile {
                 record.base.display()
             ))
         };
-        let mut base = PageFile::open_read_only(&record.base)
+        let mut base = Self::open_chain(&record.base, false, chain)
             .map_err(|e| gone(&format!("cannot be opened ({e})")))?;
+        if base.layout != record.layout {
+            return Err(gone("has been rewritten"));
+        }
         if base.num_pages < record.pages {
             return Err(gone("is shorter than when the branch was created"));
         }
@@ -311,6 +334,24 @@ impl PageFile {
     }
 
     fn open_with(path: &Path, writable: bool) -> Result<Self, MqdbError> {
+        Self::open_chain(path, writable, &[])
+    }
+
+    /// Opens `path`, whose branch ancestry so far is `chain`, refusing a base
+    /// that is already in it.
+    fn open_chain(path: &Path, writable: bool, chain: &[PathBuf]) -> Result<Self, MqdbError> {
+        if chain
+            .iter()
+            .any(|seen| crate::storage::same_file(seen, path))
+        {
+            return Err(invalid_data(format!(
+                "the branch bases form a cycle at {}",
+                path.display()
+            )));
+        }
+        if chain.len() >= MAX_BRANCH_DEPTH {
+            return Err(invalid_data("too many branches stacked on one another"));
+        }
         let mut file = OpenOptions::new().read(true).write(writable).open(path)?;
         let mut page = [0u8; PAGE_SIZE];
         file.seek(SeekFrom::Start(0))?;
@@ -374,9 +415,16 @@ impl PageFile {
         // Use the physical length: a crash may leave pages past the last commit.
         let physical_pages = u32::try_from(file_len / PAGE_SIZE as u64)
             .map_err(|_| invalid_data("database file has too many pages"))?;
+        let layout = if version == FILE_VERSION {
+            u64::from_le_bytes(body[LAYOUT_AT..].try_into().expect("8 bytes"))
+        } else {
+            0
+        };
         let branch = match record {
             Some(record) => {
-                let base = Self::open_base(&record)?;
+                let mut chain = chain.to_vec();
+                chain.push(path.to_path_buf());
+                let base = Self::open_base(&record, &chain)?;
                 Some((record, base))
             }
             None => None,
@@ -393,6 +441,7 @@ impl PageFile {
             wal: None,
             read_log: None,
             branch,
+            layout,
         })
     }
 
@@ -572,7 +621,7 @@ impl PageFile {
     }
 
     fn write_file_header(&mut self) -> Result<(), MqdbError> {
-        let body = file_header_body(self.num_pages, self.branch.as_ref().map(|(r, _)| r))?;
+        let body = file_header_body(self.num_pages, self.layout, self.branch.as_ref().map(|(r, _)| r))?;
         let page = make_page(PAGE_TYPE_FILE_HEADER, 0, 0, &body);
         self.file.seek(SeekFrom::Start(0))?;
         fsio::write_all(&self.file, &page)?;

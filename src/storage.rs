@@ -793,7 +793,12 @@ impl Storage {
                 "a branch needs the current file format; run any command on the base with `--yes` to migrate it first",
             ));
         }
-        let (generation, _, image) = newest_superblock(&mut base_file)
+        if base_file.layout() == 0 {
+            return Err(invalid_data(
+                "the base predates branch support; vacuum it first to make it branchable",
+            ));
+        }
+        let (generation, slot, image) = newest_superblock(&mut base_file)
             .ok_or_else(|| invalid_data("no valid superblock found"))?;
         let u32_at = |at: usize| {
             u32::from_le_bytes(
@@ -808,13 +813,24 @@ impl Storage {
             pages,
             root,
             digest: catalog_fingerprint(&mut base_file, root)?,
+            layout: base_file.layout(),
         };
-        // The slot the newest commit does not use keeps the base's previous one.
-        let superblocks =
-            [SUPERBLOCK_A, SUPERBLOCK_B].map(|page_id| match base_file.read_page(page_id) {
-                Ok(page) if decode_superblock(page_id, &page, pages).is_some() => page,
+        // The captured commit goes in its own slot, as the base may have
+        // published newer ones since. The other slot keeps an older commit.
+        let superblocks = [SUPERBLOCK_A, SUPERBLOCK_B].map(|page_id| {
+            if page_id == slot {
+                return *image;
+            }
+            match base_file.read_page(page_id) {
+                Ok(page)
+                    if decode_superblock(page_id, &page, pages)
+                        .is_some_and(|(g, _)| g < generation) =>
+                {
+                    page
+                }
                 _ => make_page(PAGE_TYPE_SUPERBLOCK, page_id, 0, &[]),
-            });
+            }
+        });
         let mut lock = DatabaseLock::acquire(path)?;
         let mut page_file = PageFile::create_branch(path, record, base_file)?;
         lock.acquire_inode_lock(path)?;
@@ -826,6 +842,12 @@ impl Storage {
         }
         page_file.share_base_pages()?;
         page_file.sync_all()?;
+        // The new name is durable only once its directory is synced.
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        crate::fsio::sync_dir(dir)?;
         Ok(Self {
             page_file,
             _lock: Some(lock),

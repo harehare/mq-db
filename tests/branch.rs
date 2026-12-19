@@ -136,3 +136,36 @@ fn a_branch_whose_base_was_vacuumed_refuses_to_open() {
     let err = DocumentStore::load(&br).err().expect("must not open");
     assert!(err.to_string().contains("base of this branch"), "{err}");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_branch_is_no_more_readable_than_its_base() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, db) = base_store();
+    std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let br = dir.path().join("exp.mq-db");
+    Storage::create_branch(&db, &br).unwrap();
+    let mode = std::fs::metadata(&br).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+}
+
+#[test]
+fn a_base_rewritten_to_the_same_layout_is_refused() {
+    let (dir, db) = base_store();
+    let br = dir.path().join("exp.mq-db");
+    Storage::create_branch(&db, &br).unwrap();
+    DocumentStore::open(&db).unwrap().vacuum(&db).unwrap();
+    let err = DocumentStore::load(&br).err().expect("must not open");
+    assert!(err.to_string().contains("base of this branch"), "{err}");
+}
+
+#[test]
+fn a_branch_that_replaced_its_own_base_reports_a_cycle() {
+    let (dir, db) = base_store();
+    let br = dir.path().join("exp.mq-db");
+    Storage::create_branch(&db, &br).unwrap();
+    std::fs::rename(&db, dir.path().join("old.mq-db")).unwrap();
+    std::fs::copy(&br, &db).unwrap();
+    let err = DocumentStore::load(&db).err().expect("must not open");
+    assert!(err.to_string().contains("cycle"), "{err}");
+}
