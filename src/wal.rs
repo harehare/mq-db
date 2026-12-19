@@ -35,9 +35,23 @@ use crate::storage::{
 const MAGIC: &[u8; 8] = b"MQDBWAL2";
 const HEADER_LEN: u64 = 40;
 /// First byte of a record.
-mod kind {
-    pub const PAGE: u8 = 1;
-    pub const COMMIT: u8 = 2;
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum Kind {
+    Page = 1,
+    Commit = 2,
+}
+
+impl TryFrom<u8> for Kind {
+    type Error = u8;
+
+    fn try_from(v: u8) -> Result<Self, u8> {
+        match v {
+            1 => Ok(Self::Page),
+            2 => Ok(Self::Commit),
+            other => Err(other),
+        }
+    }
 }
 /// Bytes of a commit payload before its superblock image: generation, unix_millis,
 /// committed_pages, catalog_root, slot, root_digest.
@@ -215,16 +229,16 @@ enum Record {
 impl Record {
     /// `None` for an unknown kind or a payload that does not fit its kind.
     fn decode(kind: u8, payload: &[u8]) -> Option<Self> {
-        match kind {
-            kind::PAGE if payload.len() == 4 + PAGE_SIZE => {
+        match Kind::try_from(kind).ok()? {
+            Kind::Page if payload.len() == 4 + PAGE_SIZE => {
                 let mut d = Decoder::new(payload);
                 let id = d.read_page().ok()?;
                 let mut image = Box::new([0u8; PAGE_SIZE]);
                 image.copy_from_slice(d.read_bytes(PAGE_SIZE).ok()?);
                 Some(Self::Page { id, image })
             }
-            kind::COMMIT => Commit::decode(payload).map(Self::Commit),
-            _ => None,
+            Kind::Commit => Commit::decode(payload).map(Self::Commit),
+            Kind::Page => None,
         }
     }
 }
@@ -516,10 +530,10 @@ impl Writer {
         })
     }
 
-    fn push(&mut self, kind: u8, parts: &[&[u8]]) {
+    fn push(&mut self, kind: Kind, parts: &[&[u8]]) {
         let len: usize = parts.iter().map(|p| p.len()).sum();
         let start = self.buf.len();
-        self.buf.push(kind);
+        self.buf.push(kind as u8);
         self.buf.extend_from_slice(&(len as u32).to_le_bytes());
         for p in parts {
             self.buf.extend_from_slice(p);
@@ -539,7 +553,7 @@ impl Writer {
     pub fn log_page(&mut self, page_id: PageId, image: &[u8; PAGE_SIZE]) -> Result<(), MqdbError> {
         let mut id = Vec::with_capacity(4);
         id.put_page(page_id);
-        self.push(kind::PAGE, &[&id, image]);
+        self.push(Kind::Page, &[&id, image]);
         if self.buf.len() >= 4 << 20 {
             self.drain()?;
         }
@@ -548,7 +562,7 @@ impl Writer {
 
     /// Ends the group and makes it durable.
     pub fn commit(&mut self, c: &Commit) -> Result<(), MqdbError> {
-        self.push(kind::COMMIT, &[&c.encode_fixed(), &c.superblock[..]]);
+        self.push(Kind::Commit, &[&c.encode_fixed(), &c.superblock[..]]);
         stats::WAL_COMMIT.time(|| {
             self.drain()?;
             fsio::sync_data(&self.file)?;
@@ -850,7 +864,7 @@ mod tests {
             let mut fixed = commit(3, 7).encode_fixed();
             // generation 8 | unix_millis 8 | committed_pages 4 | catalog_root 4 | slot 4
             fixed[24..28].copy_from_slice(&bad_slot.to_le_bytes());
-            w.push(kind::COMMIT, &[&fixed, &page(3)[..]]);
+            w.push(Kind::Commit, &[&fixed, &page(3)[..]]);
             w.drain().unwrap();
         }
         let mut g = Groups::open(&p).unwrap();

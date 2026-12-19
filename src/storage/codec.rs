@@ -141,13 +141,31 @@ fn decode_block_type(value: u8) -> Result<BlockType, MqdbError> {
 }
 
 /// Tag byte that starts an encoded [`PropertyValue`].
-mod prop_tag {
-    pub const NULL: u8 = 0x00;
-    pub const STRING: u8 = 0x01;
-    pub const INT: u8 = 0x02;
-    pub const FLOAT: u8 = 0x03;
-    pub const BOOL: u8 = 0x04;
-    pub const ARRAY: u8 = 0x05;
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum PropTag {
+    Null = 0x00,
+    String = 0x01,
+    Int = 0x02,
+    Float = 0x03,
+    Bool = 0x04,
+    Array = 0x05,
+}
+
+impl TryFrom<u8> for PropTag {
+    type Error = u8;
+
+    fn try_from(v: u8) -> Result<Self, u8> {
+        match v {
+            0x00 => Ok(Self::Null),
+            0x01 => Ok(Self::String),
+            0x02 => Ok(Self::Int),
+            0x03 => Ok(Self::Float),
+            0x04 => Ok(Self::Bool),
+            0x05 => Ok(Self::Array),
+            other => Err(other),
+        }
+    }
 }
 
 /// ```text
@@ -161,25 +179,25 @@ mod prop_tag {
 /// ```
 fn encode_property_value(value: &PropertyValue, out: &mut Vec<u8>) {
     match value {
-        PropertyValue::Null => out.put_u8(prop_tag::NULL),
+        PropertyValue::Null => out.put_u8(PropTag::Null as u8),
         PropertyValue::String(s) => {
-            out.put_u8(prop_tag::STRING);
+            out.put_u8(PropTag::String as u8);
             out.put_str_u32(s, "string length");
         }
         PropertyValue::Int(i) => {
-            out.put_u8(prop_tag::INT);
+            out.put_u8(PropTag::Int as u8);
             out.put_i64(*i);
         }
         PropertyValue::Float(f) => {
-            out.put_u8(prop_tag::FLOAT);
+            out.put_u8(PropTag::Float as u8);
             out.put_f64(*f);
         }
         PropertyValue::Bool(b) => {
-            out.put_u8(prop_tag::BOOL);
+            out.put_u8(PropTag::Bool as u8);
             out.put_bool(*b);
         }
         PropertyValue::Array(values) => {
-            out.put_u8(prop_tag::ARRAY);
+            out.put_u8(PropTag::Array as u8);
             out.put_len_u16(values.len(), "array length");
             for value in values {
                 encode_property_value(value, out);
@@ -189,17 +207,20 @@ fn encode_property_value(value: &PropertyValue, out: &mut Vec<u8>) {
 }
 
 fn decode_property_value(decoder: &mut Decoder<'_>) -> Result<PropertyValue, MqdbError> {
-    match decoder.read_u8()? {
-        prop_tag::NULL => Ok(PropertyValue::Null),
-        prop_tag::STRING => Ok(PropertyValue::String(decoder.read_str_u32()?)),
-        prop_tag::INT => Ok(PropertyValue::Int(decoder.read_i64()?)),
-        prop_tag::FLOAT => Ok(PropertyValue::Float(decoder.read_f64()?)),
-        prop_tag::BOOL => match decoder.read_u8()? {
+    let tag = decoder.read_u8()?;
+    match PropTag::try_from(tag)
+        .map_err(|t| invalid_data(format!("unknown property value tag: {t}")))?
+    {
+        PropTag::Null => Ok(PropertyValue::Null),
+        PropTag::String => Ok(PropertyValue::String(decoder.read_str_u32()?)),
+        PropTag::Int => Ok(PropertyValue::Int(decoder.read_i64()?)),
+        PropTag::Float => Ok(PropertyValue::Float(decoder.read_f64()?)),
+        PropTag::Bool => match decoder.read_u8()? {
             0 => Ok(PropertyValue::Bool(false)),
             1 => Ok(PropertyValue::Bool(true)),
             value => Err(invalid_data(format!("invalid bool tag: {value}"))),
         },
-        prop_tag::ARRAY => {
+        PropTag::Array => {
             let count = usize::from(decoder.read_u16()?);
             let mut values = Vec::with_capacity(count);
             for _ in 0..count {
@@ -207,7 +228,6 @@ fn decode_property_value(decoder: &mut Decoder<'_>) -> Result<PropertyValue, Mqd
             }
             Ok(PropertyValue::Array(values))
         }
-        value => Err(invalid_data(format!("unknown property value tag: {value}"))),
     }
 }
 
