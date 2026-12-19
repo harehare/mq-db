@@ -36,6 +36,8 @@ const MAGIC: &[u8; 8] = b"MQDBWAL2";
 const HEADER_LEN: u64 = 40;
 /// A record starts with `kind u8 | len u32`.
 const RECORD_HEAD_LEN: usize = 1 + 4;
+/// The longest payload any record carries: a commit's fixed part and a page image.
+const MAX_RECORD_LEN: usize = COMMIT_FIXED + PAGE_SIZE;
 /// Bytes of the checksum that closes a record.
 const CRC_LEN: usize = 4;
 /// First byte of a record.
@@ -152,7 +154,7 @@ pub struct Commit {
 impl Header {
     fn encode(&self) -> [u8; HEADER_LEN as usize] {
         let mut b = Vec::with_capacity(HEADER_LEN as usize);
-        b.extend_from_slice(MAGIC);
+        b.put_magic(MAGIC);
         b.put_u64(self.timeline.get());
         b.put_generation(self.base_generation);
         b.put_digest(self.base_digest);
@@ -163,10 +165,14 @@ impl Header {
     }
 
     fn decode(b: &[u8]) -> Result<Self, MqdbError> {
-        if b.len() < HEADER_LEN as usize || &b[..MAGIC.len()] != MAGIC {
-            return Err(wal_err("not a write-ahead log"));
+        let not_a_log = || wal_err("not a write-ahead log");
+        if b.len() < HEADER_LEN as usize {
+            return Err(not_a_log());
         }
-        let mut d = Decoder::new(&b[MAGIC.len()..HEADER_LEN as usize]);
+        let mut d = Decoder::new(&b[..HEADER_LEN as usize]);
+        if !d.read_magic(MAGIC)? {
+            return Err(not_a_log());
+        }
         let timeline = Timeline::new(d.read_u64()?);
         let base_generation = d.read_generation()?;
         let base_digest = d.read_digest()?;
@@ -427,7 +433,7 @@ impl Groups {
         let len = Decoder::new(&head[1..])
             .read_u32()
             .expect("a record head holds its length") as usize;
-        if len > PAGE_SIZE + 64 {
+        if len > MAX_RECORD_LEN {
             self.damaged = true;
             return None;
         }
@@ -935,7 +941,7 @@ mod tests {
     #[test]
     fn a_header_for_another_page_size_is_rejected() {
         let mut b = Vec::new();
-        b.extend_from_slice(MAGIC);
+        b.put_magic(MAGIC);
         b.put_u64(1);
         b.put_generation(Generation::new(1));
         b.put_digest(CatalogDigest::new(0));

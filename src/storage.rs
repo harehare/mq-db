@@ -111,7 +111,7 @@ impl Slot {
 
     /// `A` for odd generations, `B` for even ones.
     pub(crate) fn for_generation(generation: Generation) -> Self {
-        if generation.get().is_multiple_of(2) {
+        if generation.is_even() {
             Slot::B
         } else {
             Slot::A
@@ -295,6 +295,16 @@ pub(crate) struct SuperblockFields {
 }
 
 impl SuperblockFields {
+    /// Whether the page carries the superblock magic.
+    pub(crate) fn has_magic(&self) -> bool {
+        self.magic == SUPERBLOCK_MAGIC
+    }
+
+    /// Whether the page was never written as a superblock.
+    pub(crate) fn is_blank(&self) -> bool {
+        self.magic == 0
+    }
+
     pub(crate) fn read(page: &[u8; page::PAGE_SIZE]) -> Option<Self> {
         let mut d = Decoder::new(&page[PAGE_HEADER_SIZE..]);
         Some(Self {
@@ -335,7 +345,7 @@ impl Superblock {
         }
 
         let fields = SuperblockFields::read(page)?;
-        if fields.magic != SUPERBLOCK_MAGIC {
+        if !fields.has_magic() {
             return None;
         }
 
@@ -346,8 +356,8 @@ impl Superblock {
         };
 
         if sb.generation == Generation::ZERO
-            || sb.catalog_root.get() < 3
-            || sb.catalog_root.get() >= sb.committed_pages
+            || !sb.catalog_root.is_data_page()
+            || !sb.catalog_root.is_within(sb.committed_pages)
             || sb.committed_pages > physical_pages
         {
             return None;

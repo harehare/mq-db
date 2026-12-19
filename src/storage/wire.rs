@@ -57,6 +57,8 @@ pub(crate) trait PutBytes {
     fn put_str_u16(&mut self, text: &str, field: &str);
     /// `len u32 | utf-8 bytes`
     fn put_str_u32(&mut self, text: &str, field: &str);
+    /// A format's identifying bytes, written as they are.
+    fn put_magic<const N: usize>(&mut self, magic: &[u8; N]);
     /// A page that must exist: `page u32`.
     fn put_page(&mut self, page: PageId);
     /// An optional page: `page u32`, 0 for `None`.
@@ -127,6 +129,10 @@ impl PutBytes for Vec<u8> {
         self.extend_from_slice(text.as_bytes());
     }
 
+    fn put_magic<const N: usize>(&mut self, magic: &[u8; N]) {
+        self.extend_from_slice(magic);
+    }
+
     fn put_page(&mut self, page: PageId) {
         self.put_u32(page.get());
     }
@@ -180,6 +186,14 @@ impl<'a> Decoder<'a> {
         let bytes = &self.data[self.pos..end];
         self.pos = end;
         Ok(bytes)
+    }
+
+    /// Consumes `N` bytes and says whether they are `magic`.
+    pub(crate) fn read_magic<const N: usize>(
+        &mut self,
+        magic: &[u8; N],
+    ) -> Result<bool, MqdbError> {
+        Ok(&self.read_array::<N>()? == magic)
     }
 
     fn read_array<const N: usize>(&mut self) -> Result<[u8; N], MqdbError> {
@@ -260,6 +274,22 @@ impl<'a> Decoder<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_magic_is_written_as_is_and_checked_on_read() {
+        let mut out = Vec::new();
+        out.put_magic(b"MQXY");
+        out.put_u8(7);
+        assert_eq!(out, b"MQXY\x07");
+
+        let mut d = Decoder::new(&out);
+        assert!(d.read_magic(b"MQXY").unwrap());
+        assert_eq!(d.read_u8().unwrap(), 7);
+
+        let mut d = Decoder::new(&out);
+        assert!(!d.read_magic(b"MQXZ").unwrap());
+        assert!(Decoder::new(b"MQ").read_magic(b"MQXY").is_err());
+    }
 
     #[test]
     fn what_is_put_is_read_back() {

@@ -78,7 +78,7 @@ fn inspect_superblocks(page_file: &mut PageFile, out: &mut Inspection) -> Option
             continue;
         };
         let fields = SuperblockFields::read(&page).expect("a page holds a superblock body");
-        if fields.magic == 0 {
+        if fields.is_blank() {
             states[i] = "unused";
         } else if let Some(sb) = Superblock::decode(slot, &page, page_file.num_pages) {
             let generation = sb.generation;
@@ -88,7 +88,7 @@ fn inspect_superblocks(page_file: &mut PageFile, out: &mut Inspection) -> Option
                 ));
             }
             slots[i] = Some(sb);
-        } else if fields.magic == SUPERBLOCK_MAGIC && fields.committed_pages > page_file.num_pages {
+        } else if fields.has_magic() && fields.committed_pages > page_file.num_pages {
             out.problems.push(format!(
                 "superblock {name} commits {} pages but the file holds {}",
                 fields.committed_pages, page_file.num_pages
@@ -109,7 +109,7 @@ fn inspect_superblocks(page_file: &mut PageFile, out: &mut Inspection) -> Option
         }
     }
     if let Some(newest) = newest
-        && newest.generation > Generation::new(1)
+        && newest.generation > Generation::FIRST
         && states.contains(&"unused")
     {
         out.warnings

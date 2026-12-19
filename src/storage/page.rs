@@ -72,6 +72,16 @@ impl PageId {
         self.0
     }
 
+    /// Whether this is a data page, not the header or a superblock.
+    pub const fn is_data_page(self) -> bool {
+        self.0 >= FIRST_DATA_PAGE
+    }
+
+    /// Whether this page lies inside a file of `num_pages` pages.
+    pub const fn is_within(self, num_pages: u32) -> bool {
+        self.0 < num_pages
+    }
+
     /// A chain pointer as stored on disk: 0 ends the chain.
     pub const fn link(raw: u32) -> Option<Self> {
         if raw == 0 { None } else { Some(Self(raw)) }
@@ -149,6 +159,11 @@ impl Generation {
 
     pub const fn get(self) -> u64 {
         self.0
+    }
+
+    /// Whether this is an even generation.
+    pub const fn is_even(self) -> bool {
+        self.0.is_multiple_of(2)
     }
 
     /// The generation after this one; `None` on overflow.
@@ -307,8 +322,9 @@ fn invalid_data(message: impl Into<String>) -> MqdbError {
 
 /// Marks a header that records a branch's base (see [`BranchRecord`]).
 const BRANCH_MAGIC: &[u8; 4] = b"MQBR";
-/// Pages 0 to 2 (header, superblocks) are never shared with a base.
-const FIRST_SHARED_PAGE: u32 = 3;
+/// Pages 0 to 2 are the header and the two superblocks; data starts here, and
+/// a branch never shares the pages before it with its base.
+const FIRST_DATA_PAGE: u32 = 3;
 
 /// Where a branch's shared pages live: pages `3..pages` of its file are read
 /// from `base`, which must still hold the catalog `digest` at `root` and carry
@@ -356,7 +372,7 @@ impl BranchRecord {
             .filter(|l| FileHeader::LEN + Self::FIXED + usize::from(*l) <= LAYOUT_AT)
             .ok_or_else(|| invalid_data("the base path of a branch is too long"))?;
         let mut out = Vec::with_capacity(Self::FIXED + path.len());
-        out.extend_from_slice(BRANCH_MAGIC);
+        out.put_magic(BRANCH_MAGIC);
         out.put_u32(self.pages);
         out.put_page(self.root);
         out.put_digest(self.digest);
@@ -370,7 +386,7 @@ impl BranchRecord {
     fn decode(body: &[u8]) -> Result<Option<Self>, MqdbError> {
         let damaged = || invalid_data("the branch record in the file header is damaged");
         let mut d = Decoder::new(&body[FileHeader::LEN..LAYOUT_AT]);
-        if d.read_bytes(BRANCH_MAGIC.len())? != BRANCH_MAGIC {
+        if !d.read_magic(BRANCH_MAGIC)? {
             return Ok(None);
         }
         let pages = d.read_u32().map_err(|_| damaged())?;
@@ -390,7 +406,7 @@ impl BranchRecord {
             digest,
             layout,
         };
-        if record.pages <= FIRST_SHARED_PAGE || record.root.get() < FIRST_SHARED_PAGE {
+        if record.pages <= FIRST_DATA_PAGE || !record.root.is_data_page() {
             return Err(damaged());
         }
         Ok(Some(record))
@@ -616,7 +632,7 @@ impl PageFile {
         let Some((record, _)) = &self.branch else {
             return Err(invalid_data("not a branch"));
         };
-        if self.num_pages != FIRST_SHARED_PAGE {
+        if self.num_pages != FIRST_DATA_PAGE {
             return Err(invalid_data("a branch's superblocks must be written first"));
         }
         self.num_pages = record.pages;
@@ -627,14 +643,14 @@ impl PageFile {
     fn skipped(&self) -> u32 {
         self.branch
             .as_ref()
-            .map_or(0, |(r, _)| r.pages - FIRST_SHARED_PAGE)
+            .map_or(0, |(r, _)| r.pages - FIRST_DATA_PAGE)
     }
 
     /// Where `page_id` sits in this file. A branch keeps pages 0 to 2 and then
     /// its own pages, closed up behind them, so it costs no space for the rest.
     fn offset(&self, page_id: PageId) -> u64 {
         let page_id = page_id.get();
-        let slot = if page_id < FIRST_SHARED_PAGE {
+        let slot = if page_id < FIRST_DATA_PAGE {
             page_id
         } else {
             page_id - self.skipped()
@@ -654,7 +670,7 @@ impl PageFile {
     fn is_shared(&self, page_id: PageId) -> bool {
         self.branch
             .as_ref()
-            .is_some_and(|(r, _)| (FIRST_SHARED_PAGE..r.pages).contains(&page_id.get()))
+            .is_some_and(|(r, _)| (FIRST_DATA_PAGE..r.pages).contains(&page_id.get()))
     }
 
     /// Opens the base of a branch and checks it is still the file the branch
@@ -806,7 +822,7 @@ impl PageFile {
             num_pages: physical_pages
                 + branch
                     .as_ref()
-                    .map_or(0, |(r, _)| r.pages - FIRST_SHARED_PAGE),
+                    .map_or(0, |(r, _)| r.pages - FIRST_DATA_PAGE),
             header_dirty: false,
             version,
             wal: None,
@@ -833,7 +849,7 @@ impl PageFile {
 
     /// [`read_page`](Self::read_page) for a look that is not a reference.
     pub(crate) fn probe_page(&mut self, page_id: PageId) -> Result<[u8; PAGE_SIZE], MqdbError> {
-        if page_id.get() >= self.num_pages {
+        if !page_id.is_within(self.num_pages) {
             return Err(invalid_data(format!("page out of bounds: {page_id}")));
         }
 
@@ -867,7 +883,7 @@ impl PageFile {
     }
 
     pub fn write_page(&mut self, page_id: PageId, data: &[u8; PAGE_SIZE]) -> Result<(), MqdbError> {
-        if page_id.get() >= self.num_pages {
+        if !page_id.is_within(self.num_pages) {
             return Err(invalid_data(format!("page out of bounds: {page_id}")));
         }
         if self.is_shared(page_id) {
@@ -888,7 +904,7 @@ impl PageFile {
         page_id: PageId,
         data: &[u8; PAGE_SIZE],
     ) -> Result<(), MqdbError> {
-        if page_id.get() >= self.num_pages {
+        if !page_id.is_within(self.num_pages) {
             return Err(invalid_data(format!("page out of bounds: {page_id}")));
         }
         if self.is_shared(page_id) {
@@ -1004,6 +1020,32 @@ impl PageFile {
         self.file.seek(SeekFrom::Start(0))?;
         fsio::write_all(&self.file, &page)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod id_tests {
+    use super::*;
+
+    #[test]
+    fn only_pages_from_the_third_on_are_data_pages() {
+        assert!(!PageId::new(0).is_data_page());
+        assert!(!PageId::new(2).is_data_page());
+        assert!(PageId::new(3).is_data_page());
+    }
+
+    #[test]
+    fn a_page_is_within_a_file_when_below_its_page_count() {
+        assert!(PageId::new(4).is_within(5));
+        assert!(!PageId::new(5).is_within(5));
+        assert!(!PageId::new(0).is_within(0));
+    }
+
+    #[test]
+    fn generations_alternate_between_even_and_odd() {
+        assert!(!Generation::FIRST.is_even());
+        assert!(Generation::new(2).is_even());
+        assert!(Generation::ZERO.is_even());
     }
 }
 

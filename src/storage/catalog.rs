@@ -457,7 +457,7 @@ pub(crate) fn catalog_fingerprint(
 
 /// Reads the catalog chain rooted at `start_page`.
 pub fn read_catalog_at(pf: &mut PageFile, start_page: PageId) -> Result<CatalogData, MqdbError> {
-    if start_page.get() == 0 || start_page.get() >= pf.num_pages {
+    if start_page.get() == 0 || !start_page.is_within(pf.num_pages) {
         return Err(invalid_data("catalog start page is missing"));
     }
 

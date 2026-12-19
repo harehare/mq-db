@@ -343,7 +343,7 @@ impl HnswIndex {
     /// ```
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(32 + self.vectors.len() * 4 + self.keys.len() * 40);
-        out.extend_from_slice(MAGIC);
+        out.put_magic(MAGIC);
         out.put_u8(FORMAT_VERSION);
         out.put_len_u32(self.dim, "dimension");
         out.put_len_u32(self.params.m, "m");
@@ -381,7 +381,7 @@ impl HnswIndex {
         }
 
         let mut r = Decoder::new(bytes);
-        if r.read_bytes(MAGIC.len()).map_err(short)? != MAGIC {
+        if !r.read_magic(MAGIC).map_err(short)? {
             return Err(bad("bad magic"));
         }
         if r.read_u8().map_err(short)? != FORMAT_VERSION {
