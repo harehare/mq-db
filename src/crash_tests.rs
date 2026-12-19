@@ -6,6 +6,7 @@
 //! the interrupted step, never a mix, and never loses an acknowledged one.
 
 mod disk;
+mod random;
 mod workloads;
 
 use std::collections::BTreeMap;
