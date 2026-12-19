@@ -2,6 +2,7 @@ pub mod catalog;
 pub mod codec;
 pub(crate) mod integrity;
 pub mod page;
+pub(crate) mod wire;
 
 use crate::{
     block::Block,

@@ -1,3 +1,61 @@
+//! The catalog: which documents, tables, views and indexes a store holds, and
+//! where their pages are.
+//!
+//! A catalog is a byte string stored as a chain of `CATALOG` pages (see
+//! `storage::page` for the page layout); the chain's first page is the catalog
+//! root. All integers are little-endian (see `storage::wire`).
+//!
+//! ## Inline layout (up to [`SEGMENT_ENTRIES`] documents)
+//!
+//! ```text
+//! entry_count u32 | entry_count x entry | tail
+//! ```
+//!
+//! ## Segmented layout (more documents)
+//!
+//! The root holds only pointers, so a commit rewrites the segments that changed.
+//!
+//! ```text
+//! root:    SEGMENTED_MARKER u32 (0xFFFF_FFFF) | segment_count u32
+//!          | segment_count x first_page u32 | tail
+//! segment: entry_count u32 | entry_count x entry
+//!          | hash_count u32 | hash_count x (document_id u32, content_hash u64)
+//! ```
+//!
+//! ## entry
+//!
+//! ```text
+//! document_id u32
+//! path:           0 | 1 len u16 | utf-8
+//! first_block_page u32   (0 = none)
+//! num_blocks u32
+//! zone_map:       len u32 | bytes        (see `codec::encode_zone_map`)
+//! index_start_page u32   (0 = none)
+//! ```
+//!
+//! ## tail
+//!
+//! Sections follow in this order. A reader treats a section whose bytes are
+//! missing as empty, so a file written before a section existed still opens;
+//! that is why new sections may only be appended. The last two are written
+//! only when they have content, so other stores stay byte-identical.
+//!
+//! ```text
+//! custom tables:  count u32 | count x (name: len u16 | utf-8,
+//!                     columns: count u16 | count x (len u16 | utf-8),
+//!                     first_row_page u32, last_row_page u32, num_rows u32)
+//! content hashes: count u32 | count x (document_id u32, content_hash u64)
+//! views:          count u32 | count x (name: len u16 | utf-8, sql: len u16 | utf-8)
+//! tokenizer:      u8                      (absent = Word)
+//! vector indexes: count u32 | count x (name, table, column: len u16 | utf-8 each,
+//!                     first_page u32, table_rows u32)
+//! constraints:    count u32 | count x (table name: len u16 | utf-8,
+//!                     not_null: columns, unique: group_count u16 | group_count x columns)
+//!     columns = count u16 | count x column u16
+//! ```
+//!
+//! A page link of 0 means "none": page 0 is the file header, so no chain starts there.
+
 use std::collections::HashSet;
 
 use crate::{
@@ -7,6 +65,7 @@ use crate::{
         PAGE_BODY_SIZE, PAGE_HEADER_SIZE, PAGE_TYPE_CATALOG, PageFile, PageHeader, PageId,
         make_page, parse_page_header,
     },
+    storage::wire::{Decoder, PutBytes},
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -85,107 +144,34 @@ fn invalid_data(message: impl Into<String>) -> MqdbError {
     MqdbError::Storage(message.into())
 }
 
-fn as_u16(value: usize, field: &str) -> u16 {
-    u16::try_from(value).unwrap_or_else(|_| panic!("{field} exceeds u16 range"))
-}
-
-fn as_u32(value: usize, field: &str) -> u32 {
-    u32::try_from(value).unwrap_or_else(|_| panic!("{field} exceeds u32 range"))
-}
-
-struct Decoder<'a> {
-    data: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Decoder<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
-    }
-
-    fn read_exact(&mut self, len: usize) -> Result<&'a [u8], MqdbError> {
-        let end = self
-            .pos
-            .checked_add(len)
-            .ok_or_else(|| invalid_data("byte offset overflow"))?;
-        if end > self.data.len() {
-            return Err(invalid_data("unexpected end of catalog data"));
-        }
-        let bytes = &self.data[self.pos..end];
-        self.pos = end;
-        Ok(bytes)
-    }
-
-    fn read_u8(&mut self) -> Result<u8, MqdbError> {
-        Ok(self.read_exact(1)?[0])
-    }
-
-    fn read_u16(&mut self) -> Result<u16, MqdbError> {
-        let bytes: [u8; 2] = self
-            .read_exact(2)?
-            .try_into()
-            .map_err(|_| invalid_data("failed to read u16"))?;
-        Ok(u16::from_le_bytes(bytes))
-    }
-
-    fn read_u32(&mut self) -> Result<u32, MqdbError> {
-        let bytes: [u8; 4] = self
-            .read_exact(4)?
-            .try_into()
-            .map_err(|_| invalid_data("failed to read u32"))?;
-        Ok(u32::from_le_bytes(bytes))
-    }
-
-    fn read_u64(&mut self) -> Result<u64, MqdbError> {
-        let bytes: [u8; 8] = self
-            .read_exact(8)?
-            .try_into()
-            .map_err(|_| invalid_data("failed to read u64"))?;
-        Ok(u64::from_le_bytes(bytes))
-    }
-
-    fn read_string_u16(&mut self) -> Result<String, MqdbError> {
-        let len = usize::from(self.read_u16()?);
-        let bytes = self.read_exact(len)?;
-        String::from_utf8(bytes.to_vec())
-            .map_err(|e| invalid_data(format!("invalid catalog string UTF-8: {e}")))
-    }
-
-    fn remaining(&self) -> usize {
-        self.data.len() - self.pos
-    }
-}
-
 fn encode_entry(out: &mut Vec<u8>, entry: &CatalogEntry) {
-    out.extend_from_slice(&entry.document_id.to_le_bytes());
+    out.put_u32(entry.document_id);
     match &entry.path {
         Some(path) => {
-            out.push(1);
-            out.extend_from_slice(&as_u16(path.len(), "catalog path length").to_le_bytes());
-            out.extend_from_slice(path.as_bytes());
+            out.put_bool(true);
+            out.put_str_u16(path, "catalog path length");
         }
-        None => out.push(0),
+        None => out.put_bool(false),
     }
-    out.extend_from_slice(&PageId::raw_link(entry.first_block_page).to_le_bytes());
-    out.extend_from_slice(&entry.num_blocks.to_le_bytes());
-    out.extend_from_slice(&as_u32(entry.zone_map_bytes.len(), "zone map length").to_le_bytes());
+    out.put_page_link(entry.first_block_page);
+    out.put_u32(entry.num_blocks);
+    out.put_len_u32(entry.zone_map_bytes.len(), "zone map length");
     out.extend_from_slice(&entry.zone_map_bytes);
-    out.extend_from_slice(&PageId::raw_link(entry.index_start_page).to_le_bytes());
+    out.put_page_link(entry.index_start_page);
 }
 
 fn decode_entry(decoder: &mut Decoder<'_>) -> Result<CatalogEntry, MqdbError> {
     let document_id = decoder.read_u32()?;
     let path = match decoder.read_u8()? {
         0 => None,
-        1 => Some(decoder.read_string_u16()?),
+        1 => Some(decoder.read_str_u16()?),
         value => return Err(invalid_data(format!("invalid path presence tag: {value}"))),
     };
-    let first_block_page = PageId::link(decoder.read_u32()?);
+    let first_block_page = decoder.read_page_link()?;
     let num_blocks = decoder.read_u32()?;
-    let zone_map_len = usize::try_from(decoder.read_u32()?)
-        .map_err(|_| invalid_data("zone map length exceeds usize range"))?;
-    let zone_map_bytes = decoder.read_exact(zone_map_len)?.to_vec();
-    let index_start_page = PageId::link(decoder.read_u32()?);
+    let zone_map_len = decoder.read_count_u32("zone map length")?;
+    let zone_map_bytes = decoder.read_bytes(zone_map_len)?.to_vec();
+    let index_start_page = decoder.read_page_link()?;
     Ok(CatalogEntry {
         document_id,
         path,
@@ -198,7 +184,7 @@ fn decode_entry(decoder: &mut Decoder<'_>) -> Result<CatalogEntry, MqdbError> {
 
 fn serialize_catalog(catalog: &CatalogRef) -> Vec<u8> {
     let mut out = Vec::new();
-    out.extend_from_slice(&as_u32(catalog.entries.len(), "catalog entry count").to_le_bytes());
+    out.put_len_u32(catalog.entries.len(), "catalog entry count");
     for entry in catalog.entries {
         encode_entry(&mut out, entry);
     }
@@ -216,38 +202,34 @@ fn serialize_tail(out: &mut Vec<u8>, catalog: &CatalogRef) {
         vector_indexes,
         ..
     } = *catalog;
-    out.extend_from_slice(&as_u32(custom_tables.len(), "custom table count").to_le_bytes());
+    out.put_len_u32(custom_tables.len(), "custom table count");
     for ct in custom_tables {
-        out.extend_from_slice(&as_u16(ct.name.len(), "table name length").to_le_bytes());
-        out.extend_from_slice(ct.name.as_bytes());
-        out.extend_from_slice(&as_u16(ct.columns.len(), "column count").to_le_bytes());
+        out.put_str_u16(&ct.name, "table name length");
+        out.put_len_u16(ct.columns.len(), "column count");
         for col in &ct.columns {
-            out.extend_from_slice(&as_u16(col.len(), "column name length").to_le_bytes());
-            out.extend_from_slice(col.as_bytes());
+            out.put_str_u16(col, "column name length");
         }
-        out.extend_from_slice(&PageId::raw_link(ct.first_row_page).to_le_bytes());
-        out.extend_from_slice(&PageId::raw_link(ct.last_row_page).to_le_bytes());
-        out.extend_from_slice(&ct.num_rows.to_le_bytes());
+        out.put_page_link(ct.first_row_page);
+        out.put_page_link(ct.last_row_page);
+        out.put_u32(ct.num_rows);
     }
 
     // Trailing optional sections, read only if bytes remain, so older blobs parse.
-    out.extend_from_slice(&as_u32(content_hashes.len(), "content hash count").to_le_bytes());
+    out.put_len_u32(content_hashes.len(), "content hash count");
     for (document_id, hash) in content_hashes {
-        out.extend_from_slice(&document_id.to_le_bytes());
-        out.extend_from_slice(&hash.to_le_bytes());
+        out.put_u32(*document_id);
+        out.put_u64(*hash);
     }
 
     // Views: name -> SELECT text.
-    out.extend_from_slice(&as_u32(views.len(), "view count").to_le_bytes());
+    out.put_len_u32(views.len(), "view count");
     for view in views {
-        out.extend_from_slice(&as_u16(view.name.len(), "view name length").to_le_bytes());
-        out.extend_from_slice(view.name.as_bytes());
-        out.extend_from_slice(&as_u16(view.sql.len(), "view sql length").to_le_bytes());
-        out.extend_from_slice(view.sql.as_bytes());
+        out.put_str_u16(&view.name, "view name length");
+        out.put_str_u16(&view.sql, "view sql length");
     }
 
     // Store's tokenizer choice, one tag byte, absent in older blobs.
-    out.push(tokenizer.to_u8());
+    out.put_u8(tokenizer.to_u8());
 
     // Trailing sections, written only if present, so other stores stay
     // byte-identical to older ones. Constraints follow the vector indexes.
@@ -256,25 +238,21 @@ fn serialize_tail(out: &mut Vec<u8>, catalog: &CatalogRef) {
         .filter(|t| !t.not_null.is_empty() || !t.unique.is_empty())
         .collect();
     if !vector_indexes.is_empty() || !constrained.is_empty() {
-        out.extend_from_slice(&as_u32(vector_indexes.len(), "vector index count").to_le_bytes());
+        out.put_len_u32(vector_indexes.len(), "vector index count");
         for vi in vector_indexes {
             for text in [&vi.name, &vi.table, &vi.column] {
-                out.extend_from_slice(
-                    &as_u16(text.len(), "vector index name length").to_le_bytes(),
-                );
-                out.extend_from_slice(text.as_bytes());
+                out.put_str_u16(text, "vector index name length");
             }
-            out.extend_from_slice(&vi.first_page.get().to_le_bytes());
-            out.extend_from_slice(&vi.table_rows.to_le_bytes());
+            out.put_page(vi.first_page);
+            out.put_u32(vi.table_rows);
         }
     }
     if !constrained.is_empty() {
-        out.extend_from_slice(&as_u32(constrained.len(), "constrained table count").to_le_bytes());
+        out.put_len_u32(constrained.len(), "constrained table count");
         for ct in constrained {
-            out.extend_from_slice(&as_u16(ct.name.len(), "table name length").to_le_bytes());
-            out.extend_from_slice(ct.name.as_bytes());
+            out.put_str_u16(&ct.name, "table name length");
             encode_columns(out, &ct.not_null);
-            out.extend_from_slice(&as_u16(ct.unique.len(), "unique group count").to_le_bytes());
+            out.put_len_u16(ct.unique.len(), "unique group count");
             for group in &ct.unique {
                 encode_columns(out, group);
             }
@@ -283,9 +261,9 @@ fn serialize_tail(out: &mut Vec<u8>, catalog: &CatalogRef) {
 }
 
 fn encode_columns(out: &mut Vec<u8>, columns: &[usize]) {
-    out.extend_from_slice(&as_u16(columns.len(), "constraint column count").to_le_bytes());
+    out.put_len_u16(columns.len(), "constraint column count");
     for &column in columns {
-        out.extend_from_slice(&as_u16(column, "constraint column").to_le_bytes());
+        out.put_len_u16(column, "constraint column");
     }
 }
 
@@ -399,7 +377,7 @@ pub fn append_catalog(
     let mut segments: Vec<CatalogSegment> = Vec::new();
     for (index, chunk) in entries.chunks(SEGMENT_ENTRIES).enumerate() {
         let mut bytes = Vec::new();
-        bytes.extend_from_slice(&as_u32(chunk.len(), "segment entry count").to_le_bytes());
+        bytes.put_len_u32(chunk.len(), "segment entry count");
         let mut chunk_hashes = Vec::new();
         for entry in chunk {
             encode_entry(&mut bytes, entry);
@@ -407,10 +385,10 @@ pub fn append_catalog(
                 chunk_hashes.push((entry.document_id, h));
             }
         }
-        bytes.extend_from_slice(&as_u32(chunk_hashes.len(), "segment hash count").to_le_bytes());
+        bytes.put_len_u32(chunk_hashes.len(), "segment hash count");
         for (id, h) in &chunk_hashes {
-            bytes.extend_from_slice(&id.to_le_bytes());
-            bytes.extend_from_slice(&h.to_le_bytes());
+            bytes.put_u32(*id);
+            bytes.put_u64(*h);
         }
         match previous.get(index) {
             Some(prev) if prev.bytes == bytes => segments.push(prev.clone()),
@@ -426,10 +404,10 @@ pub fn append_catalog(
     orphans.sort_unstable();
 
     let mut root = Vec::new();
-    root.extend_from_slice(&SEGMENTED_MARKER.to_le_bytes());
-    root.extend_from_slice(&as_u32(segments.len(), "catalog segment count").to_le_bytes());
+    root.put_u32(SEGMENTED_MARKER);
+    root.put_len_u32(segments.len(), "catalog segment count");
     for seg in &segments {
-        root.extend_from_slice(&seg.first_page.get().to_le_bytes());
+        root.put_page(seg.first_page);
     }
     serialize_tail(
         &mut root,
@@ -463,7 +441,7 @@ pub(crate) fn catalog_fingerprint(pf: &mut PageFile, root: PageId) -> Result<u64
     hasher.update((root_bytes.len() as u64).to_le_bytes());
     hasher.update(&root_bytes);
     for _ in 0..seg_count {
-        let seg = read_chain(pf, PageId::new(decoder.read_u32()?))?;
+        let seg = read_chain(pf, decoder.read_page()?)?;
         hasher.update((seg.len() as u64).to_le_bytes());
         hasher.update(&seg);
     }
@@ -544,11 +522,10 @@ pub fn read_catalog_segments(
     let mut seg_hashes: Vec<(u32, u64)> = Vec::new();
 
     if entry_count == SEGMENTED_MARKER {
-        let seg_count = usize::try_from(decoder.read_u32()?)
-            .map_err(|_| invalid_data("catalog segment count exceeds usize range"))?;
+        let seg_count = decoder.read_count_u32("catalog segment count")?;
         let mut pages = Vec::new();
         for _ in 0..seg_count {
-            pages.push(PageId::new(decoder.read_u32()?));
+            pages.push(decoder.read_page()?);
         }
         for first_page in pages {
             let seg_bytes = read_chain(pf, first_page)?;
@@ -561,7 +538,7 @@ pub fn read_catalog_segments(
             for _ in 0..hash_count {
                 seg_hashes.push((seg.read_u32()?, seg.read_u64()?));
             }
-            let used = seg.pos;
+            let used = seg.position();
             segments.push(CatalogSegment {
                 first_page,
                 bytes: seg_bytes[..used].to_vec(),
@@ -577,18 +554,17 @@ pub fn read_catalog_segments(
     }
 
     let mut custom_tables = if decoder.remaining() >= 4 {
-        let count = usize::try_from(decoder.read_u32()?)
-            .map_err(|_| invalid_data("custom table count exceeds usize range"))?;
+        let count = decoder.read_count_u32("custom table count")?;
         let mut tables = Vec::with_capacity(count.min(decoder.remaining()));
         for _ in 0..count {
-            let name = decoder.read_string_u16()?;
+            let name = decoder.read_str_u16()?;
             let num_cols = usize::from(decoder.read_u16()?);
             let mut columns = Vec::with_capacity(num_cols);
             for _ in 0..num_cols {
-                columns.push(decoder.read_string_u16()?);
+                columns.push(decoder.read_str_u16()?);
             }
-            let first_row_page = PageId::link(decoder.read_u32()?);
-            let last_row_page = PageId::link(decoder.read_u32()?);
+            let first_row_page = decoder.read_page_link()?;
+            let last_row_page = decoder.read_page_link()?;
             let num_rows = decoder.read_u32()?;
             tables.push(CustomTableEntry {
                 name,
@@ -606,8 +582,7 @@ pub fn read_catalog_segments(
     };
 
     let content_hashes = if decoder.remaining() >= 4 {
-        let count = usize::try_from(decoder.read_u32()?)
-            .map_err(|_| invalid_data("content hash count exceeds usize range"))?;
+        let count = decoder.read_count_u32("content hash count")?;
         let mut hashes = Vec::with_capacity(count.min(decoder.remaining()));
         for _ in 0..count {
             let document_id = decoder.read_u32()?;
@@ -626,12 +601,11 @@ pub fn read_catalog_segments(
     };
 
     let views = if decoder.remaining() >= 4 {
-        let count = usize::try_from(decoder.read_u32()?)
-            .map_err(|_| invalid_data("view count exceeds usize range"))?;
+        let count = decoder.read_count_u32("view count")?;
         let mut views = Vec::with_capacity(count.min(decoder.remaining()));
         for _ in 0..count {
-            let name = decoder.read_string_u16()?;
-            let sql = decoder.read_string_u16()?;
+            let name = decoder.read_str_u16()?;
+            let sql = decoder.read_str_u16()?;
             views.push(ViewEntry { name, sql });
         }
         views
@@ -648,13 +622,12 @@ pub fn read_catalog_segments(
 
     let mut vector_indexes = Vec::new();
     if decoder.remaining() >= 4 {
-        let count = usize::try_from(decoder.read_u32()?)
-            .map_err(|_| invalid_data("vector index count exceeds usize range"))?;
+        let count = decoder.read_count_u32("vector index count")?;
         for _ in 0..count {
-            let name = decoder.read_string_u16()?;
-            let table = decoder.read_string_u16()?;
-            let column = decoder.read_string_u16()?;
-            let first_page = PageId::new(decoder.read_u32()?);
+            let name = decoder.read_str_u16()?;
+            let table = decoder.read_str_u16()?;
+            let column = decoder.read_str_u16()?;
+            let first_page = decoder.read_page()?;
             let table_rows = decoder.read_u32()?;
             vector_indexes.push(VectorIndexEntry {
                 name,
@@ -670,7 +643,7 @@ pub fn read_catalog_segments(
     if decoder.remaining() >= 4 {
         let count = decoder.read_u32()?;
         for _ in 0..count {
-            let name = decoder.read_string_u16()?;
+            let name = decoder.read_str_u16()?;
             let table = custom_tables
                 .iter_mut()
                 .find(|t| t.name == name)
@@ -725,13 +698,17 @@ mod tests {
     /// like on disk, to confirm `read_catalog` still parses them.
     fn serialize_catalog_pre_hash_format(entries: &[CatalogEntry]) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(&as_u32(entries.len(), "entry count").to_le_bytes());
+        out.extend_from_slice(
+            &crate::storage::wire::len_u32(entries.len(), "entry count").to_le_bytes(),
+        );
         for entry in entries {
             out.extend_from_slice(&entry.document_id.to_le_bytes());
             match &entry.path {
                 Some(path) => {
                     out.push(1);
-                    out.extend_from_slice(&as_u16(path.len(), "path len").to_le_bytes());
+                    out.extend_from_slice(
+                        &crate::storage::wire::len_u16(path.len(), "path len").to_le_bytes(),
+                    );
                     out.extend_from_slice(path.as_bytes());
                 }
                 None => out.push(0),
@@ -739,14 +716,15 @@ mod tests {
             out.extend_from_slice(&PageId::raw_link(entry.first_block_page).to_le_bytes());
             out.extend_from_slice(&entry.num_blocks.to_le_bytes());
             out.extend_from_slice(
-                &as_u32(entry.zone_map_bytes.len(), "zone map len").to_le_bytes(),
+                &crate::storage::wire::len_u32(entry.zone_map_bytes.len(), "zone map len")
+                    .to_le_bytes(),
             );
             out.extend_from_slice(&entry.zone_map_bytes);
             out.extend_from_slice(&PageId::raw_link(entry.index_start_page).to_le_bytes());
         }
         // Pre-migration files always had a (possibly empty) custom-table
         // count here, but no bytes at all after it.
-        out.extend_from_slice(&as_u32(0, "table count").to_le_bytes());
+        out.extend_from_slice(&crate::storage::wire::len_u32(0, "table count").to_le_bytes());
         out
     }
 
