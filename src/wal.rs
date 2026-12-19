@@ -716,8 +716,16 @@ mod tests {
         assert_eq!(last_commit(&p).unwrap().unwrap().generation, 2);
     }
 
-    #[test]
-    fn header_damage_and_foreign_files_are_rejected() {
+    /// Flipping a byte anywhere in the header is caught: the magic by its own
+    /// check, every other field by the checksum.
+    #[rstest::rstest]
+    #[case::magic(0)]
+    #[case::timeline(8)]
+    #[case::base_generation(16)]
+    #[case::base_digest(24)]
+    #[case::page_size(32)]
+    #[case::checksum(36)]
+    fn a_damaged_header_field_is_rejected(#[case] offset: usize) {
         let (_d, p) = tmp();
         create(
             &p,
@@ -729,9 +737,14 @@ mod tests {
         )
         .unwrap();
         let mut b = std::fs::read(&p).unwrap();
-        b[9] ^= 1;
+        b[offset] ^= 1;
         std::fs::write(&p, &b).unwrap();
         assert!(read_header(&p).is_err());
+    }
+
+    #[test]
+    fn foreign_files_are_rejected_and_never_overwritten() {
+        let (_d, p) = tmp();
         std::fs::write(
             &p,
             b"definitely not a log, but long enough to read a header from",

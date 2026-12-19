@@ -483,3 +483,45 @@ fn migrating_v9_keeps_constraints_and_moves_past_older_writers() {
     assert!(engine.execute("INSERT INTO users VALUES ('1')").is_err());
     cleanup(&path);
 }
+
+/// Every version this build reads is readable with `load`, and only the current
+/// one is opened for writing in place; the rest are told to migrate.
+#[rstest::rstest]
+fn only_the_current_version_opens_for_writing(
+    #[values(
+        FormatVersion::V4,
+        FormatVersion::V5,
+        FormatVersion::V6,
+        FormatVersion::V7,
+        FormatVersion::V8,
+        FormatVersion::V9,
+        FormatVersion::V10,
+        FormatVersion::V11
+    )]
+    version: FormatVersion,
+) {
+    let path = test_file_path(&format!("readable-v{version}"));
+    cleanup(&path);
+    let mut store = DocumentStore::new();
+    store.add_str("# A\n").unwrap();
+    store.save(&path).unwrap();
+    patch_version(&path, version.get());
+
+    assert_eq!(DocumentStore::file_version(&path).unwrap(), version.get());
+    assert_eq!(DocumentStore::load(&path).unwrap().documents().len(), 1);
+    match DocumentStore::open(&path) {
+        Ok(_) => assert!(version.is_current(), "v{version} must not open for writing"),
+        Err(e) => {
+            assert!(!version.is_current(), "{e}");
+            assert!(e.to_string().contains("migrate"), "{e}");
+        }
+    }
+    cleanup(&path);
+}
+
+/// The values above must cover every readable version, so a new one is not
+/// silently left untested.
+#[test]
+fn the_version_sweep_covers_every_readable_version() {
+    assert_eq!(FormatVersion::readable().len(), 8);
+}
