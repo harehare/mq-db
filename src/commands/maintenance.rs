@@ -41,6 +41,7 @@ pub(crate) fn stats(args: StatsArgs) -> anyhow::Result<()> {
 
     println!("\n  Block types");
     println!("  {}", "─".repeat(56));
+
     for (bt, count) in &stats.block_type_counts {
         let pct = count * 100 / stats.blocks.max(1);
         let b = bar(*count, max_type, 20);
@@ -61,6 +62,7 @@ pub(crate) fn stats(args: StatsArgs) -> anyhow::Result<()> {
 
         println!("\n  Code languages");
         println!("  {}", "─".repeat(56));
+
         for (lang, count) in &stats.code_lang_counts {
             let pct = count * 100 / total_code.max(1);
             let b = bar(*count, max_lang, 20);
@@ -74,11 +76,14 @@ pub(crate) fn stats(args: StatsArgs) -> anyhow::Result<()> {
 pub(crate) fn check(args: CheckArgs) -> anyhow::Result<()> {
     let CheckArgs { db, format } = args;
     let report = mq_db::backup::check(&db);
+
     match format {
         StatsFormat::Json => println!("{}", serde_json::to_string(&report)?),
         StatsFormat::Table => {
             println!("  Store         {}", report.path);
+
             let show = |v: Option<String>| v.unwrap_or_else(|| "-".into());
+
             println!(
                 "  Format        {}",
                 show(report.store_format.map(|v| format!("v{v}")))
@@ -100,18 +105,23 @@ pub(crate) fn check(args: CheckArgs) -> anyhow::Result<()> {
                 show(report.committed_pages.map(|v| v.to_string())),
                 show(report.physical_pages.map(|v| v.to_string()))
             );
+
             if let Some([a, b]) = report.superblocks {
                 println!("  Superblocks   A {a}, B {b}");
             }
+
             if let Some(n) = report.unreachable_pages {
                 println!("  Unreachable   {n}");
             }
+
             if let Some(w) = &report.wal {
                 println!("  Log           timeline {} ({})", w.timeline, w.state);
             }
+
             for w in &report.warnings {
                 println!("  WARNING  {w}");
             }
+
             if report.ok {
                 println!("\n  OK");
             } else {
@@ -132,19 +142,24 @@ pub(crate) fn check(args: CheckArgs) -> anyhow::Result<()> {
 pub(crate) fn vacuum(args: VacuumArgs) -> anyhow::Result<()> {
     let VacuumArgs { db, backup_to } = args;
     let mut store = open_store_for_sql(&db)?;
+
     let report = store
         .vacuum(&db)
         .map_err(|e| anyhow::anyhow!("Failed to vacuum store: {}", e))?;
     let reclaimed = report.bytes_reclaimed();
+
     println!("  Pages before   {}", report.pages_before);
     println!("  Pages after    {}", report.pages_after);
     println!("  Reclaimed      {}", format_bytes(reclaimed));
+
     drop(store);
 
     let logged = mq_db::wal::path_for(&db).exists();
+
     match backup_to {
         Some(to) => {
             let (info, logs) = super::backup::backup_and_archive(&db, &to)?;
+
             println!(
                 "  Base backup    {} (generation {}) in {}",
                 info.file,
