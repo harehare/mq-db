@@ -251,7 +251,12 @@ impl PageFile {
             branch: Some((record, Box::new(base))),
             layout: crate::wal::new_timeline_id(),
         };
-        page_file.write_file_header()?;
+        // The file is ours from here on; a failed open above leaves `path` alone.
+        if let Err(e) = page_file.write_file_header() {
+            drop(page_file);
+            let _ = fsio::remove_file(path);
+            return Err(e);
+        }
         Ok(page_file)
     }
 

@@ -214,3 +214,20 @@ fn the_deepest_accepted_branch_reopens_and_the_next_leaves_no_file() {
     }
     assert!(depth > 1);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_failed_branch_leaves_an_existing_destination_alone() {
+    let (dir, db) = base_store();
+
+    let taken = dir.path().join("taken.mq-db");
+    Storage::create_branch(&db, &taken).unwrap();
+    let before = std::fs::read(&taken).unwrap();
+    assert!(Storage::create_branch(&db, &taken).is_err());
+    assert_eq!(std::fs::read(&taken).unwrap(), before);
+
+    let link = dir.path().join("dangling.mq-db");
+    std::os::unix::fs::symlink(dir.path().join("missing"), &link).unwrap();
+    assert!(Storage::create_branch(&db, &link).is_err());
+    assert!(std::fs::symlink_metadata(&link).is_ok());
+}

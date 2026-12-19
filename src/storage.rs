@@ -832,9 +832,7 @@ impl Storage {
             }
         });
         let mut lock = DatabaseLock::acquire(path)?;
-        let mut page_file = PageFile::create_branch(path, record, base_file).inspect_err(|_| {
-            let _ = crate::fsio::remove_file(path);
-        })?;
+        let mut page_file = PageFile::create_branch(path, record, base_file)?;
         let init = (|| {
             lock.acquire_inode_lock(path)?;
             for page_id in [SUPERBLOCK_A, SUPERBLOCK_B] {
