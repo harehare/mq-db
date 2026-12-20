@@ -3,7 +3,7 @@
 use super::aggregate::is_aggregate_name;
 use super::analysis::collect_column_names;
 use super::compiled::CompiledExpr;
-use super::datetime::eval_extract;
+use super::datetime::extract_value;
 use super::fts::{Bm25CorpusScope, QUERY_TABLE_BM25, QUERY_TABLE_TOKENIZERS, TokenizerScope};
 use super::limits;
 use super::pattern::{compile_regex, like_match_str};
@@ -26,7 +26,7 @@ pub(super) fn retain_matching(rows: &mut Vec<Row>, pred: &Expr) {
 }
 
 /// SQL truth value of `v`: `None` is unknown, i.e. `NULL`.
-fn truth(v: &Value) -> Option<bool> {
+pub(super) fn truth(v: &Value) -> Option<bool> {
     (!v.is_null()).then(|| v.is_truthy())
 }
 
@@ -89,7 +89,7 @@ pub(super) fn in_values(val: &Value, items: impl Iterator<Item = Value>, negated
     }
 }
 
-fn lowercase(v: Value) -> Value {
+pub(super) fn lowercase(v: Value) -> Value {
     match v {
         Value::Str(s) => Value::str(s.to_lowercase()),
         other => other,
@@ -97,7 +97,7 @@ fn lowercase(v: Value) -> Value {
 }
 
 /// `a IS NOT DISTINCT FROM b`: equal, counting two `NULL`s as equal.
-fn null_safe_eq(a: &Value, b: &Value) -> bool {
+pub(super) fn null_safe_eq(a: &Value, b: &Value) -> bool {
     match (a.is_null(), b.is_null()) {
         (true, true) => true,
         (false, false) => a.sql_eq(b),
@@ -217,7 +217,7 @@ pub(super) fn eval_expr(expr: &Expr, row: &Row) -> Value {
         Expr::Position { expr, r#in } => eval_position(expr, r#in, row),
         Expr::Ceil { expr, field } => eval_ceil_floor(expr, field, row, true),
         Expr::Floor { expr, field } => eval_ceil_floor(expr, field, row, false),
-        Expr::Extract { field, expr, .. } => eval_extract(field, expr, row),
+        Expr::Extract { field, expr, .. } => extract_value(field, &eval_expr(expr, row)),
         // Subqueries are pre-resolved by resolve_subqueries before eval
         _ => Value::Null,
     }
@@ -298,31 +298,43 @@ fn eval_trim(
     trim_characters: &Option<Vec<Expr>>,
     row: &Row,
 ) -> Value {
-    let s = match eval_expr(expr, row).as_str() {
-        Some(s) => s.to_string(),
-        None => return Value::Null,
+    trim_value(
+        &eval_expr(expr, row),
+        trim_where,
+        trim_what.as_ref().map(|w| eval_expr(w, row)),
+        trim_characters
+            .as_ref()
+            .map(|cs| cs.iter().map(|e| eval_expr(e, row)).collect()),
+    )
+}
+
+/// `TRIM`: `what` wins over `characters`; with neither, whitespace is trimmed.
+pub(super) fn trim_value(
+    v: &Value,
+    trim_where: &Option<TrimWhereField>,
+    what: Option<Value>,
+    characters: Option<Vec<Value>>,
+) -> Value {
+    let Some(s) = v.as_str() else {
+        return Value::Null;
     };
-    let chars: Vec<char> = if let Some(w) = trim_what {
-        eval_expr(w, row)
-            .as_str()
-            .map(|s| s.chars().collect())
-            .unwrap_or_default()
-    } else if let Some(cs) = trim_characters {
+    let chars: Vec<char> = if let Some(w) = what {
+        w.as_str().map(|s| s.chars().collect()).unwrap_or_default()
+    } else if let Some(cs) = characters {
         cs.iter()
-            .filter_map(|e| eval_expr(e, row).as_str().map(|s| s.to_string()))
-            .collect::<String>()
-            .chars()
+            .filter_map(Value::as_str)
+            .flat_map(str::chars)
             .collect()
     } else {
         vec![' ', '\t', '\n', '\r']
     };
     let is_trim_char = |c: char| chars.contains(&c);
     let trimmed = match trim_where {
-        Some(TrimWhereField::Leading) => s.trim_start_matches(is_trim_char).to_string(),
-        Some(TrimWhereField::Trailing) => s.trim_end_matches(is_trim_char).to_string(),
-        _ => s.trim_matches(is_trim_char).to_string(),
+        Some(TrimWhereField::Leading) => s.trim_start_matches(is_trim_char),
+        Some(TrimWhereField::Trailing) => s.trim_end_matches(is_trim_char),
+        _ => s.trim_matches(is_trim_char),
     };
-    Value::str(trimmed)
+    Value::str(trimmed.to_string())
 }
 
 fn eval_substring(
@@ -331,19 +343,21 @@ fn eval_substring(
     substring_for: &Option<Box<Expr>>,
     row: &Row,
 ) -> Value {
-    let s = match eval_expr(expr, row).as_str() {
-        Some(s) => s.to_string(),
-        None => return Value::Null,
+    substring_value(
+        &eval_expr(expr, row),
+        substring_from.as_ref().map(|e| eval_expr(e, row)),
+        substring_for.as_ref().map(|e| eval_expr(e, row)),
+    )
+}
+
+pub(super) fn substring_value(v: &Value, from: Option<Value>, take: Option<Value>) -> Value {
+    let Some(s) = v.as_str() else {
+        return Value::Null;
     };
     let chars: Vec<char> = s.chars().collect();
     let len = chars.len() as i64;
-    let start_1based = substring_from
-        .as_ref()
-        .map(|e| eval_expr(e, row).as_i64().unwrap_or(1))
-        .unwrap_or(1);
-    let take = substring_for
-        .as_ref()
-        .map(|e| eval_expr(e, row).as_i64().unwrap_or(len));
+    let start_1based = from.map_or(1, |v| v.as_i64().unwrap_or(1));
+    let take = take.map(|v| v.as_i64().unwrap_or(len));
     // 1-based; a start before 1 consumes from the length.
     let start_0based = (start_1based - 1).max(0) as usize;
     let end_0based = match take {
@@ -360,8 +374,10 @@ fn eval_substring(
 }
 
 fn eval_position(expr: &Expr, r#in: &Expr, row: &Row) -> Value {
-    let needle = eval_expr(expr, row);
-    let haystack = eval_expr(r#in, row);
+    position_value(&eval_expr(expr, row), &eval_expr(r#in, row))
+}
+
+pub(super) fn position_value(needle: &Value, haystack: &Value) -> Value {
     match (needle.as_str(), haystack.as_str()) {
         (Some(needle), Some(haystack)) => {
             let hay_chars: Vec<char> = haystack.chars().collect();
@@ -379,9 +395,12 @@ fn eval_position(expr: &Expr, r#in: &Expr, row: &Row) -> Value {
 }
 
 fn eval_ceil_floor(expr: &Expr, field: &CeilFloorKind, row: &Row, is_ceil: bool) -> Value {
-    let n = match eval_expr(expr, row).as_f64() {
-        Some(n) => n,
-        None => return Value::Null,
+    ceil_floor_value(&eval_expr(expr, row), field, is_ceil)
+}
+
+pub(super) fn ceil_floor_value(v: &Value, field: &CeilFloorKind, is_ceil: bool) -> Value {
+    let Some(n) = v.as_f64() else {
+        return Value::Null;
     };
     let scale = match field {
         CeilFloorKind::Scale(v) => match &v.value {

@@ -2,15 +2,20 @@
 //! to indexes once instead of being looked up by name for every row.
 
 use super::aggregate::is_aggregate_name;
+use super::datetime::extract_value;
 use super::expr::{
-    and_values, between_values, binary_values, call_function_aliased, escape_char, eval_cast,
-    eval_expr, first_arg_alias, function_arg_exprs, function_name, in_values, like_values, negate,
-    not_value, or_values, rlike_values,
+    and_values, between_values, binary_values, call_function_aliased, ceil_floor_value,
+    escape_char, eval_cast, eval_expr, first_arg_alias, function_arg_exprs, function_name,
+    in_values, like_values, lowercase, negate, not_value, null_safe_eq, or_values, position_value,
+    rlike_values, substring_value, trim_value, truth,
 };
 use super::rows::eval_sql_value;
 use super::value::{Row, Value, canonical_int, resolve_column};
 use rustc_hash::FxHashSet;
-use sqlparser::ast::{BinaryOperator, DataType, Expr, Function, InTarget, UnaryOperator};
+use sqlparser::ast::{
+    BinaryOperator, CeilFloorKind, DataType, DateTimeField, Expr, Function, InTarget,
+    TrimWhereField, UnaryOperator,
+};
 use std::sync::Arc;
 
 /// An [`Expr`] bound to one schema; other schemas fall back to [`eval_expr`].
@@ -86,6 +91,19 @@ enum Node<'e> {
         Vec<(Node<'e>, Node<'e>)>,
         Option<Box<Node<'e>>>,
     ),
+    IsTruth(Box<Node<'e>>, Option<bool>, bool),
+    NullSafeEq(Box<Node<'e>>, Box<Node<'e>>, bool),
+    ILike(Box<Node<'e>>, Box<Node<'e>>, bool, Option<char>),
+    Trim {
+        expr: Box<Node<'e>>,
+        trim_where: &'e Option<TrimWhereField>,
+        what: Option<Box<Node<'e>>>,
+        characters: Option<Vec<Node<'e>>>,
+    },
+    Substring(Box<Node<'e>>, Option<Box<Node<'e>>>, Option<Box<Node<'e>>>),
+    Position(Box<Node<'e>>, Box<Node<'e>>),
+    CeilFloor(Box<Node<'e>>, &'e CeilFloorKind, bool),
+    Extract(&'e DateTimeField, Box<Node<'e>>),
     Ast(&'e Expr),
 }
 
@@ -120,6 +138,49 @@ fn compile<'e>(expr: &'e Expr, columns: &[String]) -> Node<'e> {
             op: UnaryOperator::Minus,
             expr,
         } => Node::Neg(sub(expr)),
+        Expr::UnaryOp { .. } => Node::Lit(Value::Null),
+        Expr::IsTrue(e) => Node::IsTruth(sub(e), Some(true), false),
+        Expr::IsNotTrue(e) => Node::IsTruth(sub(e), Some(true), true),
+        Expr::IsFalse(e) => Node::IsTruth(sub(e), Some(false), false),
+        Expr::IsNotFalse(e) => Node::IsTruth(sub(e), Some(false), true),
+        Expr::IsUnknown(e) => Node::IsTruth(sub(e), None, false),
+        Expr::IsNotUnknown(e) => Node::IsTruth(sub(e), None, true),
+        Expr::IsDistinctFrom(a, b) => Node::NullSafeEq(sub(a), sub(b), true),
+        Expr::IsNotDistinctFrom(a, b) => Node::NullSafeEq(sub(a), sub(b), false),
+        Expr::ILike {
+            expr,
+            negated,
+            pattern,
+            escape_char: esc,
+            ..
+        } => Node::ILike(sub(expr), sub(pattern), *negated, escape_char(esc)),
+        Expr::Trim {
+            expr,
+            trim_where,
+            trim_what,
+            trim_characters,
+        } => Node::Trim {
+            expr: sub(expr),
+            trim_where,
+            what: trim_what.as_deref().map(sub),
+            characters: trim_characters
+                .as_ref()
+                .map(|cs| cs.iter().map(|e| compile(e, columns)).collect()),
+        },
+        Expr::Substring {
+            expr,
+            substring_from,
+            substring_for,
+            ..
+        } => Node::Substring(
+            sub(expr),
+            substring_from.as_deref().map(sub),
+            substring_for.as_deref().map(sub),
+        ),
+        Expr::Position { expr, r#in } => Node::Position(sub(expr), sub(r#in)),
+        Expr::Ceil { expr, field } => Node::CeilFloor(sub(expr), field, true),
+        Expr::Floor { expr, field } => Node::CeilFloor(sub(expr), field, false),
+        Expr::Extract { field, expr, .. } => Node::Extract(field, sub(expr)),
         Expr::IsNull(inner) => Node::IsNull(sub(inner), false),
         Expr::IsNotNull(inner) => Node::IsNull(sub(inner), true),
         Expr::In {
@@ -243,6 +304,41 @@ impl Node<'_> {
                 }
                 else_result.as_ref().map_or(Value::Null, |e| e.eval(row))
             }
+            Node::IsTruth(e, want, negated) => {
+                Value::Bool((truth(&e.eval(row)) == *want) != *negated)
+            }
+            Node::NullSafeEq(a, b, negated) => {
+                Value::Bool(null_safe_eq(&a.eval(row), &b.eval(row)) != *negated)
+            }
+            Node::ILike(e, p, negated, esc) => like_values(
+                &lowercase(e.eval(row)),
+                &lowercase(p.eval(row)),
+                *negated,
+                *esc,
+            ),
+            Node::Trim {
+                expr,
+                trim_where,
+                what,
+                characters,
+            } => trim_value(
+                &expr.eval(row),
+                trim_where,
+                what.as_ref().map(|w| w.eval(row)),
+                characters
+                    .as_ref()
+                    .map(|cs| cs.iter().map(|c| c.eval(row)).collect()),
+            ),
+            Node::Substring(e, from, take) => substring_value(
+                &e.eval(row),
+                from.as_ref().map(|f| f.eval(row)),
+                take.as_ref().map(|t| t.eval(row)),
+            ),
+            Node::Position(needle, haystack) => {
+                position_value(&needle.eval(row), &haystack.eval(row))
+            }
+            Node::CeilFloor(e, field, is_ceil) => ceil_floor_value(&e.eval(row), field, *is_ceil),
+            Node::Extract(field, e) => extract_value(field, &e.eval(row)),
             Node::Ast(e) => eval_expr(e, row),
         }
     }
