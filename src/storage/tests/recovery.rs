@@ -190,3 +190,29 @@ fn inode_lock_does_not_cover_a_replaced_path() {
     cleanup(&path);
     cleanup(&other);
 }
+
+/// An opener already waiting on the old inode lock must end up holding the
+/// replacement's lock once the path is replaced and the old lock is released.
+#[test]
+fn waiting_opener_relocks_the_replacement_inode() {
+    let path = test_file_path("waiting-opener-target");
+    let other = test_file_path("waiting-opener-other");
+    cleanup(&path);
+    cleanup(&other);
+    drop(Storage::create(&path).unwrap());
+    drop(Storage::create(&other).unwrap());
+
+    let old_key = inode_key(&path).unwrap();
+    let old_lock = open_and_lock(&inode_lock_path(&old_key)).unwrap();
+    let waiter = {
+        let path = path.clone();
+        std::thread::spawn(move || DatabaseLock::acquire(&path).map(|lock| lock.covers(&path)))
+    };
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    std::fs::rename(&other, &path).unwrap();
+    drop(old_lock);
+
+    assert!(waiter.join().unwrap().unwrap());
+    cleanup(&path);
+    cleanup(&other);
+}
