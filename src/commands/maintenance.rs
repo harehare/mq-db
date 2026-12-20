@@ -135,18 +135,80 @@ pub(crate) fn check(args: CheckArgs) -> anyhow::Result<()> {
 }
 
 pub(crate) fn branch(args: BranchArgs) -> anyhow::Result<()> {
-    let BranchArgs { db, to } = args;
-    let storage = mq_db::storage::Storage::create_branch(&db, &to)
-        .map_err(|e| anyhow::anyhow!("Failed to create branch: {}", e))?;
-    print_fields(
-        17,
-        &[
-            ("Branch", to.display().to_string()),
-            ("Base", db.display().to_string()),
-            ("Generation", storage.generation().to_string()),
-            ("Shared pages", storage.num_pages().to_string()),
-        ],
-    );
+    use crate::cli::BranchAction;
+    use mq_db::storage::Storage;
+    let BranchArgs { db, to, action } = args;
+    match action {
+        Some(BranchAction::Reset { branch, to_fork }) => {
+            let storage = if to_fork {
+                Storage::reset_branch_to_fork(&branch)
+            } else {
+                Storage::reset_branch_to_base(&branch)
+            }
+            .map_err(|e| anyhow::anyhow!("Failed to reset branch: {}", e))?;
+            print_fields(
+                17,
+                &[
+                    ("Branch", branch.display().to_string()),
+                    ("Generation", storage.generation().to_string()),
+                    ("Shared pages", storage.num_pages().to_string()),
+                ],
+            );
+        }
+        Some(BranchAction::Merge { branch }) => {
+            let fail = |e: mq_db::MqdbError| anyhow::anyhow!("Failed to merge branch: {}", e);
+            let (base, unmoved) = Storage::branch_fork_state(&branch).map_err(fail)?;
+            if unmoved {
+                let (generation, pages) = Storage::fast_forward_branch(&branch).map_err(fail)?;
+                print_fields(
+                    17,
+                    &[
+                        ("Branch", branch.display().to_string()),
+                        ("Base", base.display().to_string()),
+                        ("Strategy", "fast-forward".to_string()),
+                        ("Generation", generation.to_string()),
+                        ("Pages merged", pages.to_string()),
+                    ],
+                );
+            } else {
+                let report = mq_db::DocumentStore::merge_branch(&branch).map_err(fail)?;
+                if !report.conflicts.is_empty() {
+                    let list: Vec<String> = report
+                        .conflicts
+                        .iter()
+                        .map(|(p, why)| format!("  {}: {why}", p.display()))
+                        .collect();
+                    anyhow::bail!("Merge conflict, nothing was merged:\n{}", list.join("\n"));
+                }
+                print_fields(
+                    17,
+                    &[
+                        ("Branch", branch.display().to_string()),
+                        ("Base", base.display().to_string()),
+                        ("Strategy", "by document path".to_string()),
+                        ("Added", report.added.len().to_string()),
+                        ("Changed", report.changed.len().to_string()),
+                        ("Deleted", report.deleted.len().to_string()),
+                        ("Already there", report.already_applied.to_string()),
+                    ],
+                );
+            }
+        }
+        None => {
+            let to = to.expect("clap requires --to without a subcommand");
+            let storage = Storage::create_branch(&db, &to)
+                .map_err(|e| anyhow::anyhow!("Failed to create branch: {}", e))?;
+            print_fields(
+                17,
+                &[
+                    ("Branch", to.display().to_string()),
+                    ("Base", db.display().to_string()),
+                    ("Generation", storage.generation().to_string()),
+                    ("Shared pages", storage.num_pages().to_string()),
+                ],
+            );
+        }
+    }
     Ok(())
 }
 

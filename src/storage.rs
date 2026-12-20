@@ -440,6 +440,32 @@ impl Superblock {
     }
 }
 
+/// The file beside a base that lists the branches cut from it, one path a line.
+fn branch_registry(base: &Path) -> PathBuf {
+    let mut name = base.as_os_str().to_owned();
+    name.push(".branches");
+    PathBuf::from(name)
+}
+
+fn register_branch(base: &Path, branch: &Path) -> Result<(), MqdbError> {
+    use std::io::Write;
+    let branch = branch.canonicalize()?;
+    let line = branch
+        .to_str()
+        .ok_or_else(|| invalid_data("a branch path must be valid UTF-8"))?;
+    let registry = branch_registry(base);
+    if std::fs::read_to_string(&registry).is_ok_and(|text| text.lines().any(|l| l == line)) {
+        return Ok(());
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&registry)?;
+    writeln!(file, "{line}")?;
+    file.sync_all()?;
+    Ok(())
+}
+
 fn invalid_data(message: impl Into<String>) -> MqdbError {
     MqdbError::Storage(message.into())
 }
@@ -931,7 +957,9 @@ impl Storage {
     /// base's newest commit and reads that commit's pages from the base file
     /// instead of copying them. Only its own later commits take space. The base
     /// must stay in place and unchanged below that commit, which commits to it
-    /// keep true; `vacuum`, `restore` and migration of the base do not.
+    /// keep true. Rewriting the base (`vacuum`, `save`, migration) does not, so
+    /// it is refused while a branch listed in `<base>.branches` still reads it;
+    /// a branch moved elsewhere is no longer known to the base.
     pub fn create_branch(base: &Path, path: &Path) -> Result<Self, MqdbError> {
         if path.exists() {
             return Err(invalid_data(format!("{} already exists", path.display())));
@@ -1003,6 +1031,11 @@ impl Storage {
             let _ = crate::fsio::remove_file(path);
             return Err(e);
         }
+        if let Err(e) = register_branch(base, path) {
+            drop(page_file);
+            let _ = crate::fsio::remove_file(path);
+            return Err(e);
+        }
         Ok(Self {
             page_file,
             _lock: Some(lock),
@@ -1016,6 +1049,196 @@ impl Storage {
             #[cfg(test)]
             fail_superblock_sync: false,
         })
+    }
+
+    /// Rolls the branch at `path` back to its fork point, dropping its commits.
+    pub fn reset_branch_to_fork(path: &Path) -> Result<Self, MqdbError> {
+        let mut storage = Self::open(path)?;
+        let record = storage
+            .page_file
+            .branch_record()
+            .cloned()
+            .ok_or_else(|| invalid_data(format!("{} is not a branch", path.display())))?;
+        let generation = storage
+            .generation
+            .next()
+            .ok_or_else(|| invalid_data("catalog generation overflow"))?;
+        let slot = Slot::for_generation(generation);
+        let commit = Superblock {
+            generation,
+            catalog_root: record.root,
+            committed_pages: record.pages,
+        }
+        .encode(slot);
+        if let Err(e) = storage.write_commit(None, slot, &commit) {
+            storage.commit_uncertain = true;
+            return Err(MqdbError::CommitUncertain(e.to_string()));
+        }
+        // Only now that the fork point is the newest commit may its successors
+        // go, and the older superblock, which points at them, with them.
+        let other = Slot::BOTH
+            .into_iter()
+            .find(|s| *s != slot)
+            .expect("two slots");
+        let blank = make_page(PAGE_TYPE_SUPERBLOCK, other.page(), None, &[]);
+        storage
+            .page_file
+            .write_page_unlogged(other.page(), &blank)?;
+        storage.page_file.sync_all()?;
+        storage.page_file.truncate_own_pages()?;
+        storage.catalog_root = record.root;
+        storage.generation = generation;
+        storage.catalog_segments = Vec::new();
+        Ok(storage)
+    }
+
+    /// Recreates the branch at `path` from its base's newest commit.
+    pub fn reset_branch_to_base(path: &Path) -> Result<Self, MqdbError> {
+        let base = {
+            let storage = Self::open(path)?;
+            storage
+                .page_file
+                .branch_record()
+                .map(|r| r.base.clone())
+                .ok_or_else(|| invalid_data(format!("{} is not a branch", path.display())))?
+        };
+        // Keep the old branch until the new one exists.
+        let mut saved = path.as_os_str().to_owned();
+        saved.push(".reset");
+        let saved = PathBuf::from(saved);
+        if saved.exists() {
+            return Err(invalid_data(format!("{} already exists", saved.display())));
+        }
+        crate::fsio::rename(path, &saved)?;
+        match Self::create_branch(&base, path) {
+            Ok(storage) => {
+                let _ = crate::fsio::remove_file(&saved);
+                Ok(storage)
+            }
+            Err(e) => {
+                crate::fsio::rename(&saved, path)?;
+                Err(e)
+            }
+        }
+    }
+
+    /// Publishes the branch at `branch`'s commits on its base when the base
+    /// has not committed since the fork: the branch's pages are copied onto
+    /// the end of the base unchanged, then one superblock makes them live.
+    /// Returns the base's new generation and the number of pages copied.
+    pub fn fast_forward_branch(branch: &Path) -> Result<(Generation, u32), MqdbError> {
+        let mut from = Self::open(branch)?;
+        let record = from
+            .page_file
+            .branch_record()
+            .cloned()
+            .ok_or_else(|| invalid_data(format!("{} is not a branch", branch.display())))?;
+        let (own_end, own_root) = {
+            let (_, slot, image) = newest_superblock(&mut from.page_file)
+                .ok_or_else(|| invalid_data("no valid superblock found"))?;
+            let sb = Superblock::decode(slot, &image, u32::MAX)
+                .ok_or_else(|| invalid_data("no valid superblock found"))?;
+            (sb.committed_pages, sb.catalog_root)
+        };
+        if own_end == record.pages {
+            return Err(invalid_data("the branch has no commits to merge"));
+        }
+        let mut into = Self::open(&record.base)?;
+        let (_, slot, image) = newest_superblock(&mut into.page_file)
+            .ok_or_else(|| invalid_data("no valid superblock found"))?;
+        let base_end = Superblock::decode(slot, &image, u32::MAX)
+            .ok_or_else(|| invalid_data("no valid superblock found"))?
+            .committed_pages;
+        if base_end != record.pages || into.page_file.num_pages != record.pages {
+            return Err(invalid_data(
+                "the base has changed since the branch was created; it cannot be fast-forwarded",
+            ));
+        }
+        for id in record.pages..own_end {
+            let page = from.page_file.read_page(PageId::new(id))?;
+            if into.page_file.append_page(&page)?.get() != id {
+                return Err(invalid_data("page allocation failed while merging"));
+            }
+        }
+        into.page_file.sync_all()?;
+        let generation = into
+            .generation
+            .next()
+            .ok_or_else(|| invalid_data("catalog generation overflow"))?;
+        let slot = Slot::for_generation(generation);
+        let commit = Superblock {
+            generation,
+            catalog_root: own_root,
+            committed_pages: own_end,
+        }
+        .encode(slot);
+        let wal = into
+            .page_file
+            .wal_record(generation, own_root, slot, &commit)?;
+        if let Err(e) = into.write_commit(wal, slot, &commit) {
+            into.commit_uncertain = true;
+            return Err(MqdbError::CommitUncertain(e.to_string()));
+        }
+        Ok((generation, own_end - record.pages))
+    }
+
+    /// The base of the branch at `path` and whether it still stands at the
+    /// commit the branch was cut from, so the branch can be fast-forwarded.
+    pub fn branch_fork_state(path: &Path) -> Result<(PathBuf, bool), MqdbError> {
+        let record = page::read_branch_record(path)?
+            .ok_or_else(|| invalid_data(format!("{} is not a branch", path.display())))?;
+        let unmoved = Self::peek_commit(&record.base)
+            .is_ok_and(|c| c.committed_pages == record.pages && c.physical_pages == record.pages);
+        Ok((record.base, unmoved))
+    }
+
+    /// For a branch: its base and the base's catalog root at the fork point.
+    pub(crate) fn fork_point(&self) -> Option<(PathBuf, PageId)> {
+        let r = self.page_file.branch_record()?;
+        Some((r.base.clone(), r.root))
+    }
+
+    /// The catalog as committed at `root`.
+    pub(crate) fn catalog_at(&mut self, root: PageId) -> Result<CatalogData, MqdbError> {
+        read_catalog_segments(&mut self.page_file, root).map(|(data, _)| data)
+    }
+
+    /// Branches that still read the pages of the store at `base`.
+    pub fn live_branches(base: &Path) -> Result<Vec<PathBuf>, MqdbError> {
+        let listed = match std::fs::read_to_string(branch_registry(base)) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        if !base.exists() {
+            return Ok(Vec::new());
+        }
+        Ok(listed
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| {
+                page::read_branch_record(p)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|r| same_file(&r.base, base))
+            })
+            .collect())
+    }
+
+    /// Fails while a branch still reads `base`, which a rewrite would break.
+    pub(crate) fn refuse_if_branched(base: &Path) -> Result<(), MqdbError> {
+        let live = Self::live_branches(base)?;
+        if live.is_empty() {
+            return Ok(());
+        }
+        let names: Vec<_> = live.iter().map(|p| p.display().to_string()).collect();
+        Err(invalid_data(format!(
+            "{} is the base of {}; rewriting it would break them. Merge or delete \
+             the branches first, or vacuum each into a standalone store",
+            base.display(),
+            names.join(", ")
+        )))
     }
 
     /// The store this one was branched from, if it is a branch.

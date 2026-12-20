@@ -197,6 +197,8 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         .route("/sql/transaction", post(serve_transaction))
         .route("/health", get(serve_health))
         .route("/branches", post(serve_create_branch))
+        .route("/branches/{name}/reset", post(serve_reset_branch))
+        .route("/branches/{name}/merge", post(serve_merge_branch))
         .route(
             "/documents",
             axum::routing::put(serve_put_document).delete(serve_delete_document),

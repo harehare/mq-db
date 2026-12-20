@@ -165,9 +165,31 @@ mq-db sql --db experiment.mq-db --write "DELETE FROM ..."   # main.mq-db is unto
 
 Any command works on a branch, and a branch can itself be branched. A few rules follow from the shared pages:
 
-- The base has to stay where it is. Commits to it are fine, but `vacuum`, `restore` and migration replace its pages, and a branch whose base was replaced refuses to open (an error names the base).
+- The base has to stay where it is. Commits to it are fine, but `vacuum` and `save` replace its pages, so they are refused while a branch listed in `<base>.branches` still reads it. A branch moved elsewhere is not known to its base; if its base is replaced anyway, it refuses to open (an error names the base).
 - A branch cannot be backed up or get a write-ahead log, since its file does not hold the base's pages.
 - `mq-db vacuum --db experiment.mq-db` rewrites a branch as a standalone store with no base.
+
+### `branch reset`
+
+```bash
+mq-db branch reset experiment.mq-db            # back to the base's newest commit
+mq-db branch reset experiment.mq-db --to-fork  # back to the commit it was cut from
+```
+
+Both drop the branch's own commits. The first re-creates the branch from the base as it is now; the second keeps the fork point and truncates the branch to the pages it shares with the base.
+
+### `branch merge`
+
+```bash
+mq-db branch merge experiment.mq-db
+```
+
+Publishes the branch's commits on its base.
+
+- **Base unchanged since the fork**: fast-forward. The branch's pages are copied onto the end of the base as they are, and one commit makes them live.
+- **Base has committed since**: documents are compared by path between the fork point, the branch and the base. Additions, changes and deletions made on the branch are applied to the base in one commit. A path changed to different results on both sides is a conflict: the command lists the paths and merges nothing. Custom tables, views and vector indexes are not merged, and neither are changes within one document (the whole document conflicts).
+
+The branch stays after a merge; `branch reset` brings it up to the base.
 
 ## `show`
 

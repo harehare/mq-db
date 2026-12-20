@@ -675,6 +675,19 @@ impl PageFile {
         self.branch.as_ref().map(|(record, _)| record)
     }
 
+    /// Drops every page this branch added, keeping the header and superblocks.
+    pub(crate) fn truncate_own_pages(&mut self) -> Result<(), MqdbError> {
+        let Some((record, _)) = &self.branch else {
+            return Err(invalid_data("not a branch"));
+        };
+        let pages = record.pages;
+        self.file
+            .set_len(u64::from(FIRST_DATA_PAGE) * PAGE_SIZE as u64)?;
+        fsio::sync_all(&self.file)?;
+        self.num_pages = pages;
+        Ok(())
+    }
+
     /// Whether `page_id` is read from the base rather than from this file.
     fn is_shared(&self, page_id: PageId) -> bool {
         self.branch

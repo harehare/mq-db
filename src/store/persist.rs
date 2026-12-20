@@ -58,6 +58,7 @@ impl DocumentStore {
                 Some(Storage::acquire_write_lock(path)?)
             }
         };
+        Storage::refuse_if_branched(path)?;
         let tmp_path = PathBuf::from(format!("{}.tmp", path.to_string_lossy()));
         if tmp_path.exists() {
             fsio::remove_file(&tmp_path)?;
