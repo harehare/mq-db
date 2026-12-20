@@ -151,15 +151,26 @@ enum FileIdentity {
     Path(PathBuf),
 }
 
+/// Unix uses `metadata` rather than `open`: opening a FIFO blocks until a writer appears.
+#[cfg(unix)]
+fn inode_key(path: &Path) -> Option<String> {
+    Some(unix_inode_key(&std::fs::metadata(path).ok()?))
+}
+
+#[cfg(not(unix))]
 fn inode_key(path: &Path) -> Option<String> {
     file_inode_key(&std::fs::File::open(path).ok()?)
 }
 
 #[cfg(unix)]
-pub(crate) fn file_inode_key(file: &File) -> Option<String> {
+fn unix_inode_key(meta: &std::fs::Metadata) -> String {
     use std::os::unix::fs::MetadataExt;
-    let meta = file.metadata().ok()?;
-    Some(format!("u{:x}.{:x}", meta.dev(), meta.ino()))
+    format!("u{:x}.{:x}", meta.dev(), meta.ino())
+}
+
+#[cfg(unix)]
+pub(crate) fn file_inode_key(file: &File) -> Option<String> {
+    Some(unix_inode_key(&file.metadata().ok()?))
 }
 
 #[cfg(windows)]

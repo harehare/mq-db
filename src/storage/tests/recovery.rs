@@ -233,3 +233,22 @@ fn open_with_a_lock_for_another_inode_is_refused() {
     cleanup(&path);
     cleanup(&other);
 }
+
+#[cfg(unix)]
+#[test]
+fn inode_key_does_not_block_on_a_fifo_without_a_writer() {
+    let path = test_file_path("fifo-inode-key");
+    cleanup(&path);
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    assert!(inode_key(&path).is_some());
+    assert!(same_file(&path, &path));
+
+    cleanup(&path);
+}
