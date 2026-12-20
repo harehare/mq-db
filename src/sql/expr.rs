@@ -1,4 +1,4 @@
-//! Scalar expression evaluation.
+//! SQL operators and function calls on already-evaluated values; `compiled` walks the expression tree and calls these.
 
 use super::analysis::collect_column_names;
 use super::compiled::{CompiledExpr, eval_const};
