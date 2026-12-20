@@ -132,10 +132,14 @@ impl Slot {
     }
 }
 
+const REPLACED_WHILE_OPENING: &str = "database was replaced while opening";
+
 pub(crate) struct DatabaseLock {
     _file: File,
     /// Inode-keyed lock so hard links contend too; `None` if the file didn't exist.
     _inode_file: Option<File>,
+    /// The key `_inode_file` locks, to detect the path being replaced.
+    inode_key: Option<String>,
 }
 
 /// Filesystem identity of a database path; hard-link aliases share `Inode`.
@@ -147,22 +151,36 @@ enum FileIdentity {
     Path(PathBuf),
 }
 
+/// Unix uses `metadata` rather than `open`: opening a FIFO blocks until a writer appears.
 #[cfg(unix)]
 fn inode_key(path: &Path) -> Option<String> {
+    Some(unix_inode_key(&std::fs::metadata(path).ok()?))
+}
+
+#[cfg(not(unix))]
+fn inode_key(path: &Path) -> Option<String> {
+    file_inode_key(&std::fs::File::open(path).ok()?)
+}
+
+#[cfg(unix)]
+fn unix_inode_key(meta: &std::fs::Metadata) -> String {
     use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::metadata(path).ok()?;
-    Some(format!("u{:x}.{:x}", meta.dev(), meta.ino()))
+    format!("u{:x}.{:x}", meta.dev(), meta.ino())
+}
+
+#[cfg(unix)]
+pub(crate) fn file_inode_key(file: &File) -> Option<String> {
+    Some(unix_inode_key(&file.metadata().ok()?))
 }
 
 #[cfg(windows)]
-fn inode_key(path: &Path) -> Option<String> {
+pub(crate) fn file_inode_key(file: &File) -> Option<String> {
     // MetadataExt::volume_serial_number/file_index need unstable windows_by_handle.
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
     };
 
-    let file = std::fs::File::open(path).ok()?;
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
         return None;
@@ -172,7 +190,7 @@ fn inode_key(path: &Path) -> Option<String> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn inode_key(_path: &Path) -> Option<String> {
+pub(crate) fn file_inode_key(_file: &File) -> Option<String> {
     None
 }
 
@@ -227,6 +245,22 @@ fn open_and_lock(lock_path: &Path) -> Result<File, MqdbError> {
     Ok(file)
 }
 
+/// Retries briefly: an inode number freed by a rename can be reused while its
+/// previous owner still holds the key, until that owner adopts its replacement.
+fn open_and_lock_settling(lock_path: &Path) -> Result<File, MqdbError> {
+    const ATTEMPTS: u32 = 20;
+    let mut attempt = 1;
+    loop {
+        match open_and_lock(lock_path) {
+            Err(MqdbError::Storage(_)) if attempt < ATTEMPTS => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Directory for inode lock sidecars, independent of any hard link's parent.
 fn inode_lock_dir() -> PathBuf {
     std::env::temp_dir()
@@ -246,30 +280,59 @@ impl DatabaseLock {
         let mut lock = Self {
             _file: file,
             _inode_file: None,
+            inode_key: None,
         };
         lock.acquire_inode_lock(path)?;
         Ok(lock)
     }
 
-    /// Takes the inode lock too; a no-op if held or `path` doesn't exist.
+    /// Takes the inode lock too; a no-op if held or `path` doesn't exist. If the
+    /// path is replaced while waiting, the stale lock is dropped and the new
+    /// inode is locked instead.
     fn acquire_inode_lock(&mut self, path: &Path) -> Result<(), MqdbError> {
         if self._inode_file.is_some() {
             return Ok(());
         }
-        let Some(key) = inode_key(path) else {
-            return Ok(());
-        };
-        self._inode_file = Some(open_and_lock(&inode_lock_path(&key))?);
-        Ok(())
+        const ATTEMPTS: u32 = 20;
+        for _ in 0..ATTEMPTS {
+            let Some(key) = inode_key(path) else {
+                return Ok(());
+            };
+            let file = open_and_lock_settling(&inode_lock_path(&key))?;
+            if inode_key(path).as_deref() == Some(key.as_str()) {
+                self._inode_file = Some(file);
+                self.inode_key = Some(key);
+                return Ok(());
+            }
+        }
+        Err(MqdbError::Storage(format!(
+            "database was replaced while locking: {}",
+            path.display()
+        )))
     }
 
-    fn take_inode_lock(&mut self) -> Option<File> {
-        self._inode_file.take()
+    /// Whether `path` still names the inode this lock covers.
+    #[cfg(test)]
+    fn covers(&self, path: &Path) -> bool {
+        self.inode_key.is_none() || inode_key(path) == self.inode_key
+    }
+
+    /// Whether the already-open `file` is the inode this lock covers.
+    fn covers_file(&self, file: &File) -> bool {
+        self.inode_key.is_none() || file_inode_key(file) == self.inode_key
+    }
+
+    fn take_inode_lock(&mut self) -> Option<(File, Option<String>)> {
+        let file = self._inode_file.take()?;
+        Some((file, self.inode_key.take()))
     }
 
     /// Adopts a held inode lock, avoiding a re-acquire gap.
-    fn adopt_inode_lock(&mut self, inode_file: Option<File>) {
-        self._inode_file = inode_file;
+    fn adopt_inode_lock(&mut self, inode: Option<(File, Option<String>)>) {
+        (self._inode_file, self.inode_key) = match inode {
+            Some((file, key)) => (Some(file), key),
+            None => (None, None),
+        };
     }
 }
 
@@ -783,6 +846,12 @@ impl Storage {
         } else {
             PageFile::open_read_only(path)?
         };
+        if lock
+            .as_ref()
+            .is_some_and(|l| !l.covers_file(page_file.file()))
+        {
+            return Err(MqdbError::Storage(REPLACED_WHILE_OPENING.into()));
+        }
         if lock.is_some()
             && page_file.version.is_current()
             && let Some(w) = recover_wal(path, &mut page_file)?
@@ -956,8 +1025,16 @@ impl Storage {
 
     /// Opens an existing file, including legacy versions (see [`Storage::file_version`]).
     pub fn open(path: &Path) -> Result<Self, MqdbError> {
-        let lock = DatabaseLock::acquire(path)?;
-        Self::open_with_lock(path, Some(lock))
+        let mut attempt = 1;
+        loop {
+            let lock = DatabaseLock::acquire(path)?;
+            match Self::open_with_lock(path, Some(lock)) {
+                Err(MqdbError::Storage(m)) if m == REPLACED_WHILE_OPENING && attempt < 20 => {
+                    attempt += 1;
+                }
+                result => return result,
+            }
+        }
     }
 
     /// Opens without the writer lock; immutable roots keep reads consistent.

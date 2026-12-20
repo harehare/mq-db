@@ -1,8 +1,7 @@
 //! Date/time functions.
 
-use super::expr::eval_expr;
-use super::value::{Row, Value};
-use sqlparser::ast::{DateTimeField, Expr};
+use super::value::Value;
+use sqlparser::ast::DateTimeField;
 
 /// Current UTC time for `now()`, `current_date` etc.
 pub(super) fn current_datetime_utc(with_date: bool, with_time: bool) -> String {
@@ -123,11 +122,11 @@ const WEEKDAY_NAMES: [&str; 7] = [
     "Saturday",
 ];
 
-pub(super) fn eval_extract(field: &DateTimeField, expr: &Expr, row: &Row) -> Value {
-    let Some(s) = eval_expr(expr, row).as_str().map(str::to_string) else {
+pub(super) fn extract_value(field: &DateTimeField, v: &Value) -> Value {
+    let Some(s) = v.as_str() else {
         return Value::Null;
     };
-    let Some((days, secs)) = parse_datetime(&s) else {
+    let Some((days, secs)) = parse_datetime(s) else {
         return Value::Null;
     };
     let (y, m, d) = civil_from_days(days);

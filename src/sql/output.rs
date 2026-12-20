@@ -2,6 +2,15 @@
 
 use super::value::Value;
 
+/// Single-row `("ok")` result for statements with no natural row output
+/// (`ATTACH`/`DETACH`).
+pub(super) fn ok_result() -> QueryOutput {
+    QueryOutput {
+        columns: vec!["result".to_string()],
+        rows: vec![vec![Value::str("ok".to_string())]],
+    }
+}
+
 fn json_value(v: &Value) -> String {
     match v {
         Value::Str(s) => json_string(s),

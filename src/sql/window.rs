@@ -1,17 +1,18 @@
 //! Window functions and `QUALIFY`. Each call is computed into a hidden column
 //! that the rest of the query reads.
 
-use super::compiled::CompiledExpr;
-use super::expr::{function_name, numeric};
+use super::compiled::{CompiledExpr, eval_const};
+use super::function::{arg_expr, args, function_name};
 use super::limits;
 use super::result_ops::SortDir;
+use super::value::numeric;
 use super::value::{Row, Value, ValueKey, row_key};
 use crate::MqdbError;
 use rustc_hash::FxHashMap;
 use sqlparser::ast::{
-    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, NamedWindowExpr,
-    OrderBy, OrderByExpr, Select, SelectItem, WindowFrame, WindowFrameBound, WindowFrameUnits,
-    WindowSpec, WindowType, visit_expressions, visit_expressions_mut,
+    Expr, Function, FunctionArg, FunctionArgExpr, Ident, NamedWindowExpr, OrderBy, OrderByExpr,
+    Select, SelectItem, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowSpec, WindowType,
+    visit_expressions, visit_expressions_mut,
 };
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -178,29 +179,11 @@ fn window_spec(
     }
 }
 
-fn args(f: &Function) -> Vec<&FunctionArg> {
-    match &f.args {
-        FunctionArguments::List(list) => list.args.iter().collect(),
-        _ => Vec::new(),
-    }
-}
-
-fn arg_expr(f: &Function, i: usize) -> Option<&Expr> {
-    match args(f).get(i)? {
-        FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e),
-        _ => None,
-    }
-}
-
 fn const_int(e: Option<&Expr>, default: i64) -> Result<i64, MqdbError> {
     let Some(e) = e else {
         return Ok(default);
     };
-    let empty = Row {
-        columns: Vec::<String>::new().into(),
-        values: Vec::new(),
-    };
-    super::expr::eval_expr(e, &empty)
+    eval_const(e)
         .as_i64()
         .ok_or_else(|| MqdbError::SqlExec(format!("expected an integer constant, got {e}")))
 }

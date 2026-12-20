@@ -1,12 +1,13 @@
 //! Pre-filtering joined tables by the `WHERE` conjuncts that name only them.
 //! The whole `WHERE` still runs after the join, so this only drops rows.
 
+use super::analysis::ident_value;
 use super::compiled::CompiledExpr;
 use super::engine::SqlEngine;
 use super::limits;
 use super::plan::{candidate_hints_for_where, flatten_and_conjuncts};
 use super::rewrite::fold_constants;
-use super::rows::{DOCUMENT_COLUMNS, LINK_COLUMNS, ident_value, qualified_block_columns};
+use super::rows::{DOCUMENT_COLUMNS, LINK_COLUMNS, qualified_block_columns};
 use super::value::{Row, resolve_column};
 use crate::MqdbError;
 use crate::indexes::IndexHint;

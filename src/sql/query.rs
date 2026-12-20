@@ -3,14 +3,15 @@
 use super::aggregate::{
     AggPlan, Projector, group_by_of, has_aggregate, projection_columns, resolve_order_expr_alias,
 };
+use super::analysis::ident_value;
 use super::analysis::{
     collect_column_names, collect_subqueries, expr_has_subquery, validate_expr_columns,
     validate_projection_columns, value_to_expr,
 };
 use super::cancel::cancelled;
-use super::compiled::CompiledExpr;
+use super::compiled::{CompiledExpr, eval_const, eval_once};
+use super::compiled::{in_values, retain_matching};
 use super::engine::SqlEngine;
-use super::expr::{eval_expr, in_values, retain_matching};
 use super::external::table_factor_ident;
 use super::fts::{
     Bm25CorpusScope, QUERY_HAS_BM25, TableBm25Scope, TableTokenizersScope, TokenizerScope,
@@ -26,7 +27,7 @@ use super::result_ops::{
     offset_expr_of, reorder, sorted_order, unwrap_nested,
 };
 use super::rewrite::{fold_constants, substitute_outer_refs_query};
-use super::rows::{ident_value, qualified_block_columns};
+use super::rows::qualified_block_columns;
 use super::value::{Row, Value, ValueKey, resolve_column, row_key};
 use super::window;
 use crate::MqdbError;
@@ -546,13 +547,9 @@ impl<'a> SqlEngine<'a> {
         match body {
             SetExpr::Select(select) => self.exec_select(select, &None, None, None),
             SetExpr::Values(Values { rows, .. }) => {
-                let empty = Row {
-                    columns: vec![].into(),
-                    values: vec![],
-                };
                 let out: Vec<Vec<Value>> = rows
                     .iter()
-                    .map(|row| row.iter().map(|e| eval_expr(e, &empty)).collect())
+                    .map(|row| row.iter().map(eval_const).collect())
                     .collect();
                 let width = out.first().map_or(0, Vec::len);
                 if let Some(bad) = out.iter().position(|r| r.len() != width) {
@@ -725,7 +722,7 @@ impl<'a> SqlEngine<'a> {
                         return false;
                     }
                     match self.resolve_subqueries(where_expr, Some(row)) {
-                        Ok(resolved) => eval_expr(&fold_constants(&resolved), row).is_truthy(),
+                        Ok(resolved) => eval_once(&fold_constants(&resolved), row).is_truthy(),
                         Err(e) => {
                             err = Some(e);
                             false
@@ -1426,7 +1423,7 @@ impl<'a> SqlEngine<'a> {
                         global: *global,
                     });
                 };
-                let needle_val = eval_expr(&needle_expr, row);
+                let needle_val = eval_once(&needle_expr, row);
                 let result = in_values(
                     &needle_val,
                     out.rows.iter().filter_map(|r| r.first().cloned()),

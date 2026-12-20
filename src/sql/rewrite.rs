@@ -1,7 +1,7 @@
 //! Expression rewriting: outer-reference substitution and constant folding.
 
 use super::analysis::{select_own_aliases, value_to_expr};
-use super::expr::eval_expr;
+use super::compiled::eval_const;
 use super::value::Row;
 use sqlparser::ast::{
     CaseWhen, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, InTarget, Query,
@@ -284,9 +284,5 @@ pub(super) fn fold_constants(expr: &Expr) -> Expr {
     if matches!(folded, Expr::Value(_)) || !is_constant_expr(&folded) {
         return folded;
     }
-    let dummy = Row {
-        columns: vec![].into(),
-        values: vec![],
-    };
-    value_to_expr(&eval_expr(&folded, &dummy))
+    value_to_expr(&eval_const(&folded))
 }

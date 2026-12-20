@@ -1,6 +1,7 @@
 mod attach;
 mod cancel;
 mod columns;
+mod compiled_exprs;
 mod cte;
 mod ddl;
 mod dml;

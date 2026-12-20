@@ -1,12 +1,12 @@
 //! `UPDATE` and `DELETE` on custom tables.
 
+use super::analysis::ident_value;
+use super::compiled::{CompiledExpr, eval_once};
+use super::ddl::require_unqualified;
 use super::engine::SqlEngine;
-use super::expr::eval_expr;
 use super::limits;
 use super::output::QueryOutput;
-use super::rows::{
-    Cell, cell_is_missing, cell_text, cell_value, ident_value, qualify_row, require_unqualified,
-};
+use super::rows::{Cell, cell_is_missing, cell_text, cell_value, qualify_row};
 use super::value::{Row, Value};
 use crate::MqdbError;
 use crate::storage::RowSegment;
@@ -66,9 +66,14 @@ impl SqlEngine<'_> {
         let (table, prefix) = target(&update.table)?;
         let columns = self.table_columns(&table)?;
         let assignments = resolve_assignments(&table, &columns, &update.assignments)?;
+        let row_columns = row_of(&columns, &[], &prefix).columns;
+        let assignments: Vec<(usize, CompiledExpr)> = assignments
+            .iter()
+            .map(|(idx, expr)| (*idx, CompiledExpr::new(expr, &row_columns)))
+            .collect();
         let n = self.rewrite_rows(&table, &prefix, update.selection.as_ref(), |row, cells| {
             for (idx, expr) in &assignments {
-                cells[*idx] = cell_text(&eval_expr(expr, row));
+                cells[*idx] = cell_text(&expr.eval(row));
             }
             true
         })?;
@@ -144,7 +149,7 @@ impl SqlEngine<'_> {
                 None => true,
                 Some(expr) => {
                     let resolved = self.resolve_subqueries(expr, Some(&row))?;
-                    eval_expr(&resolved, &row).is_truthy()
+                    eval_once(&resolved, &row).is_truthy()
                 }
             };
             if !hit {

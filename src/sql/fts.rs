@@ -1,9 +1,9 @@
 //! Full-text search state: tokenizer scopes and BM25 corpus stats.
 
+use super::analysis::ident_value;
 use super::engine::SqlEngine;
 use super::external::{markdown_store, read_markdown_pattern};
 use super::limits;
-use super::rows::ident_value;
 use crate::indexes::{TokenizerKind, for_each_token, tokenize};
 use crate::{DocumentStore, MqdbError};
 use rustc_hash::FxHashMap;

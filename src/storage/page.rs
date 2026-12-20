@@ -573,6 +573,11 @@ pub struct PageFile {
 }
 
 impl PageFile {
+    /// The open handle, to check which inode was actually opened.
+    pub(crate) fn file(&self) -> &File {
+        &self.file
+    }
+
     pub fn create(path: &Path) -> Result<Self, MqdbError> {
         let file = fsio::open(
             OpenOptions::new()

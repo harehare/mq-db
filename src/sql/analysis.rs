@@ -1,13 +1,19 @@
 //! Static analysis of expressions (column validation, subquery detection).
 
 use super::parsed::ParsedStatement;
-use super::rows::ident_value;
 use super::value::Value;
 use crate::MqdbError;
 use sqlparser::ast::{
-    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, InTarget, Query, Select, SelectItem,
-    TableFactor, Value as SqlValue,
+    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, InTarget, ObjectNamePart, Query, Select,
+    SelectItem, TableFactor, Value as SqlValue,
 };
+
+pub(super) fn ident_value(part: &ObjectNamePart) -> &str {
+    match part {
+        ObjectNamePart::Identifier(i) => &i.value,
+        ObjectNamePart::Function(_) => "",
+    }
+}
 
 pub(super) fn value_to_expr(v: &Value) -> Expr {
     match v {

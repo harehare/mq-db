@@ -1,15 +1,17 @@
 //! Projection, `GROUP BY`, aggregates and `HAVING`.
 
+use super::analysis::ident_value;
 use super::analysis::{validate_expr_columns, value_to_expr};
-use super::compiled::CompiledExpr;
+use super::compiled::{CompiledExpr, eval_const};
 use super::engine::SqlEngine;
-use super::expr::{eval_expr, numeric};
+use super::function::function_name;
 use super::limits;
 use super::output::QueryOutput;
 use super::result_ops::{
     SortDir, apply_limit_offset, apply_order_by_exprs, expr_structurally_eq, limit_offset_counts,
 };
-use super::rows::{eval_sql_value, ident_value};
+use super::value::eval_sql_value;
+use super::value::numeric;
 use super::value::{Row, Value, ValueKey, row_key, value_key};
 use super::window::HIDDEN_PREFIX;
 use crate::MqdbError;
@@ -289,7 +291,7 @@ enum Acc {
 
 impl Acc {
     fn new(f: &Function) -> Self {
-        match func_name(f).as_str() {
+        match function_name(f).to_ascii_lowercase().as_str() {
             "count" if is_distinct(f) => Acc::CountDistinct(Vec::new()),
             "count" => Acc::Count(0),
             "group_concat" | "string_agg" => Acc::Concat(String::new(), agg_separator(f), false),
@@ -506,11 +508,7 @@ fn eval_agg_expr_value(
         return key_vals.get(i).cloned().unwrap_or(Value::Null);
     }
     let substituted = substitute_grouped(expr, group_by_exprs, key_vals, agg_value);
-    let dummy = Row {
-        columns: vec![].into(),
-        values: vec![],
-    };
-    eval_expr(&substituted, &dummy)
+    eval_const(&substituted)
 }
 
 /// What a `GROUP BY` / aggregate query computes, resolved once before any row is read.
@@ -728,15 +726,6 @@ pub(super) fn resolve_order_expr_alias(expr: &Expr, projection: &[SelectItem]) -
         }
     }
     expr.clone()
-}
-
-fn func_name(f: &Function) -> String {
-    f.name
-        .0
-        .last()
-        .map(ident_value)
-        .unwrap_or("")
-        .to_lowercase()
 }
 
 fn is_distinct(f: &Function) -> bool {

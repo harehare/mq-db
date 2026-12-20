@@ -1,17 +1,20 @@
 //! `UPDATE`/`DELETE`/`INSERT` on `blocks` with write-back to Markdown files.
 
+use super::analysis::ident_value;
 use super::cancel::{CancelScope, CommitScope};
+use super::compiled::retain_matching;
+use super::compiled::{CompiledExpr, eval_const};
+use super::ddl::require_unqualified;
 use super::engine::SqlEngine;
-use super::expr::{eval_expr, retain_matching};
 use super::inline_edit;
 use super::limits::{self, LimitScope, QueryLimits};
 use super::output::QueryOutput;
+use super::output::ok_result;
 use super::parsed::{Kind, ParsedStatement};
 use super::rewrite::fold_constants;
-use super::rows::{ident_value, ok_result, require_unqualified};
 use super::source_file;
 use super::text_edit;
-use super::value::{Row, Value};
+use super::value::Value;
 use crate::block::DocumentId;
 use crate::block::{Block, BlockType};
 use crate::indexes::IndexHint;
@@ -101,6 +104,9 @@ fn collect_matched_edits(
     }
     limits::check()?;
 
+    let set_value = set_value
+        .zip(rows.first())
+        .map(|(expr, first)| CompiledExpr::new(expr, &first.columns));
     rows.iter()
         .map(|row| {
             if limits::stop() {
@@ -117,7 +123,7 @@ fn collect_matched_edits(
                 .and_then(Value::as_i64)
                 .ok_or_else(|| MqdbError::SqlExec("matched row missing pre".into()))?
                 as u32;
-            let new_content = set_value.map(|expr| eval_expr(expr, row).display());
+            let new_content = set_value.as_ref().map(|expr| expr.eval(row).display());
             Ok(MatchedBlockEdit {
                 document_id,
                 pre,
@@ -627,10 +633,6 @@ fn collect_new_blocks(ins: &Insert) -> Result<Vec<NewBlockSpec>, MqdbError> {
         ));
     };
 
-    let empty = Row {
-        columns: vec![].into(),
-        values: vec![],
-    };
     rows.iter()
         .enumerate()
         .map(|(row_index, row)| {
@@ -650,7 +652,7 @@ fn collect_new_blocks(ins: &Insert) -> Result<Vec<NewBlockSpec>, MqdbError> {
             let mut lang: Option<String> = None;
 
             for (name, expr) in col_names.iter().zip(row.iter()) {
-                let value = eval_expr(expr, &empty);
+                let value = eval_const(expr);
                 match name.as_str() {
                     "document_id" => {
                         document_id = Some(value.as_i64().ok_or_else(|| {

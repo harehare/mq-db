@@ -169,3 +169,86 @@ fn writable_open_is_exclusive(#[case] route: Route) {
     }
     cleanup(&path);
 }
+
+/// A lock taken on a path no longer covers it once another file is renamed over
+/// the name, so an opener holding the old inode lock can tell and retry.
+#[test]
+fn inode_lock_does_not_cover_a_replaced_path() {
+    let path = test_file_path("replaced-lock-target");
+    let other = test_file_path("replaced-lock-other");
+    cleanup(&path);
+    cleanup(&other);
+    drop(Storage::create(&path).unwrap());
+    drop(Storage::create(&other).unwrap());
+
+    let lock = Storage::acquire_write_lock(&path).unwrap();
+    assert!(lock.covers(&path));
+    std::fs::rename(&other, &path).unwrap();
+    assert!(!lock.covers(&path));
+
+    drop(lock);
+    cleanup(&path);
+    cleanup(&other);
+}
+
+/// An opener already waiting on the old inode lock must end up holding the
+/// replacement's lock once the path is replaced and the old lock is released.
+#[test]
+fn waiting_opener_relocks_the_replacement_inode() {
+    let path = test_file_path("waiting-opener-target");
+    let other = test_file_path("waiting-opener-other");
+    cleanup(&path);
+    cleanup(&other);
+    drop(Storage::create(&path).unwrap());
+    drop(Storage::create(&other).unwrap());
+
+    let old_key = inode_key(&path).unwrap();
+    let old_lock = open_and_lock(&inode_lock_path(&old_key)).unwrap();
+    let waiter = {
+        let path = path.clone();
+        std::thread::spawn(move || DatabaseLock::acquire(&path).map(|lock| lock.covers(&path)))
+    };
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    std::fs::rename(&other, &path).unwrap();
+    drop(old_lock);
+
+    assert!(waiter.join().unwrap().unwrap());
+    cleanup(&path);
+    cleanup(&other);
+}
+
+/// The lock must match the inode actually opened, not whatever the path names later.
+#[test]
+fn open_with_a_lock_for_another_inode_is_refused() {
+    let path = test_file_path("open-foreign-lock-target");
+    let other = test_file_path("open-foreign-lock-other");
+    cleanup(&path);
+    cleanup(&other);
+    drop(Storage::create(&path).unwrap());
+    drop(Storage::create(&other).unwrap());
+
+    let lock = DatabaseLock::acquire(&other).unwrap();
+    let err = Storage::open_with_lock(&path, Some(lock)).err().unwrap();
+    assert!(err.to_string().contains("replaced while opening"));
+    cleanup(&path);
+    cleanup(&other);
+}
+
+#[cfg(unix)]
+#[test]
+fn inode_key_does_not_block_on_a_fifo_without_a_writer() {
+    let path = test_file_path("fifo-inode-key");
+    cleanup(&path);
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    assert!(inode_key(&path).is_some());
+    assert!(same_file(&path, &path));
+
+    cleanup(&path);
+}

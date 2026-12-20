@@ -1,9 +1,11 @@
 //! DDL, custom-table `INSERT` and metadata statements.
 
+use super::analysis::ident_value;
 use super::engine::SqlEngine;
 use super::limits;
+use super::output::ok_result;
 use super::output::{QueryOutput, text_cells};
-use super::rows::{Cell, cell_is_missing, cell_text, ident_value, ok_result, require_unqualified};
+use super::rows::{Cell, cell_is_missing, cell_text};
 use super::value::Value;
 use crate::MqdbError;
 use crate::store::CustomTableState;
@@ -11,6 +13,18 @@ use sqlparser::ast::{
     ColumnDef, ColumnOption, CreateTable, CreateView, Expr, IndexColumn, Insert, ObjectName,
     TableConstraint, TableObject,
 };
+
+/// Table name for DDL/DML targets, which must be unqualified; writes
+/// through an ATTACHed database's `<alias>.<table>` are not supported.
+pub(super) fn require_unqualified(name: &ObjectName) -> Result<String, MqdbError> {
+    if name.0.len() > 1 {
+        return Err(MqdbError::SqlExec(format!(
+            "'{}': writes to an attached database are not supported — only SELECT/JOIN may use <alias>.<table>",
+            name.0.iter().map(ident_value).collect::<Vec<_>>().join(".")
+        )));
+    }
+    Ok(name.0.last().map(ident_value).unwrap_or("").to_lowercase())
+}
 
 fn resolve_index_columns(table_columns: &[String], idx_cols: &[IndexColumn]) -> Vec<usize> {
     idx_cols
