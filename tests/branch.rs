@@ -539,10 +539,22 @@ fn a_reset_leaves_no_stray_files_and_keeps_the_branch_openable() {
     let strays = std::fs::read_dir(dir.path())
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|n| n.contains(".reset-"))
+        .filter(|n| n.contains("reset-"))
         .count();
     assert_eq!(strays, 0);
     assert!(!texts(&br).iter().any(|t| t.starts_with("own.md")));
+}
+
+#[test]
+fn reset_does_not_repeat_the_branch_name_in_its_staging_path() {
+    let (dir, db) = base_store();
+    // A long name must reset fine; the staging path no longer repeats it.
+    let br = dir.path().join(format!("{}.mq-db", "b".repeat(200)));
+    Storage::create_branch(&db, &br).unwrap();
+    commit_to(&br, "own.md", "# own\n");
+    Storage::reset_branch_to_base(&br).unwrap();
+    assert!(!texts(&br).iter().any(|t| t.starts_with("own.md")));
+    assert!(backup::check(&br).ok);
 }
 
 #[cfg(unix)]

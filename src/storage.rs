@@ -1143,26 +1143,22 @@ impl Storage {
         let _base = BranchRegistryLock::acquire(&base)?;
 
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let name = path
-            .file_name()
-            .ok_or_else(|| invalid_data(format!("{} has no file name", path.display())))?;
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         // A private staging directory beside the branch, so the build's lock
-        // files go with it. Created exclusively; removed on every exit.
-        let mut stage_name = std::ffi::OsString::from(".");
-        stage_name.push(name);
-        stage_name.push(format!(
-            ".reset-{}-{}",
+        // files go with it. Created exclusively; removed on every exit. Both
+        // names are short and fixed so deep paths stay within OS limits.
+        let stage_name = format!(
+            ".mqdb-reset-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
+        );
         let stage = parent.join(stage_name);
         std::fs::create_dir(&stage)?;
         let result = (|| -> Result<Self, MqdbError> {
-            let tmp = stage.join(name);
+            let tmp = stage.join("b");
             let fresh = Self::build_branch(&base, &tmp)?;
             let publish = || -> Result<(), MqdbError> {
                 register_branch(&base, path)?;
