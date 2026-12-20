@@ -61,6 +61,7 @@ pub fn snippet(content: &str, query: &str, window: usize) -> (String, Vec<(usize
 
     let chars: Vec<char> = content.chars().collect();
     let lower: Vec<char> = content.to_lowercase().chars().collect();
+
     if chars.is_empty() || terms.is_empty() || lower.len() != chars.len() {
         let text: String = chars
             .iter()
@@ -119,6 +120,7 @@ fn char_positions(haystack: &[char], needle: &[char]) -> Vec<(usize, usize)> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return Vec::new();
     }
+
     (0..=haystack.len() - needle.len())
         .filter(|&start| haystack[start..start + needle.len()] == *needle)
         .map(|start| (start, start + needle.len()))
@@ -128,6 +130,7 @@ fn char_positions(haystack: &[char], needle: &[char]) -> Vec<(usize, usize)> {
 /// Merges overlapping or adjacent ranges, sorted by start.
 fn merge_overlapping(ranges: &mut Vec<(usize, usize)>) {
     let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+
     for &(s, e) in ranges.iter() {
         if let Some(last) = merged.last_mut()
             && s <= last.1
@@ -137,6 +140,7 @@ fn merge_overlapping(ranges: &mut Vec<(usize, usize)>) {
             merged.push((s, e));
         }
     }
+
     *ranges = merged;
 }
 

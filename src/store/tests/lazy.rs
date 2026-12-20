@@ -4,6 +4,7 @@ use crate::{DocumentStore, SqlEngine};
 
 fn saved_store(dir: &tempfile::TempDir, docs: usize) -> std::path::PathBuf {
     let mut store = DocumentStore::new();
+
     for i in 0..docs {
         let lang = if i % 4 == 0 { "rust" } else { "python" };
         store
@@ -12,6 +13,7 @@ fn saved_store(dir: &tempfile::TempDir, docs: usize) -> std::path::PathBuf {
             ))
             .unwrap();
     }
+
     let path = dir.path().join("lazy.mq-db");
     store.save(&path).unwrap();
     path
@@ -89,6 +91,7 @@ fn a_lazy_reader_survives_a_concurrent_writer_and_vacuum() {
     let mut writer = DocumentStore::open(&path).unwrap();
     writer.load_all_blocks().unwrap();
     writer.load_all_indexes().unwrap();
+
     for round in 0..5 {
         for id in 0..6u32 {
             writer
@@ -100,6 +103,7 @@ fn a_lazy_reader_survives_a_concurrent_writer_and_vacuum() {
                 .unwrap();
         }
     }
+
     writer.vacuum(&path).unwrap();
 
     let sql = "SELECT document_id, content FROM blocks ORDER BY id";
@@ -171,6 +175,7 @@ fn evicted_documents_reload_with_identical_results() {
     let lazy = DocumentStore::open_lazy(&path).unwrap();
     lazy.set_doc_cache_capacity(1);
     let first = run(&lazy, "SELECT id, content FROM blocks").unwrap();
+
     for _ in 0..3 {
         assert_eq!(run(&lazy, "SELECT id, content FROM blocks").unwrap(), first);
         assert_eq!(lazy.lazy_loaded_count(), 1);
@@ -183,6 +188,7 @@ fn threads_racing_on_cold_documents_agree() {
     let path = saved_store(&dir, 12);
     let sql = "SELECT id, content FROM blocks";
     let expected = run(&DocumentStore::load(&path).unwrap(), sql);
+
     for round in 0..40 {
         // A fresh store each round, so every thread hits cold documents at once.
         let lazy = DocumentStore::open_lazy(&path).unwrap();
@@ -249,6 +255,7 @@ fn a_damaged_block_page_is_an_error_not_wrong_rows() {
     bytes[start..start + 64].fill(0xAB);
     std::fs::write(&path, bytes).unwrap();
     let damaged = DocumentStore::open_lazy(&path);
+
     match damaged {
         Err(_) => {}
         Ok(s) => assert!(run(&s, "SELECT id, content FROM blocks").is_err()),

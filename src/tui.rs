@@ -99,23 +99,30 @@ fn highlighted_spans(
     if ranges.is_empty() {
         return vec![(text.to_string(), base)];
     }
+
     let chars: Vec<char> = text.chars().collect();
     let mut spans = Vec::new();
     let mut i = 0;
+
     for &(s, e) in ranges {
         let s = s.min(chars.len());
         let e = e.min(chars.len());
+
         if s > i {
             spans.push((chars[i..s].iter().collect::<String>(), base));
         }
+
         if e > s {
             spans.push((chars[s..e].iter().collect::<String>(), highlight));
         }
+
         i = i.max(e);
     }
+
     if i < chars.len() {
         spans.push((chars[i..].iter().collect::<String>(), base));
     }
+
     spans
 }
 
@@ -139,9 +146,11 @@ struct App {
 impl App {
     fn new(store: DocumentStore) -> Self {
         let mut doc_list_state = ListState::default();
+
         if !store.documents().is_empty() {
             doc_list_state.select(Some(0));
         }
+
         let doc_labels = store
             .documents()
             .iter()
@@ -183,9 +192,11 @@ impl App {
 
     fn run_query(&mut self) {
         let code = self.input.trim().to_string();
+
         if code.is_empty() {
             return;
         }
+
         self.result_scroll = 0;
         self.status_msg = None;
         self.detail_doc = None;
@@ -224,6 +235,7 @@ impl App {
                         )];
                     } else {
                         let mut lines = Vec::new();
+
                         for hit in &hits {
                             let (icon, color) = find_hit_style(&hit.block_type);
                             lines.push(ResultLine::spans(vec![
@@ -251,6 +263,7 @@ impl App {
                             )));
                             lines.push(ResultLine::plain(String::new()));
                         }
+
                         self.status_msg = Some(format!(
                             "{} match{}",
                             hits.len(),
@@ -276,6 +289,7 @@ impl App {
         if idx >= self.store.documents().len() {
             return;
         }
+
         self.detail_doc = Some(idx);
         self.result_scroll = 0;
         self.status_msg = None;
@@ -316,9 +330,11 @@ impl App {
 
     fn select_next(&mut self) {
         let count = self.doc_count();
+
         if count == 0 {
             return;
         }
+
         let i = self
             .doc_list_state
             .selected()
@@ -329,9 +345,11 @@ impl App {
 
     fn select_prev(&mut self) {
         let count = self.doc_count();
+
         if count == 0 {
             return;
         }
+
         let i = self
             .doc_list_state
             .selected()
@@ -354,6 +372,7 @@ impl App {
         if self.cursor_pos == 0 {
             return;
         }
+
         self.cursor_pos -= 1;
         let byte_pos = self
             .input
@@ -393,6 +412,7 @@ fn detail_header(doc: &Document) -> Vec<ResultLine> {
             Style::default().fg(theme::INK),
         ));
     }
+
     lines.push(ResultLine::styled(
         format!("  blocks  {}", doc.blocks.len()),
         Style::default().fg(theme::INK_DIM),
@@ -403,6 +423,7 @@ fn detail_header(doc: &Document) -> Vec<ResultLine> {
             Style::default().fg(theme::MARK),
         ));
     }
+
     lines.push(ResultLine::plain(String::new()));
     lines.push(ResultLine::styled(
         format!("  {:<4}  {:<4}  {:<14}  content", "pre", "post", "type"),
@@ -426,9 +447,11 @@ fn detail_row(block: &DocBlock) -> ResultLine {
     let depth = block.heading_depth().unwrap_or(0) as usize;
     let indent = "  ".repeat(depth.saturating_sub(1));
     let mut preview: String = block.content.chars().take(48).collect();
+
     if block.content.chars().nth(48).is_some() {
         preview.push('…');
     }
+
     let preview = preview.replace('\n', " ");
     ResultLine::styled(
         format!(
@@ -503,6 +526,7 @@ pub fn run(store: DocumentStore) -> Result<(), MqdbError> {
         if !event::poll(std::time::Duration::from_millis(500))? {
             continue;
         }
+
         // Handle everything already queued before the next draw, so key repeat
         // cannot build a backlog of frames.
         loop {
@@ -511,11 +535,13 @@ pub fn run(store: DocumentStore) -> Result<(), MqdbError> {
                     if handle_key(&mut app, key) {
                         break 'main;
                     }
+
                     dirty = true;
                 }
                 Event::Resize(..) => dirty = true,
                 _ => {}
             }
+
             if !event::poll(std::time::Duration::ZERO)? {
                 break;
             }
@@ -674,6 +700,7 @@ fn render_doc_list(f: &mut Frame, app: &mut App, area: Rect) {
     // Each entry is two lines tall inside a one-cell border.
     let visible = (area.height.saturating_sub(2) / 2).max(1) as usize;
     let selected = app.doc_list_state.selected().unwrap_or(0);
+
     if selected < app.doc_offset {
         app.doc_offset = selected;
     } else if selected >= app.doc_offset + visible {

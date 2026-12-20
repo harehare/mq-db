@@ -53,11 +53,14 @@ pub(crate) fn stop() -> bool {
     if committed() {
         return false;
     }
+
     let ticks = TICKS.get().wrapping_add(1);
     TICKS.set(ticks);
+
     if cancelled() {
         return true;
     }
+
     if ticks.is_multiple_of(CLOCK_INTERVAL) {
         expired_now()
     } else {
@@ -69,12 +72,15 @@ pub(crate) fn check() -> Result<(), MqdbError> {
     if committed() {
         return Ok(());
     }
+
     if cancelled() {
         return Err(MqdbError::SqlExec("query cancelled".into()));
     }
+
     if expired_now() {
         return Err(MqdbError::SqlExec(TIME_LIMIT_EXCEEDED.into()));
     }
+
     Ok(())
 }
 

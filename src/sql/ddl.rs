@@ -23,6 +23,7 @@ pub(super) fn require_unqualified(name: &ObjectName) -> Result<String, MqdbError
             name.0.iter().map(ident_value).collect::<Vec<_>>().join(".")
         )));
     }
+
     Ok(name.0.last().map(ident_value).unwrap_or("").to_lowercase())
 }
 
@@ -64,6 +65,7 @@ fn table_constraints(
         match c {
             TableConstraint::Unique(u) => {
                 let cols = resolve_index_columns(table_columns, &u.columns);
+
                 if !cols.is_empty() {
                     unique.push(cols);
                 }
@@ -71,6 +73,7 @@ fn table_constraints(
             TableConstraint::PrimaryKey(pk) => {
                 let cols = resolve_index_columns(table_columns, &pk.columns);
                 not_null.extend(cols.iter().copied());
+
                 if !cols.is_empty() {
                     unique.push(cols);
                 }
@@ -103,12 +106,15 @@ impl<'a> SqlEngine<'a> {
                 "malformed DETACH statement: unexpected trailing tokens".into(),
             ));
         }
+
         limits::commit_point()?;
+
         if !self.store.detach(alias) {
             return Err(MqdbError::SqlExec(format!(
                 "database alias '{alias}' is not attached"
             )));
         }
+
         Ok(ok_result())
     }
 
@@ -157,7 +163,9 @@ impl<'a> SqlEngine<'a> {
                     .collect(),
             });
         }
+
         let guard = self.store.custom_tables.read().unwrap();
+
         if let Some(state) = guard.get(table_name) {
             let rows = state
                 .columns
@@ -169,7 +177,9 @@ impl<'a> SqlEngine<'a> {
                 rows,
             });
         }
+
         drop(guard);
+
         if let Some(sql_text) = self.store.views.read().unwrap().get(table_name).cloned() {
             let out = self.exec_view_query(table_name, &sql_text)?;
             let rows = out
@@ -182,6 +192,7 @@ impl<'a> SqlEngine<'a> {
                 rows,
             });
         }
+
         Err(MqdbError::SqlExec(format!("unknown table: {table_name}")))
     }
 
@@ -211,13 +222,16 @@ impl<'a> SqlEngine<'a> {
 
     pub(super) fn exec_create_table(&self, ct: &CreateTable) -> Result<QueryOutput, MqdbError> {
         let table_name = require_unqualified(&ct.name)?;
+
         if matches!(table_name.as_str(), "blocks" | "documents" | "links") {
             return Err(MqdbError::SqlExec(format!(
                 "cannot override built-in table '{table_name}'"
             )));
         }
+
         // Guard the cross-kind check too, or a concurrent CREATE VIEW can slip in.
         let _catalog_guard = self.store.catalog_commit.lock().unwrap();
+
         if self.store.views.read().unwrap().contains_key(&table_name) {
             return Err(MqdbError::SqlExec(format!(
                 "'{table_name}' is already defined as a view"
@@ -238,10 +252,12 @@ impl<'a> SqlEngine<'a> {
                         rows: vec![vec![Value::str("already exists".to_string())]],
                     });
                 }
+
                 return Err(MqdbError::SqlExec(format!(
                     "table '{table_name}' already exists"
                 )));
             }
+
             let result = self.exec_query(query)?;
             let n = result.rows.len();
             let rows: Vec<Vec<Cell>> = result
@@ -265,6 +281,7 @@ impl<'a> SqlEngine<'a> {
             );
             if let Err(err) = self.store.flush_catalog_for(self.session_id) {
                 let mut tables = self.store.custom_tables.write().unwrap();
+
                 match previous {
                     Some(previous_state) => {
                         tables.insert(table_name, previous_state);
@@ -273,8 +290,10 @@ impl<'a> SqlEngine<'a> {
                         tables.remove(&table_name);
                     }
                 }
+
                 return Err(err);
             }
+
             self.store.note_catalog_mutation(self.session_id);
             return Ok(QueryOutput {
                 columns: vec!["rows".to_string()],
@@ -283,11 +302,13 @@ impl<'a> SqlEngine<'a> {
         }
 
         let columns: Vec<String> = ct.columns.iter().map(|c| c.name.value.clone()).collect();
+
         if columns.is_empty() {
             return Err(MqdbError::SqlExec(
                 "CREATE TABLE requires at least one column or AS SELECT".into(),
             ));
         }
+
         let already_exists = self
             .store
             .custom_tables
@@ -301,10 +322,12 @@ impl<'a> SqlEngine<'a> {
                     rows: vec![vec![Value::str("already exists".to_string())]],
                 });
             }
+
             return Err(MqdbError::SqlExec(format!(
                 "table '{table_name}' already exists"
             )));
         }
+
         let (not_null, unique) = table_constraints(&columns, &ct.columns, &ct.constraints);
         limits::commit_point()?;
         self.store.custom_tables.write().unwrap().insert(
@@ -327,6 +350,7 @@ impl<'a> SqlEngine<'a> {
                 .remove(&table_name);
             return Err(err);
         }
+
         self.store.note_catalog_mutation(self.session_id);
         Ok(QueryOutput {
             columns: vec!["result".to_string()],
@@ -336,11 +360,13 @@ impl<'a> SqlEngine<'a> {
 
     pub(super) fn exec_create_view(&self, cv: &CreateView) -> Result<QueryOutput, MqdbError> {
         let view_name = require_unqualified(&cv.name)?;
+
         if matches!(view_name.as_str(), "blocks" | "documents" | "links") {
             return Err(MqdbError::SqlExec(format!(
                 "cannot override built-in table '{view_name}'"
             )));
         }
+
         // Guard the cross-kind check too, or a concurrent CREATE TABLE can slip in.
         let _catalog_guard = self.store.catalog_commit.lock().unwrap();
         if self
@@ -356,6 +382,7 @@ impl<'a> SqlEngine<'a> {
         }
 
         let already_exists = self.store.views.read().unwrap().contains_key(&view_name);
+
         if already_exists && !cv.or_replace {
             if cv.if_not_exists {
                 return Ok(QueryOutput {
@@ -363,6 +390,7 @@ impl<'a> SqlEngine<'a> {
                     rows: vec![vec![Value::str("already exists".to_string())]],
                 });
             }
+
             return Err(MqdbError::SqlExec(format!(
                 "view '{view_name}' already exists"
             )));
@@ -370,6 +398,7 @@ impl<'a> SqlEngine<'a> {
 
         // Fail at CREATE VIEW rather than first use.
         let probe = self.exec_query(&cv.query)?;
+
         if !cv.columns.is_empty() && cv.columns.len() != probe.columns.len() {
             return Err(MqdbError::SqlExec(format!(
                 "view '{view_name}' has {} column names but its query returns {} columns",
@@ -377,6 +406,7 @@ impl<'a> SqlEngine<'a> {
                 probe.columns.len()
             )));
         }
+
         // Stored as text, so a column list is persisted as a wrapping CTE.
         let sql_text = if cv.columns.is_empty() {
             cv.query.to_string()
@@ -407,6 +437,7 @@ impl<'a> SqlEngine<'a> {
             .insert(view_name.clone(), sql_text);
         if let Err(err) = self.store.flush_catalog_for(self.session_id) {
             let mut views = self.store.views.write().unwrap();
+
             match previous {
                 Some(previous_sql) => {
                     views.insert(view_name, previous_sql);
@@ -415,8 +446,10 @@ impl<'a> SqlEngine<'a> {
                     views.remove(&view_name);
                 }
             }
+
             return Err(err);
         }
+
         self.store.note_catalog_mutation(self.session_id);
         Ok(QueryOutput {
             columns: vec!["result".to_string()],
@@ -430,13 +463,16 @@ impl<'a> SqlEngine<'a> {
         if_exists: bool,
     ) -> Result<QueryOutput, MqdbError> {
         let mut view_names = Vec::with_capacity(names.len());
+
         for name in names {
             let view_name = require_unqualified(name)?;
+
             if matches!(view_name.as_str(), "blocks" | "documents" | "links") {
                 return Err(MqdbError::SqlExec(format!(
                     "cannot drop built-in table '{view_name}'"
                 )));
             }
+
             view_names.push(view_name);
         }
 
@@ -457,25 +493,32 @@ impl<'a> SqlEngine<'a> {
                     }
                 }
             }
+
             let mut dropped = 0usize;
+
             for view_name in view_names {
                 if let Some(sql) = guard.remove(&view_name) {
                     removed.push((view_name, sql));
                     dropped += 1;
                 }
             }
+
             dropped
         };
         if let Err(err) = self.store.flush_catalog_for(self.session_id) {
             let mut guard = self.store.views.write().unwrap();
+
             for (name, sql) in removed {
                 guard.insert(name, sql);
             }
+
             return Err(err);
         }
+
         if dropped > 0 {
             self.store.note_catalog_mutation(self.session_id);
         }
+
         Ok(QueryOutput {
             columns: vec!["result".to_string()],
             rows: vec![vec![Value::str(format!("{dropped} view(s) dropped"))]],
@@ -528,11 +571,14 @@ impl<'a> SqlEngine<'a> {
             let ncols = state.columns.len();
 
             let mut new_rows = Vec::with_capacity(values_out.rows.len());
+
             for src_row in &values_out.rows {
                 if limits::stop() {
                     limits::check()?;
                 }
+
                 let mut row: Vec<Cell> = vec![None; ncols];
+
                 match &col_indices {
                     None => {
                         if src_row.len() != ncols {
@@ -541,6 +587,7 @@ impl<'a> SqlEngine<'a> {
                                 src_row.len()
                             )));
                         }
+
                         row = src_row.iter().map(cell_text).collect();
                     }
                     Some(idx_map) => {
@@ -551,6 +598,7 @@ impl<'a> SqlEngine<'a> {
                         }
                     }
                 }
+
                 new_rows.push(row);
             }
 
@@ -558,6 +606,7 @@ impl<'a> SqlEngine<'a> {
                 if limits::stop() {
                     limits::check()?;
                 }
+
                 for &idx in &state.not_null {
                     if cell_is_missing(row.get(idx)) {
                         return Err(MqdbError::SqlExec(format!(
@@ -567,6 +616,7 @@ impl<'a> SqlEngine<'a> {
                     }
                 }
             }
+
             for group in &state.unique {
                 // NULLs are distinct from each other, so a key holding one never clashes.
                 let key = |row: &[Cell]| -> Option<Vec<Cell>> {
@@ -574,18 +624,22 @@ impl<'a> SqlEngine<'a> {
                     (!key.iter().any(|c| c.is_none())).then_some(key)
                 };
                 let mut seen = std::collections::HashSet::with_capacity(state.rows.len());
+
                 for row in &state.rows {
                     if limits::stop() {
                         limits::check()?;
                     }
+
                     if let Some(k) = key(row) {
                         seen.insert(k);
                     }
                 }
+
                 for row in &new_rows {
                     if limits::stop() {
                         limits::check()?;
                     }
+
                     if let Some(k) = key(row)
                         && !seen.insert(k)
                     {
@@ -606,11 +660,13 @@ impl<'a> SqlEngine<'a> {
             (new_rows, first_new_row)
         }; // write lock released before flush
         let inserted = new_rows.len();
+
         if inserted > 0 {
             // Appended rows only add to what an index describes.
             self.store
                 .extend_vector_indexes(&table_name, first_new_row, &new_rows);
         }
+
         // Append only the new rows.
         if let Err(err) =
             self.store
@@ -624,6 +680,7 @@ impl<'a> SqlEngine<'a> {
         if inserted > 0 {
             self.store.note_catalog_mutation(self.session_id);
         }
+
         Ok(QueryOutput {
             columns: vec!["rows_affected".to_string()],
             rows: vec![vec![Value::Int(inserted as i64)]],
@@ -636,13 +693,16 @@ impl<'a> SqlEngine<'a> {
         if_exists: bool,
     ) -> Result<QueryOutput, MqdbError> {
         let mut table_names = Vec::with_capacity(names.len());
+
         for name in names {
             let table_name = require_unqualified(name)?;
+
             if matches!(table_name.as_str(), "blocks" | "documents" | "links") {
                 return Err(MqdbError::SqlExec(format!(
                     "cannot drop built-in table '{table_name}'"
                 )));
             }
+
             table_names.push(table_name);
         }
 
@@ -663,28 +723,36 @@ impl<'a> SqlEngine<'a> {
                     }
                 }
             }
+
             let mut dropped = 0usize;
+
             for table_name in table_names {
                 if let Some(state) = guard.remove(&table_name) {
                     removed.push((table_name, state));
                     dropped += 1;
                 }
             }
+
             dropped
         }; // write lock released before flush
         for (name, _) in &removed {
             self.store.drop_vector_indexes_for_table(name);
         }
+
         if let Err(err) = self.store.flush_catalog_for(self.session_id) {
             let mut guard = self.store.custom_tables.write().unwrap();
+
             for (name, state) in removed {
                 guard.insert(name, state);
             }
+
             return Err(err);
         }
+
         if dropped > 0 {
             self.store.note_catalog_mutation(self.session_id);
         }
+
         Ok(QueryOutput {
             columns: vec!["result".to_string()],
             rows: vec![vec![Value::str(format!("{dropped} table(s) dropped"))]],

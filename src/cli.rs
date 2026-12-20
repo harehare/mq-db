@@ -755,6 +755,7 @@ pub(crate) async fn run() -> anyhow::Result<()> {
             )
             .exit();
     }
+
     MIGRATE_POLICY.store(
         if cli.yes || cli.replay_legacy_wal {
             2

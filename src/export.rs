@@ -15,15 +15,19 @@ pub fn document_to_markdown(doc: &Document) -> String {
 pub(crate) fn blocks_to_markdown(blocks: &[Block]) -> String {
     let mut parts: Vec<String> = Vec::new();
     let mut i = 0;
+
     while i < blocks.len() {
         let b = &blocks[i];
+
         match b.block_type {
             BlockType::List => {
                 let mut lines = Vec::new();
+
                 while i < blocks.len() && blocks[i].block_type == BlockType::List {
                     lines.push(list_line(&blocks[i], lines.len()));
                     i += 1;
                 }
+
                 parts.push(lines.join("\n"));
                 continue;
             }
@@ -47,11 +51,14 @@ pub(crate) fn blocks_to_markdown(blocks: &[Block]) -> String {
                     }
                     if t.block_type == BlockType::TableCell {
                         let row = prop_int(t, "row").max(0) as usize;
+
                         while rows.len() <= row {
                             rows.push(Vec::new());
                         }
+
                         rows[row].push(t.content.replace('|', "\\|").replace('\n', " "));
                     }
+
                     i += 1;
                 }
                 parts.push(table(&rows));
@@ -59,8 +66,10 @@ pub(crate) fn blocks_to_markdown(blocks: &[Block]) -> String {
             }
             _ => parts.push(block_text(b)),
         }
+
         i += 1;
     }
+
     let mut out = parts.join("\n\n");
     out.push('\n');
     out
@@ -98,12 +107,15 @@ fn table(rows: &[Vec<String>]) -> String {
         format!("| {} |", cells.join(" | "))
     };
     let mut out = Vec::new();
+
     for (idx, r) in rows.iter().enumerate() {
         out.push(line(r));
+
         if idx == 0 {
             out.push(format!("|{}", " --- |".repeat(cols)));
         }
     }
+
     out.join("\n")
 }
 
@@ -111,6 +123,7 @@ fn table(rows: &[Vec<String>]) -> String {
 fn fence_len(content: &str, marker: char, min: usize) -> usize {
     let mut longest = 0;
     let mut run = 0;
+
     for c in content.chars() {
         if c == marker {
             run += 1;
@@ -119,6 +132,7 @@ fn fence_len(content: &str, marker: char, min: usize) -> usize {
             run = 0;
         }
     }
+
     min.max(longest + 1)
 }
 

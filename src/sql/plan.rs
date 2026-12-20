@@ -62,10 +62,12 @@ pub(super) fn find_equi_join_exprs<'a>(
         if schema_has_short_col(left_cols, &lname) && schema_has_short_col(right_cols, &rname) {
             return Some((left, right));
         }
+
         if schema_has_short_col(right_cols, &lname) && schema_has_short_col(left_cols, &rname) {
             return Some((right, left));
         }
     }
+
     None
 }
 
@@ -156,6 +158,7 @@ pub(super) fn from_names_unshadowed_blocks(
     if name.0.last().map(ident_value).unwrap_or("").to_lowercase() != "blocks" {
         return false;
     }
+
     !cte_scopes.iter().any(|scope| scope.contains_key("blocks"))
 }
 
@@ -184,12 +187,14 @@ fn hint_for_conjunct(expr: &Expr) -> IndexHint {
                     if let Some(n) = int_val.and_then(|n| u32::try_from(n).ok()) {
                         return IndexHint::PreExact(n);
                     }
+
                     IndexHint::FullScan
                 }
                 Some("content") => {
                     if let Some(s) = val {
                         return IndexHint::ContentExact(s);
                     }
+
                     IndexHint::FullScan
                 }
                 Some("lang") => {
@@ -230,6 +235,7 @@ fn hint_for_conjunct(expr: &Expr) -> IndexHint {
                     return IndexHint::BlockType(types);
                 }
             }
+
             IndexHint::FullScan
         }
         Expr::Between {
@@ -283,6 +289,7 @@ fn match_terms_from_expr(expr: &Expr) -> Option<Vec<String>> {
     if name != "match" {
         return None;
     }
+
     let FunctionArguments::List(al) = &f.args else {
         return None;
     };
@@ -296,6 +303,7 @@ fn match_terms_from_expr(expr: &Expr) -> Option<Vec<String>> {
     if expr_col_name(col).as_deref() != Some("content") {
         return None;
     }
+
     let query_str = expr_str_val(q)?;
     let terms = tokenize(&query_str, query_tokenizer());
     if terms.is_empty() { None } else { Some(terms) }
@@ -372,6 +380,7 @@ impl<'a> SqlEngine<'a> {
             }
             limits::check()?;
             let view = self.doc_view(i);
+
             for (total, hint) in totals.iter_mut().zip(hints) {
                 *total += match &view {
                     Ok(view) => hint
@@ -383,6 +392,7 @@ impl<'a> SqlEngine<'a> {
                 };
             }
         }
+
         Ok(totals)
     }
 
@@ -396,6 +406,7 @@ impl<'a> SqlEngine<'a> {
         if candidates.len() <= 1 {
             return Ok(candidates.into_iter().next().unwrap_or(IndexHint::FullScan));
         }
+
         let costs = self.estimate_hint_costs(&candidates, zone_filter)?;
         Ok(costs
             .into_iter()

@@ -77,13 +77,17 @@ impl RateShard {
         }
 
         let hits = self.clients.entry(ip).or_default();
+
         while hits.front().is_some_and(|t| !live(t)) {
             hits.pop_front();
         }
+
         let allowed = hits.len() < limit as usize;
+
         if allowed {
             hits.push_back(now);
         }
+
         allowed
     }
 }
@@ -134,6 +138,7 @@ pub(crate) async fn serve_security(
     if !probe && !security.ready.load(Ordering::SeqCst) {
         return (StatusCode::SERVICE_UNAVAILABLE, "Starting").into_response();
     }
+
     let access = if probe {
         Access::full("probe") // answers nothing but liveness
     } else {
@@ -163,6 +168,7 @@ pub(crate) async fn serve_security(
         let d = security.timeout.map_or(limit, |t| t.min(limit));
         let (parts, body) = request.into_parts();
         let read = axum::body::to_bytes(body, security.max_body_bytes);
+
         match tokio::time::timeout(d, read).await {
             Ok(Ok(bytes)) => request = Request::from_parts(parts, axum::body::Body::from(bytes)),
             Ok(Err(_)) => {
@@ -171,6 +177,7 @@ pub(crate) async fn serve_security(
             Err(_) => return (StatusCode::REQUEST_TIMEOUT, "Request timed out").into_response(),
         }
     }
+
     let remaining = security
         .timeout
         .map(|d| d.saturating_sub(started.elapsed()));
@@ -184,11 +191,13 @@ pub(crate) async fn serve_security(
         None => next.run(request).await,
     };
     response.extensions_mut().insert(key_id);
+
     if let Some(scope) = denied.get() {
         response
             .extensions_mut()
             .insert(AuthFailure::InsufficientScope(scope.name()));
     }
+
     response
 }
 
@@ -207,6 +216,7 @@ pub(crate) fn authenticate(
     request: &Request,
 ) -> Result<Access, AuthFailure> {
     let keys = security.keys();
+
     if keys.is_empty() && security.basic_auth.is_none() {
         return Ok(Access::full("anonymous")); // no authentication configured
     }

@@ -90,6 +90,7 @@ fn zone_map_candidate_fields(where_expr: &Expr) -> Vec<&'static str> {
     if has_content && eq_block_type == Some(BlockType::Heading) {
         fields.push("heading content");
     }
+
     fields
 }
 
@@ -106,6 +107,7 @@ fn describe_join_strategy(on: &Expr) -> String {
             return format!("hash join on {left} = {right}");
         }
     }
+
     "nested loop (cross join + filter)".to_string()
 }
 
@@ -151,6 +153,7 @@ impl<'a> SqlEngine<'a> {
                 ));
             }
         }
+
         limits::check()?;
 
         Ok(QueryOutput {
@@ -170,6 +173,7 @@ impl<'a> SqlEngine<'a> {
         out: &mut Vec<(String, String)>,
     ) -> Result<(), MqdbError> {
         let mut local_ctes = 0;
+
         if let Some(with) = &query.with {
             for cte in &with.cte_tables {
                 let name = cte.alias.name.value.to_lowercase();
@@ -178,6 +182,7 @@ impl<'a> SqlEngine<'a> {
                 local_ctes += 1;
             }
         }
+
         match query.body.as_ref() {
             SetExpr::Select(select) => {
                 let limit = limit_expr_of(query);
@@ -198,6 +203,7 @@ impl<'a> SqlEngine<'a> {
                 ));
             }
         }
+
         cte_names.truncate(cte_names.len() - local_ctes);
         Ok(())
     }
@@ -212,6 +218,7 @@ impl<'a> SqlEngine<'a> {
         out: &mut Vec<(String, String)>,
     ) -> Result<(), MqdbError> {
         let (limit, offset) = limit_offset;
+
         if select.from.is_empty() {
             out.push((
                 format!("{label}:from"),
@@ -219,6 +226,7 @@ impl<'a> SqlEngine<'a> {
             ));
         } else {
             let twj = &select.from[0];
+
             match table_factor_ident(&twj.relation) {
                 Some(table_name) => {
                     let is_cte = cte_names.contains(&table_name);
@@ -243,6 +251,7 @@ impl<'a> SqlEngine<'a> {
                     let is_plain_blocks = kind == "blocks";
 
                     let pushdown = self.plan_pushdown(&select.from, select.selection.as_ref());
+
                     for table in pushdown.iter().flat_map(|p| &p.tables) {
                         if let Some(filter) = &table.filter {
                             let hint = self.pushed_hint(table)?;
@@ -288,6 +297,7 @@ impl<'a> SqlEngine<'a> {
                             };
 
                             let fields = zone_map_candidate_fields(we);
+
                             if fields.is_empty() {
                                 out.push((
                                     format!("{label}:zone-map"),
@@ -395,9 +405,11 @@ impl<'a> SqlEngine<'a> {
         if let Some(lim) = limit {
             out.push((format!("{label}:limit"), format!("{lim}")));
         }
+
         if let Some(off) = offset {
             out.push((format!("{label}:offset"), format!("{off}")));
         }
+
         Ok(())
     }
 }

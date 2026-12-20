@@ -133,12 +133,14 @@ impl Bm25Corpus {
         let mut n: u64 = 0;
         let mut total_tokens: u64 = 0;
         let mut df: FxHashMap<String, u32> = FxHashMap::default();
+
         for i in 0..engine.store.documents().len() {
             limits::check()?;
             let view = engine.doc_view(i)?;
             let idx = view.index();
             n += u64::from(idx.term.block_count);
             total_tokens += idx.term.total_token_count;
+
             for (term, count) in idx.term.document_frequencies() {
                 // `entry()` would allocate the key on every call.
                 if let Some(slot) = df.get_mut(term) {
@@ -148,6 +150,7 @@ impl Bm25Corpus {
                 }
             }
         }
+
         let tokenizer = engine.store.tokenizer();
         let avgdl = if n == 0 {
             0.0
@@ -178,12 +181,14 @@ impl Bm25Corpus {
         if self.n == 0 {
             return 0.0;
         }
+
         let query_tokens = self.query_tokens(query);
         // Count only the query terms.
         let mut counts = vec![0u32; query_tokens.len()];
         let mut dl_tokens = 0u32;
         for_each_token(content, self.tokenizer, |tok| {
             dl_tokens += 1;
+
             for (count, qt) in counts.iter_mut().zip(query_tokens.iter()) {
                 if qt == tok {
                     *count += 1;
@@ -191,17 +196,21 @@ impl Bm25Corpus {
             }
         });
         let dl = f64::from(dl_tokens);
+
         if dl == 0.0 {
             return 0.0;
         }
+
         query_tokens
             .iter()
             .zip(&counts)
             .map(|(qt, &count)| {
                 let f = f64::from(count);
+
                 if f == 0.0 {
                     return 0.0;
                 }
+
                 let df = f64::from(*self.df.get(qt.as_str()).unwrap_or(&0));
                 let idf = ((self.n as f64 - df + 0.5) / (df + 0.5) + 1.0).ln();
                 let numer = f * (BM25_K1 + 1.0);
@@ -243,6 +252,7 @@ impl<'a> SqlEngine<'a> {
             && name.0.len() >= 2
         {
             let schema = ident_value(&name.0[name.0.len() - 2]).to_lowercase();
+
             if let Some(other) = self.store.attached.read().unwrap().get(schema.as_str()) {
                 return other.tokenizer();
             }
@@ -268,6 +278,7 @@ impl<'a> SqlEngine<'a> {
                 map.insert(key, store.tokenizer());
                 return;
             }
+
             let tokenizer = if name.0.len() >= 2 {
                 let schema = ident_value(&name.0[name.0.len() - 2]).to_lowercase();
                 self.store
@@ -284,10 +295,12 @@ impl<'a> SqlEngine<'a> {
         };
         for twj in from {
             add(&twj.relation);
+
             for j in &twj.joins {
                 add(&j.relation);
             }
         }
+
         map
     }
 
@@ -309,6 +322,7 @@ impl<'a> SqlEngine<'a> {
         if let Some(cached) = BM25_CACHE.with(|c| c.borrow().get(&key).cloned()) {
             return Ok(cached);
         }
+
         let corpus = match schema {
             None => std::rc::Rc::new(Bm25Corpus::from_engine(self)?),
             Some(schema) => {
@@ -370,6 +384,7 @@ impl<'a> SqlEngine<'a> {
                 map.insert(key, self.markdown_relation_corpus(&store)?);
                 return Ok(());
             }
+
             let schema = if name.0.len() >= 2 {
                 let s = ident_value(&name.0[name.0.len() - 2]).to_lowercase();
                 self.store
@@ -386,10 +401,12 @@ impl<'a> SqlEngine<'a> {
         };
         for twj in from {
             add(&twj.relation)?;
+
             for j in &twj.joins {
                 add(&j.relation)?;
             }
         }
+
         Ok(map)
     }
 }

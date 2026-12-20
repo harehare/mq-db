@@ -144,6 +144,7 @@ fn attach_bm25_on_non_driving_joined_table_uses_its_own_corpus() {
         )
         .unwrap();
     assert!(!out.text_rows().is_empty());
+
     for row in &out.text_rows() {
         let score: f64 = row[0].parse().unwrap();
         assert!(score > 0.0, "expected positive bm25 score, got {score}");
@@ -224,6 +225,7 @@ fn attach_view_bm25_does_not_reuse_local_corpus() {
         )
         .unwrap();
     assert!(!out.text_rows().is_empty());
+
     for row in &out.text_rows() {
         let score: f64 = row[0].parse().unwrap();
         assert!(score > 0.0, "expected positive bm25 score, got {score}");

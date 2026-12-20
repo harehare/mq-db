@@ -24,9 +24,11 @@ fn paths(db: &Path) -> Vec<String> {
 fn commits(db: &Path) -> Vec<Generation> {
     let mut g = wal::Groups::open(&wal::path_for(db)).unwrap();
     let mut v = Vec::new();
+
     while let Some(group) = g.next_group() {
         v.push(group.commit.generation);
     }
+
     v
 }
 
@@ -204,10 +206,12 @@ fn a_different_file_at_the_same_generation_is_not_mistaken_for_the_logged_one() 
 /// A store of `n` same-length short documents named `<prefix>NNN.md`.
 fn many(path: &Path, prefix: &str, n: usize) {
     let mut s = DocumentStore::new();
+
     for i in 0..n {
         s.upsert_document(Path::new(&format!("{prefix}{i:03}.md")), "# T\n")
             .unwrap();
     }
+
     s.save(path).unwrap();
 }
 
@@ -230,6 +234,7 @@ fn replaced_by_same_shape_store(in_step: bool) {
         let mut o = DocumentStore::open(&other).unwrap();
         o.upsert_document(Path::new("y000.md"), "# T\n").unwrap();
     }
+
     std::fs::copy(&other, &db).unwrap();
 
     let s = DocumentStore::open(&db).unwrap();

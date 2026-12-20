@@ -170,6 +170,7 @@ fn slots_map_to_pages_and_back() {
         assert_eq!(Slot::from_page(slot.page()), Some(slot));
         assert_eq!(Slot::BOTH[slot.index()], slot);
     }
+
     assert_eq!(Slot::for_generation(Generation::FIRST), Slot::A);
     assert_eq!(Slot::for_generation(Generation::new(2)), Slot::B);
 }

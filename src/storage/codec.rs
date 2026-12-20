@@ -24,6 +24,7 @@ fn check_property_value(value: &PropertyValue) -> Result<(), MqdbError> {
             if u16::try_from(values.len()).is_err() {
                 return Err(too_big("property array"));
             }
+
             values.iter().try_for_each(check_property_value)
         }
         _ => Ok(()),
@@ -36,6 +37,7 @@ pub fn check_block_encodable(block: &Block) -> Result<(), MqdbError> {
     if u32::try_from(block.content.len()).is_err() {
         return Err(too_big("block content"));
     }
+
     if let Some(s) = &block.span
         && [s.start_line, s.start_col, s.end_line, s.end_col]
             .iter()
@@ -44,15 +46,19 @@ pub fn check_block_encodable(block: &Block) -> Result<(), MqdbError> {
         return Err(too_big("block span"));
     }
     let props: Vec<_> = block.properties.iter().collect();
+
     if u16::try_from(props.len()).is_err() {
         return Err(too_big("block property count"));
     }
+
     for (key, value) in props {
         if u8::try_from(key.len()).is_err() {
             return Err(too_big("property key"));
         }
+
         check_property_value(value)?;
     }
+
     Ok(())
 }
 
@@ -78,20 +84,25 @@ pub fn check_zone_map_encodable(zm: &ZoneMaps) -> Result<(), MqdbError> {
     if !ok {
         return Err(too_big("document metadata"));
     }
+
     for (key, value) in &zm.frontmatter {
         if !fits(key) {
             return Err(too_big("frontmatter key"));
         }
+
         check_property_value(value)?;
     }
+
     Ok(())
 }
 
 fn read_cell(decoder: &mut Decoder<'_>) -> Result<Cell, MqdbError> {
     let len = decoder.read_u32()?;
+
     if len == NULL_CELL_LEN {
         return Ok(None);
     }
+
     let bytes = decoder.read_bytes(usize_from_u32(len, "string length")?)?;
     String::from_utf8(bytes.to_vec())
         .map(Some)
@@ -199,6 +210,7 @@ fn encode_property_value(value: &PropertyValue, out: &mut Vec<u8>) {
         PropertyValue::Array(values) => {
             out.put_u8(PropTag::Array as u8);
             out.put_len_u16(values.len(), "array length");
+
             for value in values {
                 encode_property_value(value, out);
             }
@@ -223,9 +235,11 @@ fn decode_property_value(decoder: &mut Decoder<'_>) -> Result<PropertyValue, Mqd
         PropTag::Array => {
             let count = usize::from(decoder.read_u16()?);
             let mut values = Vec::with_capacity(count);
+
             for _ in 0..count {
                 values.push(decode_property_value(decoder)?);
             }
+
             Ok(PropertyValue::Array(values))
         }
     }
@@ -269,6 +283,7 @@ pub fn encode_block(block: &Block) -> Vec<u8> {
     properties.sort_unstable_by_key(|(left, _)| *left);
 
     out.put_len_u16(properties.len(), "property count");
+
     for (key, value) in properties {
         out.put_str_u8(key, "property key length");
         encode_property_value(value, &mut out);
@@ -300,6 +315,7 @@ pub fn decode_block(data: &[u8]) -> Result<(Block, usize), MqdbError> {
 
     let prop_count = usize::from(decoder.read_u16()?);
     let mut properties = Properties::new();
+
     for _ in 0..prop_count {
         let key = decoder.read_str_u8()?;
         let value = decode_property_value(&mut decoder)?;
@@ -332,6 +348,7 @@ const NULL_CELL_LEN: u32 = u32::MAX;
 /// decoding needs them from the catalog.
 pub fn encode_table_rows(rows: &[Vec<Cell>]) -> Vec<u8> {
     let mut out = Vec::new();
+
     for row in rows {
         for cell in row {
             match cell {
@@ -340,6 +357,7 @@ pub fn encode_table_rows(rows: &[Vec<Cell>]) -> Vec<u8> {
             }
         }
     }
+
     out
 }
 
@@ -351,13 +369,17 @@ pub fn decode_table_rows(
     let mut decoder = Decoder::new(data);
     // Counts come from disk: never reserve more than the data could hold.
     let mut rows = Vec::with_capacity(num_rows.min(data.len()));
+
     for _ in 0..num_rows {
         let mut row = Vec::with_capacity(num_cols.min(data.len()));
+
         for _ in 0..num_cols {
             row.push(read_cell(&mut decoder)?);
         }
+
         rows.push(row);
     }
+
     Ok(rows)
 }
 
@@ -375,24 +397,28 @@ pub fn encode_zone_map(zm: &ZoneMaps) -> Vec<u8> {
 
     let heading_slugs = sorted_strings(&zm.heading_slugs);
     out.put_len_u16(heading_slugs.len(), "heading slug count");
+
     for value in heading_slugs {
         out.put_str_u16(value, "string length");
     }
 
     let heading_contents = sorted_strings(&zm.heading_contents);
     out.put_len_u16(heading_contents.len(), "heading content count");
+
     for value in heading_contents {
         out.put_str_u16(value, "string length");
     }
 
     let code_languages = sorted_strings(&zm.code_languages);
     out.put_len_u16(code_languages.len(), "code language count");
+
     for value in code_languages {
         out.put_str_u16(value, "string length");
     }
 
     let frontmatter_keys = sorted_strings(&zm.frontmatter_keys);
     out.put_len_u16(frontmatter_keys.len(), "frontmatter key count");
+
     for value in frontmatter_keys {
         out.put_str_u16(value, "string length");
     }
@@ -406,11 +432,13 @@ pub fn encode_zone_map(zm: &ZoneMaps) -> Vec<u8> {
     }
 
     out.put_len_u16(zm.tags.len(), "tag count");
+
     for tag in &zm.tags {
         out.put_str_u16(tag, "string length");
     }
 
     out.put_len_u16(zm.frontmatter.len(), "frontmatter entry count");
+
     for (key, value) in &zm.frontmatter {
         out.put_str_u16(key, "string length");
         encode_property_value(value, &mut out);
@@ -426,24 +454,28 @@ pub fn decode_zone_map(data: &[u8]) -> Result<ZoneMaps, MqdbError> {
 
     let heading_slug_count = usize::from(decoder.read_u16()?);
     let mut heading_slugs = HashSet::with_capacity(heading_slug_count);
+
     for _ in 0..heading_slug_count {
         heading_slugs.insert(decoder.read_str_u16()?);
     }
 
     let heading_content_count = usize::from(decoder.read_u16()?);
     let mut heading_contents = HashSet::with_capacity(heading_content_count);
+
     for _ in 0..heading_content_count {
         heading_contents.insert(decoder.read_str_u16()?);
     }
 
     let code_language_count = usize::from(decoder.read_u16()?);
     let mut code_languages = HashSet::with_capacity(code_language_count);
+
     for _ in 0..code_language_count {
         code_languages.insert(decoder.read_str_u16()?);
     }
 
     let frontmatter_key_count = usize::from(decoder.read_u16()?);
     let mut frontmatter_keys = HashSet::with_capacity(frontmatter_key_count);
+
     for _ in 0..frontmatter_key_count {
         frontmatter_keys.insert(decoder.read_str_u16()?);
     }
@@ -456,15 +488,18 @@ pub fn decode_zone_map(data: &[u8]) -> Result<ZoneMaps, MqdbError> {
 
     let tag_count = usize::from(decoder.read_u16()?);
     let mut tags = Vec::with_capacity(tag_count);
+
     for _ in 0..tag_count {
         tags.push(decoder.read_str_u16()?);
     }
 
     // Absent in zone maps written before front-matter values were persisted.
     let mut frontmatter = Vec::new();
+
     if !decoder.is_empty() {
         let count = usize::from(decoder.read_u16()?);
         frontmatter.reserve(count);
+
         for _ in 0..count {
             let key = decoder.read_str_u16()?;
             frontmatter.push((key, decode_property_value(&mut decoder)?));

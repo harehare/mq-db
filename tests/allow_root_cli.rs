@@ -34,6 +34,7 @@ fn copy_is_limited_to_the_allowed_roots() {
     for target in ["out.csv", "in/../out.csv"] {
         assert_refused(&copy_to(dir, target));
     }
+
     assert!(!dir.join("out.csv").exists());
 
     let both = mq_db(

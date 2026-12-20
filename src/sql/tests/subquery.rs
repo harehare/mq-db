@@ -237,9 +237,11 @@ fn in_subquery_keeps_numeric_looking_text() {
 #[test]
 fn test_sql_in_subquery_with_large_list_matches_small_list_semantics() {
     let mut store = DocumentStore::new();
+
     for i in 0..40 {
         store.add_str(&format!("# H{i}\n\ntext\n")).unwrap();
     }
+
     let engine = SqlEngine::new(&store).unwrap();
     // >= 32 subquery rows takes the hash-set path.
     let big = engine

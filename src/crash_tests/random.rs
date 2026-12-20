@@ -72,9 +72,11 @@ fn shown(s: &mut DocumentStore) -> BTreeMap<String, String> {
 /// What a store holding exactly `model` shows.
 fn expected(model: &Model) -> BTreeMap<String, String> {
     let mut reference = DocumentStore::new();
+
     for (path, text) in model {
         reference.upsert_document(Path::new(path), text).unwrap();
     }
+
     shown(&mut reference)
 }
 
@@ -82,6 +84,7 @@ fn run(root: &Path, mark: &mut dyn FnMut()) {
     let db = root.join(DB);
     let mut model = Model::new();
     let mut store = DocumentStore::open(&db).unwrap();
+
     for op in SCRIPT.with(|s| s.borrow().clone()) {
         match op {
             Op::Upsert { name, body } => {
@@ -105,6 +108,7 @@ fn run(root: &Path, mark: &mut dyn FnMut()) {
                 }
             }
         }
+
         assert_eq!(shown(&mut store), expected(&model), "after {op:?}");
         mark();
     }

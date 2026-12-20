@@ -65,6 +65,7 @@ pub(crate) fn load(files: &TlsFiles) -> anyhow::Result<Loaded> {
             .add(c.clone())
             .with_context(|| format!("invalid certificate in {}", files.cert.display()))?;
     }
+
     let key = private_key(&files.key)?;
     let provider = Arc::new(aws_lc_rs::default_provider());
     let builder = ServerConfig::builder_with_provider(provider.clone())
@@ -73,9 +74,11 @@ pub(crate) fn load(files: &TlsFiles) -> anyhow::Result<Loaded> {
     let builder = match &files.client_ca {
         Some(ca) => {
             let mut roots = RootCertStore::empty();
+
             for c in certs(ca)? {
                 roots.add(c).context("invalid client CA certificate")?;
             }
+
             client_anchors = roots.roots.clone();
             let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
                 .build()
@@ -150,12 +153,14 @@ pub(crate) struct Revocable<S> {
 impl<S> Revocable<S> {
     fn check(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
         self.closed = self.closed || self.revoked.as_mut().poll(cx).is_ready();
+
         if self.closed {
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
                 "client CA removed",
             ));
         }
+
         Ok(())
     }
 }
@@ -208,6 +213,7 @@ pub(crate) fn spawn_reload(
     tokio::spawn(async move {
         while hup.recv().await.is_some() {
             let f = files.clone();
+
             match tokio::task::spawn_blocking(move || load(&f)).await {
                 Ok(Ok(new)) => {
                     // New handshakes must see the new CAs before old connections close.

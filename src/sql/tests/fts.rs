@@ -264,11 +264,13 @@ fn streaming_blocks_scan_matches_materialised_join(#[case] template: &str) {
 #[test]
 fn streaming_top_k_matches_full_sort_with_ties_and_offset() {
     let mut store = DocumentStore::new();
+
     for i in 0..120 {
         store
             .add_str(&format!("# D{i}\n\n## S{}\n\ntext {i}\n", i % 7))
             .unwrap();
     }
+
     let engine = SqlEngine::new(&store).unwrap();
     let full = engine
         .execute("SELECT id, content FROM blocks ORDER BY depth DESC, block_type")

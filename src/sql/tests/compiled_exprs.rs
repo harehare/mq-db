@@ -86,10 +86,12 @@ fn compiled_expression_kinds_agree_with_standard_sql() {
     let engine = SqlEngine::new(&store).unwrap();
     setup(&engine);
     let mut failures = Vec::new();
+
     for (sql, expected) in CASES {
         match engine.execute(sql) {
             Ok(out) => {
                 let got: Vec<String> = out.text_rows().iter().map(|r| r.join("|")).collect();
+
                 if got != *expected {
                     failures.push(format!("{sql}\n  want {expected:?}\n  got  {got:?}"));
                 }
@@ -97,6 +99,7 @@ fn compiled_expression_kinds_agree_with_standard_sql() {
             Err(e) => failures.push(format!("{sql}\n  error: {e}")),
         }
     }
+
     assert!(
         failures.is_empty(),
         "{} of {} differ:\n{}",

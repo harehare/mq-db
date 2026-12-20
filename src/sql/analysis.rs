@@ -30,6 +30,7 @@ fn column_known(columns: &[String], name: &str) -> bool {
     if columns.iter().any(|c| c.eq_ignore_ascii_case(name)) {
         return true;
     }
+
     let short = name.rsplit('.').next().unwrap_or(name);
     columns.iter().any(|c| {
         c.rsplit('.')
@@ -68,6 +69,7 @@ pub(super) fn collect_column_names(expr: &Expr, out: &mut Vec<String>) {
             ..
         } => {
             collect_column_names(expr, out);
+
             for e in list {
                 collect_column_names(e, out);
             }
@@ -96,10 +98,12 @@ pub(super) fn collect_column_names(expr: &Expr, out: &mut Vec<String>) {
             if let Some(o) = operand {
                 collect_column_names(o, out);
             }
+
             for w in conditions {
                 collect_column_names(&w.condition, out);
                 collect_column_names(&w.result, out);
             }
+
             if let Some(e) = else_result {
                 collect_column_names(e, out);
             }
@@ -111,9 +115,11 @@ pub(super) fn collect_column_names(expr: &Expr, out: &mut Vec<String>) {
             ..
         } => {
             collect_column_names(expr, out);
+
             if let Some(w) = trim_what {
                 collect_column_names(w, out);
             }
+
             if let Some(cs) = trim_characters {
                 for c in cs {
                     collect_column_names(c, out);
@@ -127,9 +133,11 @@ pub(super) fn collect_column_names(expr: &Expr, out: &mut Vec<String>) {
             ..
         } => {
             collect_column_names(expr, out);
+
             if let Some(f) = substring_from {
                 collect_column_names(f, out);
             }
+
             if let Some(f) = substring_for {
                 collect_column_names(f, out);
             }
@@ -151,11 +159,13 @@ pub(super) fn collect_column_names(expr: &Expr, out: &mut Vec<String>) {
 pub(super) fn validate_expr_columns(expr: &Expr, known: &[String]) -> Result<(), MqdbError> {
     let mut names = Vec::new();
     collect_column_names(expr, &mut names);
+
     for name in names {
         if !column_known(known, &name) {
             return Err(MqdbError::SqlExec(format!("unknown column: {name}")));
         }
     }
+
     Ok(())
 }
 
@@ -171,6 +181,7 @@ pub(super) fn validate_projection_columns(
             SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => {}
         }
     }
+
     Ok(())
 }
 
@@ -229,6 +240,7 @@ pub(super) fn expr_has_subquery(expr: &Expr) -> bool {
     if let Some(ops) = null_safe_operands(expr) {
         return ops.into_iter().any(expr_has_subquery);
     }
+
     match expr {
         Expr::Subquery(_)
         | Expr::In {
@@ -264,6 +276,7 @@ pub(super) fn collect_subqueries<'e>(expr: &'e Expr, out: &mut Vec<&'e Query>) {
         ops.into_iter().for_each(|e| collect_subqueries(e, out));
         return;
     }
+
     match expr {
         Expr::Subquery(q) => out.push(q),
         Expr::In {
@@ -328,12 +341,15 @@ pub(super) fn select_own_aliases(select: &Select) -> Vec<String> {
         }
     }
     let mut names = Vec::new();
+
     for twj in &select.from {
         factor_alias(&twj.relation, &mut names);
+
         for j in &twj.joins {
             factor_alias(&j.relation, &mut names);
         }
     }
+
     names
 }
 

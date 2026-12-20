@@ -123,9 +123,11 @@ impl Metrics {
         let secs = took.as_secs_f64();
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let q = g.queries.entry(kind).or_default();
+
         if q.recent.len() == QUERY_WINDOW {
             q.recent.pop_front();
         }
+
         q.recent.push_back(secs);
         q.sum += secs;
         q.count += 1;
@@ -172,27 +174,33 @@ impl Metrics {
             "# HELP mqdb_requests_total Requests by route and HTTP status."
         );
         let _ = writeln!(o, "# TYPE mqdb_requests_total counter");
+
         for ((route, status), n) in &g.requests {
             let _ = writeln!(
                 o,
                 "mqdb_requests_total{{route=\"{route}\",status=\"{status}\"}} {n}"
             );
         }
+
         let _ = writeln!(
             o,
             "# HELP mqdb_auth_failures_total Requests refused by authentication or for a missing scope."
         );
         let _ = writeln!(o, "# TYPE mqdb_auth_failures_total counter");
+
         for (reason, n) in AUTH_REASONS.iter().zip(g.auth_failures) {
             let _ = writeln!(o, "mqdb_auth_failures_total{{reason=\"{reason}\"}} {n}");
         }
+
         let _ = writeln!(
             o,
             "# HELP mqdb_request_duration_seconds Request latency by route."
         );
         let _ = writeln!(o, "# TYPE mqdb_request_duration_seconds histogram");
+
         for (route, l) in &g.latency {
             let mut cum = 0;
+
             for (i, b) in BUCKETS.iter().enumerate() {
                 cum += l.buckets[i];
                 let _ = writeln!(
@@ -200,6 +208,7 @@ impl Metrics {
                     "mqdb_request_duration_seconds_bucket{{route=\"{route}\",le=\"{b}\"}} {cum}"
                 );
             }
+
             let _ = writeln!(
                 o,
                 "mqdb_request_duration_seconds_bucket{{route=\"{route}\",le=\"+Inf\"}} {}",
@@ -216,6 +225,7 @@ impl Metrics {
                 l.count
             );
         }
+
         render_queries(&mut o, &g.queries);
         render_stats(&mut o, &crate::stats::snapshot());
         o
@@ -228,9 +238,11 @@ fn render_queries(o: &mut String, queries: &BTreeMap<&'static str, Queries>) {
         "# HELP mqdb_query_duration_seconds SQL execution time by statement type; quantiles cover the last {QUERY_WINDOW}."
     );
     let _ = writeln!(o, "# TYPE mqdb_query_duration_seconds summary");
+
     for (kind, q) in queries {
         let mut sorted: Vec<f64> = q.recent.iter().copied().collect();
         sorted.sort_unstable_by(f64::total_cmp);
+
         for quantile in [0.5, 0.95] {
             // Nearest rank.
             let rank = (quantile * sorted.len() as f64).ceil() as usize;
@@ -240,6 +252,7 @@ fn render_queries(o: &mut String, queries: &BTreeMap<&'static str, Queries>) {
                 sorted[rank.max(1) - 1]
             );
         }
+
         let _ = writeln!(
             o,
             "mqdb_query_duration_seconds_sum{{type=\"{kind}\"}} {}",

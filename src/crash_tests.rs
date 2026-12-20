@@ -29,6 +29,7 @@ fn observe(db: &Path) -> State {
     if !db.exists() {
         return State::Missing;
     }
+
     match describe(db) {
         Ok(s) => State::Store(s),
         Err(e) => State::Unreadable(e.to_string()),
@@ -40,9 +41,11 @@ fn describe(db: &Path) -> Result<String, crate::MqdbError> {
     let mut s = DocumentStore::load(db)?;
     s.load_all_blocks()?;
     let mut out = String::new();
+
     for d in s.documents() {
         out += &format!("doc {} {:?} {:?}\n", d.id, d.path, d.blocks);
     }
+
     let tables: BTreeMap<_, _> = s
         .custom_tables
         .read()
@@ -55,10 +58,12 @@ fn describe(db: &Path) -> Result<String, crate::MqdbError> {
     out += &format!("views {views:?}\n");
     let mut indexes: Vec<_> = s.vector_indexes.read().unwrap().keys().cloned().collect();
     indexes.sort();
+
     for name in &indexes {
         let found = s.get_vector_index(name)?.is_some();
         out += &format!("vector index {name} {found}\n");
     }
+
     let hashes: BTreeMap<_, _> = s.content_hashes.iter().collect();
     out += &format!("hashes {hashes:?}\n");
     Ok(out)
@@ -125,9 +130,11 @@ fn recover(w: &Workload, db: &Path, allowed: &Allowed) -> Result<State, String> 
     })?;
     let report = backup::check(db);
     ensure(report.ok, || format!("check failed: {:?}", report.problems))?;
+
     if let Some(log) = &report.wal {
         ensure(log.state == "in_sync", || format!("log is {}", log.state))?;
     }
+
     ensure(!allowed.must_be_logged() || report.wal.is_some(), || {
         "logging was silently turned off".into()
     })?;
@@ -191,9 +198,11 @@ fn explore(w: Workload) {
     let live = root.join("live");
     let crash = root.join("crash");
     let again = root.join("again");
+
     for dir in [&live, &crash, &again] {
         std::fs::create_dir(dir).unwrap();
     }
+
     (w.setup)(&live);
 
     let initial = Initial::read(&live);
@@ -228,6 +237,7 @@ fn explore(w: Workload) {
     let mut seen = std::collections::HashSet::new();
     let mut failures: Vec<String> = Vec::new();
     let mut checked = 0usize;
+
     for point in record.crash_points() {
         let before = marks
             .iter()
@@ -240,26 +250,34 @@ fn explore(w: Workload) {
         let image = record.image(&point);
         let mut key = std::collections::hash_map::DefaultHasher::new();
         (&image, before).hash(&mut key);
+
         if !seen.insert(key.finish()) {
             continue;
         }
+
         image.write(&crash);
         checked += 1;
         let mut recovery = None;
+
         if let Err(e) = verify(&w, &crash, &allowed, &marks, Some(&mut recovery)) {
             failures.push(format!("{}: {e}", record.name(&point)));
             continue;
         }
+
         let Some(recovery) = recovery else { continue };
+
         for inner in recovery.crash_points() {
             let image = recovery.image(&inner);
             let mut key = std::collections::hash_map::DefaultHasher::new();
             (&image, before).hash(&mut key);
+
             if !seen.insert(key.finish()) {
                 continue;
             }
+
             image.write(&again);
             checked += 1;
+
             if let Err(e) = verify(&w, &again, &allowed, &marks, None) {
                 failures.push(format!(
                     "{}, then during recovery {}: {e}",
@@ -271,13 +289,16 @@ fn explore(w: Workload) {
     }
 
     eprintln!("checked {checked} crash images, {} failed", failures.len());
+
     if !failures.is_empty() {
         let mut distinct: BTreeMap<String, (usize, &String)> = BTreeMap::new();
+
         for f in &failures {
             let kind = f.split_once(": ").map_or(f.as_str(), |(_, e)| e);
             let kind: String = kind.chars().take(90).collect();
             distinct.entry(kind).or_insert((0, f)).0 += 1;
         }
+
         let report: Vec<String> = distinct
             .values()
             .map(|(n, f)| format!("[{n}x] {}", f.chars().take(400).collect::<String>()))

@@ -13,6 +13,7 @@ const BIN: &str = env!("CARGO_BIN_EXE_mq-db");
 
 fn build(path: &Path, docs: usize) {
     let mut store = DocumentStore::new();
+
     for i in 0..docs {
         let lang = if i % 3 == 0 { "rust" } else { "python" };
         store
@@ -21,6 +22,7 @@ fn build(path: &Path, docs: usize) {
             ))
             .unwrap();
     }
+
     store.save(path).unwrap();
 }
 
@@ -46,6 +48,7 @@ fn cli_sql_matches_the_eager_path() {
     let db = dir.path().join("s.mq-db");
     build(&db, 9);
     let eager = DocumentStore::load(&db).unwrap();
+
     for q in QUERIES {
         let want = mq_db::SqlEngine::new(&eager).unwrap().execute(q).unwrap();
         assert!(!want.rows.is_empty(), "{q}");

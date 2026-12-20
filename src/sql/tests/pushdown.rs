@@ -82,6 +82,7 @@ fn check(store: &DocumentStore, sql: &str, ordered: bool) -> usize {
         .execute(&copies(sql))
         .unwrap_or_else(|e| panic!("{sql}: {e}"));
     assert_eq!(got.columns, want.columns, "{sql}");
+
     if ordered {
         assert_eq!(got.rows, want.rows, "{sql}");
     } else {
@@ -420,6 +421,7 @@ fn limited_joins_match_unpushed(#[case] sql: &str) {
         .map(str::to_string)
         .unwrap_or_default();
     let all = sorted(&engine.execute(&copies(&unlimited)).unwrap());
+
     for row in sorted(&got) {
         assert!(all.contains(&row), "{sql}: {row} not in the full result");
     }
@@ -473,6 +475,7 @@ fn larger_tables_match_unpushed(#[case] sql: &str) {
 fn limit_over_a_filtered_join_gets_enough_rows() {
     let store = big_fixture();
     let engine = SqlEngine::new(&store).unwrap();
+
     for (limit, offset) in [(1, 0), (5, 0), (5, 3), (50, 0), (1000, 0), (3, 1000)] {
         let sql = format!(
             "SELECT a.id, b.id FROM l a JOIN r b ON a.k = b.k \
@@ -846,6 +849,7 @@ fn transactions_roll_back_pushed_queries_consistently() {
 fn on_clause_conjuncts_match_unpushed(#[case] sql: &str) {
     let ordered = sql.contains("ORDER BY");
     let store = fixture();
+
     if sql.contains("LIMIT") {
         let engine = SqlEngine::new(&store).unwrap();
         let got = engine.execute(&real(sql)).unwrap();

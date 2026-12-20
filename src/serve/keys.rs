@@ -154,10 +154,13 @@ fn unhex(s: &str) -> Option<[u8; 32]> {
     if s.len() != 64 || !s.is_ascii() {
         return None;
     }
+
     let mut out = [0u8; 32];
+
     for (i, b) in out.iter_mut().enumerate() {
         *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
     }
+
     Some(out)
 }
 
@@ -204,6 +207,7 @@ impl KeySet {
         if file.keys.is_empty() {
             anyhow::bail!("invalid keys file: it lists no keys, which would leave the server open");
         }
+
         for k in file.keys {
             if !valid_id(&k.id) {
                 anyhow::bail!(
@@ -211,9 +215,11 @@ impl KeySet {
                     k.id
                 );
             }
+
             if k.scopes.is_empty() {
                 anyhow::bail!("invalid keys file: key {:?} has no scopes", k.id);
             }
+
             let hash = unhex(&k.sha256).ok_or_else(|| {
                 anyhow::anyhow!(
                     "invalid keys file: key {:?} needs a 64-digit hexadecimal sha256",
@@ -223,12 +229,14 @@ impl KeySet {
             if self.entries.iter().any(|e| &*e.id == k.id.as_str()) {
                 anyhow::bail!("invalid keys file: key id {:?} is used twice", k.id);
             }
+
             if self.entries.iter().any(|e| e.hash == hash) {
                 anyhow::bail!(
                     "invalid keys file: key {:?} has the same secret as another key",
                     k.id
                 );
             }
+
             let expires_at = k
                 .expires_at
                 .as_deref()
@@ -251,8 +259,10 @@ impl KeySet {
             if entry.expired(SystemTime::now()) {
                 eprintln!("mq-db: warning: key \"{}\" has expired", entry.id);
             }
+
             self.entries.push(entry);
         }
+
         Ok(self)
     }
 
@@ -271,6 +281,7 @@ impl KeySet {
     fn authenticate_at(&self, secret: &str, now: SystemTime) -> Result<Access, AuthFailure> {
         let hash = hash_secret(secret);
         let mut found = None;
+
         for e in &self.entries {
             let same = e
                 .hash
@@ -282,13 +293,17 @@ impl KeySet {
                 found = Some(e);
             }
         }
+
         let e = found.ok_or(AuthFailure::InvalidCredentials)?;
+
         if e.expired(now) {
             if !e.reported.swap(true, Ordering::Relaxed) {
                 eprintln!("mq-db: refused key \"{}\": it has expired", e.id);
             }
+
             return Err(AuthFailure::ExpiredKey);
         }
+
         Ok(Access::new(e.id.clone(), e.scopes))
     }
 }

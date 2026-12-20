@@ -86,6 +86,7 @@ pub(crate) fn resolve(path: &Path) -> PathBuf {
     if path.is_dir() {
         return path.canonicalize().expect("canonicalize");
     }
+
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())

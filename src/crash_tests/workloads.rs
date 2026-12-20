@@ -82,6 +82,7 @@ fn creating_and_replacing_a_store_with_save() {
 
 fn run_sql(s: &DocumentStore, statements: &[&str]) {
     let engine = SqlEngine::new(s).unwrap();
+
     for sql in statements {
         engine.execute(sql).unwrap();
     }
@@ -146,9 +147,11 @@ fn sql_commits_with_a_log() {
 /// Dead pages for a vacuum to reclaim, and one of every kind of object.
 fn bloat(root: &Path) {
     let mut s = DocumentStore::open(root.join(DB)).unwrap();
+
     for i in 0..5 {
         upsert(&mut s, "a.md", &format!("# A\n\nrevision {i}\n"));
     }
+
     run_sql(
         &s,
         &[
@@ -371,10 +374,12 @@ fn write_back_to_source_files() {
     explore(Workload {
         setup: |root| {
             let mut s = DocumentStore::new();
+
             for name in SOURCES {
                 std::fs::write(root.join(name), source(name, "Old")).unwrap();
                 s.add_file(root.join(name)).unwrap();
             }
+
             s.save(root.join(DB)).unwrap();
         },
         run: |root, mark| {
@@ -386,6 +391,7 @@ fn write_back_to_source_files() {
                 let text = std::fs::read_to_string(root.join(name)).unwrap();
                 assert_eq!(text, source(name, "New"), "nothing was written back");
             }
+
             mark();
         },
         check: |root, _, _| {
@@ -396,6 +402,7 @@ fn write_back_to_source_files() {
                     || format!("{name} holds neither version: {text:?}"),
                 )?;
             }
+
             Ok(())
         },
         ..Default::default()

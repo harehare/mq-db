@@ -30,11 +30,14 @@ struct DocCache {
 impl DocCache {
     fn get(&mut self, id: DocumentId) -> Option<Arc<LoadedDoc>> {
         self.tick += 1;
+
         let tick = self.tick;
         let (old, doc) = self.entries.get_mut(&id)?;
+
         self.by_age.remove(old);
         *old = tick;
         self.by_age.insert(tick, id);
+
         Some(Arc::clone(doc))
     }
 
@@ -48,15 +51,18 @@ impl DocCache {
         if let Some((old, _)) = self.entries.remove(&id) {
             self.by_age.remove(&old);
         }
+
         while self.entries.len() >= self.capacity
             && let Some((_, oldest)) = self.by_age.pop_first()
         {
             self.entries.remove(&oldest);
         }
+
         #[cfg(test)]
         {
             self.loads += 1;
         }
+
         self.tick += 1;
         self.by_age.insert(self.tick, id);
         self.entries.insert(id, (self.tick, doc));
@@ -98,6 +104,7 @@ impl LazySource {
         } else {
             DocumentIndex::build(&blocks, tokenizer)
         };
+
         Ok(LoadedDoc { blocks, index })
     }
 
@@ -105,6 +112,7 @@ impl LazySource {
     /// promotion never holds two copies.
     fn take(&self, doc: &Document, tokenizer: TokenizerKind) -> Result<LoadedDoc, MqdbError> {
         let hit = self.cache.lock().unwrap().take(doc.id);
+
         match hit {
             Some(a) => Ok(Arc::try_unwrap(a).unwrap_or_else(|a| LoadedDoc {
                 blocks: a.blocks.clone(),
@@ -123,11 +131,14 @@ impl LazySource {
         if let Some(hit) = self.cache.lock().unwrap().get(doc.id) {
             return Ok((hit, true));
         }
+
         let loaded = Arc::new(self.read(doc, tokenizer)?);
+
         self.cache
             .lock()
             .unwrap()
             .insert(doc.id, Arc::clone(&loaded));
+
         Ok((loaded, false))
     }
 }
@@ -183,7 +194,9 @@ impl DocumentStore {
     pub fn set_doc_cache_capacity(&self, capacity: usize) {
         if let Some(lazy) = &self.lazy {
             let mut cache = lazy.cache.lock().unwrap();
+
             cache.capacity = capacity.max(1);
+
             while cache.entries.len() > cache.capacity
                 && let Some((_, oldest)) = cache.by_age.pop_first()
             {
@@ -198,14 +211,17 @@ impl DocumentStore {
         let Some(lazy) = self.lazy.as_ref() else {
             return Ok(());
         };
+
         for i in 0..self.documents.len() {
             let doc = &self.documents[i];
+
             if doc.blocks.is_empty() && doc.block_count > 0 {
                 let data = lazy.take(doc, self.tokenizer)?;
                 self.doc_indexes[i] = Some(data.index);
                 self.documents[i].blocks = data.blocks;
             }
         }
+
         self.lazy = None;
         Ok(())
     }

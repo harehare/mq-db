@@ -44,9 +44,11 @@ pub(super) fn check(sql: &str) -> Result<(), MqdbError> {
     };
     let mut stack = vec![Frame::default()];
     let mut deepest = 0;
+
     for token in tokens {
         let nested = stack.len() > 1;
         let Some(top) = stack.last_mut() else { break };
+
         match token {
             Token::Whitespace(_) => {}
             Token::Comma => top.end_item(),
@@ -60,6 +62,7 @@ pub(super) fn check(sql: &str) -> Result<(), MqdbError> {
             }
             Token::RParen | Token::RBracket | Token::RBrace if nested => {
                 let depth = stack.pop().map_or(0, |mut f| f.depth());
+
                 if let Some(parent) = stack.last_mut() {
                     parent.child = parent.child.max(depth);
                 }
@@ -75,14 +78,17 @@ pub(super) fn check(sql: &str) -> Result<(), MqdbError> {
             _ => top.tokens += 1,
         }
     }
+
     // Brackets left open still count.
     let open: usize = stack.iter_mut().map(Frame::depth).sum();
+
     if deepest.max(open) > MAX_DEPTH {
         return Err(MqdbError::SqlParse(format!(
             "expression too deeply nested (limit {MAX_DEPTH} tokens per item); \
              use IN (…) instead of a long chain of OR"
         )));
     }
+
     Ok(())
 }
 

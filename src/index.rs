@@ -34,9 +34,11 @@ fn push_inline_text(node: &Node, out: &mut String) {
 
 pub(crate) fn inline_text(nodes: &[Node]) -> String {
     let mut out = String::new();
+
     for node in nodes {
         push_inline_text(node, &mut out);
     }
+
     out
 }
 
@@ -64,6 +66,7 @@ fn is_paragraph_inline(node: &Node) -> bool {
 // Consecutive inline nodes with no blank line form one paragraph.
 fn block_units(nodes: &[Node]) -> Vec<std::ops::Range<usize>> {
     let mut units: Vec<std::ops::Range<usize>> = Vec::with_capacity(nodes.len());
+
     for (i, node) in nodes.iter().enumerate() {
         if let Some(last) = units.last_mut()
             && last.end == i
@@ -77,6 +80,7 @@ fn block_units(nodes: &[Node]) -> Vec<std::ops::Range<usize>> {
         }
         units.push(i..i + 1);
     }
+
     units
 }
 
@@ -133,6 +137,7 @@ fn collect_links(node: &Node, out: &mut Vec<PropertyValue>) {
         Node::ImageRef(i) => out.push(entry("image_ref", &i.ident, i.alt.clone(), None)),
         _ => {}
     }
+
     for child in node.children() {
         collect_links(&child, out);
     }
@@ -170,9 +175,11 @@ fn node_to_parts(node: &Node) -> Option<(BlockType, String, Properties)> {
             if let Some(lang) = c.lang.as_ref().filter(|l| !l.is_empty()) {
                 props.set("lang", PropertyValue::String(lang.clone()));
             }
+
             if let Some(meta) = &c.meta {
                 props.set("meta", PropertyValue::String(meta.clone()));
             }
+
             props.set("fence", PropertyValue::Bool(c.fence));
             Some((BlockType::Code, c.value.clone(), props))
         }
@@ -180,9 +187,11 @@ fn node_to_parts(node: &Node) -> Option<(BlockType, String, Properties)> {
         Node::List(l) => {
             props.set("ordered", PropertyValue::Bool(l.ordered));
             props.set("level", PropertyValue::Int(l.level as i64));
+
             if let Some(checked) = l.checked {
                 props.set("checked", PropertyValue::Bool(checked));
             }
+
             let content = inline_text(&l.values);
             Some((BlockType::List, content, props))
         }
@@ -228,9 +237,11 @@ fn node_to_parts(node: &Node) -> Option<(BlockType, String, Properties)> {
 
         Node::Definition(d) => {
             props.set("url", PropertyValue::String(d.url.as_str().to_string()));
+
             if let Some(label) = &d.label {
                 props.set("label", PropertyValue::String(label.clone()));
             }
+
             Some((BlockType::Definition, d.ident.clone(), props))
         }
 
@@ -279,6 +290,7 @@ fn node_to_parts(node: &Node) -> Option<(BlockType, String, Properties)> {
 pub fn build_blocks(doc_id: DocumentId, nodes: &[Node]) -> Vec<Block> {
     let units = block_units(nodes);
     let n = units.len();
+
     if n == 0 {
         return Vec::new();
     }
@@ -307,6 +319,7 @@ pub fn build_blocks(doc_id: DocumentId, nodes: &[Node]) -> Vec<Block> {
                     break;
                 }
             }
+
             let parent = stack.last().map_or(0, |&(s, _)| s);
             children[parent].push(slot);
             stack.push((slot, depth));
@@ -365,12 +378,15 @@ pub fn build_blocks(doc_id: DocumentId, nodes: &[Node]) -> Vec<Block> {
         };
         if let Some((block_type, content, mut properties)) = parts {
             let mut links = Vec::new();
+
             for node in unit_nodes {
                 collect_links(node, &mut links);
             }
+
             if !links.is_empty() {
                 properties.set("links", PropertyValue::Array(links));
             }
+
             let span = match (unit_nodes.first(), unit_nodes.last()) {
                 (Some(first), Some(last)) => {
                     node_to_span(first)

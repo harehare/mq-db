@@ -24,11 +24,13 @@ fn auto_vacuum_compacts_once_file_has_grown() {
 
     let mut opened = open_for_writes(&db_path);
     opened.set_auto_vacuum(AutoVacuum::new(1, 50));
+
     for i in 0..5 {
         opened
             .replace_document(doc_id, &format!("# A\n\nHi {i}\n"), Some(md_path.clone()))
             .unwrap();
     }
+
     let before = opened.storage.lock().unwrap().as_ref().unwrap().num_pages();
     let report = opened.auto_vacuum().unwrap().expect("should vacuum");
     assert_eq!(report.pages_before, before);
@@ -47,11 +49,13 @@ fn auto_vacuum_respects_disabled_and_min_pages() {
     store.save(&db_path).unwrap();
 
     let mut opened = open_for_writes(&db_path);
+
     for i in 0..5 {
         opened
             .replace_document(doc_id, &format!("# A\n\nHi {i}\n"), Some(md_path.clone()))
             .unwrap();
     }
+
     // Off by default.
     assert!(opened.auto_vacuum().unwrap().is_none());
     // Below min_pages.
@@ -74,6 +78,7 @@ fn vacuum_reclaims_space_after_document_replace() {
     store.save(&db_path).unwrap();
 
     let mut opened = open_for_writes(&db_path);
+
     for i in 0..5 {
         opened
             .replace_document(
@@ -114,11 +119,13 @@ fn vacuum_reclaims_space_after_drop_table() {
 
     let mut opened = open_for_writes(&db_path);
     opened.execute_sql_mut("CREATE TABLE t (x TEXT)").unwrap();
+
     for i in 0..200 {
         opened
             .execute_sql_mut(&format!("INSERT INTO t VALUES ('row {i}')"))
             .unwrap();
     }
+
     opened.execute_sql_mut("DROP TABLE t").unwrap();
 
     let report = opened.vacuum(&db_path).unwrap();

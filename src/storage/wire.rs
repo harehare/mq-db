@@ -190,6 +190,7 @@ impl<'a> Decoder<'a> {
         if end > self.data.len() {
             return Err(invalid_data("unexpected end of stored data"));
         }
+
         let bytes = &self.data[self.pos..end];
         self.pos = end;
         Ok(bytes)

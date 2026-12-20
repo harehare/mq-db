@@ -117,10 +117,12 @@ fn inline_v8_store_reads_then_migrates_before_segmented_writes() {
 
     assert_eq!(DocumentStore::migrate(&path).unwrap(), 8);
     let mut s = DocumentStore::open(&path).unwrap();
+
     for i in 0..100 {
         s.upsert_document(Path::new(&format!("d{i}.md")), "# D\n")
             .unwrap();
     }
+
     drop(s);
     assert_eq!(DocumentStore::load(&path).unwrap().documents().len(), 101);
     cleanup(&path);
@@ -477,6 +479,7 @@ fn only_the_current_version_opens_for_writing(
 
     assert_eq!(DocumentStore::file_version(&path).unwrap(), version.get());
     assert_eq!(DocumentStore::load(&path).unwrap().documents().len(), 1);
+
     match DocumentStore::open(&path) {
         Ok(_) => assert!(version.is_current(), "v{version} must not open for writing"),
         Err(e) => {
@@ -484,6 +487,7 @@ fn only_the_current_version_opens_for_writing(
             assert!(e.to_string().contains("migrate"), "{e}");
         }
     }
+
     cleanup(&path);
 }
 

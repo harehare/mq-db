@@ -146,6 +146,7 @@ fn writable_open_is_exclusive(#[case] route: Route) {
     }
 
     let storage = Storage::create(&path).unwrap();
+
     match route {
         Route::SamePath => {}
         #[cfg(any(unix, windows))]
@@ -154,6 +155,7 @@ fn writable_open_is_exclusive(#[case] route: Route) {
             std::fs::hard_link(&path, &alias).unwrap();
         }
     }
+
     let err = Storage::open(&alias)
         .err()
         .unwrap_or_else(|| panic!("a second writer through {route:?} must fail"));
@@ -164,9 +166,11 @@ fn writable_open_is_exclusive(#[case] route: Route) {
 
     drop(storage);
     Storage::open(&alias).unwrap();
+
     if !matches!(route, Route::SamePath) {
         std::fs::remove_file(&alias).unwrap();
     }
+
     cleanup(&path);
 }
 

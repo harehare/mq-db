@@ -23,6 +23,7 @@ fn base_store() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("main.mq-db");
     let mut s = DocumentStore::new();
+
     for i in 0..5 {
         s.upsert_document(
             Path::new(&format!("d{i}.md")),
@@ -30,6 +31,7 @@ fn base_store() -> (tempfile::TempDir, PathBuf) {
         )
         .unwrap();
     }
+
     s.save(&db).unwrap();
     (dir, db)
 }
@@ -72,11 +74,13 @@ fn a_branch_starts_as_the_base_and_then_diverges() {
 fn a_branch_file_holds_only_its_own_pages() {
     let (dir, db) = base_store();
     let mut s = DocumentStore::open(&db).unwrap();
+
     for i in 0..200 {
         let body = format!("# Big {i}\n\n{}\n", "lorem ipsum ".repeat(400));
         s.upsert_document(Path::new(&format!("big{i}.md")), &body)
             .unwrap();
     }
+
     drop(s);
     let br = dir.path().join("exp.mq-db");
     Storage::create_branch(&db, &br).unwrap();
@@ -208,12 +212,15 @@ fn the_deepest_accepted_branch_reopens_and_the_next_leaves_no_file() {
     let (dir, db) = base_store();
     let mut last = db;
     let mut depth = 0;
+
     loop {
         let next = dir.path().join(format!("b{depth}.mq-db"));
+
         if Storage::create_branch(&last, &next).is_err() {
             assert!(!next.exists());
             break;
         }
+
         assert!(
             DocumentStore::load(&next).is_ok(),
             "branch {depth} must reopen"
@@ -222,6 +229,7 @@ fn the_deepest_accepted_branch_reopens_and_the_next_leaves_no_file() {
         depth += 1;
         assert!(depth < 100, "depth is not limited");
     }
+
     assert!(depth > 1);
 }
 

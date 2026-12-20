@@ -19,6 +19,7 @@ pub(super) struct Image(BTreeMap<PathBuf, Vec<u8>>);
 fn files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap().map(Result::unwrap) {
         let path = entry.path();
+
         if path.is_dir() {
             files(root, &path, out);
         } else if path.extension().is_none_or(|e| e != "lock") {
@@ -48,11 +49,13 @@ impl Image {
     pub(super) fn write(&self, root: &Path) {
         let mut old = Vec::new();
         files(root, root, &mut old);
+
         for name in old {
             if !self.0.contains_key(&name) || name != Path::new(super::DB) {
                 std::fs::remove_file(root.join(name)).unwrap();
             }
         }
+
         for (name, data) in &self.0 {
             let path = root.join(name);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -120,9 +123,11 @@ impl Disk {
     fn write(&mut self, ino: u64, offset: u64, data: &[u8]) {
         let file = self.file(ino);
         let (start, end) = (offset as usize, offset as usize + data.len());
+
         if file.len() < end {
             file.resize(end, 0);
         }
+
         file[start..end].copy_from_slice(data);
     }
 }
@@ -142,6 +147,7 @@ impl Recording {
 
     fn synced(&self, j: usize, at: usize) -> bool {
         let later = &self.ops[j + 1..at];
+
         match &self.ops[j] {
             Op::Write { ino, .. } | Op::SetLen { ino, .. } => later
                 .iter()
@@ -158,6 +164,7 @@ impl Recording {
 
     pub(super) fn crash_points(&self) -> Vec<Point> {
         let mut points = Vec::new();
+
         for at in 0..=self.ops.len() {
             let point = |keep_data, keep_names, flip, torn| Point {
                 at,
@@ -171,6 +178,7 @@ impl Recording {
                     points.push(point(data, names, None, None));
                 }
             }
+
             for j in 0..at {
                 if matches!(self.ops[j], Op::Write { .. } | Op::SetLen { .. })
                     && !self.synced(j, at)
@@ -179,8 +187,10 @@ impl Recording {
                     points.push(point(false, true, Some(j), None));
                 }
             }
+
             if let Some(Op::Write { data, .. }) = self.ops.get(at) {
                 let n = data.len();
+
                 for len in [1, (n / 2).next_multiple_of(512), n.saturating_sub(1)] {
                     if len > 0 && len < n {
                         points.push(point(true, true, None, Some(len)));
@@ -189,26 +199,31 @@ impl Recording {
                 }
             }
         }
+
         points
     }
 
     pub(super) fn image(&self, p: &Point) -> Image {
         let mut disk = Disk::default();
+
         for (ino, name) in &self.initial.inodes {
             disk.files.push(self.initial.image.0[name].clone());
             disk.inodes.insert(*ino, disk.files.len() - 1);
             disk.names
                 .insert(self.root.join(name), disk.files.len() - 1);
         }
+
         for (j, op) in self.ops[..p.at].iter().enumerate() {
             let is_data = matches!(op, Op::Write { .. } | Op::SetLen { .. });
             let unsynced = if is_data { p.keep_data } else { p.keep_names };
             let keep = self.synced(j, p.at) || (unsynced != (p.flip == Some(j)));
+
             match op {
                 // The inode exists either way; only its name can be lost.
                 Op::Create { path, ino } => {
                     disk.files.push(Vec::new());
                     disk.inodes.insert(*ino, disk.files.len() - 1);
+
                     if keep {
                         disk.names.insert(path.clone(), disk.files.len() - 1);
                     }
@@ -231,9 +246,11 @@ impl Recording {
                 _ => {}
             }
         }
+
         if let (Some(len), Some(Op::Write { ino, offset, data })) = (p.torn, self.ops.get(p.at)) {
             disk.write(*ino, *offset, &data[..len]);
         }
+
         Image(
             disk.names
                 .iter()
@@ -277,9 +294,11 @@ impl Recording {
         if let Some(j) = p.flip {
             s += &format!(", except op {j} ({})", op(j));
         }
+
         if let Some(len) = p.torn {
             s += &format!(", torn at {len}");
         }
+
         s
     }
 }

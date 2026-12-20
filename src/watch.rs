@@ -50,6 +50,7 @@ impl Batch {
                 self.paths.push(p);
             }
         }
+
         self.rescan |= other.rescan;
     }
 }
@@ -143,6 +144,7 @@ impl Watcher {
                     if paths.is_empty() {
                         return;
                     }
+
                     Raw::Paths(paths)
                 }
             };
@@ -159,6 +161,7 @@ impl Watcher {
                 .watch(root, mode)
                 .map_err(|e| MqdbError::Storage(format!("cannot watch {}: {e}", root.display())))?;
         }
+
         Ok(Self {
             cfg,
             _watcher: watcher,
@@ -190,6 +193,7 @@ fn collect(rx: &Receiver<Raw>, first: Raw, debounce: Duration, max_wait: Duratio
     let mut batch = Batch::default();
     let start = Instant::now();
     let mut next = Some(first);
+
     while let Some(raw) = next.take() {
         match raw {
             Raw::Paths(paths) => {
@@ -201,12 +205,16 @@ fn collect(rx: &Receiver<Raw>, first: Raw, debounce: Duration, max_wait: Duratio
             }
             Raw::Rescan => batch.rescan = true,
         }
+
         let left = max_wait.saturating_sub(start.elapsed());
+
         if left.is_zero() {
             break;
         }
+
         next = rx.recv_timeout(debounce.min(left)).ok();
     }
+
     batch
 }
 
@@ -244,6 +252,7 @@ pub fn apply(
             }
         }
     }
+
     if !batch.rescan {
         return store.reindex_changed(&paths);
     }

@@ -83,7 +83,9 @@ fn recover(store: &mut DocumentStore, recovering: &AtomicBool) {
     if !store.needs_reopen() {
         return;
     }
+
     recovering.store(true, Ordering::SeqCst);
+
     match store.reopen_if_uncertain() {
         Ok(_) => {
             recovering.store(false, Ordering::SeqCst);
@@ -98,14 +100,18 @@ pub(crate) async fn retry_recovery(store: SharedStore, recovering: Arc<AtomicBoo
     const FIRST: Duration = Duration::from_secs(1);
     const MAX: Duration = Duration::from_secs(10);
     let mut delay = FIRST;
+
     loop {
         tokio::time::sleep(delay).await;
+
         if !recovering.load(Ordering::SeqCst) {
             delay = FIRST;
             continue;
         }
+
         let change = |_: &mut DocumentStore| Ok::<_, MqdbError>(());
         let _ = change_store(store.clone(), Arc::clone(&recovering), change).await;
+
         delay = (delay * 2).min(MAX);
     }
 }
@@ -184,6 +190,7 @@ fn require_for_statement(
     if parsed.reads_existing_data() {
         require(access, Scope::Read)?;
     }
+
     Ok(())
 }
 
@@ -202,9 +209,11 @@ fn statement_err(
     e: impl std::fmt::Display,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let (status, Json(mut body)) = err(status, e);
+
     if let Some(i) = statement {
         body["statement"] = (i + 1).into();
     }
+
     (status, Json(body))
 }
 
@@ -215,6 +224,7 @@ pub(crate) async fn serve_transaction(
     Json(req): Json<TransactionRequest>,
 ) -> ApiResult {
     let count = req.statements.len();
+
     if !(1..=MAX_TRANSACTION_STATEMENTS).contains(&count) {
         return Err(err(
             StatusCode::BAD_REQUEST,
@@ -223,8 +233,10 @@ pub(crate) async fn serve_transaction(
             ),
         ));
     }
+
     require_writable(&state)?;
     let mut statements = Vec::new();
+
     for (i, statement) in req.statements.iter().enumerate() {
         let (sql, params): (&str, &[serde_json::Value]) = match statement {
             TransactionStatement::Sql(sql) => (sql, &[]),
@@ -233,12 +245,16 @@ pub(crate) async fn serve_transaction(
         let parsed = ParsedStatement::parse_single(sql)
             .and_then(|p| p.bind(params))
             .map_err(|e| statement_err(StatusCode::BAD_REQUEST, Some(i), e))?;
+
         require_for_statement(&access, &parsed)?;
+
         if parsed.touches_files() {
             return Err(statement_err(StatusCode::FORBIDDEN, Some(i), FILES_REFUSED));
         }
+
         statements.push(parsed);
     }
+
     let deadline = timeout.map(|d| Instant::now() + d);
     let timed_out = || err(StatusCode::REQUEST_TIMEOUT, "Request timed out");
     let permit = before(deadline, state.sql_slots.acquire_owned())
@@ -267,6 +283,7 @@ pub(crate) async fn serve_transaction(
                 error,
             })
             .and_then(|()| guard.execute_transaction_bounded(&statements, limits, flag));
+
         recover(&mut guard, &recovering);
         metrics.observe_query("transaction", started.elapsed());
         out
@@ -283,6 +300,7 @@ pub(crate) async fn serve_transaction(
         }
     })?;
     let results: Vec<_> = results.iter().map(|o| o.to_json_value()).collect();
+
     Ok(Json(serde_json::json!({ "results": results })))
 }
 
@@ -297,28 +315,36 @@ pub(crate) async fn serve_sql(
         .and_then(|p| p.bind(&req.params))
         .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     let class = parsed.class();
+
     require_for_statement(&access, &parsed)?;
+
     if class != StatementClass::Read {
         require_writable(&state)?;
     }
+
     if parsed.is_transaction_control() {
         return Err(err(
             StatusCode::BAD_REQUEST,
             "BEGIN, COMMIT and the like are not supported over HTTP; send the statements together to POST /sql/transaction",
         ));
     }
+
     let store = state.store;
+
     if parsed.touches_files() {
         return Err(err(StatusCode::FORBIDDEN, FILES_REFUSED));
     }
+
     let deadline = timeout.map(|d| Instant::now() + d);
     let timed_out = || err(StatusCode::REQUEST_TIMEOUT, "Request timed out");
     let check_permit = if parsed.is_integrity_check() {
         require(&access, Scope::Metrics)?;
         static SLOT: Semaphore = Semaphore::const_new(1);
+
         let permit = before(deadline, SLOT.acquire())
             .await
             .ok_or_else(timed_out)?;
+
         Some(permit.map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?)
     } else {
         None
@@ -336,6 +362,7 @@ pub(crate) async fn serve_sql(
     let cancel = CancelOnDrop::default();
     let flag = Arc::clone(&cancel.0);
     let metrics = state.metrics;
+
     if let Some(check_permit) = check_permit {
         let db = before(deadline, store.read())
             .await
@@ -347,12 +374,15 @@ pub(crate) async fn serve_sql(
             let _permits = (permit, check_permit);
             let started = Instant::now();
             let out = integrity_check(&db, limits, flag);
+
             metrics.observe_query(parsed.type_label(), started.elapsed());
             out
         });
         let joined = before(deadline, task).await.ok_or_else(timed_out)?;
+
         return respond(joined.map_err(panicked)?, &headers);
     }
+
     // Changes take the exclusive guard so they don't interleave.
     let guard = if class == StatementClass::Read {
         before(deadline, store.read_owned())
@@ -387,10 +417,13 @@ pub(crate) async fn serve_sql(
                             .cancel_on(flag)
                             .execute_parsed(&parsed)
                     });
+
                 recover(&mut guard, &recovering);
+
                 if out.is_ok() {
                     let _ = guard.auto_vacuum();
                 }
+
                 out
             }
         };
@@ -402,6 +435,7 @@ pub(crate) async fn serve_sql(
         .await
         .ok_or_else(timed_out)?;
     let out = joined.map_err(panicked)?;
+
     respond(out, &headers)
 }
 
@@ -416,13 +450,16 @@ fn respond(
             err(failure_status(&e), e)
         }
     })?;
+
     if !accepts_ndjson(headers) {
         return Ok(Json(out.to_json_value()).into_response());
     }
+
     // The query is done and the lock released, so a slow client blocks nobody.
     let chunks = out
         .into_ndjson_chunks(NDJSON_ROWS_PER_CHUNK)
         .map(Ok::<_, Infallible>);
+
     Ok((
         [(header::CONTENT_TYPE, NDJSON)],
         Body::from_stream(stream::iter(chunks)),
@@ -466,6 +503,7 @@ pub(crate) async fn serve_ready(
     } else {
         (StatusCode::OK, "ready")
     };
+
     (code, Json(serde_json::json!({ "status": status })))
 }
 
@@ -483,10 +521,13 @@ pub(crate) async fn serve_metrics_layer(
         .and_then(|v| v.to_str().ok())
         .and_then(mq_db::accesslog::parse_traceparent);
     let started = Instant::now();
+
     obs.metrics.start();
+
     let response = next.run(request).await;
     let took = started.elapsed();
     let status = response.status().as_u16();
+
     obs.metrics.finish(route, status, took);
 
     let key_id = response
@@ -494,10 +535,13 @@ pub(crate) async fn serve_metrics_layer(
         .get::<KeyId>()
         .map(|k| k.0.to_string());
     let auth_failure = response.extensions().get::<AuthFailure>().copied();
+
     if let Some(failure) = auth_failure {
         obs.metrics.auth_failure(failure);
     }
+
     let slow = route.starts_with("sql") && obs.slow.is_some_and(|t| took >= t);
+
     if obs.log_requests || slow {
         let entry = mq_db::accesslog::Entry {
             route,
@@ -512,6 +556,7 @@ pub(crate) async fn serve_metrics_layer(
             mq_db::accesslog::render(std::time::SystemTime::now(), &entry, slow)
         );
     }
+
     response
 }
 
@@ -529,6 +574,7 @@ pub(crate) async fn serve_metrics(
     if let Err((status, body)) = require(&access, Scope::Metrics) {
         return (status, body).into_response();
     }
+
     let facts = mq_db::metrics::StoreFacts {
         version: env!("CARGO_PKG_VERSION"),
         store_format: mq_db::storage::page::FILE_VERSION,
@@ -551,7 +597,9 @@ pub(crate) async fn serve_version(
     Extension(access): Extension<Access>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     require(&access, Scope::Metrics)?;
+
     let store_bytes = std::fs::metadata(&h.db).map(|m| m.len()).unwrap_or(0);
+
     Ok(Json(serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
         "store_format": mq_db::storage::page::FILE_VERSION,
@@ -577,9 +625,11 @@ pub(crate) fn valid_document_path(path: &str) -> Result<PathBuf, String> {
     if path.is_empty() || path.len() > 1024 {
         return Err("path must be 1 to 1024 bytes".into());
     }
+
     if path.chars().any(char::is_control) || path.contains('\\') {
         return Err("path must not contain control characters or backslashes".into());
     }
+
     if path.starts_with('/')
         || path
             .split('/')
@@ -587,6 +637,7 @@ pub(crate) fn valid_document_path(path: &str) -> Result<PathBuf, String> {
     {
         return Err("path must be relative, without '.', '..' or empty parts".into());
     }
+
     Ok(PathBuf::from(path))
 }
 
@@ -627,16 +678,20 @@ pub(crate) async fn change_store<T: Send + 'static, E: From<MqdbError> + Send + 
     change: impl FnOnce(&mut DocumentStore) -> Result<T, E> + Send + 'static,
 ) -> Result<Result<T, E>, tokio::task::JoinError> {
     let mut guard = store.write_owned().await;
+
     tokio::task::spawn_blocking(move || {
         let _abort = AbortOnPanic;
         let out = guard
             .make_resident()
             .map_err(E::from)
             .and_then(|()| change(&mut guard));
+
         recover(&mut guard, &recovering);
+
         if out.is_ok() {
             let _ = guard.auto_vacuum();
         }
+
         out
     })
     .await
@@ -649,6 +704,7 @@ pub(crate) async fn serve_put_document(
 ) -> ApiResult {
     require(&access, Scope::Documents)?;
     require_writable(&state)?;
+
     let path = valid_document_path(&req.path).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     let content = req.content;
     let (id, created) = change_store(state.store, state.recovering, move |s| {
@@ -657,6 +713,7 @@ pub(crate) async fn serve_put_document(
     .await
     .map_err(panicked)?
     .map_err(|e| err(failure_status(&e), e))?;
+
     Ok(Json(
         serde_json::json!({ "path": req.path, "document_id": id.get(), "created": created }),
     ))
@@ -669,6 +726,7 @@ pub(crate) async fn serve_delete_document(
 ) -> ApiResult {
     require(&access, Scope::Documents)?;
     require_writable(&state)?;
+
     let path = valid_document_path(&q.path).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     let removed = change_store(state.store, state.recovering, move |s| {
         s.remove_document(&path)
@@ -679,6 +737,7 @@ pub(crate) async fn serve_delete_document(
         MqdbError::ReopenRequired => err(StatusCode::SERVICE_UNAVAILABLE, e),
         e => err(StatusCode::INTERNAL_SERVER_ERROR, e),
     })?;
+
     if removed {
         Ok(Json(serde_json::json!({ "path": q.path, "deleted": true })))
     } else {
@@ -701,15 +760,18 @@ fn branch_file(db: &std::path::Path, name: &str) -> Result<PathBuf, String> {
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+
     if !valid {
         return Err(format!(
             "a branch name is 1 to {MAX_BRANCH_NAME} letters, digits, '-' or '_'"
         ));
     }
+
     let stem = db
         .file_stem()
         .and_then(|s| s.to_str())
         .ok_or("the served store has no usable file name")?;
+
     Ok(db.with_file_name(format!("{stem}.{name}.mq-db")))
 }
 
@@ -720,13 +782,16 @@ pub(crate) async fn serve_create_branch(
 ) -> ApiResult {
     require(&access, Scope::Schema)?;
     require_writable(&state)?;
+
     let to = branch_file(&state.db, &req.name).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+
     if to.exists() {
         return Err(err(
             StatusCode::CONFLICT,
             format!("a branch named {} already exists", req.name),
         ));
     }
+
     let base = state.db.clone();
     let target = to.clone();
     let generation = tokio::task::spawn_blocking(move || {
@@ -735,7 +800,9 @@ pub(crate) async fn serve_create_branch(
     .await
     .map_err(panicked)?
     .map_err(|e| err(failure_status(&e), e))?;
+
     let file = to.file_name().map(|f| f.to_string_lossy().into_owned());
+
     Ok(Json(
         serde_json::json!({ "name": req.name, "file": file, "generation": generation }),
     ))

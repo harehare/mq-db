@@ -653,10 +653,12 @@ const CASES: &[(&str, &[&str])] = &[
 
 fn check_cases(engine: &SqlEngine) {
     let mut failures = Vec::new();
+
     for (sql, expected) in CASES {
         match engine.execute(sql) {
             Ok(out) => {
                 let got: Vec<String> = out.text_rows().iter().map(|r| r.join("|")).collect();
+
                 if got != *expected {
                     failures.push(format!("{sql}\n  want {expected:?}\n  got  {got:?}"));
                 }
@@ -664,6 +666,7 @@ fn check_cases(engine: &SqlEngine) {
             Err(e) => failures.push(format!("{sql}\n  error: {e}")),
         }
     }
+
     assert!(
         failures.is_empty(),
         "{} of {} differ:\n{}",

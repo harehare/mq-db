@@ -29,6 +29,7 @@ pub(crate) fn open(options: &OpenOptions, path: &Path) -> io::Result<File> {
         }),
         Some(_) => {}
     }
+
     Ok(file)
 }
 
@@ -80,6 +81,7 @@ pub(crate) fn write_all(mut file: &File, buf: &[u8]) -> io::Result<()> {
 pub(crate) fn copy(from: &mut impl Read, file: &File) -> io::Result<u64> {
     let mut buf = vec![0u8; 64 * 1024];
     let mut total = 0;
+
     loop {
         match from.read(&mut buf) {
             Ok(0) => return Ok(total),
@@ -135,6 +137,7 @@ pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     if cfg!(windows) {
         return Ok(());
     }
+
     sync_dir_handle(&File::open(dir)?, dir)
 }
 
@@ -171,11 +174,14 @@ fn replace(from: &Path, to: &Path) -> io::Result<()> {
     if unsafe { MoveFileExW(old.as_ptr(), new.as_ptr(), flags) } != 0 {
         return Ok(());
     }
+
     let error = io::Error::last_os_error();
+
     if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
         // std can still replace a read-only or open target, without write-through.
         return std::fs::rename(from, to);
     }
+
     Err(error)
 }
 
@@ -195,6 +201,7 @@ fn wide(path: &Path) -> io::Result<Vec<u16>> {
     if full.contains(&0) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
+
     let (prefix, skip) = match full.as_slice() {
         [SEP, SEP, QUERY | DOT, SEP, ..] => ("", 0),
         [SEP, SEP, ..] => (r"\\?\UNC\", 2),

@@ -45,6 +45,7 @@ pub(super) fn like_match_str(s: &str, pattern: &str, escape: Option<char>) -> bo
             c => Tok::Lit(c),
         });
     }
+
     like_dp(&s, &p, 0, 0)
 }
 
@@ -52,21 +53,27 @@ fn like_dp(s: &[char], p: &[Tok], si: usize, pi: usize) -> bool {
     if pi == p.len() {
         return si == s.len();
     }
+
     if p[pi] == Tok::Any {
         let mut npi = pi + 1;
+
         while npi < p.len() && p[npi] == Tok::Any {
             npi += 1;
         }
+
         for k in si..=s.len() {
             if like_dp(s, p, k, npi) {
                 return true;
             }
         }
+
         return false;
     }
+
     if si >= s.len() {
         return false;
     }
+
     let matches = match p[pi] {
         Tok::One => true,
         Tok::Lit(c) => c == s[si],

@@ -167,26 +167,33 @@ fn embed_batch_with(
     if inputs.is_empty() {
         return Ok(Vec::new());
     }
+
     let url = format!("{}/embeddings", cfg.endpoint.trim_end_matches('/'));
     let shown = redact_url(&url);
     // Transport errors can quote the URL, so scrub them too.
     let scrub = |e: &ureq::Error| {
         let text = e.to_string().replace(&url, &shown);
+
         match &cfg.api_key {
             Some(key) if !key.is_empty() => text.replace(key, "***"),
             _ => text,
         }
     };
     let mut body = serde_json::json!({ "model": cfg.model, "input": inputs });
+
     if let Some(d) = cfg.dimensions {
         body["dimensions"] = d.into();
     }
+
     let mut attempt = 1;
+
     loop {
         let mut req = agent.post(&url);
+
         if let Some(key) = &cfg.api_key {
             req = req.header("Authorization", &format!("Bearer {key}"));
         }
+
         let mut retry_after = None;
         let (error, transient) = match req.send_json(&body) {
             Ok(mut resp) if resp.status().is_success() => {
@@ -220,6 +227,7 @@ fn embed_batch_with(
                 "request to {shown} failed after {attempt} attempt(s): {error}"
             )));
         }
+
         std::thread::sleep(retry_delay(cfg.retry_backoff_ms, attempt, retry_after));
         attempt += 1;
     }
@@ -230,16 +238,20 @@ fn embed_batch_with(
 fn batch_ranges(texts: &[&str], max_count: usize) -> Vec<std::ops::Range<usize>> {
     let mut out = Vec::new();
     let (mut start, mut bytes) = (0, 0);
+
     for (i, t) in texts.iter().enumerate() {
         if i > start && (i - start >= max_count || bytes + t.len() > MAX_BATCH_BYTES) {
             out.push(start..i);
             (start, bytes) = (i, 0);
         }
+
         bytes += t.len();
     }
+
     if start < texts.len() {
         out.push(start..texts.len());
     }
+
     out
 }
 
@@ -276,9 +288,11 @@ impl VectorCache<'_> {
     /// A damaged or mis-sized file counts as a miss.
     fn get(&self, content_hash: &str) -> Option<Vec<f32>> {
         let bytes = std::fs::read(self.path(content_hash)).ok()?;
+
         if bytes.is_empty() || bytes.len() % 4 != 0 {
             return None;
         }
+
         let v: Vec<f32> = bytes
             .as_chunks::<4>()
             .0
@@ -295,11 +309,14 @@ impl VectorCache<'_> {
     fn put(&self, content_hash: &str, vector: &[f32]) {
         let path = self.path(content_hash);
         let Some(parent) = path.parent() else { return };
+
         if std::fs::create_dir_all(parent).is_err() {
             return;
         }
+
         let tmp = path.with_extension(format!("tmp{}", std::process::id()));
         let bytes: Vec<u8> = vector.iter().flat_map(|x| x.to_le_bytes()).collect();
+
         if std::fs::write(&tmp, bytes).is_err() || std::fs::rename(&tmp, &path).is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
@@ -321,7 +338,9 @@ fn parse_embeddings(
             data.len()
         )));
     }
+
     let mut indexed: Vec<(usize, Vec<f32>)> = Vec::with_capacity(data.len());
+
     for (pos, item) in data.iter().enumerate() {
         let index = item
             .get("index")
@@ -340,6 +359,7 @@ fn parse_embeddings(
             .collect::<Result<Vec<f32>, _>>()?;
         indexed.push((index, vec));
     }
+
     indexed.sort_by_key(|(i, _)| *i);
     Ok(indexed.into_iter().map(|(_, v)| v).collect())
 }
@@ -373,12 +393,15 @@ pub fn sync_embeddings(
     if !valid_identifier(table) {
         return Err(MqdbError::Embed(format!("invalid table name '{table}'")));
     }
+
     if cfg.batch_size == 0 {
         return Err(MqdbError::Embed("batch size must be at least 1".into()));
     }
+
     if cfg.concurrency == 0 {
         return Err(MqdbError::Embed("concurrency must be at least 1".into()));
     }
+
     let engine = SqlEngine::new(store)?;
     engine.execute(&format!(
         "CREATE TABLE IF NOT EXISTS {table} (content_hash TEXT, embedding TEXT, model TEXT)"
@@ -388,6 +411,7 @@ pub fn sync_embeddings(
         engine.execute(&format!("DELETE FROM {table}"))?;
     } else {
         let models = engine.execute(&format!("SELECT DISTINCT model FROM {table}"))?;
+
         if let Some(other) = models.text_rows().iter().find(|r| r[0] != cfg.model) {
             return Err(MqdbError::Embed(format!(
                 "table '{table}' holds embeddings from model '{}', not '{}'; \
@@ -454,6 +478,7 @@ pub fn sync_embeddings(
         if pending.is_empty() {
             return Ok(());
         }
+
         engine.execute(&format!(
             "INSERT INTO {table} (content_hash, embedding, model) VALUES {}",
             pending.join(", ")
@@ -487,10 +512,12 @@ pub fn sync_embeddings(
             *pending_bytes += tuple.len();
             pending.push(tuple);
             report.embedded += 1;
+
             if *pending_bytes >= FLUSH_BYTES {
                 flush(pending, pending_bytes)?;
             }
         }
+
         progress(report.embedded, todo.len());
         Ok(())
     };
@@ -499,13 +526,17 @@ pub fn sync_embeddings(
     // known yet and cached sizes in conflict, none is used: the endpoint then
     // decides, and its responses are checked like any other.
     let mut use_cache = cache.is_some();
+
     if let (Some(c), None) = (&cache, dims) {
         let mut lens = todo.iter().filter_map(|r| c.len(&r[0]));
+
         if let Some(first) = lens.next() {
             use_cache = lens.all(|l| l == first);
         }
     }
+
     let mut cached = 0usize;
+
     for row in &todo {
         let hit = cache
             .as_ref()
@@ -525,6 +556,7 @@ pub fn sync_embeddings(
             None => missing.push(row),
         }
     }
+
     store_rows(&mut ready, &mut pending, &mut pending_bytes)?;
     report.cached = cached;
 
@@ -567,6 +599,7 @@ pub fn sync_embeddings(
             if dims.is_none() {
                 dims = vectors.first().map(Vec::len);
             }
+
             if let Some(want) = dims
                 && let Some(bad) = vectors.iter().find(|v| v.len() != want)
             {
@@ -581,15 +614,20 @@ pub fn sync_embeddings(
                 if let Some(c) = &cache {
                     c.put(&row[0], &v);
                 }
+
                 ready.push((&row[0], v));
             }
+
             store_rows(&mut ready, &mut pending, &mut pending_bytes)?;
         }
+
         if failure.is_some() {
             break;
         }
     }
+
     flush(&mut pending, &mut pending_bytes)?;
+
     if let Some(e) = failure {
         return Err(e);
     }
@@ -608,6 +646,7 @@ pub fn sync_embeddings(
             report.index_built = true;
         }
     }
+
     Ok(report)
 }
 
@@ -623,6 +662,7 @@ pub fn semantic_hits(
     if !valid_identifier(table) {
         return Err(MqdbError::Embed(format!("invalid table name '{table}'")));
     }
+
     let engine = SqlEngine::new(store)?;
     let models = engine
         .execute(&format!("SELECT DISTINCT model FROM {table}"))
@@ -689,6 +729,7 @@ pub fn semantic_hits(
         if out.text_rows().len() >= limit || k >= max_k {
             break out.text_rows();
         }
+
         k = k.saturating_mul(4).min(max_k);
     };
     Ok(rows

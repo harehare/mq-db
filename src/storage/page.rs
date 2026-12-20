@@ -382,9 +382,11 @@ impl BranchRecord {
     fn decode(body: &[u8]) -> Result<Option<Self>, MqdbError> {
         let damaged = || invalid_data("the branch record in the file header is damaged");
         let mut d = Decoder::new(&body[FileHeader::LEN..LAYOUT_AT]);
+
         if !d.read_magic(BRANCH_MAGIC)? {
             return Ok(None);
         }
+
         let pages = d.read_u32().map_err(|_| damaged())?;
         let root = d.read_page().map_err(|_| damaged())?;
         let digest = d.read_digest().map_err(|_| damaged())?;
@@ -405,6 +407,7 @@ impl BranchRecord {
         if record.pages <= FIRST_DATA_PAGE || !record.root.is_data_page() {
             return Err(damaged());
         }
+
         Ok(Some(record))
     }
 }
@@ -468,6 +471,7 @@ impl FileHeader {
         if self.magic != FILE_MAGIC {
             return Err(invalid_data("invalid MQDB magic number"));
         }
+
         Ok(())
     }
 }
@@ -477,9 +481,11 @@ pub(crate) fn read_branch_record(path: &Path) -> Result<Option<BranchRecord>, Mq
     let mut file = File::open(path)?;
     let mut page = [0u8; PAGE_SIZE];
     file.read_exact(&mut page)?;
+
     if !verify_checksum(&page) {
         return Err(invalid_data("invalid file header checksum"));
     }
+
     BranchRecord::decode(&page[PAGE_HEADER_SIZE..])
 }
 
@@ -489,9 +495,11 @@ fn file_header_body(
     branch: Option<&BranchRecord>,
 ) -> Result<[u8; PAGE_BODY_SIZE], MqdbError> {
     let mut bytes = FileHeader::current(num_pages).encode();
+
     if let Some(branch) = branch {
         bytes.extend_from_slice(&branch.encode()?);
     }
+
     let mut body = [0u8; PAGE_BODY_SIZE];
     body[..bytes.len()].copy_from_slice(&bytes);
     body[LAYOUT_AT..].copy_from_slice(&layout.get().to_le_bytes());
@@ -504,9 +512,11 @@ pub fn compute_checksum(page: &[u8; PAGE_SIZE]) -> u32 {
     for byte in &page[TYPE_AT] {
         checksum = checksum.wrapping_add(u32::from(*byte));
     }
+
     for byte in &page[PAGE_ID_AT.start..] {
         checksum = checksum.wrapping_add(u32::from(*byte));
     }
+
     checksum
 }
 
@@ -632,6 +642,7 @@ impl PageFile {
             let _ = fsio::remove_file(path);
             return Err(e);
         }
+
         Ok(page_file)
     }
 
@@ -644,6 +655,7 @@ impl PageFile {
         if self.num_pages != FIRST_DATA_PAGE {
             return Err(invalid_data("a branch's superblocks must be written first"));
         }
+
         self.num_pages = record.pages;
         Ok(())
     }
@@ -710,14 +722,17 @@ impl PageFile {
         if base.layout != record.layout {
             return Err(gone("has been rewritten"));
         }
+
         if base.num_pages < record.pages {
             return Err(gone("is shorter than when the branch was created"));
         }
+
         let digest = crate::storage::catalog::catalog_fingerprint(&mut base, record.root)
             .map_err(|_| gone("has changed"))?;
         if digest != record.digest {
             return Err(gone("has changed"));
         }
+
         Ok(Box::new(base))
     }
 
@@ -756,6 +771,7 @@ impl PageFile {
         if chain.len() >= MAX_BRANCH_DEPTH {
             return Err(invalid_data("too many branches stacked on one another"));
         }
+
         let mut file = OpenOptions::new().read(true).write(writable).open(path)?;
         let mut page = [0u8; PAGE_SIZE];
         file.seek(SeekFrom::Start(0))?;
@@ -796,11 +812,13 @@ impl PageFile {
         if page_size != PAGE_SIZE as u32 {
             return Err(invalid_data(format!("unsupported page size: {page_size}")));
         }
+
         if catalog_start != CATALOG_START_PAGE {
             return Err(invalid_data(format!(
                 "unexpected catalog start page: {catalog_start}"
             )));
         }
+
         if num_pages == 0 {
             return Err(invalid_data("invalid page count 0 in file header"));
         }
@@ -813,6 +831,7 @@ impl PageFile {
                 "database file size is not aligned to page size",
             ));
         }
+
         if file_len < u64::from(num_pages) * PAGE_SIZE as u64 {
             return Err(invalid_data(
                 "database file is shorter than file header page count",
@@ -865,9 +884,11 @@ impl PageFile {
 
     pub fn read_page(&mut self, page_id: PageId) -> Result<[u8; PAGE_SIZE], MqdbError> {
         let page = self.probe_page(page_id)?;
+
         if let Some(log) = &mut self.read_log {
             log.push(page_id);
         }
+
         Ok(page)
     }
 
@@ -910,14 +931,17 @@ impl PageFile {
         if !page_id.is_within(self.num_pages) {
             return Err(invalid_data(format!("page out of bounds: {page_id}")));
         }
+
         if self.is_shared(page_id) {
             return Err(invalid_data(format!(
                 "page {page_id} belongs to the base of this branch and cannot be changed"
             )));
         }
+
         if let Some(wal) = &mut self.wal {
             wal.log_page(page_id, data)?;
         }
+
         self.write_page_unlogged(page_id, data)
     }
 
@@ -931,11 +955,13 @@ impl PageFile {
         if !page_id.is_within(self.num_pages) {
             return Err(invalid_data(format!("page out of bounds: {page_id}")));
         }
+
         if self.is_shared(page_id) {
             return Err(invalid_data(format!(
                 "page {page_id} belongs to the base of this branch and cannot be changed"
             )));
         }
+
         self.file.seek(SeekFrom::Start(self.offset(page_id)))?;
         fsio::write_all(&self.file, data)?;
         Ok(())
@@ -943,9 +969,11 @@ impl PageFile {
 
     pub fn append_page(&mut self, data: &[u8; PAGE_SIZE]) -> Result<PageId, MqdbError> {
         let page_id = PageId(self.num_pages);
+
         if let Some(wal) = &mut self.wal {
             wal.log_page(page_id, data)?;
         }
+
         // Not physical EOF: a partial tail may exist past `num_pages`.
         self.file.seek(SeekFrom::Start(self.offset(page_id)))?;
         fsio::write_all(&self.file, data)?;
@@ -965,10 +993,12 @@ impl PageFile {
             fsio::sync_all(&self.file)?;
             return Ok(());
         }
+
         if self.header_dirty {
             self.write_file_header()?;
             self.header_dirty = false;
         }
+
         Ok(())
     }
 
@@ -1004,6 +1034,7 @@ impl PageFile {
         if self.wal.is_none() {
             return Ok(None);
         }
+
         let root_digest = crate::storage::catalog::catalog_fingerprint(self, catalog_root)?;
         let millis = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

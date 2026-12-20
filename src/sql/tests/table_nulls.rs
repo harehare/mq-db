@@ -5,6 +5,7 @@ use super::*;
 
 fn engine_with(store: &DocumentStore, sql: &[&str]) {
     let engine = SqlEngine::new(store).unwrap();
+
     for s in sql {
         engine.execute(s).unwrap();
     }

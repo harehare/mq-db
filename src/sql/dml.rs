@@ -24,18 +24,21 @@ fn target(twj: &TableWithJoins) -> Result<(String, String), MqdbError> {
             "UPDATE/DELETE does not support JOIN".into(),
         ));
     }
+
     let TableFactor::Table { name, alias, .. } = &twj.relation else {
         return Err(MqdbError::SqlExec(
             "unsupported UPDATE/DELETE target".into(),
         ));
     };
     let table = require_unqualified(name)?;
+
     if BUILT_IN.contains(&table.as_str()) {
         return Err(MqdbError::SqlExec(format!(
             "cannot modify built-in table '{table}' with plain SQL; \
              UPDATE/DELETE on blocks needs write-back mode"
         )));
     }
+
     let prefix = alias
         .as_ref()
         .map_or_else(|| table.clone(), |a| a.name.value.clone());
@@ -75,6 +78,7 @@ impl SqlEngine<'_> {
             for (idx, expr) in &assignments {
                 cells[*idx] = cell_text(&expr.eval(row));
             }
+
             true
         })?;
         Ok(count_result("updated", n))
@@ -140,10 +144,12 @@ impl SqlEngine<'_> {
         let mut matched = 0;
         let mut new_rows = Vec::with_capacity(old_rows.len());
         let mut fates = vec![Fate::Same; old_rows.len()];
+
         for (i, cells) in old_rows.iter().enumerate() {
             if limits::stop() {
                 limits::check()?;
             }
+
             let row = row_of(&columns, cells, prefix);
             let hit = match selection {
                 None => true,
@@ -156,21 +162,27 @@ impl SqlEngine<'_> {
                 new_rows.push(cells.clone());
                 continue;
             }
+
             matched += 1;
             let mut updated = cells.clone();
+
             if !edit(&row, &mut updated) {
                 fates[i] = Fate::Deleted;
             } else {
                 if updated != *cells {
                     fates[i] = Fate::Changed;
                 }
+
                 new_rows.push(updated);
             }
         }
+
         limits::check()?;
+
         if matched == 0 {
             return Ok(0);
         }
+
         let new_segments = surviving_segments(&old_segments, &fates);
 
         let previous = {
@@ -196,6 +208,7 @@ impl SqlEngine<'_> {
             .append_table_rows_to_storage(table, &[], self.session_id)
         {
             let mut guard = self.store.custom_tables.write().unwrap();
+
             if let Some(state) = guard.get_mut(table) {
                 (
                     state.rows,
@@ -204,6 +217,7 @@ impl SqlEngine<'_> {
                     state.segments,
                 ) = previous;
             }
+
             return Err(err);
         }
         self.store.note_catalog_mutation(self.session_id);
@@ -225,16 +239,21 @@ fn surviving_segments(old: &[RowSegment], fates: &[Fate]) -> Vec<RowSegment> {
     if old.iter().map(|s| s.len as usize).sum::<usize>() != fates.len() {
         return Vec::new();
     }
+
     let mut out = Vec::with_capacity(old.len());
     let mut pos = 0usize;
+
     for seg in old {
         let rows = &fates[pos..pos + seg.len as usize];
         pos += seg.len as usize;
+
         if rows.iter().all(|f| *f == Fate::Same) {
             out.push(*seg);
             continue;
         }
+
         let survivors = rows.iter().filter(|f| **f != Fate::Deleted).count();
+
         if survivors > 0 {
             out.push(RowSegment {
                 first_page: None,
@@ -242,6 +261,7 @@ fn surviving_segments(old: &[RowSegment], fates: &[Fate]) -> Vec<RowSegment> {
             });
         }
     }
+
     out
 }
 
@@ -278,6 +298,7 @@ fn check_constraints(
         if limits::stop() {
             limits::check()?;
         }
+
         for &idx in &state.not_null {
             if cell_is_missing(row.get(idx)) {
                 return Err(MqdbError::SqlExec(format!(
@@ -287,17 +308,21 @@ fn check_constraints(
             }
         }
     }
+
     for group in &state.unique {
         let mut seen = std::collections::HashSet::new();
+
         for row in rows {
             if limits::stop() {
                 limits::check()?;
             }
+
             let key: Vec<&Cell> = group.iter().map(|&i| &row[i]).collect();
             // NULLs are distinct from each other, so a key holding one never clashes.
             if key.iter().any(|c| c.is_none()) {
                 continue;
             }
+
             if !seen.insert(key) {
                 let cols: Vec<&str> = group.iter().map(|&i| state.columns[i].as_str()).collect();
                 return Err(MqdbError::SqlExec(format!(
@@ -308,6 +333,7 @@ fn check_constraints(
             }
         }
     }
+
     Ok(())
 }
 

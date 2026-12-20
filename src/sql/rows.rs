@@ -102,30 +102,36 @@ fn content_hash(block: &Block) -> String {
     hasher.update(block.content.as_bytes());
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(64);
+
     for b in hasher.finalize() {
         out.push(HEX[usize::from(b >> 4)] as char);
         out.push(HEX[usize::from(b & 0xf)] as char);
     }
+
     out
+}
+
+/// One heading section while assigning anchors.
+#[derive(Default)]
+struct Scope {
+    depth: u8,
+    path: String,
+    children: FxHashMap<String, usize>,
+    types: FxHashMap<&'static str, usize>,
 }
 
 /// A location key per block that survives edits elsewhere: a heading's slug
 /// path, else `<section path>::<type>:<n>`.
 pub(super) fn block_anchors(blocks: &[Block]) -> Vec<String> {
-    #[derive(Default)]
-    struct Scope {
-        depth: u8,
-        path: String,
-        children: FxHashMap<String, usize>,
-        types: FxHashMap<&'static str, usize>,
-    }
     let mut stack = vec![Scope::default()];
     let mut anchors = Vec::with_capacity(blocks.len());
+
     for block in blocks {
         if let Some(depth) = block.heading_depth() {
             while stack.len() > 1 && stack.last().is_some_and(|s| s.depth >= depth) {
                 stack.pop();
             }
+
             let slug = match block.properties.get("slug") {
                 Some(PropertyValue::String(s)) if !s.is_empty() => s.clone(),
                 _ => block.content.to_lowercase(),
@@ -153,6 +159,7 @@ pub(super) fn block_anchors(blocks: &[Block]) -> Vec<String> {
             anchors.push(format!("{}::{ty}:{n}", scope.path));
         }
     }
+
     anchors
 }
 
@@ -227,9 +234,11 @@ impl BlockRowBuilder {
             .or_insert_with(|| Arc::from(ty))
             .clone();
         let lang = block.code_lang().unwrap_or("");
+
         if *self.last_lang != *lang {
             self.last_lang = Arc::from(lang);
         }
+
         let opt = |need: bool, f: &dyn Fn() -> String| {
             if need { Value::str(f()) } else { Value::Null }
         };

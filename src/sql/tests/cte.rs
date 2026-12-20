@@ -326,9 +326,11 @@ fn cte_and_subquery_results_keep_their_types() {
 #[test]
 fn ctes_give_the_same_rows_whether_read_once_or_shared() {
     let mut store = DocumentStore::new();
+
     for i in 0..5 {
         store.add_str(&format!("# D{i}\n\ntext {i}\n")).unwrap();
     }
+
     let engine = SqlEngine::new(&store).unwrap();
     let once = engine
         .execute("WITH p AS (SELECT id, content FROM blocks) SELECT id, content FROM p ORDER BY id")

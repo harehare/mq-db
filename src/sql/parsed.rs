@@ -102,6 +102,7 @@ impl ParsedStatement {
                 // Surface a syntax error here, before any permission check.
                 Self::parse(&super::summarize::summarize_query(&trimmed[10..]))?;
             }
+
             return Ok(Self {
                 kind: Kind::Meta(trimmed.to_string()),
             });
@@ -136,9 +137,11 @@ impl ParsedStatement {
             error: None,
         };
         let _ = VisitMut::visit(&mut **stmt, &mut binder);
+
         if let Some(e) = binder.error {
             return Err(MqdbError::SqlParse(e));
         }
+
         if let Some(i) = binder.used.iter().position(|u| !u) {
             return Err(MqdbError::SqlParse(format!(
                 "params has {} values but ${} is never used",
@@ -146,6 +149,7 @@ impl ParsedStatement {
                 i + 1
             )));
         }
+
         *facts = StatementFacts::of(stmt);
         Ok(self)
     }
@@ -180,6 +184,7 @@ impl ParsedStatement {
         if self.is_integrity_check() {
             return StatementClass::Read;
         }
+
         match &self.kind {
             Kind::Meta(text) => {
                 if text
@@ -225,6 +230,7 @@ impl ParsedStatement {
         if self.is_transaction_control() || self.needs_write_back() {
             return false;
         }
+
         match &self.kind {
             Kind::Meta(text) => !text
                 .get(..6)
@@ -326,6 +332,7 @@ impl Binder<'_> {
             )
         })?;
         self.used[index - 1] = true;
+
         match param {
             serde_json::Value::Null => Ok(Value::Null),
             serde_json::Value::Bool(b) => Ok(Value::Boolean(*b)),
@@ -402,6 +409,7 @@ impl FactsVisitor {
     fn note_column(&mut self, name: &str) {
         let short = name.rsplit('.').next().unwrap_or(name);
         self.columns.insert(short.to_ascii_lowercase().into());
+
         match name.to_ascii_lowercase().as_str() {
             "content" => self.needs.content = true,
             "content_hash" => self.needs.content_hash = true,
@@ -492,6 +500,7 @@ impl Visitor for FactsVisitor {
             }
             _ => {}
         }
+
         ControlFlow::Continue(())
     }
 }

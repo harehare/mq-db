@@ -1,6 +1,6 @@
 use super::vector_indexes::states_from_entries;
 use super::*;
-use crate::fsio;
+use crate::{fsio, storage, wal};
 
 /// A fully written replacement file, already renamed into place.
 struct Replacement {
@@ -17,6 +17,7 @@ impl DocumentStore {
     /// Errors for the store's own backing file; use [`vacuum`](Self::vacuum).
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), MqdbError> {
         let path = path.as_ref();
+
         if let Some(storage) = self.storage.lock().unwrap().as_ref()
             && storage.same_backing_file(path)?
         {
@@ -24,6 +25,7 @@ impl DocumentStore {
                 "save cannot target the store's own open backing file — use vacuum instead".into(),
             ));
         }
+
         self.save_inner(path, false).map(|_| ())
     }
 
@@ -31,6 +33,7 @@ impl DocumentStore {
     /// Returns the new file's storage, still holding its inode lock.
     fn save_inner(&self, path: &Path, write_lock_held: bool) -> Result<Storage, MqdbError> {
         let replacement = self.build_and_publish(path, write_lock_held)?;
+
         match replacement.sync_error {
             Some(err) => Err(err),
             None => Ok(replacement.storage),
@@ -52,6 +55,7 @@ impl DocumentStore {
                     Some(storage) => storage.same_backing_file(path)?,
                     None => false,
                 };
+
             if already_locked {
                 None
             } else {
@@ -62,17 +66,20 @@ impl DocumentStore {
         let _registry = crate::storage::BranchRegistryLock::acquire(path)?;
         Storage::refuse_if_branched(path)?;
         let tmp_path = PathBuf::from(format!("{}.tmp", path.to_string_lossy()));
+
         if tmp_path.exists() {
             fsio::remove_file(&tmp_path)?;
         }
 
         let write_result = (|| -> Result<Replacement, MqdbError> {
             fsio::create_like(&tmp_path, path)?;
+
             let mut storage = Storage::create(&tmp_path)?;
             let mut entries = Vec::with_capacity(self.documents.len());
 
             // Phase 1: write block data
             let mut unloaded = FxHashMap::default();
+
             for (i, doc) in self.documents.iter().enumerate() {
                 // Writing a lazy document's empty block list would erase it.
                 let doc = if doc.blocks.is_empty() && doc.block_count > 0 {
@@ -87,6 +94,7 @@ impl DocumentStore {
                     std::borrow::Cow::Borrowed(doc)
                 };
                 let first_block_page = storage.write_document(&doc)?;
+
                 entries.push(CatalogEntry {
                     document_id: doc.id,
                     path: doc.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
@@ -95,6 +103,7 @@ impl DocumentStore {
                     zone_map_bytes: encode_zone_map(&doc.zone_maps),
                     index_start_page: None,
                 });
+
                 if let std::borrow::Cow::Owned(full) = doc {
                     unloaded.insert(i, full.blocks);
                 }
@@ -108,7 +117,9 @@ impl DocumentStore {
                     let blocks = unloaded.get(&i).unwrap_or(&doc.blocks);
                     std::borrow::Cow::Owned(DocumentIndex::build(blocks, self.tokenizer))
                 };
+
                 let bytes = idx.to_bytes();
+
                 entries[i].index_start_page = Some(storage.write_index(&bytes)?);
             }
 
@@ -116,9 +127,11 @@ impl DocumentStore {
             let ct_guard = self.custom_tables.read().unwrap();
             let mut custom = Vec::with_capacity(ct_guard.len());
             let mut tables = Vec::with_capacity(ct_guard.len());
+
             for (name, state) in ct_guard.iter() {
                 let (first_row_page, segments) = storage.write_table_segments(&state.rows, &[])?;
                 let last_row_page = first_row_page;
+
                 tables.push((name.clone(), first_row_page, segments));
                 custom.push(CustomTableEntry {
                     name: name.clone(),
@@ -130,6 +143,7 @@ impl DocumentStore {
                     unique: state.unique.clone(),
                 });
             }
+
             drop(ct_guard);
 
             // Likewise for vector indexes.
@@ -142,11 +156,13 @@ impl DocumentStore {
                 .iter()
                 .map(|(n, s)| (n.clone(), s.clone()))
                 .collect();
+
             for (name, state) in states {
                 let Some(index) = self.get_vector_index(&name)? else {
                     continue;
                 };
                 let first_page = storage.write_index(&index.to_bytes())?;
+
                 vectors.push((name.clone(), first_page));
                 vector_entries.push(crate::storage::catalog::VectorIndexEntry {
                     name,
@@ -156,6 +172,7 @@ impl DocumentStore {
                     table_rows: state.table_rows,
                 });
             }
+
             vector_entries.sort_by(|a, b| a.name.cmp(&b.name));
 
             storage.flush_catalog(&CatalogRef {
@@ -174,6 +191,7 @@ impl DocumentStore {
                 .into_iter()
                 .map(|e| (e.document_id, (e.first_block_page, e.index_start_page)))
                 .collect();
+
             Ok(Replacement {
                 storage,
                 documents,
@@ -195,9 +213,11 @@ impl DocumentStore {
             let _ = fsio::remove_file(&tmp_path);
             return Err(err.into());
         }
+
         // The rename is durable only once the directory is synced.
         replacement.sync_error = fsio::sync_dir(containing_dir(path)).err().map(Into::into);
         drop(save_lock);
+
         Ok(replacement)
     }
 
@@ -225,9 +245,11 @@ impl DocumentStore {
             _ => return Ok(false),
         };
         let mut fresh = Self::open(&path)?;
+
         if let Some(storage) = fresh.storage.get_mut().unwrap().as_mut() {
             storage.settle_commit()?;
         }
+
         fresh.load_all_blocks()?;
         fresh.load_all_indexes()?;
         fresh.store_spans = self.store_spans;
@@ -235,6 +257,7 @@ impl DocumentStore {
         fresh.set_auto_vacuum(self.auto_vacuum);
         fresh.attached = std::mem::take(&mut self.attached);
         *self = fresh;
+
         Ok(true)
     }
 
@@ -244,10 +267,12 @@ impl DocumentStore {
         let path = path.as_ref();
         let pages_before = {
             let guard = self.storage.lock().unwrap();
+
             if let Some(storage) = guard.as_ref() {
                 // A rewrite would publish over the unsettled commit.
                 storage.check_commit_certain()?;
             }
+
             let Some(storage) = guard.as_ref() else {
                 return Err(MqdbError::Storage(
                     "vacuum requires a store opened from a file (DocumentStore::open) — \
@@ -262,6 +287,7 @@ impl DocumentStore {
                     path.display()
                 )));
             }
+
             storage.num_pages()
         };
 
@@ -293,9 +319,11 @@ impl DocumentStore {
                 doc.index_start_page = *index;
             }
         }
+
         // Point each table and vector index at its pages in the new file.
         {
             let mut ct = self.custom_tables.write().unwrap();
+
             for (name, first, segments) in tables {
                 if let Some(state) = ct.get_mut(&name) {
                     state.first_row_page = first;
@@ -306,6 +334,7 @@ impl DocumentStore {
         }
         {
             let mut vi = self.vector_indexes.write().unwrap();
+
             for (name, first_page) in vectors {
                 if let Some(state) = vi.get_mut(&name) {
                     state.first_page = Some(first_page);
@@ -314,10 +343,12 @@ impl DocumentStore {
         }
 
         self.auto_vacuum.baseline_pages = pages_after;
+
         // In-memory state is consistent; report what failed.
         if let Some(err) = adopt_error.or(sync_error) {
             return Err(err);
         }
+
         Ok(VacuumReport {
             pages_before,
             pages_after,
@@ -327,6 +358,7 @@ impl DocumentStore {
     /// Replaces the auto-vacuum policy (see [`AutoVacuum`]).
     pub fn set_auto_vacuum(&mut self, policy: AutoVacuum) {
         let baseline = self.auto_vacuum.baseline_pages;
+
         self.auto_vacuum = AutoVacuum {
             baseline_pages: baseline,
             ..policy
@@ -339,15 +371,18 @@ impl DocumentStore {
         if self.tx_snapshot.lock().unwrap().is_some() {
             return Ok(None);
         }
+
         let (path, pages) = match self.storage.lock().unwrap().as_ref() {
             Some(s) if s.wal_header().is_none() && s.check_commit_certain().is_ok() => {
                 (s.path().to_path_buf(), s.num_pages())
             }
             _ => return Ok(None),
         };
+
         if !self.auto_vacuum.due(pages) {
             return Ok(None);
         }
+
         self.vacuum(&path).map(Some)
     }
 
@@ -376,6 +411,7 @@ impl DocumentStore {
     /// the first problem. Returns `(documents, blocks)`.
     pub fn verify(path: impl AsRef<Path>) -> Result<(usize, usize), MqdbError> {
         let found = crate::storage::integrity::inspect(path.as_ref())?;
+
         match found.problems.into_iter().next() {
             Some(problem) => Err(MqdbError::Storage(problem)),
             None => Ok((found.documents, found.blocks)),
@@ -387,8 +423,7 @@ impl DocumentStore {
     /// [`load_all_indexes`](DocumentStore::load_all_indexes).
     pub fn open(path: impl AsRef<Path>) -> Result<Self, MqdbError> {
         let mut storage = Storage::open(path.as_ref())?;
-        // Later in-place writes are current-format only; mixing would corrupt a
-        // legacy file.
+
         if !storage.file_version().is_current() {
             return Err(MqdbError::Storage(format!(
                 "store file is version {} (expected {FILE_VERSION}); run `DocumentStore::migrate` \
@@ -396,6 +431,7 @@ impl DocumentStore {
                 storage.file_version()
             )));
         }
+
         let CatalogData {
             entries,
             custom_tables: custom_table_entries,
@@ -414,6 +450,7 @@ impl DocumentStore {
             let zone_maps = zone_maps.next().expect("one zone map per entry");
             let document_id = entry.document_id;
             let path = entry.path.map(PathBuf::from);
+
             documents.push(Document::from_catalog_lazy(
                 document_id,
                 path,
@@ -427,9 +464,11 @@ impl DocumentStore {
         }
 
         let mut custom_tables = FxHashMap::default();
+
         for ct in custom_table_entries {
             let (rows, segments) =
                 storage.read_table(ct.first_row_page, ct.num_rows, ct.columns.len())?;
+
             custom_tables.insert(
                 ct.name,
                 CustomTableState {
@@ -443,6 +482,7 @@ impl DocumentStore {
                 },
             );
         }
+
         let views: FxHashMap<String, String> =
             view_entries.into_iter().map(|v| (v.name, v.sql)).collect();
 
@@ -477,7 +517,7 @@ impl DocumentStore {
     /// which a caller must run before changing the store.
     pub fn open_deferred(path: impl AsRef<Path>) -> Result<Self, MqdbError> {
         let mut store = Self::open(path.as_ref())?;
-        // Opened after the writer, so it sees any state recovery just settled.
+
         store.lazy = Some(super::lazy::LazySource::new(Storage::open_read_only(
             path.as_ref(),
         )?));
@@ -533,9 +573,11 @@ impl DocumentStore {
         }
 
         let mut custom_tables = FxHashMap::default();
+
         for ct in custom_table_entries {
             let (rows, segments) =
                 storage.read_table(ct.first_row_page, ct.num_rows, ct.columns.len())?;
+
             custom_tables.insert(
                 ct.name,
                 CustomTableState {
@@ -549,14 +591,17 @@ impl DocumentStore {
                 },
             );
         }
+
         let views: FxHashMap<String, String> =
             view_entries.into_iter().map(|v| (v.name, v.sql)).collect();
         // A read-only load drops the file handle, so read the indexes now.
         let mut vector_states = states_from_entries(vector_index_entries);
+
         for state in vector_states.values_mut() {
             let first_page = state
                 .first_page
                 .ok_or_else(|| MqdbError::Storage("vector index has no stored pages".into()))?;
+
             state.index = Some(std::sync::Arc::new(crate::vector::HnswIndex::from_bytes(
                 &storage.read_index_bytes(first_page)?,
             )?));
@@ -605,6 +650,7 @@ impl DocumentStore {
             let zone_maps = zone_maps.next().expect("one zone map per entry");
             let document_id = entry.document_id;
             let path = entry.path.map(PathBuf::from);
+
             documents.push(Document::from_catalog(
                 document_id,
                 path,
@@ -663,18 +709,24 @@ impl DocumentStore {
         // Hold the writer lock through the rename.
         let migration_lock = Storage::acquire_write_lock(path)?;
         let old_version = Storage::open_read_only(path)?.file_version();
+
         if old_version.is_current() {
             return Ok(old_version.get());
         }
-        let had_wal = crate::wal::path_for(path).exists();
+
+        let had_wal = wal::path_for(path).exists();
+
         // A crash can leave one commit only in the log; fold it in first.
-        crate::storage::recover_legacy_commit(path, replay_unproven)?;
+        storage::recover_legacy_commit(path, replay_unproven)?;
+
         let store = Self::load(path)?;
         let replacement = store.save_inner(path, true)?;
+
         // Generations restart, so keep the old log and continue logging.
         if had_wal {
             Storage::restart_wal_after_migrate(path, migration_lock, replacement)?;
         }
+
         Ok(old_version.get())
     }
 }
@@ -686,13 +738,16 @@ fn decode_zone_maps(entries: &[CatalogEntry]) -> Result<Vec<crate::document::Zon
     let threads = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
         .min(entries.len() / PER_THREAD_MIN);
+
     if threads <= 1 {
         return entries
             .iter()
             .map(|e| decode_zone_map(&e.zone_map_bytes))
             .collect();
     }
+
     let chunk = entries.len().div_ceil(threads);
+
     std::thread::scope(|scope| {
         let workers: Vec<_> = entries
             .chunks(chunk)
@@ -704,10 +759,13 @@ fn decode_zone_maps(entries: &[CatalogEntry]) -> Result<Vec<crate::document::Zon
                 })
             })
             .collect();
+
         let mut all = Vec::with_capacity(entries.len());
+
         for w in workers {
             all.extend(w.join().expect("zone map decoder panicked")?);
         }
+
         Ok(all)
     })
 }

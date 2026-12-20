@@ -26,9 +26,11 @@ pub fn integrity_check(
 pub(super) fn report_rows(path: &Path) -> Result<QueryOutput, MqdbError> {
     let report = crate::backup::check(path);
     limits::check()?;
+
     if cancelled() {
         return Err(MqdbError::SqlExec("query cancelled".into()));
     }
+
     let row = |severity: &str, message: String| vec![Value::str(severity), Value::str(message)];
     let mut rows: Vec<_> = report
         .problems
@@ -39,6 +41,7 @@ pub(super) fn report_rows(path: &Path) -> Result<QueryOutput, MqdbError> {
     if rows.is_empty() {
         rows.push(row("ok", "ok".into()));
     }
+
     Ok(QueryOutput {
         columns: vec!["severity".into(), "message".into()],
         rows,

@@ -25,6 +25,7 @@ fn substitute_outer_refs(expr: &Expr, outer_row: &Row, own_aliases: &[String]) -
             if own_aliases.contains(&alias) {
                 return expr.clone();
             }
+
             let full = parts
                 .iter()
                 .map(|i| i.value.as_str())
@@ -182,12 +183,15 @@ pub(super) fn substitute_outer_refs_query(query: &Query, outer_row: &Row) -> Que
     };
     let own_aliases = select_own_aliases(select);
     let mut new_select = select.clone();
+
     if let Some(sel) = &select.selection {
         new_select.selection = Some(substitute_outer_refs(sel, outer_row, &own_aliases));
     }
+
     if let Some(h) = &select.having {
         new_select.having = Some(substitute_outer_refs(h, outer_row, &own_aliases));
     }
+
     new_select.projection = select
         .projection
         .iter()
@@ -205,10 +209,12 @@ pub(super) fn substitute_outer_refs_query(query: &Query, outer_row: &Row) -> Que
     // A lateral `UNNEST(outer.col)` in FROM is correlated too.
     for twj in &mut new_select.from {
         substitute_in_unnest(&mut twj.relation, outer_row, &own_aliases);
+
         for join in &mut twj.joins {
             substitute_in_unnest(&mut join.relation, outer_row, &own_aliases);
         }
     }
+
     let mut new_query = query.clone();
     new_query.body = Box::new(SetExpr::Select(new_select));
     new_query
@@ -284,5 +290,6 @@ pub(super) fn fold_constants(expr: &Expr) -> Expr {
     if matches!(folded, Expr::Value(_)) || !is_constant_expr(&folded) {
         return folded;
     }
+
     value_to_expr(&eval_const(&folded))
 }

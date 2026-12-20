@@ -310,9 +310,11 @@ fn logged_store(dir: &Path) -> (PathBuf, PathBuf) {
     std::fs::create_dir(dir.join("notes")).unwrap();
     let db = dir.join("s.mq-db");
     let bk = dir.join("bk");
+
     for n in 1..=3 {
         add_note(dir, n);
     }
+
     index(dir, &db);
     assert!(
         run(&["wal", "enable", "--db", db.to_str().unwrap()])
@@ -443,13 +445,17 @@ fn commits_after_a_vacuum_are_not_restorable_until_a_new_base_is_taken() {
 fn vacuum_backup_to_keeps_later_commits_restorable() {
     let dir = tempfile::tempdir().unwrap();
     let (db, bk) = logged_store(dir.path());
+
     for n in 4..=40 {
         add_note(dir.path(), n);
     }
+
     index(dir.path(), &db);
+
     for n in 4..=40 {
         std::fs::remove_file(dir.path().join(format!("notes/d{n}.md"))).unwrap();
     }
+
     let o = Command::new(BIN)
         .current_dir(dir.path())
         .args(["index", "notes", "--prune", "-o"])

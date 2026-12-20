@@ -40,18 +40,21 @@ pub(crate) fn maybe_migrate(db: &Path) -> anyhow::Result<()> {
         std::io::stderr().flush().ok();
         let mut answer = String::new();
         std::io::stdin().lock().read_line(&mut answer)?;
+
         if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
             return Ok(());
         }
     }
 
     let backup = PathBuf::from(format!("{}.v{version}.bak", db.display()));
+
     if backup.exists() {
         anyhow::bail!(
             "Refusing to migrate: backup path already exists: {}",
             backup.display()
         );
     }
+
     std::fs::copy(db, &backup)?;
     sync_backup(&backup)?;
 
@@ -73,11 +76,13 @@ pub(crate) fn maybe_migrate(db: &Path) -> anyhow::Result<()> {
         }
         Err(e) => {
             let _ = std::fs::remove_file(&backup);
+
             if !replay && mq_db::wal::path_for(db).exists() {
                 anyhow::bail!(
                     "Migration failed: {e}\nIf the log belongs to this store, rerun with --replay-legacy-wal to apply it (--yes alone does not)."
                 );
             }
+
             anyhow::bail!("Migration failed: {e}");
         }
     }
@@ -104,6 +109,7 @@ pub(crate) fn load_store(db: &Path) -> anyhow::Result<DocumentStore> {
             db.display()
         );
     }
+
     maybe_migrate(db)?;
     DocumentStore::load(db).map_err(|e| anyhow::anyhow!("Failed to load store: {}", e))
 }
@@ -112,20 +118,26 @@ pub(crate) const DEFAULT_DB: &str = "store.mq-db";
 
 pub(crate) fn store_from_files(patterns: &[String]) -> anyhow::Result<DocumentStore> {
     let mut files = Vec::new();
+
     for pattern in patterns {
         files.extend(mq_db::discover::expand_markdown_glob(pattern)?);
     }
+
     files.sort();
     files.dedup();
+
     if files.is_empty() {
         anyhow::bail!("--files matched no Markdown files");
     }
+
     let mut store = DocumentStore::new();
     store.set_tokenizer(mq_db::indexes::detect_tokenizer(&files))?;
     let report = store.reindex_paths(&files, false)?;
+
     for (path, err) in &report.failed {
         eprintln!("Warning: {}: {}", path.display(), err);
     }
+
     store.load_all_indexes()?;
     Ok(store)
 }
@@ -153,6 +165,7 @@ pub(crate) fn open_store_lazy(db: &Path) -> anyhow::Result<DocumentStore> {
             db.display()
         );
     }
+
     maybe_migrate(db)?;
     DocumentStore::open_lazy(db).map_err(|e| anyhow::anyhow!("Failed to open store: {}", e))
 }
@@ -166,6 +179,7 @@ pub(crate) fn open_store_deferred(db: &Path) -> anyhow::Result<DocumentStore> {
             db.display()
         );
     }
+
     maybe_migrate(db)?;
     DocumentStore::open_deferred(db).map_err(|e| anyhow::anyhow!("Failed to open store: {}", e))
 }
@@ -179,12 +193,14 @@ pub(crate) fn open_store(db: &Path, with_blocks: bool) -> anyhow::Result<Documen
             db.display()
         );
     }
+
     maybe_migrate(db)?;
     let mut store =
         DocumentStore::open(db).map_err(|e| anyhow::anyhow!("Failed to open store: {}", e))?;
     if !with_blocks {
         return Ok(store);
     }
+
     store
         .load_all_blocks()
         .map_err(|e| anyhow::anyhow!("Failed to load blocks: {}", e))?;
@@ -206,6 +222,7 @@ pub(crate) fn attach_all(store: &DocumentStore, specs: &[String]) -> anyhow::Res
             .attach(alias, Path::new(path))
             .map_err(|e| anyhow::anyhow!("Failed to attach '{}': {}", path, e))?;
     }
+
     Ok(())
 }
 
@@ -217,6 +234,7 @@ pub(crate) fn load_catalog_store(db: &Path) -> anyhow::Result<DocumentStore> {
             db.display()
         );
     }
+
     maybe_migrate(db)?;
     DocumentStore::load_catalog_only(db).map_err(|e| anyhow::anyhow!("Failed to load store: {}", e))
 }
