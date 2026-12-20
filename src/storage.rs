@@ -227,6 +227,22 @@ fn open_and_lock(lock_path: &Path) -> Result<File, MqdbError> {
     Ok(file)
 }
 
+/// Retries briefly: an inode number freed by a rename can be reused while its
+/// previous owner still holds the key, until that owner adopts its replacement.
+fn open_and_lock_settling(lock_path: &Path) -> Result<File, MqdbError> {
+    const ATTEMPTS: u32 = 20;
+    let mut attempt = 1;
+    loop {
+        match open_and_lock(lock_path) {
+            Err(MqdbError::Storage(_)) if attempt < ATTEMPTS => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Directory for inode lock sidecars, independent of any hard link's parent.
 fn inode_lock_dir() -> PathBuf {
     std::env::temp_dir()
@@ -259,7 +275,7 @@ impl DatabaseLock {
         let Some(key) = inode_key(path) else {
             return Ok(());
         };
-        self._inode_file = Some(open_and_lock(&inode_lock_path(&key))?);
+        self._inode_file = Some(open_and_lock_settling(&inode_lock_path(&key))?);
         Ok(())
     }
 
