@@ -1,9 +1,9 @@
 //! Projection, `GROUP BY`, aggregates and `HAVING`.
 
 use super::analysis::{validate_expr_columns, value_to_expr};
-use super::compiled::CompiledExpr;
+use super::compiled::{CompiledExpr, eval_const};
 use super::engine::SqlEngine;
-use super::expr::{eval_expr, numeric};
+use super::expr::numeric;
 use super::limits;
 use super::output::QueryOutput;
 use super::result_ops::{
@@ -506,11 +506,7 @@ fn eval_agg_expr_value(
         return key_vals.get(i).cloned().unwrap_or(Value::Null);
     }
     let substituted = substitute_grouped(expr, group_by_exprs, key_vals, agg_value);
-    let dummy = Row {
-        columns: vec![].into(),
-        values: vec![],
-    };
-    eval_expr(&substituted, &dummy)
+    eval_const(&substituted)
 }
 
 /// What a `GROUP BY` / aggregate query computes, resolved once before any row is read.

@@ -1,7 +1,6 @@
 //! `ORDER BY`, `LIMIT`/`OFFSET` and set operations on result rows.
 
-use super::compiled::CompiledExpr;
-use super::expr::eval_expr;
+use super::compiled::{CompiledExpr, eval_const};
 use super::output::QueryOutput;
 use super::value::{Row, Value, ValueKey, row_key};
 use crate::MqdbError;
@@ -309,11 +308,7 @@ pub(super) fn limit_offset_counts(
     limit: Option<&Expr>,
     offset: Option<&Expr>,
 ) -> (usize, Option<usize>) {
-    let dummy = Row {
-        columns: vec![].into(),
-        values: vec![],
-    };
-    let count = |e: &Expr| match eval_expr(e, &dummy) {
+    let count = |e: &Expr| match eval_const(e) {
         Value::Int(n) => Some(n as usize),
         _ => None,
     };

@@ -47,6 +47,22 @@ impl<'e> CompiledExpr<'e> {
     }
 }
 
+/// Evaluates an expression that reads no columns.
+pub(super) fn eval_const(expr: &Expr) -> Value {
+    let columns: Arc<[String]> = Vec::new().into();
+    let row = Row {
+        columns: Arc::clone(&columns),
+        values: vec![],
+    };
+    CompiledExpr::new(expr, &columns).eval(&row)
+}
+
+/// Evaluates an expression that is different for every row, so compiling it
+/// ahead of time would not pay off.
+pub(super) fn eval_once(expr: &Expr, row: &Row) -> Value {
+    CompiledExpr::new(expr, &row.columns).eval(row)
+}
+
 #[derive(PartialEq, Eq, Hash)]
 enum SetKey {
     Str(Arc<str>),

@@ -8,9 +8,9 @@ use super::analysis::{
     validate_projection_columns, value_to_expr,
 };
 use super::cancel::cancelled;
-use super::compiled::CompiledExpr;
+use super::compiled::{CompiledExpr, eval_const, eval_once};
 use super::engine::SqlEngine;
-use super::expr::{eval_expr, in_values, retain_matching};
+use super::expr::{in_values, retain_matching};
 use super::external::table_factor_ident;
 use super::fts::{
     Bm25CorpusScope, QUERY_HAS_BM25, TableBm25Scope, TableTokenizersScope, TokenizerScope,
@@ -546,13 +546,9 @@ impl<'a> SqlEngine<'a> {
         match body {
             SetExpr::Select(select) => self.exec_select(select, &None, None, None),
             SetExpr::Values(Values { rows, .. }) => {
-                let empty = Row {
-                    columns: vec![].into(),
-                    values: vec![],
-                };
                 let out: Vec<Vec<Value>> = rows
                     .iter()
-                    .map(|row| row.iter().map(|e| eval_expr(e, &empty)).collect())
+                    .map(|row| row.iter().map(eval_const).collect())
                     .collect();
                 let width = out.first().map_or(0, Vec::len);
                 if let Some(bad) = out.iter().position(|r| r.len() != width) {
@@ -725,7 +721,7 @@ impl<'a> SqlEngine<'a> {
                         return false;
                     }
                     match self.resolve_subqueries(where_expr, Some(row)) {
-                        Ok(resolved) => eval_expr(&fold_constants(&resolved), row).is_truthy(),
+                        Ok(resolved) => eval_once(&fold_constants(&resolved), row).is_truthy(),
                         Err(e) => {
                             err = Some(e);
                             false
@@ -1426,7 +1422,7 @@ impl<'a> SqlEngine<'a> {
                         global: *global,
                     });
                 };
-                let needle_val = eval_expr(&needle_expr, row);
+                let needle_val = eval_once(&needle_expr, row);
                 let result = in_values(
                     &needle_val,
                     out.rows.iter().filter_map(|r| r.first().cloned()),

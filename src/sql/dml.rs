@@ -1,7 +1,7 @@
 //! `UPDATE` and `DELETE` on custom tables.
 
+use super::compiled::{CompiledExpr, eval_once};
 use super::engine::SqlEngine;
-use super::expr::eval_expr;
 use super::limits;
 use super::output::QueryOutput;
 use super::rows::{
@@ -66,9 +66,14 @@ impl SqlEngine<'_> {
         let (table, prefix) = target(&update.table)?;
         let columns = self.table_columns(&table)?;
         let assignments = resolve_assignments(&table, &columns, &update.assignments)?;
+        let row_columns = row_of(&columns, &[], &prefix).columns;
+        let assignments: Vec<(usize, CompiledExpr)> = assignments
+            .iter()
+            .map(|(idx, expr)| (*idx, CompiledExpr::new(expr, &row_columns)))
+            .collect();
         let n = self.rewrite_rows(&table, &prefix, update.selection.as_ref(), |row, cells| {
             for (idx, expr) in &assignments {
-                cells[*idx] = cell_text(&eval_expr(expr, row));
+                cells[*idx] = cell_text(&expr.eval(row));
             }
             true
         })?;
@@ -144,7 +149,7 @@ impl SqlEngine<'_> {
                 None => true,
                 Some(expr) => {
                     let resolved = self.resolve_subqueries(expr, Some(&row))?;
-                    eval_expr(&resolved, &row).is_truthy()
+                    eval_once(&resolved, &row).is_truthy()
                 }
             };
             if !hit {

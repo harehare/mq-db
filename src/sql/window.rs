@@ -1,7 +1,7 @@
 //! Window functions and `QUALIFY`. Each call is computed into a hidden column
 //! that the rest of the query reads.
 
-use super::compiled::CompiledExpr;
+use super::compiled::{CompiledExpr, eval_const};
 use super::expr::{function_name, numeric};
 use super::limits;
 use super::result_ops::SortDir;
@@ -196,11 +196,7 @@ fn const_int(e: Option<&Expr>, default: i64) -> Result<i64, MqdbError> {
     let Some(e) = e else {
         return Ok(default);
     };
-    let empty = Row {
-        columns: Vec::<String>::new().into(),
-        values: Vec::new(),
-    };
-    super::expr::eval_expr(e, &empty)
+    eval_const(e)
         .as_i64()
         .ok_or_else(|| MqdbError::SqlExec(format!("expected an integer constant, got {e}")))
 }
