@@ -505,14 +505,12 @@ fn resetting_a_branch_that_has_children_is_refused() {
     assert!(texts(&exp).iter().any(|t| t.starts_with("own.md")));
 }
 
+#[cfg(unix)]
 #[test]
 fn a_base_reached_through_a_symlink_keeps_its_branches_protected() {
     let (dir, db) = base_store();
     let link = dir.path().join("current.mq-db");
-    #[cfg(unix)]
     std::os::unix::fs::symlink(&db, &link).unwrap();
-    #[cfg(not(unix))]
-    return;
     let br = dir.path().join("exp.mq-db");
     Storage::create_branch(&link, &br).unwrap();
     let before = texts(&br);
