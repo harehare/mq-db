@@ -169,3 +169,24 @@ fn writable_open_is_exclusive(#[case] route: Route) {
     }
     cleanup(&path);
 }
+
+/// A lock taken on a path no longer covers it once another file is renamed over
+/// the name, so an opener holding the old inode lock can tell and retry.
+#[test]
+fn inode_lock_does_not_cover_a_replaced_path() {
+    let path = test_file_path("replaced-lock-target");
+    let other = test_file_path("replaced-lock-other");
+    cleanup(&path);
+    cleanup(&other);
+    drop(Storage::create(&path).unwrap());
+    drop(Storage::create(&other).unwrap());
+
+    let lock = Storage::acquire_write_lock(&path).unwrap();
+    assert!(lock.covers(&path));
+    std::fs::rename(&other, &path).unwrap();
+    assert!(!lock.covers(&path));
+
+    drop(lock);
+    cleanup(&path);
+    cleanup(&other);
+}
