@@ -468,6 +468,18 @@ impl DocumentStore {
         })
     }
 
+    /// [`open`](Self::open) without reading any block or index: documents load on
+    /// demand through a second read handle until [`make_resident`](Self::make_resident),
+    /// which a caller must run before changing the store.
+    pub fn open_deferred(path: impl AsRef<Path>) -> Result<Self, MqdbError> {
+        let mut store = Self::open(path.as_ref())?;
+        // Opened after the writer, so it sees any state recovery just settled.
+        store.lazy = Some(super::lazy::LazySource::new(Storage::open_read_only(
+            path.as_ref(),
+        )?));
+        Ok(store)
+    }
+
     /// Loads all blocks of a `.mq-db` file. Indexes are built by
     /// [`crate::SqlEngine`].
     pub fn load(path: impl AsRef<Path>) -> Result<Self, MqdbError> {
