@@ -1143,33 +1143,39 @@ impl Storage {
         let _base = BranchRegistryLock::acquire(&base)?;
 
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let mut tmp = path.as_os_str().to_owned();
-        tmp.push(format!(
+        let name = path
+            .file_name()
+            .ok_or_else(|| invalid_data(format!("{} has no file name", path.display())))?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        // A private staging directory beside the branch, so the build's lock
+        // files go with it. Created exclusively; removed on every exit.
+        let mut stage_name = std::ffi::OsString::from(".");
+        stage_name.push(name);
+        stage_name.push(format!(
             ".reset-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-        let tmp = PathBuf::from(tmp);
-        // Created exclusively, so the file is ours once the build succeeds.
-        let fresh = Self::build_branch(&base, &tmp)?;
-        let publish = || -> Result<(), MqdbError> {
-            register_branch(&base, path)?;
-            crate::fsio::rename(&tmp, path)?;
-            let dir = path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            crate::fsio::sync_dir(dir)?;
-            Ok(())
-        };
-        match publish() {
-            Ok(()) => Ok(Self::adopt_replacement(old, fresh).0),
-            Err(e) => {
-                drop(fresh);
-                let _ = crate::fsio::remove_file(&tmp);
-                Err(e)
-            }
-        }
+        let stage = parent.join(stage_name);
+        std::fs::create_dir(&stage)?;
+        let result = (|| -> Result<Self, MqdbError> {
+            let tmp = stage.join(name);
+            let fresh = Self::build_branch(&base, &tmp)?;
+            let publish = || -> Result<(), MqdbError> {
+                register_branch(&base, path)?;
+                crate::fsio::rename(&tmp, path)?;
+                crate::fsio::sync_dir(parent)?;
+                Ok(())
+            };
+            publish()?;
+            Ok(Self::adopt_replacement(old, fresh).0)
+        })();
+        // Every staging handle is closed by now.
+        let _ = std::fs::remove_dir_all(&stage);
+        result
     }
 
     /// Publishes the branch at `branch`'s commits on its base when the base

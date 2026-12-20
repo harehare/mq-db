@@ -531,6 +531,7 @@ fn a_reset_leaves_no_stray_files_and_keeps_the_branch_openable() {
     // A file that happens to share the old staging name is not ours to touch.
     std::fs::write(dir.path().join("exp.mq-db.reset"), b"junk").unwrap();
     Storage::reset_branch_to_base(&br).unwrap();
+    Storage::reset_branch_to_base(&br).unwrap();
     assert_eq!(
         std::fs::read(dir.path().join("exp.mq-db.reset")).unwrap(),
         b"junk"
@@ -538,7 +539,7 @@ fn a_reset_leaves_no_stray_files_and_keeps_the_branch_openable() {
     let strays = std::fs::read_dir(dir.path())
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|n| n.contains(".reset-") && !n.ends_with(".lock"))
+        .filter(|n| n.contains(".reset-"))
         .count();
     assert_eq!(strays, 0);
     assert!(!texts(&br).iter().any(|t| t.starts_with("own.md")));
