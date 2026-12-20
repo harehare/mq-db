@@ -3,6 +3,7 @@
 use super::aggregate::{
     AggPlan, Projector, group_by_of, has_aggregate, projection_columns, resolve_order_expr_alias,
 };
+use super::analysis::ident_value;
 use super::analysis::{
     collect_column_names, collect_subqueries, expr_has_subquery, validate_expr_columns,
     validate_projection_columns, value_to_expr,
@@ -26,7 +27,7 @@ use super::result_ops::{
     offset_expr_of, reorder, sorted_order, unwrap_nested,
 };
 use super::rewrite::{fold_constants, substitute_outer_refs_query};
-use super::rows::{ident_value, qualified_block_columns};
+use super::rows::qualified_block_columns;
 use super::value::{Row, Value, ValueKey, resolve_column, row_key};
 use super::window;
 use crate::MqdbError;

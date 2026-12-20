@@ -1,5 +1,6 @@
 //! Table and view row materialisation with index hints.
 
+use super::analysis::ident_value;
 use super::compiled::CompiledExpr;
 use super::engine::SqlEngine;
 use super::external::resolve_table_function;
@@ -15,8 +16,8 @@ use super::profile;
 use super::pushdown::Pushdown;
 use super::rewrite::fold_constants;
 use super::rows::{
-    BlockRowBuilder, QUERY_COLUMNS, QUERY_NEEDS, block_anchors, cell_value, doc_to_row,
-    ident_value, link_rows, qualified_block_columns, qualify_row,
+    BlockRowBuilder, QUERY_COLUMNS, QUERY_NEEDS, block_anchors, cell_value, doc_to_row, link_rows,
+    qualified_block_columns, qualify_row,
 };
 use super::value::{Row, Value};
 use crate::MqdbError;

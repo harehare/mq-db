@@ -262,6 +262,25 @@ pub(super) fn numeric(v: Value) -> Value {
     }
 }
 
+pub(super) fn eval_sql_value(v: &sqlparser::ast::Value) -> Value {
+    match v {
+        sqlparser::ast::Value::Number(n, _) => {
+            if let Ok(i) = n.parse::<i64>() {
+                Value::Int(i)
+            } else if let Ok(f) = n.parse::<f64>() {
+                Value::Float(f)
+            } else {
+                Value::Null
+            }
+        }
+        sqlparser::ast::Value::SingleQuotedString(s)
+        | sqlparser::ast::Value::DoubleQuotedString(s) => Value::str(s.clone()),
+        sqlparser::ast::Value::Boolean(b) => Value::Bool(*b),
+        sqlparser::ast::Value::Null => Value::Null,
+        _ => Value::Null,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Value;

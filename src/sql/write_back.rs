@@ -1,15 +1,17 @@
 //! `UPDATE`/`DELETE`/`INSERT` on `blocks` with write-back to Markdown files.
 
+use super::analysis::ident_value;
 use super::cancel::{CancelScope, CommitScope};
 use super::compiled::retain_matching;
 use super::compiled::{CompiledExpr, eval_const};
+use super::ddl::require_unqualified;
 use super::engine::SqlEngine;
 use super::inline_edit;
 use super::limits::{self, LimitScope, QueryLimits};
 use super::output::QueryOutput;
+use super::output::ok_result;
 use super::parsed::{Kind, ParsedStatement};
 use super::rewrite::fold_constants;
-use super::rows::{ident_value, ok_result, require_unqualified};
 use super::source_file;
 use super::text_edit;
 use super::value::Value;

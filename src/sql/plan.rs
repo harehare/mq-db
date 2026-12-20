@@ -1,10 +1,10 @@
 //! Index-hint selection, zone-map skipping and join planning.
 
+use super::analysis::ident_value;
 use super::engine::SqlEngine;
 use super::fts::query_tokenizer;
 use super::limits;
 use super::output::QueryOutput;
-use super::rows::ident_value;
 use crate::MqdbError;
 use crate::block::BlockType;
 use crate::document::ZoneMaps;

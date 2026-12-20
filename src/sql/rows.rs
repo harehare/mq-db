@@ -1,14 +1,12 @@
 //! Conversion of documents and blocks to rows, plus shared row/AST helpers.
 
-use super::output::{QueryOutput, json_string};
+use super::output::json_string;
 use super::value::{Row, Value};
-use crate::MqdbError;
 use crate::block::{Block, DocumentId, Properties, PropertyValue};
 use crate::document::Document;
 pub(super) use crate::storage::codec::Cell;
 use rustc_hash::FxHashMap;
 use sha2::{Digest, Sha256};
-use sqlparser::ast::{Function, ObjectName, ObjectNamePart, Value as SqlValue};
 use std::sync::Arc;
 
 fn pv_to_json(pv: &PropertyValue) -> String {
@@ -395,54 +393,4 @@ pub(super) fn qualify_row(row: Row, prefix: &str) -> Row {
         columns,
         values: row.values,
     }
-}
-
-pub(super) fn eval_sql_value(v: &SqlValue) -> Value {
-    match v {
-        SqlValue::Number(n, _) => {
-            if let Ok(i) = n.parse::<i64>() {
-                Value::Int(i)
-            } else if let Ok(f) = n.parse::<f64>() {
-                Value::Float(f)
-            } else {
-                Value::Null
-            }
-        }
-        SqlValue::SingleQuotedString(s) | SqlValue::DoubleQuotedString(s) => Value::str(s.clone()),
-        SqlValue::Boolean(b) => Value::Bool(*b),
-        SqlValue::Null => Value::Null,
-        _ => Value::Null,
-    }
-}
-
-pub(super) fn ident_value(part: &ObjectNamePart) -> &str {
-    match part {
-        ObjectNamePart::Identifier(i) => &i.value,
-        ObjectNamePart::Function(_) => "",
-    }
-}
-
-/// Table name for DDL/DML targets, which must be unqualified; writes
-/// through an ATTACHed database's `<alias>.<table>` are not supported.
-pub(super) fn require_unqualified(name: &ObjectName) -> Result<String, MqdbError> {
-    if name.0.len() > 1 {
-        return Err(MqdbError::SqlExec(format!(
-            "'{}': writes to an attached database are not supported — only SELECT/JOIN may use <alias>.<table>",
-            name.0.iter().map(ident_value).collect::<Vec<_>>().join(".")
-        )));
-    }
-    Ok(name.0.last().map(ident_value).unwrap_or("").to_lowercase())
-}
-
-/// Single-row `("ok")` result for statements with no natural row output
-/// (`ATTACH`/`DETACH`).
-pub(super) fn ok_result() -> QueryOutput {
-    QueryOutput {
-        columns: vec!["result".to_string()],
-        rows: vec![vec![Value::str("ok".to_string())]],
-    }
-}
-
-pub(super) fn function_name(f: &Function) -> &str {
-    f.name.0.last().map(ident_value).unwrap_or("")
 }

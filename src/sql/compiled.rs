@@ -5,10 +5,11 @@ use super::aggregate::is_aggregate_name;
 use super::analysis::collect_column_names;
 use super::datetime::extract_value;
 use super::fts::{Bm25CorpusScope, QUERY_TABLE_BM25, QUERY_TABLE_TOKENIZERS, TokenizerScope};
+use super::function::{function_arg_exprs, function_name};
 use super::limits;
 use super::pattern::{compile_regex, like_match_str};
-use super::rows::{eval_sql_value, function_name};
 use super::scalar::{eval_scalar_function, json_arrow};
+use super::value::eval_sql_value;
 use super::value::{Row, Value, canonical_int, numeric, resolve_column};
 use rustc_hash::FxHashSet;
 use sqlparser::ast::{
@@ -713,18 +714,6 @@ fn first_arg_alias(f: &Function) -> Option<String> {
     aliases
         .all(|alias| alias.as_deref() == Some(first.as_str()))
         .then_some(first)
-}
-
-/// The positional expression arguments of `f`; other argument kinds are skipped.
-fn function_arg_exprs(f: &Function) -> impl Iterator<Item = &Expr> {
-    let args = match &f.args {
-        FunctionArguments::List(al) => al.args.as_slice(),
-        _ => &[],
-    };
-    args.iter().filter_map(|a| match a {
-        FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e),
-        _ => None,
-    })
 }
 
 /// [`call_function`] with `first_arg_alias(f)` already computed (it is only

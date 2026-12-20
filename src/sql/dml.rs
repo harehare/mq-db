@@ -1,12 +1,12 @@
 //! `UPDATE` and `DELETE` on custom tables.
 
+use super::analysis::ident_value;
 use super::compiled::{CompiledExpr, eval_once};
+use super::ddl::require_unqualified;
 use super::engine::SqlEngine;
 use super::limits;
 use super::output::QueryOutput;
-use super::rows::{
-    Cell, cell_is_missing, cell_text, cell_value, ident_value, qualify_row, require_unqualified,
-};
+use super::rows::{Cell, cell_is_missing, cell_text, cell_value, qualify_row};
 use super::value::{Row, Value};
 use crate::MqdbError;
 use crate::storage::RowSegment;

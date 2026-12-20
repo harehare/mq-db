@@ -65,6 +65,7 @@ mod engine;
 mod explain;
 mod external;
 mod fts;
+mod function;
 mod inline_edit;
 mod join;
 pub(crate) mod limits;

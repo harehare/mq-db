@@ -1,11 +1,12 @@
 //! `CREATE INDEX ... USING hnsw`, `DROP INDEX` and the `vector_search()`
 //! table function.
 
+use super::ddl::require_unqualified;
 use super::engine::SqlEngine;
 use super::limits;
 use super::output::QueryOutput;
 use super::plan::{expr_int_val, expr_str_val};
-use super::rows::{Cell, cell_value, qualify_row, require_unqualified};
+use super::rows::{Cell, cell_value, qualify_row};
 use super::value::{Row, Value};
 use crate::MqdbError;
 use crate::vector::{HnswParams, normalized, parse_vector_text};

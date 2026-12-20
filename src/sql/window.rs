@@ -2,17 +2,17 @@
 //! that the rest of the query reads.
 
 use super::compiled::{CompiledExpr, eval_const};
+use super::function::{arg_expr, args, function_name};
 use super::limits;
 use super::result_ops::SortDir;
-use super::rows::function_name;
 use super::value::numeric;
 use super::value::{Row, Value, ValueKey, row_key};
 use crate::MqdbError;
 use rustc_hash::FxHashMap;
 use sqlparser::ast::{
-    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, NamedWindowExpr,
-    OrderBy, OrderByExpr, Select, SelectItem, WindowFrame, WindowFrameBound, WindowFrameUnits,
-    WindowSpec, WindowType, visit_expressions, visit_expressions_mut,
+    Expr, Function, FunctionArg, FunctionArgExpr, Ident, NamedWindowExpr, OrderBy, OrderByExpr,
+    Select, SelectItem, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowSpec, WindowType,
+    visit_expressions, visit_expressions_mut,
 };
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -176,20 +176,6 @@ fn window_spec(
             }
             None => Ok(spec.clone()),
         },
-    }
-}
-
-fn args(f: &Function) -> Vec<&FunctionArg> {
-    match &f.args {
-        FunctionArguments::List(list) => list.args.iter().collect(),
-        _ => Vec::new(),
-    }
-}
-
-fn arg_expr(f: &Function, i: usize) -> Option<&Expr> {
-    match args(f).get(i)? {
-        FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e),
-        _ => None,
     }
 }
 

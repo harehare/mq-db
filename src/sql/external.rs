@@ -1,11 +1,12 @@
 //! `read_csv()` / `read_json()` / `read_markdown()` table functions.
 
+use super::analysis::ident_value;
 use super::engine::SqlEngine;
 use super::join::output_to_rows;
 use super::join::parse_display_value;
 use super::plan::expr_str_val;
 use super::rows::BLOCK_COLUMNS;
-use super::rows::{ident_value, qualify_row};
+use super::rows::qualify_row;
 use super::value::{Row, Value};
 use crate::store::read_files_parallel;
 use crate::{DocumentStore, MqdbError};
