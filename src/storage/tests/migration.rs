@@ -128,8 +128,6 @@ fn inline_v8_store_reads_then_migrates_before_segmented_writes() {
 
 #[rstest::rstest]
 #[case::v8(8)]
-#[case::v9(9)]
-#[case::v10(10)]
 fn migrating_folds_in_a_commit_that_only_reached_the_log(#[case] version: u32) {
     let path = test_file_path(&format!("v{version}-pending-wal"));
     cleanup(&path);
@@ -275,8 +273,6 @@ fn migrating_an_unlogged_v8_store_stays_unlogged() {
 
 #[rstest::rstest]
 #[case::v8(8)]
-#[case::v9(9)]
-#[case::v10(10)]
 fn migrating_refuses_a_log_that_only_matches_by_catalog_shape(#[case] version: u32) {
     let path = test_file_path(&format!("v{version}-stale-wal"));
     cleanup(&path);
@@ -313,8 +309,6 @@ fn migrating_refuses_a_log_that_only_matches_by_catalog_shape(#[case] version: u
 
 #[rstest::rstest]
 #[case::v8(8)]
-#[case::v9(9)]
-#[case::v10(10)]
 fn migrating_needs_opt_in_for_a_pending_first_logged_commit(#[case] version: u32) {
     let path = test_file_path(&format!("v{version}-first-commit-wal"));
     cleanup(&path);
@@ -344,8 +338,7 @@ fn migrating_needs_opt_in_for_a_pending_first_logged_commit(#[case] version: u32
 }
 
 #[rstest::rstest]
-#[case::v9(9)]
-#[case::v10(10)]
+#[case::v8(8)]
 fn older_store_reads_but_is_not_written_until_migrated(#[case] version: u32) {
     let path = test_file_path(&format!("v{version}-read-only"));
     cleanup(&path);
@@ -461,29 +454,6 @@ fn open_rejects_unaligned_legacy_file() {
     cleanup(&path);
 }
 
-/// A v9 writer drops constraints, so a constrained store must not stay v9.
-#[test]
-fn migrating_v9_keeps_constraints_and_moves_past_older_writers() {
-    let path = test_file_path("v9-constraints");
-    cleanup(&path);
-    let store = DocumentStore::new();
-    crate::sql::SqlEngine::new(&store)
-        .unwrap()
-        .execute("CREATE TABLE users (id TEXT PRIMARY KEY)")
-        .unwrap();
-    store.save(&path).unwrap();
-    patch_version(&path, 9);
-    assert!(DocumentStore::open(&path).is_err());
-
-    assert_eq!(DocumentStore::migrate(&path).unwrap(), 9);
-    assert!(DocumentStore::file_version(&path).unwrap() > 9);
-    let s = DocumentStore::open(&path).unwrap();
-    let engine = crate::sql::SqlEngine::new(&s).unwrap();
-    engine.execute("INSERT INTO users VALUES ('1')").unwrap();
-    assert!(engine.execute("INSERT INTO users VALUES ('1')").is_err());
-    cleanup(&path);
-}
-
 /// Every version this build reads is readable with `load`, and only the current
 /// one is opened for writing in place; the rest are told to migrate.
 #[rstest::rstest]
@@ -494,9 +464,7 @@ fn only_the_current_version_opens_for_writing(
         FormatVersion::V6,
         FormatVersion::V7,
         FormatVersion::V8,
-        FormatVersion::V9,
-        FormatVersion::V10,
-        FormatVersion::V11
+        FormatVersion::V9
     )]
     version: FormatVersion,
 ) {
@@ -523,5 +491,5 @@ fn only_the_current_version_opens_for_writing(
 /// silently left untested.
 #[test]
 fn the_version_sweep_covers_every_readable_version() {
-    assert_eq!(FormatVersion::readable().len(), 8);
+    assert_eq!(FormatVersion::readable().len(), 6);
 }

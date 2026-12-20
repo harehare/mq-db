@@ -253,28 +253,15 @@ pub enum FormatVersion {
     V7 = 7,
     /// Persisted tokenizer tag.
     V8 = 8,
-    /// Segmented catalogs.
+    /// Segmented catalogs, table constraints and hashed content keys in secondary indexes.
     V9 = 9,
-    /// Table constraints, which a v9 writer would drop.
-    V10 = 10,
-    /// Hashed content keys in secondary indexes.
-    V11 = 11,
 }
 
 impl FormatVersion {
     /// What this build writes; every other readable version is migrated to it.
-    pub const CURRENT: Self = Self::V11;
+    pub const CURRENT: Self = Self::V9;
 
-    const ALL: [Self; 8] = [
-        Self::V4,
-        Self::V5,
-        Self::V6,
-        Self::V7,
-        Self::V8,
-        Self::V9,
-        Self::V10,
-        Self::V11,
-    ];
+    const ALL: [Self; 6] = [Self::V4, Self::V5, Self::V6, Self::V7, Self::V8, Self::V9];
 
     pub const fn get(self) -> u32 {
         self as u32
@@ -286,7 +273,7 @@ impl FormatVersion {
     }
 
     /// Every version this build can open, oldest first.
-    pub fn readable() -> [Self; 8] {
+    pub fn readable() -> [Self; 6] {
         Self::ALL
     }
 
@@ -1094,7 +1081,7 @@ mod header_tests {
             hex(&body[..FileHeader::LEN + BRANCH_FIXED + 4]),
             concat!(
                 "4244514d",         // magic
-                "0b000000",         // version 11
+                "09000000",         // version 9
                 "00200000",         // page size 8192
                 "07000000",         // num_pages
                 "01000000",         // catalog_start

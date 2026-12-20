@@ -2,7 +2,7 @@
 
 ## Overview
 
-`mq-db` persists documents in a page file of 8192-byte pages. This page describes format **v11**. Page 0 is the file header, pages 1 and 2 are the two superblocks, and every later page holds catalog data, document blocks, secondary indexes, custom-table rows, or overflow chunks.
+`mq-db` persists documents in a page file of 8192-byte pages. This page describes format **v9**. Page 0 is the file header, pages 1 and 2 are the two superblocks, and every later page holds catalog data, document blocks, secondary indexes, custom-table rows, or overflow chunks.
 
 ```text
 +-----------+-------------+-------------+--------------------------------------+
@@ -55,7 +55,7 @@ Page 0 always has `page_type = 1` and `page_id = 0`.
 | Offset in body | Size | Field                | Type         | Value                          |
 | -------------- | ---- | --------------------- | ------------ | ------------------------------- |
 | 0               | 4    | `magic`               | `u32 LE`     | `0x4D514442` (`"MQDB"`)         |
-| 4               | 4    | `version`             | `u32 LE`     | `11` (readers also accept `4` to `10`) |
+| 4               | 4    | `version`             | `u32 LE`     | `9` (readers also accept `4` to `8`) |
 | 8               | 4    | `page_size`           | `u32 LE`     | `8192`                          |
 | 12              | 4    | `num_pages`           | `u32 LE`     | Page count when the header was written |
 | 16              | 4    | `catalog_start_page`  | `u32 LE`     | Always `1`                      |
@@ -103,7 +103,7 @@ superblock.catalog_root --> Catalog --> Catalog --> 0
 
 With up to 64 documents the whole catalog is one chain, in the order given under [Catalog body format](#catalog-body-format).
 
-With more than 64 documents (v9 and later), document entries are split into segments of 64, each in its own chain of `Catalog` pages. The root starts with a marker instead of the entry count:
+With more than 64 documents , document entries are split into segments of 64, each in its own chain of `Catalog` pages. The root starts with a marker instead of the entry count:
 
 | Order | Field                 | Type       | Description |
 | ----- | --------------------- | ---------- | ----------- |
@@ -233,7 +233,6 @@ A document's secondary index (zone maps aside) is serialized separately from its
 - Continuation chunks use `page_type = 4` (`Overflow`), same as block chains.
 - The encoded bytes are opaque to the page layer; only `DocumentIndex` interprets them.
 - The content lookup is keyed by the 64-bit FNV-1a hash of the lowercased block content (`u64 LE`), not by the text. Queries recheck the matched blocks, so a collision cannot change a result.
-- Indexes written by v10 and earlier are not decoded: readers rebuild them from the blocks.
 
 ## Table Data Pages
 

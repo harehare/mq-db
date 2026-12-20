@@ -102,7 +102,7 @@ fn file_header() {
     assert_eq!(hex(&bytes[..4]), "01000000");
     assert_eq!(
         hex(&bytes[8..36]),
-        "00000000000000004244514d0b000000002000000100000001000000"
+        "00000000000000004244514d09000000002000000100000001000000"
     );
     let image: [u8; crate::storage::page::PAGE_SIZE] =
         bytes[..crate::storage::page::PAGE_SIZE].try_into().unwrap();
