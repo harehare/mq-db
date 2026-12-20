@@ -8,7 +8,7 @@ use crate::document::Document;
 pub(super) use crate::storage::codec::Cell;
 use rustc_hash::FxHashMap;
 use sha2::{Digest, Sha256};
-use sqlparser::ast::{ObjectName, ObjectNamePart, Value as SqlValue};
+use sqlparser::ast::{Function, ObjectName, ObjectNamePart, Value as SqlValue};
 use std::sync::Arc;
 
 fn pv_to_json(pv: &PropertyValue) -> String {
@@ -441,4 +441,8 @@ pub(super) fn ok_result() -> QueryOutput {
         columns: vec!["result".to_string()],
         rows: vec![vec![Value::str("ok".to_string())]],
     }
+}
+
+pub(super) fn function_name(f: &Function) -> &str {
+    f.name.0.last().map(ident_value).unwrap_or("")
 }

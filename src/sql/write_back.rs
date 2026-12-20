@@ -1,9 +1,9 @@
 //! `UPDATE`/`DELETE`/`INSERT` on `blocks` with write-back to Markdown files.
 
 use super::cancel::{CancelScope, CommitScope};
+use super::compiled::retain_matching;
 use super::compiled::{CompiledExpr, eval_const};
 use super::engine::SqlEngine;
-use super::expr::retain_matching;
 use super::inline_edit;
 use super::limits::{self, LimitScope, QueryLimits};
 use super::output::QueryOutput;

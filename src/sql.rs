@@ -63,7 +63,6 @@ mod ddl;
 mod dml;
 mod engine;
 mod explain;
-mod expr;
 mod external;
 mod fts;
 mod inline_edit;

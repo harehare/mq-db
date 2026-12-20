@@ -245,6 +245,23 @@ pub(super) fn resolve_column(columns: &[String], col: &str) -> Option<usize> {
     })
 }
 
+/// `v`, with text that reads as a number turned into one.
+pub(super) fn numeric(v: Value) -> Value {
+    match &v {
+        Value::Str(s) => {
+            let t = s.trim();
+            if let Ok(n) = t.parse::<i64>() {
+                Value::Int(n)
+            } else if let Some(f) = t.parse::<f64>().ok().filter(|f| f.is_finite()) {
+                Value::Float(f)
+            } else {
+                v
+            }
+        }
+        _ => v,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Value;

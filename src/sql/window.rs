@@ -2,9 +2,10 @@
 //! that the rest of the query reads.
 
 use super::compiled::{CompiledExpr, eval_const};
-use super::expr::{function_name, numeric};
 use super::limits;
 use super::result_ops::SortDir;
+use super::rows::function_name;
+use super::value::numeric;
 use super::value::{Row, Value, ValueKey, row_key};
 use crate::MqdbError;
 use rustc_hash::FxHashMap;

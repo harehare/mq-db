@@ -3,13 +3,13 @@
 use super::analysis::{validate_expr_columns, value_to_expr};
 use super::compiled::{CompiledExpr, eval_const};
 use super::engine::SqlEngine;
-use super::expr::numeric;
 use super::limits;
 use super::output::QueryOutput;
 use super::result_ops::{
     SortDir, apply_limit_offset, apply_order_by_exprs, expr_structurally_eq, limit_offset_counts,
 };
 use super::rows::{eval_sql_value, ident_value};
+use super::value::numeric;
 use super::value::{Row, Value, ValueKey, row_key, value_key};
 use super::window::HIDDEN_PREFIX;
 use crate::MqdbError;
