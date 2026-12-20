@@ -65,6 +65,15 @@ const CASES: &[(&str, &[&str])] = &[
         &["1|2024|3|10", "2|2023|12|0", "3|NULL|NULL|NULL"],
     ),
     ("SELECT id FROM t WHERE EXTRACT(YEAR FROM d) = 2023", &["2"]),
+    // A missing source is NULL before the optional arguments are evaluated.
+    (
+        "SELECT SUBSTRING(s FROM INSTR('a', 'ab')) FROM t WHERE id = 3",
+        &["NULL"],
+    ),
+    (
+        "SELECT TRIM(LEADING SUBSTRING('x' FROM INSTR('a', 'ab')) FROM s) FROM t WHERE id = 3",
+        &["NULL"],
+    ),
     (
         "SELECT id, (s ILIKE '%WORLD'), (s NOT ILIKE '%WORLD') FROM t ORDER BY id",
         &["1|false|true", "2|true|false", "3|NULL|NULL"],

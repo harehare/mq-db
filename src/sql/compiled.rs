@@ -336,19 +336,32 @@ impl Node<'_> {
                 trim_where,
                 what,
                 characters,
-            } => trim_value(
-                &expr.eval(row),
-                trim_where,
-                what.as_ref().map(|w| w.eval(row)),
-                characters
-                    .as_ref()
-                    .map(|cs| cs.iter().map(|c| c.eval(row)).collect()),
-            ),
-            Node::Substring(e, from, take) => substring_value(
-                &e.eval(row),
-                from.as_ref().map(|f| f.eval(row)),
-                take.as_ref().map(|t| t.eval(row)),
-            ),
+            } => {
+                let value = expr.eval(row);
+                if value.as_str().is_none() {
+                    return Value::Null;
+                }
+                let what = what.as_ref().map(|w| w.eval(row));
+                let characters = if what.is_none() {
+                    characters
+                        .as_ref()
+                        .map(|cs| cs.iter().map(|c| c.eval(row)).collect())
+                } else {
+                    None
+                };
+                trim_value(&value, trim_where, what, characters)
+            }
+            Node::Substring(e, from, take) => {
+                let value = e.eval(row);
+                if value.as_str().is_none() {
+                    return Value::Null;
+                }
+                substring_value(
+                    &value,
+                    from.as_ref().map(|f| f.eval(row)),
+                    take.as_ref().map(|t| t.eval(row)),
+                )
+            }
             Node::Position(needle, haystack) => {
                 position_value(&needle.eval(row), &haystack.eval(row))
             }
