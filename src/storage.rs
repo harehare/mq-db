@@ -1129,6 +1129,9 @@ impl Storage {
     /// file is built beside the old and renamed over it, so an interruption
     /// leaves the old branch in place.
     pub fn reset_branch_to_base(path: &Path) -> Result<Self, MqdbError> {
+        // Lock, stage, register and publish against one path; a symlink
+        // stays in place and its target is replaced.
+        let path = &path.canonicalize()?;
         let old = Self::open(path)?;
         let base = old
             .page_file
@@ -1139,15 +1142,17 @@ impl Storage {
         Self::refuse_if_branched(path)?;
         let _base = BranchRegistryLock::acquire(&base)?;
 
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let mut tmp = path.as_os_str().to_owned();
-        tmp.push(".reset");
+        tmp.push(format!(
+            ".reset-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         let tmp = PathBuf::from(tmp);
-        // Left by an interrupted reset; the branch lock is ours.
-        if tmp.exists() {
-            crate::fsio::remove_file(&tmp)?;
-        }
-        let publish = || -> Result<Self, MqdbError> {
-            let fresh = Self::build_branch(&base, &tmp)?;
+        // Created exclusively, so the file is ours once the build succeeds.
+        let fresh = Self::build_branch(&base, &tmp)?;
+        let publish = || -> Result<(), MqdbError> {
             register_branch(&base, path)?;
             crate::fsio::rename(&tmp, path)?;
             let dir = path
@@ -1155,11 +1160,12 @@ impl Storage {
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
             crate::fsio::sync_dir(dir)?;
-            Ok(fresh)
+            Ok(())
         };
         match publish() {
-            Ok(fresh) => Ok(Self::adopt_replacement(old, fresh).0),
+            Ok(()) => Ok(Self::adopt_replacement(old, fresh).0),
             Err(e) => {
+                drop(fresh);
                 let _ = crate::fsio::remove_file(&tmp);
                 Err(e)
             }

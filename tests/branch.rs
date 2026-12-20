@@ -528,10 +528,19 @@ fn a_reset_leaves_no_stray_files_and_keeps_the_branch_openable() {
     let br = dir.path().join("exp.mq-db");
     Storage::create_branch(&db, &br).unwrap();
     commit_to(&br, "own.md", "# own\n");
-    // A leftover from an interrupted reset is replaced, not an obstacle.
+    // A file that happens to share the old staging name is not ours to touch.
     std::fs::write(dir.path().join("exp.mq-db.reset"), b"junk").unwrap();
     Storage::reset_branch_to_base(&br).unwrap();
-    assert!(!dir.path().join("exp.mq-db.reset").exists());
+    assert_eq!(
+        std::fs::read(dir.path().join("exp.mq-db.reset")).unwrap(),
+        b"junk"
+    );
+    let strays = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".reset-") && !n.ends_with(".lock"))
+        .count();
+    assert_eq!(strays, 0);
     assert!(!texts(&br).iter().any(|t| t.starts_with("own.md")));
 }
 
@@ -550,4 +559,38 @@ fn a_branch_that_cannot_be_inspected_still_guards_its_base() {
     if unreadable {
         assert!(result.is_err());
     }
+}
+
+#[test]
+fn reset_leaves_a_base_named_like_the_staging_file_alone() {
+    let (dir, orig) = base_store();
+    let db = dir.path().join("project.reset");
+    std::fs::rename(&orig, &db).unwrap();
+    let br = dir.path().join("project");
+    Storage::create_branch(&db, &br).unwrap();
+    Storage::reset_branch_to_base(&br).unwrap();
+    assert!(db.exists());
+    assert!(backup::check(&br).ok);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_branch_reset_through_a_symlink_keeps_its_base_protected() {
+    let (dir, db) = base_store();
+    let br = dir.path().join("exp.mq-db");
+    let link = dir.path().join("current.mq-db");
+    Storage::create_branch(&db, &br).unwrap();
+    std::os::unix::fs::symlink(&br, &link).unwrap();
+    Storage::reset_branch_to_base(&link).unwrap();
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(
+        Storage::live_branches(&db)
+            .unwrap()
+            .contains(&br.canonicalize().unwrap())
+    );
 }
