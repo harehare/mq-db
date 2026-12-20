@@ -157,6 +157,19 @@ pub(crate) fn open_store_lazy(db: &Path) -> anyhow::Result<DocumentStore> {
     DocumentStore::open_lazy(db).map_err(|e| anyhow::anyhow!("Failed to open store: {}", e))
 }
 
+/// Opens the store for writes without reading its documents (see
+/// [`DocumentStore::open_deferred`]); call `make_resident` before changing it.
+pub(crate) fn open_store_deferred(db: &Path) -> anyhow::Result<DocumentStore> {
+    if !db.exists() {
+        anyhow::bail!(
+            "Store file not found: {}\nRun `mq-db index <files...>` to create it.",
+            db.display()
+        );
+    }
+    maybe_migrate(db)?;
+    DocumentStore::open_deferred(db).map_err(|e| anyhow::anyhow!("Failed to open store: {}", e))
+}
+
 /// Like [`open_store_for_sql`], but skips loading blocks and indexes when
 /// `with_blocks` is false (the query reads catalog metadata only).
 pub(crate) fn open_store(db: &Path, with_blocks: bool) -> anyhow::Result<DocumentStore> {

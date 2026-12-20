@@ -1,7 +1,7 @@
 //! The HTTP handlers of `mq-db serve`.
 
-use mq_db::QueryLimits;
 use mq_db::metrics::AuthFailure;
+use mq_db::{QueryLimits, sql::TransactionError};
 use std::{
     convert::Infallible,
     path::PathBuf,
@@ -104,7 +104,7 @@ pub(crate) async fn retry_recovery(store: SharedStore, recovering: Arc<AtomicBoo
             delay = FIRST;
             continue;
         }
-        let change = |_: &mut DocumentStore| Ok::<_, ()>(());
+        let change = |_: &mut DocumentStore| Ok::<_, MqdbError>(());
         let _ = change_store(store.clone(), Arc::clone(&recovering), change).await;
         delay = (delay * 2).min(MAX);
     }
@@ -260,7 +260,13 @@ pub(crate) async fn serve_transaction(
         let _permit = permit;
         let _abort = AbortOnPanic;
         let started = Instant::now();
-        let out = guard.execute_transaction_bounded(&statements, limits, flag);
+        let out = guard
+            .make_resident()
+            .map_err(|error| TransactionError {
+                statement: None,
+                error,
+            })
+            .and_then(|()| guard.execute_transaction_bounded(&statements, limits, flag));
         recover(&mut guard, &recovering);
         metrics.observe_query("transaction", started.elapsed());
         out
@@ -372,12 +378,15 @@ pub(crate) async fn serve_sql(
             }),
             StoreGuard::Write(mut guard) => {
                 let _abort = AbortOnPanic;
-                let out = SqlEngine::new(&guard).and_then(|e| {
-                    e.deny_files()
-                        .with_limits(limits)
-                        .cancel_on(flag)
-                        .execute_parsed(&parsed)
-                });
+                let out = guard
+                    .make_resident()
+                    .and_then(|()| SqlEngine::new(&guard))
+                    .and_then(|e| {
+                        e.deny_files()
+                            .with_limits(limits)
+                            .cancel_on(flag)
+                            .execute_parsed(&parsed)
+                    });
                 recover(&mut guard, &recovering);
                 if out.is_ok() {
                     let _ = guard.auto_vacuum();
@@ -612,7 +621,7 @@ pub(crate) fn require(
 
 /// Applies a change under the exclusive guard. The guard is awaited here, as a
 /// blocking thread waiting for it could starve the job that holds it.
-pub(crate) async fn change_store<T: Send + 'static, E: Send + 'static>(
+pub(crate) async fn change_store<T: Send + 'static, E: From<MqdbError> + Send + 'static>(
     store: SharedStore,
     recovering: Arc<AtomicBool>,
     change: impl FnOnce(&mut DocumentStore) -> Result<T, E> + Send + 'static,
@@ -620,7 +629,10 @@ pub(crate) async fn change_store<T: Send + 'static, E: Send + 'static>(
     let mut guard = store.write_owned().await;
     tokio::task::spawn_blocking(move || {
         let _abort = AbortOnPanic;
-        let out = change(&mut guard);
+        let out = guard
+            .make_resident()
+            .map_err(E::from)
+            .and_then(|()| change(&mut guard));
         recover(&mut guard, &recovering);
         if out.is_ok() {
             let _ = guard.auto_vacuum();

@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use crate::{DocumentStore, SqlEngine};
 
 fn saved_store(dir: &tempfile::TempDir, docs: usize) -> std::path::PathBuf {
@@ -294,4 +296,22 @@ fn pricing_several_hints_reads_each_document_once() {
     assert_eq!(got.len(), 2);
     // Two Rust documents: one read to price, one to scan.
     assert_eq!(lazy.lazy_load_total(), 4);
+}
+
+#[test]
+fn a_deferred_writable_store_reads_lazily_and_changes_after_make_resident() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = saved_store(&dir, 6);
+    let mut store = DocumentStore::open_deferred(&path).unwrap();
+    assert_eq!(rows(&store, "SELECT id FROM blocks").len(), 18);
+    assert_eq!(store.lazy_loaded_count(), 6);
+
+    store.make_resident().unwrap();
+    store
+        .upsert_document(Path::new("new.md"), "# New\n")
+        .unwrap();
+    drop(store);
+
+    let reread = DocumentStore::load(&path).unwrap();
+    assert_eq!(rows(&reread, "SELECT id FROM blocks").len(), 19);
 }

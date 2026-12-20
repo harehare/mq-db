@@ -247,7 +247,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
             std::thread::sleep(Duration::from_millis(ms.parse()?));
         }
         let mut store = if writable {
-            open_store(&db, true)?
+            open_store_deferred(&db)?
         } else {
             let store = open_store_lazy(&db)?;
             store.set_doc_cache_capacity(doc_cache.get());

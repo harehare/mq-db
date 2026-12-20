@@ -38,6 +38,12 @@ impl DocCache {
         Some(Arc::clone(doc))
     }
 
+    fn take(&mut self, id: DocumentId) -> Option<Arc<LoadedDoc>> {
+        let (tick, doc) = self.entries.remove(&id)?;
+        self.by_age.remove(&tick);
+        Some(doc)
+    }
+
     fn insert(&mut self, id: DocumentId, doc: Arc<LoadedDoc>) {
         if let Some((old, _)) = self.entries.remove(&id) {
             self.by_age.remove(&old);
@@ -82,6 +88,32 @@ impl LazySource {
         }
     }
 
+    fn read(&self, doc: &Document, tokenizer: TokenizerKind) -> Result<LoadedDoc, MqdbError> {
+        let mut storage = self.storage.lock().unwrap();
+        let blocks = storage.read_blocks(doc.first_block_page, doc.block_count)?;
+        let index = if self.persisted_index
+            && let Some(index_start_page) = doc.index_start_page
+        {
+            DocumentIndex::from_bytes(&storage.read_index_bytes(index_start_page)?)?
+        } else {
+            DocumentIndex::build(&blocks, tokenizer)
+        };
+        Ok(LoadedDoc { blocks, index })
+    }
+
+    /// Moves the document out of the cache, or reads it without caching, so
+    /// promotion never holds two copies.
+    fn take(&self, doc: &Document, tokenizer: TokenizerKind) -> Result<LoadedDoc, MqdbError> {
+        let hit = self.cache.lock().unwrap().take(doc.id);
+        match hit {
+            Some(a) => Ok(Arc::try_unwrap(a).unwrap_or_else(|a| LoadedDoc {
+                blocks: a.blocks.clone(),
+                index: a.index.clone(),
+            })),
+            None => self.read(doc, tokenizer),
+        }
+    }
+
     /// The document, and whether it was already cached.
     fn load(
         &self,
@@ -91,18 +123,7 @@ impl LazySource {
         if let Some(hit) = self.cache.lock().unwrap().get(doc.id) {
             return Ok((hit, true));
         }
-        let loaded = {
-            let mut storage = self.storage.lock().unwrap();
-            let blocks = storage.read_blocks(doc.first_block_page, doc.block_count)?;
-            let index = if self.persisted_index
-                && let Some(index_start_page) = doc.index_start_page
-            {
-                DocumentIndex::from_bytes(&storage.read_index_bytes(index_start_page)?)?
-            } else {
-                DocumentIndex::build(&blocks, tokenizer)
-            };
-            Arc::new(LoadedDoc { blocks, index })
-        };
+        let loaded = Arc::new(self.read(doc, tokenizer)?);
         self.cache
             .lock()
             .unwrap()
@@ -180,11 +201,7 @@ impl DocumentStore {
         for i in 0..self.documents.len() {
             let doc = &self.documents[i];
             if doc.blocks.is_empty() && doc.block_count > 0 {
-                let (data, _) = lazy.load(doc, self.tokenizer)?;
-                let data = Arc::try_unwrap(data).unwrap_or_else(|a| LoadedDoc {
-                    blocks: a.blocks.clone(),
-                    index: a.index.clone(),
-                });
+                let data = lazy.take(doc, self.tokenizer)?;
                 self.doc_indexes[i] = Some(data.index);
                 self.documents[i].blocks = data.blocks;
             }
