@@ -405,9 +405,10 @@ impl DocumentStore {
         let cap = entries.len();
         let mut documents = Vec::with_capacity(cap);
         let mut max_doc_id = None;
+        let mut zone_maps = decode_zone_maps(&entries)?.into_iter();
 
         for entry in entries {
-            let zone_maps = decode_zone_map(&entry.zone_map_bytes)?;
+            let zone_maps = zone_maps.next().expect("one zone map per entry");
             let document_id = entry.document_id;
             let path = entry.path.map(PathBuf::from);
             documents.push(Document::from_catalog_lazy(
@@ -502,9 +503,10 @@ impl DocumentStore {
         let cap = entries.len();
         let mut documents = Vec::with_capacity(cap);
         let mut max_doc_id = None;
+        let mut zone_maps = decode_zone_maps(&entries)?.into_iter();
 
         for entry in entries {
-            let zone_maps = decode_zone_map(&entry.zone_map_bytes)?;
+            let zone_maps = zone_maps.next().expect("one zone map per entry");
             let document_id = entry.document_id;
             let path = entry.path.map(PathBuf::from);
             let doc = if lazy {
@@ -594,9 +596,10 @@ impl DocumentStore {
         let cap = entries.len();
         let mut documents = Vec::with_capacity(cap);
         let mut max_doc_id = None;
+        let mut zone_maps = decode_zone_maps(&entries)?.into_iter();
 
         for entry in entries {
-            let zone_maps = decode_zone_map(&entry.zone_map_bytes)?;
+            let zone_maps = zone_maps.next().expect("one zone map per entry");
             let document_id = entry.document_id;
             let path = entry.path.map(PathBuf::from);
             documents.push(Document::from_catalog(
@@ -671,4 +674,37 @@ impl DocumentStore {
         }
         Ok(old_version.get())
     }
+}
+
+/// Decodes every entry's zone map, spread over threads once there are many, as
+/// this dominates opening a store with thousands of documents.
+fn decode_zone_maps(entries: &[CatalogEntry]) -> Result<Vec<crate::document::ZoneMaps>, MqdbError> {
+    const PER_THREAD_MIN: usize = 1024;
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(entries.len() / PER_THREAD_MIN);
+    if threads <= 1 {
+        return entries
+            .iter()
+            .map(|e| decode_zone_map(&e.zone_map_bytes))
+            .collect();
+    }
+    let chunk = entries.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = entries
+            .chunks(chunk)
+            .map(|part| {
+                scope.spawn(|| {
+                    part.iter()
+                        .map(|e| decode_zone_map(&e.zone_map_bytes))
+                        .collect::<Result<Vec<_>, _>>()
+                })
+            })
+            .collect();
+        let mut all = Vec::with_capacity(entries.len());
+        for w in workers {
+            all.extend(w.join().expect("zone map decoder panicked")?);
+        }
+        Ok(all)
+    })
 }
