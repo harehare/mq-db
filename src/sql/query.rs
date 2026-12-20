@@ -9,8 +9,9 @@ use super::analysis::{
 };
 use super::cancel::cancelled;
 use super::compiled::CompiledExpr;
+use super::compiled::retain_matching;
 use super::engine::SqlEngine;
-use super::expr::{eval_expr, in_values, retain_matching};
+use super::expr::{eval_expr, in_values};
 use super::external::table_factor_ident;
 use super::fts::{
     Bm25CorpusScope, QUERY_HAS_BM25, TableBm25Scope, TableTokenizersScope, TokenizerScope,

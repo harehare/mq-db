@@ -2,10 +2,8 @@
 
 use super::aggregate::is_aggregate_name;
 use super::analysis::collect_column_names;
-use super::compiled::CompiledExpr;
 use super::datetime::eval_extract;
 use super::fts::{Bm25CorpusScope, QUERY_TABLE_BM25, QUERY_TABLE_TOKENIZERS, TokenizerScope};
-use super::limits;
 use super::pattern::{compile_regex, like_match_str};
 use super::rows::{eval_sql_value, ident_value};
 use super::scalar::{eval_scalar_function, json_arrow};
@@ -14,16 +12,6 @@ use sqlparser::ast::{
     BinaryOperator, CaseWhen, CeilFloorKind, DataType, DateTimeField, Expr, Function, FunctionArg,
     FunctionArgExpr, FunctionArguments, InTarget, TrimWhereField, UnaryOperator, Value as SqlValue,
 };
-use std::sync::Arc;
-
-/// Keeps the rows where `pred` is truthy.
-pub(super) fn retain_matching(rows: &mut Vec<Row>, pred: &Expr) {
-    let Some(first) = rows.first() else {
-        return;
-    };
-    let pred = CompiledExpr::new(pred, &Arc::clone(&first.columns));
-    rows.retain(|row| !limits::stop() && pred.is_truthy(row));
-}
 
 /// SQL truth value of `v`: `None` is unknown, i.e. `NULL`.
 fn truth(v: &Value) -> Option<bool> {

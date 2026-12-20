@@ -7,6 +7,7 @@ use super::expr::{
     eval_expr, first_arg_alias, function_arg_exprs, function_name, in_values, like_values, negate,
     not_value, or_values, rlike_values,
 };
+use super::limits;
 use super::rows::eval_sql_value;
 use super::value::{Row, Value, canonical_int, resolve_column};
 use rustc_hash::FxHashSet;
@@ -40,6 +41,15 @@ impl<'e> CompiledExpr<'e> {
     pub(super) fn is_truthy(&self, row: &Row) -> bool {
         self.eval(row).is_truthy()
     }
+}
+
+/// Keeps the rows where `pred` is truthy.
+pub(super) fn retain_matching(rows: &mut Vec<Row>, pred: &Expr) {
+    let Some(first) = rows.first() else {
+        return;
+    };
+    let pred = CompiledExpr::new(pred, &Arc::clone(&first.columns));
+    rows.retain(|row| !limits::stop() && pred.is_truthy(row));
 }
 
 #[derive(PartialEq, Eq, Hash)]
