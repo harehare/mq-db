@@ -12,9 +12,7 @@ fn table_row_chain_round_trip_across_multiple_appends() {
     cleanup(&path);
 
     let mut storage = Storage::create(&path).unwrap();
-    storage
-        .flush_catalog(&[], &[], &[], &[], TokenizerKind::Word, &[])
-        .unwrap();
+    storage.flush_catalog(&CatalogRef::default()).unwrap();
 
     let batch1 = vec![
         vec![Some("1".to_string()), Some("a".to_string())],
@@ -26,12 +24,11 @@ fn table_row_chain_round_trip_across_multiple_appends() {
         vec![Some("5".to_string()), Some("e".to_string())],
     ];
 
-    let (first_page, last_page) = storage.write_table_rows(&batch1).unwrap();
+    let (first_page, last_page) = storage.write_table_rows(&batch1).unwrap().unwrap();
     let last_page = storage.append_table_rows(last_page, &batch2).unwrap();
     let last_page = storage.append_table_rows(last_page, &batch3).unwrap();
-    assert_ne!(last_page, 0);
 
-    let all_rows = storage.read_table_rows(first_page, 5, 2).unwrap();
+    let all_rows = storage.read_table_rows(Some(first_page), 5, 2).unwrap();
     let expected: Vec<Vec<Cell>> = batch1.into_iter().chain(batch2).chain(batch3).collect();
     assert_eq!(all_rows, expected);
 
@@ -40,10 +37,9 @@ fn table_row_chain_round_trip_across_multiple_appends() {
     let big_batch: Vec<Vec<Cell>> = (0..10)
         .map(|i| vec![Some(i.to_string()), Some("x".repeat(PAGE_BODY_SIZE))])
         .collect();
-    let last_page = storage.append_table_rows(last_page, &big_batch).unwrap();
-    assert_ne!(last_page, 0);
+    storage.append_table_rows(last_page, &big_batch).unwrap();
 
-    let all_rows = storage.read_table_rows(first_page, 15, 2).unwrap();
+    let all_rows = storage.read_table_rows(Some(first_page), 15, 2).unwrap();
     let expected: Vec<Vec<Cell>> = expected.into_iter().chain(big_batch).collect();
     assert_eq!(all_rows, expected);
 
@@ -91,7 +87,7 @@ fn table_segments_rewrite_only_what_changed() {
             pos > 2500
         })
         .unwrap();
-    dirty[hit].first_page = 0;
+    dirty[hit].first_page = None;
     let before = storage.num_pages();
     let (dir3, segs3) = storage.write_table_segments(&rows, &dirty).unwrap();
     assert!(storage.num_pages() - before < full / 4);
@@ -104,7 +100,7 @@ fn table_segments_rewrite_only_what_changed() {
 
     // Inconsistent segment info falls back to a full, correct rewrite.
     let bogus = [RowSegment {
-        first_page: 7,
+        first_page: Some(PageId::new(7)),
         len: 999_999,
     }];
     let (dir4, _) = storage.write_table_segments(&rows, &bogus).unwrap();
@@ -114,8 +110,10 @@ fn table_segments_rewrite_only_what_changed() {
     );
 
     // The legacy single-chain layout still reads.
-    let (first, _) = storage.write_table_rows(&rows).unwrap();
-    let (read, legacy_segs) = storage.read_table(first, rows.len() as u32, 2).unwrap();
+    let (first, _) = storage.write_table_rows(&rows).unwrap().unwrap();
+    let (read, legacy_segs) = storage
+        .read_table(Some(first), rows.len() as u32, 2)
+        .unwrap();
     assert_eq!(read, rows);
     assert!(legacy_segs.is_empty());
 
@@ -127,15 +125,15 @@ fn table_segments_rewrite_only_what_changed() {
 fn segment_truncate_marks_cut_segment_dirty() {
     let mut segs = vec![
         RowSegment {
-            first_page: 3,
+            first_page: Some(PageId::new(3)),
             len: 4,
         },
         RowSegment {
-            first_page: 9,
+            first_page: Some(PageId::new(9)),
             len: 4,
         },
         RowSegment {
-            first_page: 12,
+            first_page: Some(PageId::new(12)),
             len: 4,
         },
     ];
@@ -144,11 +142,11 @@ fn segment_truncate_marks_cut_segment_dirty() {
         segs,
         vec![
             RowSegment {
-                first_page: 3,
+                first_page: Some(PageId::new(3)),
                 len: 4
             },
             RowSegment {
-                first_page: 0,
+                first_page: None,
                 len: 2
             },
         ]
@@ -254,4 +252,75 @@ fn custom_table_round_trip() {
     assert_eq!(all.text_rows().len(), 2);
 
     cleanup(&path);
+}
+
+fn dir_entry(first_page: u32, len: u32) -> Vec<u8> {
+    let mut entry = first_page.to_le_bytes().to_vec();
+    entry.extend_from_slice(&len.to_le_bytes());
+    entry
+}
+
+/// Reads a table whose directory is built from the page of its one 2-row data segment.
+fn read_with_directory(
+    name: &str,
+    dir: impl FnOnce(u32) -> Vec<u8>,
+    num_rows: u32,
+) -> Result<(), String> {
+    let path = test_file_path(name);
+    cleanup(&path);
+    let mut storage = Storage::create(&path).unwrap();
+    let (data, _) = storage.write_table_rows(&sample_rows(2)).unwrap().unwrap();
+    let (dir_page, _) = storage
+        .write_len_prefixed_chain(&dir(data.get()), PAGE_TYPE_TABLE_DIR)
+        .unwrap();
+    let result = storage
+        .read_table(Some(dir_page), num_rows, 2)
+        .map(|_| ())
+        .map_err(|e| e.to_string());
+    cleanup(&path);
+    result
+}
+
+#[test]
+fn a_segment_directory_is_read_back_entry_by_entry() {
+    let result = read_with_directory("segdir-ok", |p| dir_entry(p, 2), 2);
+    assert_eq!(result, Ok(()));
+}
+
+#[test]
+fn a_segment_directory_that_is_not_whole_entries_is_rejected() {
+    let result = read_with_directory(
+        "segdir-length",
+        |p| {
+            let mut dir = dir_entry(p, 2);
+            dir.push(0);
+            dir
+        },
+        2,
+    );
+    assert!(result.unwrap_err().contains("directory length"));
+}
+
+#[rstest]
+#[case::no_page(true, 2, 2)]
+#[case::empty_segment(false, 0, 2)]
+#[case::more_rows_than_the_table_has(false, 3, 2)]
+fn a_bad_segment_directory_entry_is_rejected(
+    #[case] no_page: bool,
+    #[case] len: u32,
+    #[case] num_rows: u32,
+) {
+    let name = format!("segdir-entry-{no_page}-{len}-{num_rows}");
+    let result = read_with_directory(
+        &name,
+        |p| dir_entry(if no_page { 0 } else { p }, len),
+        num_rows,
+    );
+    assert!(result.unwrap_err().contains("directory entry"));
+}
+
+#[test]
+fn segments_that_hold_fewer_rows_than_the_table_are_rejected() {
+    let result = read_with_directory("segdir-count", |p| dir_entry(p, 2), 3);
+    assert!(result.unwrap_err().contains("row count mismatch"));
 }

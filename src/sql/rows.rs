@@ -3,7 +3,7 @@
 use super::output::{QueryOutput, json_string};
 use super::value::{Row, Value};
 use crate::MqdbError;
-use crate::block::{Block, Properties, PropertyValue};
+use crate::block::{Block, DocumentId, Properties, PropertyValue};
 use crate::document::Document;
 pub(super) use crate::storage::codec::Cell;
 use rustc_hash::FxHashMap;
@@ -216,7 +216,7 @@ impl BlockRowBuilder {
     pub(super) fn fill(
         &mut self,
         row: &mut Row,
-        doc_id: u32,
+        doc_id: DocumentId,
         block: &Block,
         block_idx: u32,
         anchor: &str,
@@ -239,7 +239,7 @@ impl BlockRowBuilder {
         values.clear();
         values.extend([
             Value::Int(block_idx as i64),
-            Value::Int(doc_id as i64),
+            Value::Int(i64::from(doc_id.get())),
             Value::Str(block_type),
             if needs.content {
                 Value::str(block.content.as_str())
@@ -261,7 +261,7 @@ pub(super) const LINK_COLUMNS: [&str; 6] =
     ["document_id", "block_id", "kind", "url", "text", "title"];
 
 /// One row per link or image recorded on `block` at index time.
-pub(super) fn link_rows(doc_id: u32, block: &Block, block_idx: u32) -> Vec<Row> {
+pub(super) fn link_rows(doc_id: DocumentId, block: &Block, block_idx: u32) -> Vec<Row> {
     let Some(PropertyValue::Array(links)) = block.properties.get("links") else {
         return Vec::new();
     };
@@ -278,7 +278,7 @@ pub(super) fn link_rows(doc_id: u32, block: &Block, block_idx: u32) -> Vec<Row> 
             Some(Row {
                 columns: LINK_COLUMNS.iter().map(|c| c.to_string()).collect(),
                 values: vec![
-                    Value::Int(doc_id as i64),
+                    Value::Int(i64::from(doc_id.get())),
                     Value::Int(block_idx as i64),
                     field(0),
                     field(1),
@@ -317,7 +317,7 @@ pub(super) fn doc_to_row(doc: &Document) -> Row {
     Row {
         columns: DOCUMENT_COLUMNS.iter().map(|c| c.to_string()).collect(),
         values: vec![
-            Value::Int(doc.id as i64),
+            Value::Int(i64::from(doc.id.get())),
             Value::str(
                 doc.path
                     .as_ref()

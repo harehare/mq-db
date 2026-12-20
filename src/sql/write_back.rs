@@ -12,6 +12,7 @@ use super::rows::{ident_value, ok_result, require_unqualified};
 use super::source_file;
 use super::text_edit;
 use super::value::{Row, Value};
+use crate::block::DocumentId;
 use crate::block::{Block, BlockType};
 use crate::indexes::IndexHint;
 use crate::{DocumentStore, MqdbError};
@@ -26,7 +27,7 @@ use std::sync::atomic::AtomicBool;
 /// A row targeted by `UPDATE`/`DELETE`, keyed by `(document_id, pre)` since the
 /// SQL `id` column is not stored on [`Block`].
 struct MatchedBlockEdit {
-    document_id: u32,
+    document_id: DocumentId,
     pub(super) pre: u32,
     /// `Some(rendered content)` for `UPDATE`, `None` for `DELETE`.
     new_content: Option<String>,
@@ -105,11 +106,12 @@ fn collect_matched_edits(
             if limits::stop() {
                 limits::check()?;
             }
-            let document_id = row
-                .get("document_id")
-                .and_then(Value::as_i64)
-                .ok_or_else(|| MqdbError::SqlExec("matched row missing document_id".into()))?
-                as u32;
+            let document_id = DocumentId::new(
+                row.get("document_id")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| MqdbError::SqlExec("matched row missing document_id".into()))?
+                    as u32,
+            );
             let pre = row
                 .get("pre")
                 .and_then(Value::as_i64)
@@ -451,7 +453,7 @@ fn apply_action(lines: &mut Vec<String>, action: &Action) -> Result<(), MqdbErro
 
 /// One document's new source text, computed and checked but not yet written.
 struct Patch {
-    doc_id: u32,
+    doc_id: DocumentId,
     path: std::path::PathBuf,
     original: String,
     patched: String,
@@ -516,7 +518,7 @@ fn apply_matched_edits(
     store: &mut DocumentStore,
     edits: Vec<MatchedBlockEdit>,
 ) -> Result<usize, MqdbError> {
-    let mut by_doc: FxHashMap<u32, Vec<MatchedBlockEdit>> = FxHashMap::default();
+    let mut by_doc: FxHashMap<DocumentId, Vec<MatchedBlockEdit>> = FxHashMap::default();
     for edit in edits {
         by_doc.entry(edit.document_id).or_default().push(edit);
     }
@@ -573,7 +575,7 @@ fn apply_matched_edits(
 
 /// A block to insert via `INSERT INTO blocks`.
 struct NewBlockSpec {
-    document_id: u32,
+    document_id: DocumentId,
     pub(super) block_type: BlockType,
     pub(super) content: String,
     /// Required (1-6) iff `block_type` is `Heading`.
@@ -700,9 +702,11 @@ fn collect_new_blocks(ins: &Insert) -> Result<Vec<NewBlockSpec>, MqdbError> {
                 }
             }
 
-            let document_id = document_id
-                .ok_or_else(|| MqdbError::SqlExec("INSERT INTO blocks requires document_id".into()))?
-                as u32;
+            let document_id = DocumentId::new(
+                document_id.ok_or_else(|| {
+                    MqdbError::SqlExec("INSERT INTO blocks requires document_id".into())
+                })? as u32,
+            );
             let block_type = block_type
                 .ok_or_else(|| MqdbError::SqlExec("INSERT INTO blocks requires block_type".into()))?;
             let content = content.ok_or_else(|| {
@@ -759,7 +763,7 @@ fn apply_new_blocks(
     store: &mut DocumentStore,
     specs: Vec<NewBlockSpec>,
 ) -> Result<usize, MqdbError> {
-    let mut by_doc: FxHashMap<u32, Vec<NewBlockSpec>> = FxHashMap::default();
+    let mut by_doc: FxHashMap<DocumentId, Vec<NewBlockSpec>> = FxHashMap::default();
     for spec in specs {
         by_doc.entry(spec.document_id).or_default().push(spec);
     }

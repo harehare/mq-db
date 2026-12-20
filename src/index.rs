@@ -349,7 +349,7 @@ pub fn build_blocks(doc_id: DocumentId, nodes: &[Node]) -> Vec<Block> {
     // Phase 3: build blocks
 
     let mut blocks: Vec<Block> = Vec::with_capacity(n);
-    let mut next_id: BlockId = 0;
+    let mut next_id = BlockId::new(0);
 
     for (idx, unit) in units.iter().enumerate() {
         let slot = node_slot[idx];
@@ -393,7 +393,7 @@ pub fn build_blocks(doc_id: DocumentId, nodes: &[Node]) -> Vec<Block> {
                 post: post[slot],
                 properties,
             });
-            next_id += 1;
+            next_id = next_id.next();
         }
     }
 
@@ -410,7 +410,7 @@ mod tests {
 
     fn parse_blocks(md: &str) -> Vec<Block> {
         let doc = md.parse::<Markdown>().unwrap();
-        build_blocks(0, &doc.nodes)
+        build_blocks(DocumentId::new(0), &doc.nodes)
     }
 
     #[test]

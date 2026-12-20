@@ -7,27 +7,21 @@ fn recovery_uses_previous_superblock_when_latest_commit_is_torn() {
 
     let mut storage = Storage::create(&path).unwrap();
     // Generation 2 lives in superblock B and is our known-good state.
-    storage
-        .flush_catalog(&[], &[], &[], &[], TokenizerKind::Word, &[])
-        .unwrap();
+    storage.flush_catalog(&CatalogRef::default()).unwrap();
     let entry = CatalogEntry {
-        document_id: 42,
+        document_id: crate::block::DocumentId::new(42),
         path: None,
-        first_block_page: 0,
+        first_block_page: None,
         num_blocks: 0,
         zone_map_bytes: vec![],
-        index_start_page: 0,
+        index_start_page: None,
     };
     // Generation 3 is published through superblock A.
     storage
-        .flush_catalog(
-            std::slice::from_ref(&entry),
-            &[],
-            &[],
-            &[],
-            TokenizerKind::Word,
-            &[],
-        )
+        .flush_catalog(&CatalogRef {
+            entries: std::slice::from_ref(&entry),
+            ..Default::default()
+        })
         .unwrap();
     drop(storage);
 
@@ -41,13 +35,13 @@ fn recovery_uses_previous_superblock_when_latest_commit_is_torn() {
         .open(&path)
         .unwrap();
     file.seek(SeekFrom::Start(
-        u64::from(SUPERBLOCK_A) * PAGE_SIZE as u64 + 4,
+        u64::from(Slot::A.page().get()) * PAGE_SIZE as u64 + 4,
     ))
     .unwrap();
     let mut byte = [0u8; 1];
     file.read_exact(&mut byte).unwrap();
     file.seek(SeekFrom::Start(
-        u64::from(SUPERBLOCK_A) * PAGE_SIZE as u64 + 4,
+        u64::from(Slot::A.page().get()) * PAGE_SIZE as u64 + 4,
     ))
     .unwrap();
     file.write_all(&[byte[0] ^ 0xFF]).unwrap();
@@ -55,7 +49,7 @@ fn recovery_uses_previous_superblock_when_latest_commit_is_torn() {
     drop(file);
 
     let mut recovered = Storage::open(&path).unwrap();
-    let (entries, _, _, _, _, _) = recovered.load_catalog().unwrap();
+    let CatalogData { entries, .. } = recovered.load_catalog().unwrap();
     assert!(
         entries.is_empty(),
         "must retain the previous committed root"
@@ -73,9 +67,7 @@ fn writable_open_after_partial_tail_does_not_corrupt_next_commit() {
     cleanup(&path);
 
     let mut storage = Storage::create(&path).unwrap();
-    storage
-        .flush_catalog(&[], &[], &[], &[], TokenizerKind::Word, &[])
-        .unwrap();
+    storage.flush_catalog(&CatalogRef::default()).unwrap();
     drop(storage);
 
     // A crash mid-append leaves extra bytes past the committed length,
@@ -87,27 +79,23 @@ fn writable_open_after_partial_tail_does_not_corrupt_next_commit() {
 
     let mut storage = Storage::open(&path).unwrap();
     let entry = CatalogEntry {
-        document_id: 7,
+        document_id: crate::block::DocumentId::new(7),
         path: None,
-        first_block_page: 0,
+        first_block_page: None,
         num_blocks: 0,
         zone_map_bytes: vec![],
-        index_start_page: 0,
+        index_start_page: None,
     };
     storage
-        .flush_catalog(
-            std::slice::from_ref(&entry),
-            &[],
-            &[],
-            &[],
-            TokenizerKind::Word,
-            &[],
-        )
+        .flush_catalog(&CatalogRef {
+            entries: std::slice::from_ref(&entry),
+            ..Default::default()
+        })
         .unwrap();
     drop(storage);
 
     let mut reopened = Storage::open_read_only(&path).unwrap();
-    let (entries, _, _, _, _, _) = reopened.load_catalog().unwrap();
+    let CatalogData { entries, .. } = reopened.load_catalog().unwrap();
     assert_eq!(
         entries.len(),
         1,
@@ -116,18 +104,16 @@ fn writable_open_after_partial_tail_does_not_corrupt_next_commit() {
     cleanup(&path);
 }
 
-#[test]
-fn writable_open_is_exclusive_across_storage_handles() {
-    let path = test_file_path("exclusive-lock");
-    cleanup(&path);
-
-    let storage = Storage::create(&path).unwrap();
-    let err = Storage::open(&path).err().expect("second writer must fail");
-    assert!(err.to_string().contains("already open for writing"));
-    drop(storage);
-
-    Storage::open(&path).unwrap();
-    cleanup(&path);
+/// How a second path reaches the store that one handle already has open.
+#[derive(Debug, Clone, Copy)]
+enum Route {
+    /// The same path again.
+    SamePath,
+    #[cfg(any(unix, windows))]
+    Symlink,
+    HardLink,
+    /// A hard link in a different directory, so no path prefix is shared.
+    HardLinkInAnotherDirectory,
 }
 
 #[cfg(any(unix, windows))]
@@ -138,62 +124,48 @@ fn symlink_file(target: &std::path::Path, link: &std::path::Path) {
     std::os::windows::fs::symlink_file(target, link).unwrap();
 }
 
-#[test]
-#[cfg(any(unix, windows))]
-fn writable_open_is_exclusive_through_a_symlink_alias() {
-    let path = test_file_path("symlink-lock-target");
+/// Whichever way a second writer names the store, it is refused while the first
+/// handle is open, and admitted once that handle is dropped.
+#[rstest]
+#[case::same_path(Route::SamePath)]
+#[cfg_attr(any(unix, windows), case::symlink(Route::Symlink))]
+#[case::hard_link(Route::HardLink)]
+#[case::hard_link_in_another_directory(Route::HardLinkInAnotherDirectory)]
+fn writable_open_is_exclusive(#[case] route: Route) {
+    let path = test_file_path("exclusive-lock-target");
     cleanup(&path);
-    let alias = test_file_path("symlink-lock-alias");
-    let _ = std::fs::remove_file(&alias);
+    let alias_dir = path.parent().unwrap().join("exclusive-lock-alias-dir");
+    std::fs::create_dir_all(&alias_dir).unwrap();
+    let alias = match route {
+        Route::SamePath => path.clone(),
+        Route::HardLinkInAnotherDirectory => alias_dir.join("alias.mq-db"),
+        _ => test_file_path("exclusive-lock-alias"),
+    };
+    if !matches!(route, Route::SamePath) {
+        let _ = std::fs::remove_file(&alias);
+    }
 
     let storage = Storage::create(&path).unwrap();
-    symlink_file(&path, &alias);
+    match route {
+        Route::SamePath => {}
+        #[cfg(any(unix, windows))]
+        Route::Symlink => symlink_file(&path, &alias),
+        Route::HardLink | Route::HardLinkInAnotherDirectory => {
+            std::fs::hard_link(&path, &alias).unwrap();
+        }
+    }
     let err = Storage::open(&alias)
         .err()
-        .expect("second writer through the symlink must fail");
-    assert!(err.to_string().contains("already open for writing"));
+        .unwrap_or_else(|| panic!("a second writer through {route:?} must fail"));
+    assert!(
+        err.to_string().contains("already open for writing"),
+        "{err}"
+    );
 
     drop(storage);
-    std::fs::remove_file(&alias).unwrap();
-    cleanup(&path);
-}
-
-#[test]
-fn writable_open_is_exclusive_through_a_hard_link_alias() {
-    let path = test_file_path("hardlink-lock-target");
-    cleanup(&path);
-    let alias = test_file_path("hardlink-lock-alias");
-    let _ = std::fs::remove_file(&alias);
-
-    let storage = Storage::create(&path).unwrap();
-    std::fs::hard_link(&path, &alias).unwrap();
-    let err = Storage::open(&alias)
-        .err()
-        .expect("second writer through the hard link must fail");
-    assert!(err.to_string().contains("already open for writing"));
-
-    drop(storage);
-    std::fs::remove_file(&alias).unwrap();
-    cleanup(&path);
-}
-
-#[test]
-fn writable_open_is_exclusive_through_a_hard_link_in_another_directory() {
-    let path = test_file_path("hardlink-cross-dir-target");
-    cleanup(&path);
-    let other_dir = path.parent().unwrap().join("hardlink-cross-dir-alias-dir");
-    std::fs::create_dir_all(&other_dir).unwrap();
-    let alias = other_dir.join("alias.mq-db");
-    let _ = std::fs::remove_file(&alias);
-
-    let storage = Storage::create(&path).unwrap();
-    std::fs::hard_link(&path, &alias).unwrap();
-    let err = Storage::open(&alias)
-        .err()
-        .expect("second writer through the cross-directory hard link must fail");
-    assert!(err.to_string().contains("already open for writing"));
-
-    drop(storage);
-    std::fs::remove_file(&alias).unwrap();
+    Storage::open(&alias).unwrap();
+    if !matches!(route, Route::SamePath) {
+        std::fs::remove_file(&alias).unwrap();
+    }
     cleanup(&path);
 }

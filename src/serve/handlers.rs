@@ -646,7 +646,7 @@ pub(crate) async fn serve_put_document(
     .map_err(panicked)?
     .map_err(|e| err(failure_status(&e), e))?;
     Ok(Json(
-        serde_json::json!({ "path": req.path, "document_id": id, "created": created }),
+        serde_json::json!({ "path": req.path, "document_id": id.get(), "created": created }),
     ))
 }
 

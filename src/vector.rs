@@ -8,6 +8,7 @@
 //! neighbor search using Hierarchical Navigable Small World graphs".
 
 use crate::MqdbError;
+use crate::storage::wire::{Decoder, PutBytes};
 use rustc_hash::FxHashSet;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -16,6 +17,25 @@ const MAGIC: &[u8; 4] = b"MQVI";
 const FORMAT_VERSION: u8 = 1;
 const NO_ENTRY: u32 = u32::MAX;
 const MAX_M: usize = 128;
+
+// Widths of the header fields, in bytes.
+const VERSION_LEN: usize = 1;
+const DIM_LEN: usize = 4;
+const M_LEN: usize = 4;
+const EF_CONSTRUCTION_LEN: usize = 4;
+const NODE_COUNT_LEN: usize = 4;
+const ENTRY_LEN: usize = 4;
+const MAX_LEVEL_LEN: usize = 4;
+
+/// magic | version | dim | m | ef_construction | node_count | entry | max_level
+const HEADER_LEN: usize = MAGIC.len()
+    + VERSION_LEN
+    + DIM_LEN
+    + M_LEN
+    + EF_CONSTRUCTION_LEN
+    + NODE_COUNT_LEN
+    + ENTRY_LEN
+    + MAX_LEVEL_LEN;
 
 /// Build parameters. Larger values give better recall and bigger, slower
 /// builds.
@@ -333,28 +353,36 @@ impl HnswIndex {
     }
 
     /// Serialises the whole index (vectors and graph).
+    ///
+    /// ```text
+    /// magic "MQVI" | version u8 | dim u32 | m u32 | ef_construction u32 | n u32
+    /// | entry u32 (NO_ENTRY when empty) | max_level u32
+    /// | keys: n x u32 | vectors: n x dim x f32
+    /// | per node: levels u8, then per level: count u16 | neighbours: count x u32
+    /// ```
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(32 + self.vectors.len() * 4 + self.keys.len() * 40);
-        out.extend_from_slice(MAGIC);
-        out.push(FORMAT_VERSION);
-        out.extend_from_slice(&(self.dim as u32).to_le_bytes());
-        out.extend_from_slice(&(self.params.m as u32).to_le_bytes());
-        out.extend_from_slice(&(self.params.ef_construction as u32).to_le_bytes());
-        out.extend_from_slice(&(self.keys.len() as u32).to_le_bytes());
-        out.extend_from_slice(&self.entry.unwrap_or(NO_ENTRY).to_le_bytes());
-        out.extend_from_slice(&(self.max_level as u32).to_le_bytes());
-        for k in &self.keys {
-            out.extend_from_slice(&k.to_le_bytes());
+        let mut out =
+            Vec::with_capacity(HEADER_LEN + self.vectors.len() * 4 + self.keys.len() * 40);
+        out.put_magic(MAGIC);
+        out.put_u8(FORMAT_VERSION);
+        out.put_len_u32(self.dim, "dimension");
+        out.put_len_u32(self.params.m, "m");
+        out.put_len_u32(self.params.ef_construction, "ef_construction");
+        out.put_len_u32(self.keys.len(), "node count");
+        out.put_u32(self.entry.unwrap_or(NO_ENTRY));
+        out.put_len_u32(self.max_level, "max level");
+        for &k in &self.keys {
+            out.put_u32(k);
         }
-        for x in &self.vectors {
-            out.extend_from_slice(&x.to_le_bytes());
+        for &x in &self.vectors {
+            out.put_f32(x);
         }
         for node in &self.links {
-            out.push(node.len() as u8);
+            out.put_len_u8(node.len(), "node levels");
             for level in node {
-                out.extend_from_slice(&(level.len() as u16).to_le_bytes());
-                for nb in level {
-                    out.extend_from_slice(&nb.to_le_bytes());
+                out.put_len_u16(level.len(), "neighbours");
+                for &nb in level {
+                    out.put_u32(nb);
                 }
             }
         }
@@ -367,40 +395,24 @@ impl HnswIndex {
         fn bad(msg: &str) -> MqdbError {
             MqdbError::Storage(format!("corrupt vector index: {msg}"))
         }
-        struct Reader<'a>(&'a [u8]);
-        impl<'a> Reader<'a> {
-            fn take(&mut self, n: usize) -> Result<&'a [u8], MqdbError> {
-                if self.0.len() < n {
-                    return Err(bad("truncated"));
-                }
-                let (head, tail) = self.0.split_at(n);
-                self.0 = tail;
-                Ok(head)
-            }
-            fn u8(&mut self) -> Result<u8, MqdbError> {
-                Ok(self.take(1)?[0])
-            }
-            fn u16(&mut self) -> Result<u16, MqdbError> {
-                Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
-            }
-            fn u32(&mut self) -> Result<u32, MqdbError> {
-                Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
-            }
+        // The decoder only fails here by running out of bytes.
+        fn short(_: MqdbError) -> MqdbError {
+            bad("truncated")
         }
 
-        let mut r = Reader(bytes);
-        if r.take(4)? != MAGIC {
+        let mut r = Decoder::new(bytes);
+        if !r.read_magic(MAGIC).map_err(short)? {
             return Err(bad("bad magic"));
         }
-        if r.u8()? != FORMAT_VERSION {
+        if r.read_u8().map_err(short)? != FORMAT_VERSION {
             return Err(bad("unsupported version"));
         }
-        let dim = r.u32()? as usize;
-        let m = r.u32()? as usize;
-        let ef_construction = r.u32()? as usize;
-        let n = r.u32()? as usize;
-        let entry = r.u32()?;
-        let max_level = r.u32()? as usize;
+        let dim = r.read_u32().map_err(short)? as usize;
+        let m = r.read_u32().map_err(short)? as usize;
+        let ef_construction = r.read_u32().map_err(short)? as usize;
+        let n = r.read_u32().map_err(short)? as usize;
+        let entry = r.read_u32().map_err(short)?;
+        let max_level = r.read_u32().map_err(short)? as usize;
         if dim == 0 || !(2..=MAX_M).contains(&m) || max_level > 32 {
             return Err(bad("invalid header"));
         }
@@ -408,7 +420,7 @@ impl HnswIndex {
         let need = n
             .checked_mul(4 + dim * 4)
             .ok_or_else(|| bad("size overflow"))?;
-        if r.0.len() < need {
+        if r.remaining() < need {
             return Err(bad("truncated"));
         }
         if (entry == NO_ENTRY) != (n == 0) || (entry != NO_ENTRY && entry as usize >= n) {
@@ -417,24 +429,24 @@ impl HnswIndex {
 
         let mut keys = Vec::with_capacity(n);
         for _ in 0..n {
-            keys.push(r.u32()?);
+            keys.push(r.read_u32().map_err(short)?);
         }
         let mut vectors = Vec::with_capacity(n * dim);
         for _ in 0..n * dim {
-            vectors.push(f32::from_le_bytes(r.take(4)?.try_into().unwrap()));
+            vectors.push(r.read_f32().map_err(short)?);
         }
         let mut links = Vec::with_capacity(n);
         for _ in 0..n {
-            let levels = r.u8()? as usize;
+            let levels = r.read_u8().map_err(short)? as usize;
             if levels == 0 || levels > max_level + 1 {
                 return Err(bad("invalid node level"));
             }
             let mut node = Vec::with_capacity(levels);
             for _ in 0..levels {
-                let count = r.u16()? as usize;
+                let count = r.read_u16().map_err(short)? as usize;
                 let mut level = Vec::with_capacity(count);
                 for _ in 0..count {
-                    let nb = r.u32()?;
+                    let nb = r.read_u32().map_err(short)?;
                     if nb as usize >= n {
                         return Err(bad("neighbour out of range"));
                     }
@@ -641,7 +653,9 @@ mod tests {
         }
         // A header promising far more nodes than the buffer holds.
         let mut huge = good.clone();
-        huge[17..21].copy_from_slice(&u32::MAX.to_le_bytes());
+        let node_count_at = MAGIC.len() + VERSION_LEN + DIM_LEN + M_LEN + EF_CONSTRUCTION_LEN;
+        huge[node_count_at..node_count_at + NODE_COUNT_LEN]
+            .copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(HnswIndex::from_bytes(&huge).is_err());
         // Flip bytes throughout: parsing may succeed or fail but a search on
         // whatever parses must not panic.
@@ -664,5 +678,30 @@ mod tests {
         assert_eq!(parse_vector_text("1,2"), None);
         assert_eq!(parse_vector_text("[\"a\"]"), None);
         assert_eq!(parse_vector_text(""), None);
+    }
+}
+
+#[cfg(test)]
+mod golden {
+    use super::*;
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn sample() -> HnswIndex {
+        let mut idx = HnswIndex::new(2, HnswParams::default());
+        for (key, v) in [(7, [1.0, 0.0]), (9, [0.0, 1.0]), (11, [1.0, 1.0])] {
+            idx.insert(key, &v);
+        }
+        idx
+    }
+
+    #[test]
+    fn vector_index_bytes_are_pinned() {
+        assert_eq!(
+            hex(&sample().to_bytes()),
+            "4d515649010200000010000000c800000003000000000000000000000007000000090000000b0000000000803f00000000000000000000803ff304353ff304353f010200010000000200000001020000000000020000000102000000000001000000"
+        );
     }
 }

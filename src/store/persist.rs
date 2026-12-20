@@ -5,9 +5,9 @@ use crate::fsio;
 /// A fully written replacement file, already renamed into place.
 struct Replacement {
     storage: Storage,
-    documents: FxHashMap<DocumentId, (u32, u32)>,
-    tables: Vec<(String, u32, Vec<crate::storage::RowSegment>)>,
-    vectors: Vec<(String, u32)>,
+    documents: FxHashMap<DocumentId, (Option<PageId>, Option<PageId>)>,
+    tables: Vec<(String, Option<PageId>, Vec<crate::storage::RowSegment>)>,
+    vectors: Vec<(String, PageId)>,
     /// The directory sync after the rename failed.
     sync_error: Option<MqdbError>,
 }
@@ -87,10 +87,10 @@ impl DocumentStore {
                 entries.push(CatalogEntry {
                     document_id: doc.id,
                     path: doc.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
-                    first_block_page,
+                    first_block_page: Some(first_block_page),
                     num_blocks: doc.block_count,
                     zone_map_bytes: encode_zone_map(&doc.zone_maps),
-                    index_start_page: 0,
+                    index_start_page: None,
                 });
                 if let std::borrow::Cow::Owned(full) = doc {
                     unloaded.insert(i, full.blocks);
@@ -106,7 +106,7 @@ impl DocumentStore {
                     std::borrow::Cow::Owned(DocumentIndex::build(blocks, self.tokenizer))
                 };
                 let bytes = idx.to_bytes();
-                entries[i].index_start_page = storage.write_index(&bytes)?;
+                entries[i].index_start_page = Some(storage.write_index(&bytes)?);
             }
 
             // Rows are written fresh: `first_row_page` points into the old file.
@@ -155,16 +155,18 @@ impl DocumentStore {
             }
             vector_entries.sort_by(|a, b| a.name.cmp(&b.name));
 
-            storage.flush_catalog(
-                &entries,
-                &custom,
-                &self.content_hash_pairs(),
-                &self.views_entries(),
-                self.tokenizer,
-                &vector_entries,
-            )?;
+            storage.flush_catalog(&CatalogRef {
+                entries: &entries,
+                custom_tables: &custom,
+                content_hashes: &self.content_hash_pairs(),
+                views: &self.views_entries(),
+                tokenizer: self.tokenizer,
+                vector_indexes: &vector_entries,
+            })?;
             // Validate the new file before the rename publishes it.
-            let (written, ..) = storage.load_catalog()?;
+            let CatalogData {
+                entries: written, ..
+            } = storage.load_catalog()?;
             let documents = written
                 .into_iter()
                 .map(|e| (e.document_id, (e.first_block_page, e.index_start_page)))
@@ -303,7 +305,7 @@ impl DocumentStore {
             let mut vi = self.vector_indexes.write().unwrap();
             for (name, first_page) in vectors {
                 if let Some(state) = vi.get_mut(&name) {
-                    state.first_page = first_page;
+                    state.first_page = Some(first_page);
                 }
             }
         }
@@ -359,7 +361,7 @@ impl DocumentStore {
 
     /// The generation of the last committed state, or `None` for a store
     /// with no backing file.
-    pub fn generation(&self) -> Option<u64> {
+    pub fn generation(&self) -> Option<crate::storage::page::Generation> {
         self.storage
             .lock()
             .unwrap()
@@ -384,21 +386,22 @@ impl DocumentStore {
         let mut storage = Storage::open(path.as_ref())?;
         // Later in-place writes are current-format only; mixing would corrupt a
         // legacy file.
-        if storage.file_version() != FILE_VERSION {
+        if !storage.file_version().is_current() {
             return Err(MqdbError::Storage(format!(
                 "store file is version {} (expected {FILE_VERSION}); run `DocumentStore::migrate` \
                  (or open it once via an interactive `mq-db` command, which offers to migrate) before opening it for writes",
                 storage.file_version()
             )));
         }
-        let (
+        let CatalogData {
             entries,
-            custom_table_entries,
+            custom_tables: custom_table_entries,
             content_hashes,
-            view_entries,
+            views: view_entries,
             tokenizer,
-            vector_index_entries,
-        ) = storage.load_catalog()?;
+            vector_indexes: vector_index_entries,
+            ..
+        } = storage.load_catalog()?;
         let cap = entries.len();
         let mut documents = Vec::with_capacity(cap);
         let mut max_doc_id = None;
@@ -445,7 +448,7 @@ impl DocumentStore {
         };
         Ok(Self {
             documents,
-            next_doc_id: max_doc_id.map_or(0, |id| id.saturating_add(1)),
+            next_doc_id: max_doc_id.map_or(DocumentId::new(0), DocumentId::next),
             store_spans: true,
             tokenizer,
             storage: Mutex::new(Some(storage)),
@@ -475,14 +478,15 @@ impl DocumentStore {
     /// with `lazy`, block data stays on disk and the read handle is kept.
     pub(super) fn load_catalog_with(path: &Path, lazy: bool) -> Result<Self, MqdbError> {
         let mut storage = Storage::open_read_only(path)?;
-        let (
+        let CatalogData {
             entries,
-            custom_table_entries,
+            custom_tables: custom_table_entries,
             content_hashes,
-            view_entries,
+            views: view_entries,
             tokenizer,
-            vector_index_entries,
-        ) = storage.load_catalog()?;
+            vector_indexes: vector_index_entries,
+            ..
+        } = storage.load_catalog()?;
         let cap = entries.len();
         let mut documents = Vec::with_capacity(cap);
         let mut max_doc_id = None;
@@ -533,14 +537,17 @@ impl DocumentStore {
         // A read-only load drops the file handle, so read the indexes now.
         let mut vector_states = states_from_entries(vector_index_entries);
         for state in vector_states.values_mut() {
+            let first_page = state
+                .first_page
+                .ok_or_else(|| MqdbError::Storage("vector index has no stored pages".into()))?;
             state.index = Some(std::sync::Arc::new(crate::vector::HnswIndex::from_bytes(
-                &storage.read_index_bytes(state.first_page)?,
+                &storage.read_index_bytes(first_page)?,
             )?));
         }
 
         Ok(Self {
             documents,
-            next_doc_id: max_doc_id.map_or(0, |id| id.saturating_add(1)),
+            next_doc_id: max_doc_id.map_or(DocumentId::new(0), DocumentId::next),
             store_spans: true,
             tokenizer,
             storage: Mutex::new(None),
@@ -563,14 +570,15 @@ impl DocumentStore {
     /// Loads catalog metadata only; `blocks` stays empty.
     pub fn load_catalog_only(path: impl AsRef<Path>) -> Result<Self, MqdbError> {
         let mut storage = Storage::open_read_only(path.as_ref())?;
-        let (
+        let CatalogData {
             entries,
-            _custom_table_entries,
+            custom_tables: _custom_table_entries,
             content_hashes,
-            _view_entries,
+            views: _view_entries,
             tokenizer,
-            _vector_indexes,
-        ) = storage.load_catalog()?;
+            vector_indexes: _vector_indexes,
+            ..
+        } = storage.load_catalog()?;
         let cap = entries.len();
         let mut documents = Vec::with_capacity(cap);
         let mut max_doc_id = None;
@@ -591,7 +599,7 @@ impl DocumentStore {
 
         Ok(Self {
             documents,
-            next_doc_id: max_doc_id.map_or(0, |id| id.saturating_add(1)),
+            next_doc_id: max_doc_id.map_or(DocumentId::new(0), DocumentId::next),
             store_spans: true,
             tokenizer,
             storage: Mutex::new(None),
@@ -614,7 +622,7 @@ impl DocumentStore {
     /// The file-format version at `path`, to decide whether to
     /// [`migrate`](DocumentStore::migrate).
     pub fn file_version(path: impl AsRef<Path>) -> Result<u32, MqdbError> {
-        Ok(Storage::open_read_only(path.as_ref())?.file_version())
+        Ok(Storage::open_read_only(path.as_ref())?.file_version().get())
     }
 
     /// Rewrites an older-format store in the current format, rebuilding indexes.
@@ -637,8 +645,8 @@ impl DocumentStore {
         // Hold the writer lock through the rename.
         let migration_lock = Storage::acquire_write_lock(path)?;
         let old_version = Storage::open_read_only(path)?.file_version();
-        if old_version == FILE_VERSION {
-            return Ok(old_version);
+        if old_version.is_current() {
+            return Ok(old_version.get());
         }
         let had_wal = crate::wal::path_for(path).exists();
         // A crash can leave one commit only in the log; fold it in first.
@@ -649,6 +657,6 @@ impl DocumentStore {
         if had_wal {
             Storage::restart_wal_after_migrate(path, migration_lock, replacement)?;
         }
-        Ok(old_version)
+        Ok(old_version.get())
     }
 }

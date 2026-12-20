@@ -18,7 +18,7 @@ use crate::error::MqdbError;
 use crate::fsio;
 use crate::storage::Storage;
 use crate::storage::integrity;
-use crate::storage::page::{FILE_VERSION, PAGE_SIZE, SUPERBLOCK_VERSION, readable_versions};
+use crate::storage::page::{FILE_VERSION, FormatVersion, Generation, PAGE_SIZE};
 use crate::wal;
 
 fn err(msg: impl Into<String>) -> MqdbError {
@@ -108,7 +108,7 @@ pub struct BackupInfo {
     pub file: String,
     pub taken_at: String,
     pub taken_unix_millis: u64,
-    pub generation: u64,
+    pub generation: Generation,
     pub committed_pages: u32,
     pub bytes: u64,
     pub sha256: String,
@@ -117,7 +117,7 @@ pub struct BackupInfo {
     pub timeline: Option<String>,
 }
 
-fn base_name(millis: u64, generation: u64) -> String {
+fn base_name(millis: u64, generation: Generation) -> String {
     format!("base-{millis:013}-g{generation}.mq-db")
 }
 
@@ -132,7 +132,7 @@ pub fn take_backup(db: &Path, dir: &Path) -> Result<BackupInfo, MqdbError> {
     fs::create_dir_all(dir)?;
     for attempt in 0..30 {
         let before = Storage::peek_commit(db)?;
-        if before.file_version != FILE_VERSION {
+        if !before.file_version.is_current() {
             return Err(err(
                 "backup needs the current file format; run any command on it with `--yes` to migrate it first",
             ));
@@ -179,7 +179,7 @@ pub fn take_backup(db: &Path, dir: &Path) -> Result<BackupInfo, MqdbError> {
             .ok()
             .filter(|h| h.base_generation <= before.generation)
             .filter(|_| crate::storage::log_continues_store(&live, &tmp))
-            .map(|h| format!("{:016x}", h.timeline));
+            .map(|h| h.timeline.to_string());
         let info = BackupInfo {
             file: name.clone(),
             taken_at: at(millis),
@@ -188,7 +188,7 @@ pub fn take_backup(db: &Path, dir: &Path) -> Result<BackupInfo, MqdbError> {
             committed_pages: before.committed_pages,
             bytes,
             sha256: sha,
-            store_format: before.file_version,
+            store_format: before.file_version.get(),
             timeline,
         };
 
@@ -223,9 +223,9 @@ pub fn take_backup(db: &Path, dir: &Path) -> Result<BackupInfo, MqdbError> {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ArchivedLog {
     pub timeline: String,
-    pub base_generation: u64,
-    pub first_generation: Option<u64>,
-    pub last_generation: Option<u64>,
+    pub base_generation: Generation,
+    pub first_generation: Option<Generation>,
+    pub last_generation: Option<Generation>,
     pub first_taken_at: Option<String>,
     pub last_taken_at: Option<String>,
     pub commits: u64,
@@ -268,7 +268,7 @@ pub fn archive_wal(db: &Path, dir: &Path) -> Result<Vec<ArchivedLog>, MqdbError>
         // One handle for scan and copy, so a replaced log can't be mixed in.
         let held = File::open(&src)?;
         let timeline = wal::Groups::from_file(held.try_clone()?)?.header.timeline;
-        let mirror = wal_dir.join(format!("{timeline:016x}.wal"));
+        let mirror = wal_dir.join(format!("{timeline}.wal"));
         // Scan under the lock so a waiting job can't publish an older view.
         let _lock = lock_mirror(&wal_dir, timeline)?;
         (&held).seek(SeekFrom::Start(0))?;
@@ -344,13 +344,13 @@ pub fn archive_wal(db: &Path, dir: &Path) -> Result<Vec<ArchivedLog>, MqdbError>
 }
 
 /// Waits for exclusive use of one archived log, across processes.
-fn lock_mirror(dir: &Path, timeline: u64) -> Result<File, MqdbError> {
+fn lock_mirror(dir: &Path, timeline: wal::Timeline) -> Result<File, MqdbError> {
     // Not through `fsio`: a lock file holds no data to recover.
     let file = crate::wal::private_options()
         .write(true)
         .create(true)
         .truncate(false)
-        .open(dir.join(format!(".{timeline:016x}.lock")))?;
+        .open(dir.join(format!(".{timeline}.lock")))?;
     fs2::FileExt::lock_exclusive(&file)?;
     Ok(file)
 }
@@ -385,22 +385,27 @@ fn drop_unwritten_tail(source: &File, src: &Path, mirror: &Path) -> Result<u64, 
     Ok(good)
 }
 
+fn next_generation(g: Generation) -> Result<Generation, MqdbError> {
+    g.next()
+        .ok_or_else(|| MqdbError::Storage("generation overflow".into()))
+}
+
 fn describe_log(path: &Path) -> Result<ArchivedLog, MqdbError> {
     let mut g = wal::Groups::open(path)?;
     let header = g.header;
-    let (mut first, mut last, mut commits) = (None, None::<(u64, u64)>, 0u64);
-    let mut expect = header.base_generation + 1;
+    let (mut first, mut last, mut commits) = (None, None::<(Generation, u64)>, 0u64);
+    let mut expect = next_generation(header.base_generation)?;
     while let Some(group) = g.next_group() {
         if group.commit.generation != expect {
             break; // a gap ends the usable chain
         }
-        expect += 1;
+        expect = next_generation(expect)?;
         commits += 1;
         first.get_or_insert((group.commit.generation, group.commit.unix_millis));
         last = Some((group.commit.generation, group.commit.unix_millis));
     }
     Ok(ArchivedLog {
-        timeline: format!("{:016x}", header.timeline),
+        timeline: header.timeline.to_string(),
         base_generation: header.base_generation,
         first_generation: first.map(|f| f.0),
         last_generation: last.map(|l| l.0),
@@ -455,7 +460,7 @@ pub enum Target {
     /// The last commit made at or before this Unix time (milliseconds).
     Time(u64),
     /// The commit with this generation.
-    Generation(u64),
+    Generation(Generation),
 }
 
 impl Target {
@@ -481,8 +486,8 @@ impl Target {
 pub struct RestoreReport {
     pub output: String,
     pub base: String,
-    pub base_generation: u64,
-    pub generation: u64,
+    pub base_generation: Generation,
+    pub generation: Generation,
     pub applied_commits: u64,
     /// When the last applied commit was made (or the base was taken).
     pub restored_to: String,
@@ -509,7 +514,7 @@ fn unreachable_logs(listing: &Listing, target: Target) -> Vec<String> {
 
     let newest_base = bases.iter().map(|b| b.taken_unix_millis).max().unwrap_or(0);
 
-    let generation = |g: Option<u64>| g.map_or_else(|| "?".into(), |g| g.to_string());
+    let generation = |g: Option<Generation>| g.map_or_else(|| "?".into(), |g| g.to_string());
 
     listing
         .logs
@@ -551,7 +556,7 @@ struct Plan {
     base: BackupInfo,
     log: Option<PathBuf>,
     commits: u64,
-    generation: u64,
+    generation: Generation,
     /// When the state this plan reaches was committed (or the base was taken).
     reached_millis: u64,
 }
@@ -572,7 +577,7 @@ fn plan(dir: &Path, target: Target) -> Result<Plan, MqdbError> {
             // Only replay a log that provably continues this base.
             if path.exists() && crate::storage::log_continues_store(&path, &dir.join(&base.file)) {
                 let mut g = wal::Groups::open(&path)?;
-                let mut expect = base.generation + 1;
+                let mut expect = next_generation(base.generation)?;
                 while let Some(group) = g.next_group() {
                     if group.commit.generation < expect {
                         continue; // already in the base
@@ -580,7 +585,7 @@ fn plan(dir: &Path, target: Target) -> Result<Plan, MqdbError> {
                     if group.commit.generation != expect || !target.admits_commit(&group.commit) {
                         break;
                     }
-                    expect += 1;
+                    expect = next_generation(expect)?;
                     p.commits += 1;
                     p.generation = group.commit.generation;
                     p.reached_millis = group.commit.unix_millis;
@@ -591,7 +596,7 @@ fn plan(dir: &Path, target: Target) -> Result<Plan, MqdbError> {
         // Generations restart per timeline, so only compare them for a generation
         // target; otherwise latest time wins, then newer base.
         let score = |p: &Plan| match target {
-            Target::Generation(_) => (p.generation, p.base.taken_unix_millis),
+            Target::Generation(_) => (p.generation.get(), p.base.taken_unix_millis),
             _ => (p.reached_millis, p.base.taken_unix_millis),
         };
         if best.as_ref().is_none_or(|b| score(&p) >= score(b)) {
@@ -664,11 +669,11 @@ pub fn restore(dir: &Path, target: Target, output: &Path) -> Result<RestoreRepor
                     continue;
                 }
                 for (id, image) in &group.pages {
-                    f.seek(SeekFrom::Start(u64::from(*id) * PAGE_SIZE as u64))?;
+                    f.seek(SeekFrom::Start(u64::from(id.get()) * PAGE_SIZE as u64))?;
                     fsio::write_all(&f, &image[..])?;
                 }
                 f.seek(SeekFrom::Start(
-                    u64::from(group.commit.slot) * PAGE_SIZE as u64,
+                    u64::from(group.commit.slot.page().get()) * PAGE_SIZE as u64,
                 ))?;
                 fsio::write_all(&f, &group.commit.superblock[..])?;
                 last_millis = group.commit.unix_millis;
@@ -724,8 +729,8 @@ pub fn restore(dir: &Path, target: Target, output: &Path) -> Result<RestoreRepor
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct WalStatus {
     pub timeline: String,
-    pub base_generation: u64,
-    pub last_generation: Option<u64>,
+    pub base_generation: Generation,
+    pub last_generation: Option<Generation>,
     /// `in_sync`, `redo_pending` or `out_of_step`.
     pub state: &'static str,
 }
@@ -737,7 +742,7 @@ pub struct CheckReport {
     pub ok: bool,
     pub store_format: Option<u32>,
     pub readable_formats: Vec<u32>,
-    pub generation: Option<u64>,
+    pub generation: Option<Generation>,
     pub committed_pages: Option<u32>,
     pub physical_pages: Option<u32>,
     /// Pages after the committed end (left by an interrupted commit).
@@ -769,7 +774,7 @@ fn check_with(path: &Path, require_current: bool) -> CheckReport {
         path: path.display().to_string(),
         ok: false,
         store_format: crate::DocumentStore::file_version(path).ok(),
-        readable_formats: readable_versions(),
+        readable_formats: crate::storage::page::readable_versions(),
         generation: None,
         committed_pages: None,
         physical_pages: None,
@@ -785,7 +790,7 @@ fn check_with(path: &Path, require_current: bool) -> CheckReport {
     };
     match r.store_format {
         None => r.problems.push("not a readable mq-db store file".into()),
-        Some(v) if !readable_versions().contains(&v) => {
+        Some(v) if FormatVersion::from_raw(v).is_none() => {
             r.problems.push(format!("store format {v} is not readable by this build"))
         }
         Some(v) if require_current && v != FILE_VERSION => r.problems.push(format!(
@@ -793,10 +798,11 @@ fn check_with(path: &Path, require_current: bool) -> CheckReport {
         )),
         Some(_) => {}
     }
-    let commit = if r.store_format.is_some_and(|v| {
-        v == FILE_VERSION
-            || (!require_current && v >= SUPERBLOCK_VERSION && readable_versions().contains(&v))
-    }) {
+    let commit = if r
+        .store_format
+        .and_then(FormatVersion::from_raw)
+        .is_some_and(|v| v.is_current() || (!require_current && v.has_superblocks()))
+    {
         match Storage::peek_commit(path) {
             Ok(c) => {
                 r.generation = Some(c.generation);
@@ -850,7 +856,7 @@ fn check_wal(path: &Path, r: &mut CheckReport) {
             r.problems.extend(found.problems);
             r.warnings.extend(found.warnings);
             r.wal = Some(WalStatus {
-                timeline: format!("{:016x}", found.header.timeline),
+                timeline: found.header.timeline.to_string(),
                 base_generation: found.header.base_generation,
                 last_generation: found.last_generation,
                 state: found.state,
@@ -872,9 +878,9 @@ mod tests {
     fn log(timeline: &str, commits: u64, last: &str) -> ArchivedLog {
         ArchivedLog {
             timeline: timeline.into(),
-            base_generation: 2,
-            first_generation: Some(3),
-            last_generation: Some(2 + commits),
+            base_generation: Generation::new(2),
+            first_generation: Some(Generation::new(3)),
+            last_generation: Some(Generation::new(2 + commits)),
             first_taken_at: Some(last.into()),
             last_taken_at: Some(last.into()),
             commits,
@@ -887,7 +893,7 @@ mod tests {
             file: "b".into(),
             taken_at: taken.into(),
             taken_unix_millis: parse_timestamp(taken).unwrap(),
-            generation: 2,
+            generation: Generation::new(2),
             committed_pages: 1,
             bytes: 0,
             sha256: String::new(),

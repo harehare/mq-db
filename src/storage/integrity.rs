@@ -12,7 +12,7 @@ use crate::{
     sql::limits,
     storage::{
         codec::{check_zone_map_encodable, decode_zone_map, encode_zone_map},
-        page::{PAGE_SIZE, SUPERBLOCK_VERSION},
+        page::PAGE_SIZE,
     },
     wal,
 };
@@ -30,7 +30,7 @@ pub(crate) struct Inspection {
 }
 
 struct Owners {
-    pages: HashMap<u32, String>,
+    pages: HashMap<PageId, String>,
     committed: u32,
 }
 
@@ -47,7 +47,7 @@ impl Owners {
         let mut ids = storage.page_file.read_log.take().unwrap_or_default();
         ids.sort_unstable();
         for id in ids {
-            if id >= self.committed {
+            if id.get() >= self.committed {
                 out.problems
                     .push(format!("{name}: page {id} is past the committed end"));
             }
@@ -65,49 +65,40 @@ impl Owners {
     }
 }
 
-type Superblock = (u64, u32, u32);
-
 fn inspect_superblocks(page_file: &mut PageFile, out: &mut Inspection) -> Option<Superblock> {
     let mut slots: [Option<Superblock>; 2] = [None; 2];
     let mut states = ["damaged"; 2];
-    for (i, slot) in [SUPERBLOCK_A, SUPERBLOCK_B].into_iter().enumerate() {
+    for (i, slot) in Slot::BOTH.into_iter().enumerate() {
         let name = ["A", "B"][i];
-        let page = page_file.read_page(slot);
+        let page = page_file.read_page(slot.page());
         let _ = page_file.refresh_len();
         let Ok(page) = page else {
             out.warnings
                 .push(format!("superblock {name} fails its checksum"));
             continue;
         };
-        let body = &page[PAGE_HEADER_SIZE..];
-        let word = |at: usize| u32::from_le_bytes(body[at..at + 4].try_into().expect("4 bytes"));
-        if word(0) == 0 {
+        let fields = SuperblockFields::read(&page).expect("a page holds a superblock body");
+        if fields.is_blank() {
             states[i] = "unused";
-        } else if let Some((generation, root)) = decode_superblock(slot, &page, page_file.num_pages)
-        {
-            let expected = if generation % 2 == 0 {
-                SUPERBLOCK_B
-            } else {
-                SUPERBLOCK_A
-            };
-            if slot != expected {
+        } else if let Some(sb) = Superblock::decode(slot, &page, page_file.num_pages) {
+            let generation = sb.generation;
+            if slot != Slot::for_generation(generation) {
                 out.problems.push(format!(
                     "superblock {name} holds generation {generation}, which belongs in the other slot"
                 ));
             }
-            slots[i] = Some((generation, root, word(16)));
-        } else if word(0) == SUPERBLOCK_MAGIC && word(16) > page_file.num_pages {
+            slots[i] = Some(sb);
+        } else if fields.has_magic() && fields.committed_pages > page_file.num_pages {
             out.problems.push(format!(
                 "superblock {name} commits {} pages but the file holds {}",
-                word(16),
-                page_file.num_pages
+                fields.committed_pages, page_file.num_pages
             ));
         } else {
             out.warnings
                 .push(format!("superblock {name} is not a valid commit record"));
         }
     }
-    let newest = slots.iter().flatten().copied().max_by_key(|s| s.0);
+    let newest = slots.iter().flatten().copied().max_by_key(|s| s.generation);
     for i in 0..2 {
         if let Some(s) = slots[i] {
             states[i] = if Some(s) == newest {
@@ -117,8 +108,8 @@ fn inspect_superblocks(page_file: &mut PageFile, out: &mut Inspection) -> Option
             };
         }
     }
-    if let Some((generation, ..)) = newest
-        && generation > 1
+    if let Some(newest) = newest
+        && newest.generation > Generation::FIRST
         && states.contains(&"unused")
     {
         out.warnings
@@ -126,8 +117,8 @@ fn inspect_superblocks(page_file: &mut PageFile, out: &mut Inspection) -> Option
     }
     for (i, s) in slots.iter().enumerate() {
         if states[i] == "previous"
-            && let Some((_, root, _)) = s
-            && let Err(e) = read_catalog_segments(page_file, *root)
+            && let Some(sb) = s
+            && let Err(e) = read_catalog_segments(page_file, sb.catalog_root)
         {
             out.warnings
                 .push(format!("the previous commit cannot be read: {e}"));
@@ -146,13 +137,11 @@ pub(crate) fn inspect(path: &Path) -> Result<Inspection, MqdbError> {
     let length = std::fs::metadata(path)?.len();
 
     let mut committed = storage.page_file.num_pages;
-    if version >= SUPERBLOCK_VERSION {
-        if let Some((generation, root, pages)) =
-            inspect_superblocks(&mut storage.page_file, &mut out)
-        {
-            storage.generation = generation;
-            storage.catalog_root = root;
-            committed = pages;
+    if version.has_superblocks() {
+        if let Some(sb) = inspect_superblocks(&mut storage.page_file, &mut out) {
+            storage.generation = sb.generation;
+            storage.catalog_root = sb.catalog_root;
+            committed = sb.committed_pages;
         }
         if length % PAGE_SIZE as u64 != 0 {
             out.warnings
@@ -166,7 +155,13 @@ pub(crate) fn inspect(path: &Path) -> Result<Inspection, MqdbError> {
     };
     if let Some(catalog) = owners.track(&mut storage, "the catalog", &mut out, |s| s.load_catalog())
     {
-        let (documents, tables, _, _, tokenizer, vector_indexes) = catalog;
+        let CatalogData {
+            entries: documents,
+            custom_tables: tables,
+            tokenizer,
+            vector_indexes,
+            ..
+        } = catalog;
         out.documents = documents.len();
         let mut seen = HashSet::new();
         for entry in &documents {
@@ -177,30 +172,33 @@ pub(crate) fn inspect(path: &Path) -> Result<Inspection, MqdbError> {
             }
             let blocks = owners.track(&mut storage, &name, &mut out, |s| {
                 // An empty document still owns a page, which `read_blocks` skips.
-                if entry.num_blocks == 0 && entry.first_block_page != 0 {
-                    s.read_block_chain(entry.first_block_page)?;
+                if entry.num_blocks == 0
+                    && let Some(first) = entry.first_block_page
+                {
+                    s.read_block_chain(first)?;
                 }
                 s.read_blocks(entry.first_block_page, entry.num_blocks)
             });
             let zone_map = decode_zone_map(&entry.zone_map_bytes)
                 .map_err(|e| out.problems.push(format!("{name}: zone map: {e}")))
                 .ok();
-            let index = (entry.index_start_page > 0)
-                .then(|| {
+            let index = entry
+                .index_start_page
+                .and_then(|index_start_page| {
                     owners.track(
                         &mut storage,
                         &format!("the index of {name}"),
                         &mut out,
                         |s| {
-                            let bytes = s.read_index_bytes(entry.index_start_page)?;
+                            let bytes = s.read_index_bytes(index_start_page)?;
                             // Older layouts are never used: indexes are rebuilt from blocks.
-                            (version == FILE_VERSION)
+                            version
+                                .is_current()
                                 .then(|| DocumentIndex::from_bytes(&bytes))
                                 .transpose()
                         },
                     )
                 })
-                .flatten()
                 .flatten();
             let Some(blocks) = blocks else { continue };
             out.blocks += blocks.len();
@@ -257,13 +255,13 @@ pub(crate) fn inspect(path: &Path) -> Result<Inspection, MqdbError> {
         }
     }
 
-    let first_data_page = if version >= SUPERBLOCK_VERSION {
-        SUPERBLOCK_B + 1
+    let first_data_page = if version.has_superblocks() {
+        PageId::new(Slot::B.page().get() + 1)
     } else {
-        1
+        PageId::new(1)
     };
     let mut damaged = Vec::new();
-    for id in first_data_page..storage.page_file.num_pages {
+    for id in (first_data_page.get()..storage.page_file.num_pages).map(PageId::new) {
         if owners.pages.contains_key(&id) {
             continue;
         }
@@ -302,7 +300,7 @@ fn compare_zone_maps(name: &str, mut stored: ZoneMaps, built: ZoneMaps, out: &mu
 /// What [`inspect_wal`] found.
 pub(crate) struct WalInspection {
     pub header: wal::Header,
-    pub last_generation: Option<u64>,
+    pub last_generation: Option<Generation>,
     /// `in_sync`, `redo_pending` or `out_of_step`.
     pub state: &'static str,
     pub problems: Vec<String>,
@@ -313,7 +311,7 @@ pub(crate) struct WalInspection {
 pub(crate) fn inspect_wal(path: &Path, wal_path: &Path) -> Result<WalInspection, MqdbError> {
     let mut page_file = PageFile::open_read_only(path)?;
     let db = newest_superblock(&mut page_file);
-    let generation = db.as_ref().map_or(0, |(g, _, _)| *g);
+    let generation = db.as_ref().map_or(Generation::default(), |(g, _, _)| *g);
 
     let mut groups = wal::Groups::open(wal_path)?;
     let header = groups.header;
@@ -326,14 +324,14 @@ pub(crate) fn inspect_wal(path: &Path, wal_path: &Path) -> Result<WalInspection,
             .as_ref()
             .map_or(header.base_generation, |l| l.generation);
         let retry = last.is_some() && c.generation == previous;
-        if c.generation != previous + 1 && !retry {
+        if Some(c.generation) != previous.next() && !retry {
             problems.push(format!(
                 "the log jumps from generation {previous} to {}",
                 c.generation
             ));
         }
-        if decode_superblock(c.slot, &c.superblock, u32::MAX)
-            != Some((c.generation, c.catalog_root))
+        if !Superblock::decode(c.slot, &c.superblock, u32::MAX)
+            .is_some_and(|sb| (sb.generation, sb.catalog_root) == (c.generation, c.catalog_root))
         {
             problems.push(format!(
                 "the log's commit {} disagrees with its superblock",
@@ -346,7 +344,7 @@ pub(crate) fn inspect_wal(path: &Path, wal_path: &Path) -> Result<WalInspection,
         last = Some(c);
     }
     let last_generation = last.as_ref().map(|l| l.generation);
-    if last_generation.is_some_and(|g| g > generation + 1)
+    if last_generation.is_some_and(|g| Some(g) > generation.next())
         && Storage::peek_commit(path).is_ok_and(|c| c.generation > generation)
     {
         last = at_store.clone();
@@ -369,7 +367,7 @@ pub(crate) fn inspect_wal(path: &Path, wal_path: &Path) -> Result<WalInspection,
     };
     let state = if in_sync {
         "in_sync"
-    } else if matches!((&last, &db), (Some(c), Some((g, ..))) if c.generation == g + 1)
+    } else if matches!((&last, &db), (Some(c), Some((g, ..))) if Some(c.generation) == g.next())
         // From the scan above: a second one could outlast the deadline.
         && log_continuation(header, at_store.as_ref(), &db, &mut page_file).is_some()
     {
@@ -389,6 +387,7 @@ pub(crate) fn inspect_wal(path: &Path, wal_path: &Path) -> Result<WalInspection,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::catalog::CustomTableEntry;
 
     #[test]
     fn a_page_referenced_twice_is_a_problem() {
@@ -397,25 +396,22 @@ mod tests {
         let mut storage = Storage::create(&db).unwrap();
         let (first, _) = storage
             .write_table_rows(&[vec![Some("a".to_string())]])
+            .unwrap()
             .unwrap();
         let table = |name: &str| CustomTableEntry {
             name: name.into(),
             columns: vec!["c".into()],
-            first_row_page: first,
-            last_row_page: first,
+            first_row_page: Some(first),
+            last_row_page: Some(first),
             num_rows: 1,
             not_null: vec![],
             unique: vec![],
         };
         storage
-            .flush_catalog(
-                &[],
-                &[table("a"), table("b")],
-                &[],
-                &[],
-                TokenizerKind::Word,
-                &[],
-            )
+            .flush_catalog(&CatalogRef {
+                custom_tables: &[table("a"), table("b")],
+                ..Default::default()
+            })
             .unwrap();
         let found = inspect(&db).unwrap();
         assert_eq!(
@@ -424,7 +420,7 @@ mod tests {
         );
     }
 
-    fn table(name: &str, first_row_page: u32, num_rows: u32) -> CustomTableEntry {
+    fn table(name: &str, first_row_page: Option<PageId>, num_rows: u32) -> CustomTableEntry {
         CustomTableEntry {
             name: name.into(),
             columns: vec!["c".into()],
@@ -438,7 +434,10 @@ mod tests {
 
     fn inspect_table(storage: &mut Storage, table: CustomTableEntry) -> Vec<String> {
         storage
-            .flush_catalog(&[], &[table], &[], &[], TokenizerKind::Word, &[])
+            .flush_catalog(&CatalogRef {
+                custom_tables: &[table],
+                ..Default::default()
+            })
             .unwrap();
         inspect(&storage.path).unwrap().problems
     }
@@ -448,7 +447,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut storage = Storage::create(&dir.path().join("s.mq-db")).unwrap();
         assert_eq!(
-            inspect_table(&mut storage, table("t", 0, 100)),
+            inspect_table(&mut storage, table("t", None, 100)),
             ["table t records 100 rows but holds 0"]
         );
     }
@@ -459,13 +458,14 @@ mod tests {
         let mut storage = Storage::create(&dir.path().join("s.mq-db")).unwrap();
         let (segment, _) = storage
             .write_table_rows(&[vec![Some("a".to_string())]])
+            .unwrap()
             .unwrap();
-        let entry = [segment.to_le_bytes(), 1u32.to_le_bytes()].concat();
+        let entry = [segment.get().to_le_bytes(), 1u32.to_le_bytes()].concat();
         let (directory, _) = storage
             .write_len_prefixed_chain(&entry.repeat(2), PAGE_TYPE_TABLE_DIR)
             .unwrap();
         assert_eq!(
-            inspect_table(&mut storage, table("t", directory, 2)),
+            inspect_table(&mut storage, table("t", Some(directory), 2)),
             [format!("page {segment} is referenced twice by table t")]
         );
     }
@@ -478,19 +478,21 @@ mod tests {
         store.upsert_document(Path::new("empty.md"), "").unwrap();
         store.save(&db).unwrap();
 
-        let (entries, ..) = Storage::open_read_only(&db)
+        let CatalogData { entries, .. } = Storage::open_read_only(&db)
             .unwrap()
             .load_catalog()
             .unwrap();
         assert_eq!(entries[0].num_blocks, 0);
-        let page = entries[0].first_block_page;
+        let page = entries[0]
+            .first_block_page
+            .expect("an empty document owns a page");
         let healthy = inspect(&db).unwrap();
         assert!(healthy.problems.is_empty(), "{:?}", healthy.problems);
         // Only the catalog `Storage::create` wrote.
         assert_eq!(healthy.unreachable_pages, 1);
 
         let mut bytes = std::fs::read(&db).unwrap();
-        bytes[page as usize * PAGE_SIZE + 100] ^= 0xff;
+        bytes[page.get() as usize * PAGE_SIZE + 100] ^= 0xff;
         std::fs::write(&db, bytes).unwrap();
         assert_eq!(
             inspect(&db).unwrap().problems,
@@ -498,6 +500,111 @@ mod tests {
                 "document {}: Storage error: checksum mismatch for page {page}",
                 entries[0].document_id
             )]
+        );
+    }
+
+    /// A file at generation 3: superblock A holds it, B holds generation 2.
+    fn two_commit_db(dir: &Path) -> PathBuf {
+        let db = dir.join("s.mq-db");
+        let mut storage = Storage::create(&db).unwrap();
+        storage.flush_catalog(&CatalogRef::default()).unwrap();
+        storage.flush_catalog(&CatalogRef::default()).unwrap();
+        db
+    }
+
+    fn overwrite_slot(db: &Path, slot: Slot, image: &[u8; PAGE_SIZE]) {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut file = std::fs::OpenOptions::new().write(true).open(db).unwrap();
+        file.seek(SeekFrom::Start(
+            u64::from(slot.page().get()) * PAGE_SIZE as u64,
+        ))
+        .unwrap();
+        file.write_all(image).unwrap();
+    }
+
+    fn read_slot(db: &Path, slot: Slot) -> Superblock {
+        let mut file = PageFile::open_read_only(db).unwrap();
+        let page = file.read_page(slot.page()).unwrap();
+        Superblock::decode(slot, &page, u32::MAX).unwrap()
+    }
+
+    fn has(messages: &[String], needle: &str) -> bool {
+        messages.iter().any(|m| m.contains(needle))
+    }
+
+    #[test]
+    fn healthy_superblocks_are_current_and_previous() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = two_commit_db(dir.path());
+        let found = inspect(&db).unwrap();
+        assert_eq!(found.superblocks, Some(["current", "previous"]));
+        assert!(found.problems.is_empty(), "{:?}", found.problems);
+    }
+
+    #[test]
+    fn a_superblock_with_no_magic_is_unused() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = two_commit_db(dir.path());
+        let blank = make_page(PAGE_TYPE_SUPERBLOCK, Slot::B.page(), None, &[]);
+        overwrite_slot(&db, Slot::B, &blank);
+        let found = inspect(&db).unwrap();
+        assert_eq!(found.superblocks, Some(["current", "unused"]));
+        assert!(has(&found.warnings, "one superblock was never written"));
+    }
+
+    #[test]
+    fn a_generation_in_the_wrong_slot_is_a_problem() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = two_commit_db(dir.path());
+        let in_a = read_slot(&db, Slot::A);
+        overwrite_slot(&db, Slot::B, &in_a.encode(Slot::B));
+        let found = inspect(&db).unwrap();
+        assert!(
+            has(
+                &found.problems,
+                "superblock B holds generation 3, which belongs in the other slot"
+            ),
+            "{:?}",
+            found.problems
+        );
+    }
+
+    #[test]
+    fn a_superblock_that_fails_validation_is_a_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = two_commit_db(dir.path());
+        let invalid = Superblock {
+            generation: Generation::ZERO,
+            catalog_root: PageId::new(3),
+            committed_pages: 4,
+        };
+        overwrite_slot(&db, Slot::B, &invalid.encode(Slot::B));
+        let found = inspect(&db).unwrap();
+        assert!(
+            has(&found.warnings, "superblock B is not a valid commit record"),
+            "{:?}",
+            found.warnings
+        );
+    }
+
+    #[test]
+    fn a_superblock_committing_more_pages_than_the_file_holds_is_a_problem() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = two_commit_db(dir.path());
+        let greedy = Superblock {
+            generation: Generation::new(2),
+            catalog_root: PageId::new(3),
+            committed_pages: 1_000_000,
+        };
+        overwrite_slot(&db, Slot::B, &greedy.encode(Slot::B));
+        let found = inspect(&db).unwrap();
+        assert!(
+            has(
+                &found.problems,
+                "superblock B commits 1000000 pages but the file holds"
+            ),
+            "{:?}",
+            found.problems
         );
     }
 }

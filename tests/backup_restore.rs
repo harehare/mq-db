@@ -2,6 +2,7 @@
 
 use mq_db::DocumentStore;
 use mq_db::backup::{self, Target};
+use mq_db::storage::page::Generation;
 use std::path::{Path, PathBuf};
 use std::thread::sleep;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -64,7 +65,7 @@ fn env() -> Env {
 /// Runs `n` commits, returning `(generation, snapshot, time just after)` for each.
 type Snap = Vec<(String, String)>;
 
-fn history(e: &Env, store: &mut DocumentStore, n: usize) -> Vec<(u64, Snap, u64)> {
+fn history(e: &Env, store: &mut DocumentStore, n: usize) -> Vec<(Generation, Snap, u64)> {
     let mut out = Vec::new();
     for i in 0..n {
         sleep(Duration::from_millis(8));
@@ -116,7 +117,7 @@ fn dir_listing(dir: &Path) -> Vec<(String, u64)> {
 fn a_base_backup_restores_to_exactly_what_was_backed_up() {
     let e = env();
     let info = backup::take_backup(&e.db, &e.backups).unwrap();
-    assert!(info.generation >= 1 && info.bytes > 0 && info.sha256.len() == 64);
+    assert!(info.generation >= Generation::FIRST && info.bytes > 0 && info.sha256.len() == 64);
     assert_eq!(info.timeline, None, "no log yet");
     let out = e.root.join("r.mq-db");
     let rep = backup::restore(&e.backups, Target::Latest, &out).unwrap();

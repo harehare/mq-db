@@ -29,7 +29,7 @@ impl DocumentStore {
             Markdown::from_markdown_str(content).map_err(|e| MqdbError::Parse(e.to_string()))?;
 
         let doc_id = self.next_doc_id;
-        self.next_doc_id += 1;
+        self.next_doc_id = doc_id.next();
 
         let mut blocks = index::build_blocks(doc_id, &md.nodes);
         if !self.store_spans {
@@ -67,7 +67,7 @@ impl DocumentStore {
         let md =
             Markdown::from_markdown_str(content).map_err(|e| MqdbError::Parse(e.to_string()))?;
         let doc_id = self.next_doc_id;
-        self.next_doc_id += 1;
+        self.next_doc_id = doc_id.next();
 
         let mut blocks = index::build_blocks(doc_id, &md.nodes);
         if !self.store_spans {
@@ -77,7 +77,7 @@ impl DocumentStore {
         }
         let mut doc = Document::new(doc_id, md_path, blocks);
         if let Err(e) = check_document_encodable(&doc) {
-            self.next_doc_id -= 1;
+            self.next_doc_id = doc_id;
             return Err(e);
         }
 
@@ -85,11 +85,11 @@ impl DocumentStore {
             let mut storage_guard = self.storage.lock().unwrap();
             if let Some(storage) = storage_guard.as_mut() {
                 let first_block_page = storage.write_document(&doc)?;
-                doc.first_block_page = first_block_page;
+                doc.first_block_page = Some(first_block_page);
 
                 let idx = DocumentIndex::build(&doc.blocks, self.tokenizer);
                 let index_start_page = storage.write_index(&idx.to_bytes())?;
-                doc.index_start_page = index_start_page;
+                doc.index_start_page = Some(index_start_page);
 
                 Some(idx)
             } else {
@@ -102,7 +102,7 @@ impl DocumentStore {
         if flush && let Err(err) = self.flush_catalog_to_storage() {
             self.documents.pop();
             self.doc_indexes.pop();
-            self.next_doc_id -= 1;
+            self.next_doc_id = doc_id;
             return Err(err);
         }
         Ok(doc_id)
@@ -211,11 +211,11 @@ impl DocumentStore {
             let mut storage_guard = self.storage.lock().unwrap();
             if let Some(storage) = storage_guard.as_mut() {
                 let first_block_page = storage.write_document(&doc)?;
-                doc.first_block_page = first_block_page;
+                doc.first_block_page = Some(first_block_page);
 
                 let idx = DocumentIndex::build(&doc.blocks, self.tokenizer);
                 let index_start_page = storage.write_index(&idx.to_bytes())?;
-                doc.index_start_page = index_start_page;
+                doc.index_start_page = Some(index_start_page);
 
                 Some(idx)
             } else {
@@ -552,8 +552,16 @@ mod replace_documents_tests {
         store.add_str("# Two\n").unwrap();
         let before: Vec<_> = store.documents().to_vec();
         let items = vec![
-            (0, "# Changed\n".to_string(), None),
-            (99, "# Missing\n".to_string(), None),
+            (
+                crate::block::DocumentId::new(0),
+                "# Changed\n".to_string(),
+                None,
+            ),
+            (
+                crate::block::DocumentId::new(99),
+                "# Missing\n".to_string(),
+                None,
+            ),
         ];
         assert!(store.replace_documents(&items).is_err());
         assert_eq!(store.documents(), &before[..]);
@@ -565,8 +573,8 @@ mod replace_documents_tests {
         store.add_str("# One\n").unwrap();
         store.add_str("# Two\n").unwrap();
         let items = vec![
-            (0, "# A\n".to_string(), None),
-            (1, "# B\n".to_string(), None),
+            (crate::block::DocumentId::new(0), "# A\n".to_string(), None),
+            (crate::block::DocumentId::new(1), "# B\n".to_string(), None),
         ];
         store.replace_documents(&items).unwrap();
         assert_ne!(store.documents()[0].blocks, store.documents()[1].blocks);
