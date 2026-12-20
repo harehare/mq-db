@@ -1,18 +1,16 @@
 //! Scalar expression evaluation.
 
-use super::aggregate::is_aggregate_name;
 use super::analysis::collect_column_names;
-use super::compiled::CompiledExpr;
-use super::datetime::extract_value;
+use super::compiled::{CompiledExpr, eval_const};
 use super::fts::{Bm25CorpusScope, QUERY_TABLE_BM25, QUERY_TABLE_TOKENIZERS, TokenizerScope};
 use super::limits;
 use super::pattern::{compile_regex, like_match_str};
-use super::rows::{eval_sql_value, ident_value};
+use super::rows::ident_value;
 use super::scalar::{eval_scalar_function, json_arrow};
 use super::value::{Row, Value};
 use sqlparser::ast::{
-    BinaryOperator, CaseWhen, CeilFloorKind, DataType, DateTimeField, Expr, Function, FunctionArg,
-    FunctionArgExpr, FunctionArguments, InTarget, TrimWhereField, UnaryOperator, Value as SqlValue,
+    BinaryOperator, CeilFloorKind, DataType, DateTimeField, Expr, Function, FunctionArg,
+    FunctionArgExpr, FunctionArguments, TrimWhereField, Value as SqlValue,
 };
 use std::sync::Arc;
 
@@ -105,137 +103,10 @@ pub(super) fn null_safe_eq(a: &Value, b: &Value) -> bool {
     }
 }
 
-pub(super) fn eval_expr(expr: &Expr, row: &Row) -> Value {
-    match expr {
-        Expr::Value(v) => eval_sql_value(&v.value),
-        Expr::Identifier(i) => row.get(&i.value).cloned().unwrap_or(Value::Null),
-        Expr::CompoundIdentifier(parts) => {
-            let full = parts
-                .iter()
-                .map(|i| i.value.as_str())
-                .collect::<Vec<_>>()
-                .join(".");
-            let short = parts.last().map(|i| i.value.as_str()).unwrap_or("");
-            row.get(&full)
-                .or_else(|| row.get(short))
-                .cloned()
-                .unwrap_or(Value::Null)
-        }
-        Expr::BinaryOp { left, op, right } => eval_binary(left, op, right, row),
-        Expr::UnaryOp { op, expr } => match op {
-            UnaryOperator::Not => not_value(&eval_expr(expr, row)),
-            UnaryOperator::Minus => negate(eval_expr(expr, row)),
-            _ => Value::Null,
-        },
-        Expr::IsNull(inner) => Value::Bool(matches!(eval_expr(inner, row), Value::Null)),
-        Expr::IsNotNull(inner) => Value::Bool(!matches!(eval_expr(inner, row), Value::Null)),
-        Expr::In {
-            expr,
-            target: InTarget::List(list),
-            negated,
-            ..
-        } => {
-            let val = eval_expr(expr, row);
-            in_values(&val, list.iter().map(|e| eval_expr(e, row)), *negated)
-        }
-        Expr::IsTrue(e) => Value::Bool(truth(&eval_expr(e, row)) == Some(true)),
-        Expr::IsNotTrue(e) => Value::Bool(truth(&eval_expr(e, row)) != Some(true)),
-        Expr::IsFalse(e) => Value::Bool(truth(&eval_expr(e, row)) == Some(false)),
-        Expr::IsNotFalse(e) => Value::Bool(truth(&eval_expr(e, row)) != Some(false)),
-        Expr::IsUnknown(e) => Value::Bool(eval_expr(e, row).is_null()),
-        Expr::IsNotUnknown(e) => Value::Bool(!eval_expr(e, row).is_null()),
-        Expr::ILike {
-            expr,
-            negated,
-            pattern,
-            escape_char: esc,
-            ..
-        } => like_values(
-            &lowercase(eval_expr(expr, row)),
-            &lowercase(eval_expr(pattern, row)),
-            *negated,
-            escape_char(esc),
-        ),
-        Expr::IsDistinctFrom(a, b) => {
-            Value::Bool(!null_safe_eq(&eval_expr(a, row), &eval_expr(b, row)))
-        }
-        Expr::IsNotDistinctFrom(a, b) => {
-            Value::Bool(null_safe_eq(&eval_expr(a, row), &eval_expr(b, row)))
-        }
-        Expr::Between {
-            expr,
-            negated,
-            low,
-            high,
-        } => between_values(
-            &eval_expr(expr, row),
-            &eval_expr(low, row),
-            &eval_expr(high, row),
-            *negated,
-        ),
-        Expr::Like {
-            expr,
-            negated,
-            pattern,
-            escape_char: esc,
-            ..
-        } => like_values(
-            &eval_expr(expr, row),
-            &eval_expr(pattern, row),
-            *negated,
-            escape_char(esc),
-        ),
-        Expr::RLike {
-            expr,
-            negated,
-            pattern,
-            ..
-        } => rlike_values(&eval_expr(expr, row), &eval_expr(pattern, row), *negated),
-        Expr::Function(f) => eval_function_call(f, row),
-        Expr::Nested(inner) => eval_expr(inner, row),
-        Expr::Cast {
-            expr, data_type, ..
-        } => eval_cast(eval_expr(expr, row), data_type),
-        Expr::Case {
-            operand,
-            conditions,
-            else_result,
-            ..
-        } => eval_case(operand.as_deref(), conditions, else_result.as_deref(), row),
-        Expr::Trim {
-            expr,
-            trim_where,
-            trim_what,
-            trim_characters,
-        } => eval_trim(expr, trim_where, trim_what, trim_characters, row),
-        Expr::Substring {
-            expr,
-            substring_from,
-            substring_for,
-            ..
-        } => eval_substring(expr, substring_from, substring_for, row),
-        Expr::Position { expr, r#in } => eval_position(expr, r#in, row),
-        Expr::Ceil { expr, field } => eval_ceil_floor(expr, field, row, true),
-        Expr::Floor { expr, field } => eval_ceil_floor(expr, field, row, false),
-        Expr::Extract { field, expr, .. } => extract_value(field, &eval_expr(expr, row)),
-        // Subqueries are pre-resolved by resolve_subqueries before eval
-        _ => Value::Null,
-    }
-}
-
 /// The `ESCAPE` character of a `LIKE`, if it names one.
 pub(super) fn escape_char(escape: &Option<Box<Expr>>) -> Option<char> {
     let e = escape.as_deref()?;
-    eval_expr(
-        e,
-        &Row {
-            columns: vec![].into(),
-            values: vec![],
-        },
-    )
-    .as_str()?
-    .chars()
-    .next()
+    eval_const(e).as_str()?.chars().next()
 }
 
 pub(super) fn like_values(val: &Value, pat: &Value, negated: bool, escape: Option<char>) -> Value {
@@ -270,44 +141,6 @@ pub(super) fn between_values(val: &Value, lo: &Value, hi: &Value, negated: bool)
     from_truth(in_range.map(|b| b != negated))
 }
 
-fn eval_case(
-    operand: Option<&Expr>,
-    conditions: &[CaseWhen],
-    else_result: Option<&Expr>,
-    row: &Row,
-) -> Value {
-    let operand_val = operand.map(|o| eval_expr(o, row));
-    for when in conditions {
-        let matched = match &operand_val {
-            Some(ov) => !ov.is_null() && ov.sql_eq(&eval_expr(&when.condition, row)),
-            None => eval_expr(&when.condition, row).is_truthy(),
-        };
-        if matched {
-            return eval_expr(&when.result, row);
-        }
-    }
-    else_result
-        .map(|e| eval_expr(e, row))
-        .unwrap_or(Value::Null)
-}
-
-fn eval_trim(
-    expr: &Expr,
-    trim_where: &Option<TrimWhereField>,
-    trim_what: &Option<Box<Expr>>,
-    trim_characters: &Option<Vec<Expr>>,
-    row: &Row,
-) -> Value {
-    trim_value(
-        &eval_expr(expr, row),
-        trim_where,
-        trim_what.as_ref().map(|w| eval_expr(w, row)),
-        trim_characters
-            .as_ref()
-            .map(|cs| cs.iter().map(|e| eval_expr(e, row)).collect()),
-    )
-}
-
 /// `TRIM`: `what` wins over `characters`; with neither, whitespace is trimmed.
 pub(super) fn trim_value(
     v: &Value,
@@ -337,19 +170,6 @@ pub(super) fn trim_value(
     Value::str(trimmed.to_string())
 }
 
-fn eval_substring(
-    expr: &Expr,
-    substring_from: &Option<Box<Expr>>,
-    substring_for: &Option<Box<Expr>>,
-    row: &Row,
-) -> Value {
-    substring_value(
-        &eval_expr(expr, row),
-        substring_from.as_ref().map(|e| eval_expr(e, row)),
-        substring_for.as_ref().map(|e| eval_expr(e, row)),
-    )
-}
-
 pub(super) fn substring_value(v: &Value, from: Option<Value>, take: Option<Value>) -> Value {
     let Some(s) = v.as_str() else {
         return Value::Null;
@@ -373,10 +193,6 @@ pub(super) fn substring_value(v: &Value, from: Option<Value>, take: Option<Value
     Value::str(chars[start_0based..end_0based].iter().collect::<String>())
 }
 
-fn eval_position(expr: &Expr, r#in: &Expr, row: &Row) -> Value {
-    position_value(&eval_expr(expr, row), &eval_expr(r#in, row))
-}
-
 pub(super) fn position_value(needle: &Value, haystack: &Value) -> Value {
     match (needle.as_str(), haystack.as_str()) {
         (Some(needle), Some(haystack)) => {
@@ -392,10 +208,6 @@ pub(super) fn position_value(needle: &Value, haystack: &Value) -> Value {
         }
         _ => Value::Null,
     }
-}
-
-fn eval_ceil_floor(expr: &Expr, field: &CeilFloorKind, row: &Row, is_ceil: bool) -> Value {
-    ceil_floor_value(&eval_expr(expr, row), field, is_ceil)
 }
 
 pub(super) fn ceil_floor_value(v: &Value, field: &CeilFloorKind, is_ceil: bool) -> Value {
@@ -423,14 +235,6 @@ pub(super) fn ceil_floor_value(v: &Value, field: &CeilFloorKind, is_ceil: bool) 
         Value::Int(result as i64)
     } else {
         Value::Float(result)
-    }
-}
-
-fn eval_binary(left: &Expr, op: &BinaryOperator, right: &Expr, row: &Row) -> Value {
-    match op {
-        BinaryOperator::And => and_values(&eval_expr(left, row), || eval_expr(right, row)),
-        BinaryOperator::Or => or_values(&eval_expr(left, row), || eval_expr(right, row)),
-        _ => binary_values(op, eval_expr(left, row), eval_expr(right, row)),
     }
 }
 
@@ -619,14 +423,6 @@ pub(super) fn first_arg_alias(f: &Function) -> Option<String> {
         .then_some(first)
 }
 
-fn eval_function_call(f: &Function, row: &Row) -> Value {
-    if is_aggregate_name(&function_name(f).to_lowercase()) {
-        return Value::Int(1);
-    }
-    let args: Vec<Value> = function_arg_exprs(f).map(|e| eval_expr(e, row)).collect();
-    call_function(f, &args)
-}
-
 pub(super) fn function_name(f: &Function) -> &str {
     f.name.0.last().map(ident_value).unwrap_or("")
 }
@@ -641,17 +437,6 @@ pub(super) fn function_arg_exprs(f: &Function) -> impl Iterator<Item = &Expr> {
         FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e),
         _ => None,
     })
-}
-
-/// Applies the non-aggregate function `f` to already-evaluated arguments.
-pub(super) fn call_function(f: &Function, args: &[Value]) -> Value {
-    let name = function_name(f);
-    let alias = ["match", "score", "bm25"]
-        .iter()
-        .any(|n| name.eq_ignore_ascii_case(n))
-        .then(|| first_arg_alias(f))
-        .flatten();
-    call_function_aliased(f, alias.as_deref(), args)
 }
 
 /// [`call_function`] with `first_arg_alias(f)` already computed (it is only

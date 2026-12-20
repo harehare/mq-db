@@ -5,8 +5,8 @@ use super::aggregate::is_aggregate_name;
 use super::datetime::extract_value;
 use super::expr::{
     and_values, between_values, binary_values, call_function_aliased, ceil_floor_value,
-    escape_char, eval_cast, eval_expr, first_arg_alias, function_arg_exprs, function_name,
-    in_values, like_values, lowercase, negate, not_value, null_safe_eq, or_values, position_value,
+    escape_char, eval_cast, first_arg_alias, function_arg_exprs, function_name, in_values,
+    like_values, lowercase, negate, not_value, null_safe_eq, or_values, position_value,
     rlike_values, substring_value, trim_value, truth,
 };
 use super::rows::eval_sql_value;
@@ -18,7 +18,7 @@ use sqlparser::ast::{
 };
 use std::sync::Arc;
 
-/// An [`Expr`] bound to one schema; other schemas fall back to [`eval_expr`].
+/// An [`Expr`] bound to one schema; rows of another schema are compiled on the fly.
 pub(super) struct CompiledExpr<'e> {
     columns: Arc<[String]>,
     root: Node<'e>,
@@ -38,7 +38,7 @@ impl<'e> CompiledExpr<'e> {
         if Arc::ptr_eq(&row.columns, &self.columns) || *row.columns == *self.columns {
             self.root.eval(row)
         } else {
-            eval_expr(self.ast, row)
+            compile(self.ast, &row.columns).eval(row)
         }
     }
 
@@ -120,7 +120,6 @@ enum Node<'e> {
     Position(Box<Node<'e>>, Box<Node<'e>>),
     CeilFloor(Box<Node<'e>>, &'e CeilFloorKind, bool),
     Extract(&'e DateTimeField, Box<Node<'e>>),
-    Ast(&'e Expr),
 }
 
 const MIN_SET_SIZE: usize = 32;
@@ -265,7 +264,8 @@ fn compile<'e>(expr: &'e Expr, columns: &[String]) -> Node<'e> {
                 .collect(),
             else_result.as_deref().map(sub),
         ),
-        _ => Node::Ast(expr),
+        // Subqueries are pre-resolved by resolve_subqueries before eval.
+        _ => Node::Lit(Value::Null),
     }
 }
 
@@ -355,7 +355,6 @@ impl Node<'_> {
             }
             Node::CeilFloor(e, field, is_ceil) => ceil_floor_value(&e.eval(row), field, *is_ceil),
             Node::Extract(field, e) => extract_value(field, &e.eval(row)),
-            Node::Ast(e) => eval_expr(e, row),
         }
     }
 }
