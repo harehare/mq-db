@@ -216,3 +216,20 @@ fn waiting_opener_relocks_the_replacement_inode() {
     cleanup(&path);
     cleanup(&other);
 }
+
+/// The lock must match the inode actually opened, not whatever the path names later.
+#[test]
+fn open_with_a_lock_for_another_inode_is_refused() {
+    let path = test_file_path("open-foreign-lock-target");
+    let other = test_file_path("open-foreign-lock-other");
+    cleanup(&path);
+    cleanup(&other);
+    drop(Storage::create(&path).unwrap());
+    drop(Storage::create(&other).unwrap());
+
+    let lock = DatabaseLock::acquire(&other).unwrap();
+    let err = Storage::open_with_lock(&path, Some(lock)).err().unwrap();
+    assert!(err.to_string().contains("replaced while opening"));
+    cleanup(&path);
+    cleanup(&other);
+}

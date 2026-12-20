@@ -151,22 +151,25 @@ enum FileIdentity {
     Path(PathBuf),
 }
 
-#[cfg(unix)]
 fn inode_key(path: &Path) -> Option<String> {
+    file_inode_key(&std::fs::File::open(path).ok()?)
+}
+
+#[cfg(unix)]
+pub(crate) fn file_inode_key(file: &File) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::metadata(path).ok()?;
+    let meta = file.metadata().ok()?;
     Some(format!("u{:x}.{:x}", meta.dev(), meta.ino()))
 }
 
 #[cfg(windows)]
-fn inode_key(path: &Path) -> Option<String> {
+pub(crate) fn file_inode_key(file: &File) -> Option<String> {
     // MetadataExt::volume_serial_number/file_index need unstable windows_by_handle.
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
     };
 
-    let file = std::fs::File::open(path).ok()?;
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
         return None;
@@ -176,7 +179,7 @@ fn inode_key(path: &Path) -> Option<String> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn inode_key(_path: &Path) -> Option<String> {
+pub(crate) fn file_inode_key(_file: &File) -> Option<String> {
     None
 }
 
@@ -298,8 +301,14 @@ impl DatabaseLock {
     }
 
     /// Whether `path` still names the inode this lock covers.
+    #[cfg(test)]
     fn covers(&self, path: &Path) -> bool {
         self.inode_key.is_none() || inode_key(path) == self.inode_key
+    }
+
+    /// Whether the already-open `file` is the inode this lock covers.
+    fn covers_file(&self, file: &File) -> bool {
+        self.inode_key.is_none() || file_inode_key(file) == self.inode_key
     }
 
     fn take_inode_lock(&mut self) -> Option<(File, Option<String>)> {
@@ -826,7 +835,10 @@ impl Storage {
         } else {
             PageFile::open_read_only(path)?
         };
-        if lock.as_ref().is_some_and(|l| !l.covers(path)) {
+        if lock
+            .as_ref()
+            .is_some_and(|l| !l.covers_file(page_file.file()))
+        {
             return Err(MqdbError::Storage(REPLACED_WHILE_OPENING.into()));
         }
         if lock.is_some()
