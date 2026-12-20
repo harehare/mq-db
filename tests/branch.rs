@@ -488,3 +488,68 @@ fn a_branch_stacked_on_a_branch_guards_that_branch() {
     Storage::create_branch(&b1, &b2).unwrap();
     assert!(DocumentStore::open(&b1).unwrap().vacuum(&b1).is_err());
 }
+
+#[test]
+fn resetting_a_branch_that_has_children_is_refused() {
+    let (dir, db) = base_store();
+    let exp = dir.path().join("exp.mq-db");
+    let follow = dir.path().join("follow.mq-db");
+    Storage::create_branch(&db, &exp).unwrap();
+    commit_to(&exp, "own.md", "# own\n");
+    Storage::create_branch(&exp, &follow).unwrap();
+    let before = texts(&follow);
+
+    assert!(Storage::reset_branch_to_fork(&exp).is_err());
+    assert!(Storage::reset_branch_to_base(&exp).is_err());
+    assert_eq!(texts(&follow), before);
+    assert!(texts(&exp).iter().any(|t| t.starts_with("own.md")));
+}
+
+#[test]
+fn a_base_reached_through_a_symlink_keeps_its_branches_protected() {
+    let (dir, db) = base_store();
+    let link = dir.path().join("current.mq-db");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&db, &link).unwrap();
+    #[cfg(not(unix))]
+    return;
+    let br = dir.path().join("exp.mq-db");
+    Storage::create_branch(&link, &br).unwrap();
+    let before = texts(&br);
+
+    for name in [&link, &db] {
+        let mut s = DocumentStore::open(name).unwrap();
+        assert!(s.vacuum(name).is_err());
+    }
+    assert_eq!(texts(&br), before);
+}
+
+#[test]
+fn a_reset_leaves_no_stray_files_and_keeps_the_branch_openable() {
+    let (dir, db) = base_store();
+    let br = dir.path().join("exp.mq-db");
+    Storage::create_branch(&db, &br).unwrap();
+    commit_to(&br, "own.md", "# own\n");
+    // A leftover from an interrupted reset is replaced, not an obstacle.
+    std::fs::write(dir.path().join("exp.mq-db.reset"), b"junk").unwrap();
+    Storage::reset_branch_to_base(&br).unwrap();
+    assert!(!dir.path().join("exp.mq-db.reset").exists());
+    assert!(!texts(&br).iter().any(|t| t.starts_with("own.md")));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_branch_that_cannot_be_inspected_still_guards_its_base() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, db) = base_store();
+    let br = dir.path().join("exp.mq-db");
+    Storage::create_branch(&db, &br).unwrap();
+    std::fs::set_permissions(&br, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Root reads through the mode bits, so there is nothing to test then.
+    let unreadable = std::fs::File::open(&br).is_err();
+    let result = Storage::live_branches(&db);
+    std::fs::set_permissions(&br, std::fs::Permissions::from_mode(0o600)).unwrap();
+    if unreadable {
+        assert!(result.is_err());
+    }
+}

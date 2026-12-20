@@ -442,9 +442,31 @@ impl Superblock {
 
 /// The file beside a base that lists the branches cut from it, one path a line.
 fn branch_registry(base: &Path) -> PathBuf {
-    let mut name = base.as_os_str().to_owned();
+    // Keyed by the real file, so every name for the base finds the same list.
+    let base = normalized_path_identity(base).unwrap_or_else(|_| base.to_path_buf());
+    let mut name = base.into_os_string();
     name.push(".branches");
     PathBuf::from(name)
+}
+
+/// Held while a base's branch list is read and the base is rewritten or
+/// branched, so a rewrite cannot slip past a branch being created. It is not
+/// the writer lock: branches can be cut while a service appends to the base.
+pub(crate) struct BranchRegistryLock(#[allow(dead_code)] File);
+
+impl BranchRegistryLock {
+    pub(crate) fn acquire(base: &Path) -> Result<Self, MqdbError> {
+        let mut name = branch_registry(base).into_os_string();
+        name.push(".lock");
+        open_and_lock_settling(Path::new(&name))
+            .map(Self)
+            .map_err(|_| {
+                invalid_data(format!(
+                    "the branches of {} are being changed; try again",
+                    base.display()
+                ))
+            })
+    }
 }
 
 fn register_branch(base: &Path, branch: &Path) -> Result<(), MqdbError> {
@@ -964,6 +986,19 @@ impl Storage {
         if path.exists() {
             return Err(invalid_data(format!("{} already exists", path.display())));
         }
+        let _registry = BranchRegistryLock::acquire(base)?;
+        let storage = Self::build_branch(base, path)?;
+        if let Err(e) = register_branch(base, path) {
+            drop(storage);
+            let _ = crate::fsio::remove_file(path);
+            return Err(e);
+        }
+        Ok(storage)
+    }
+
+    /// Writes the branch file at `path` from the base's newest commit. The
+    /// caller holds the base's registry lock and registers the branch.
+    fn build_branch(base: &Path, path: &Path) -> Result<Self, MqdbError> {
         let mut base_file = PageFile::open_as_branch_base(base, path)?;
         if !base_file.version.is_current() {
             return Err(invalid_data(
@@ -1031,11 +1066,6 @@ impl Storage {
             let _ = crate::fsio::remove_file(path);
             return Err(e);
         }
-        if let Err(e) = register_branch(base, path) {
-            drop(page_file);
-            let _ = crate::fsio::remove_file(path);
-            return Err(e);
-        }
         Ok(Self {
             page_file,
             _lock: Some(lock),
@@ -1059,6 +1089,9 @@ impl Storage {
             .branch_record()
             .cloned()
             .ok_or_else(|| invalid_data(format!("{} is not a branch", path.display())))?;
+        // Branches cut from this one read pages the reset would drop.
+        let _registry = BranchRegistryLock::acquire(path)?;
+        Self::refuse_if_branched(path)?;
         let generation = storage
             .generation
             .next()
@@ -1092,31 +1125,42 @@ impl Storage {
         Ok(storage)
     }
 
-    /// Recreates the branch at `path` from its base's newest commit.
+    /// Recreates the branch at `path` from its base's newest commit. The new
+    /// file is built beside the old and renamed over it, so an interruption
+    /// leaves the old branch in place.
     pub fn reset_branch_to_base(path: &Path) -> Result<Self, MqdbError> {
-        let base = {
-            let storage = Self::open(path)?;
-            storage
-                .page_file
-                .branch_record()
-                .map(|r| r.base.clone())
-                .ok_or_else(|| invalid_data(format!("{} is not a branch", path.display())))?
-        };
-        // Keep the old branch until the new one exists.
-        let mut saved = path.as_os_str().to_owned();
-        saved.push(".reset");
-        let saved = PathBuf::from(saved);
-        if saved.exists() {
-            return Err(invalid_data(format!("{} already exists", saved.display())));
+        let old = Self::open(path)?;
+        let base = old
+            .page_file
+            .branch_record()
+            .map(|r| r.base.clone())
+            .ok_or_else(|| invalid_data(format!("{} is not a branch", path.display())))?;
+        let _own = BranchRegistryLock::acquire(path)?;
+        Self::refuse_if_branched(path)?;
+        let _base = BranchRegistryLock::acquire(&base)?;
+
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(".reset");
+        let tmp = PathBuf::from(tmp);
+        // Left by an interrupted reset; the branch lock is ours.
+        if tmp.exists() {
+            crate::fsio::remove_file(&tmp)?;
         }
-        crate::fsio::rename(path, &saved)?;
-        match Self::create_branch(&base, path) {
-            Ok(storage) => {
-                let _ = crate::fsio::remove_file(&saved);
-                Ok(storage)
-            }
+        let publish = || -> Result<Self, MqdbError> {
+            let fresh = Self::build_branch(&base, &tmp)?;
+            register_branch(&base, path)?;
+            crate::fsio::rename(&tmp, path)?;
+            let dir = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            crate::fsio::sync_dir(dir)?;
+            Ok(fresh)
+        };
+        match publish() {
+            Ok(fresh) => Ok(Self::adopt_replacement(old, fresh).0),
             Err(e) => {
-                crate::fsio::rename(&saved, path)?;
+                let _ = crate::fsio::remove_file(&tmp);
                 Err(e)
             }
         }
@@ -1213,17 +1257,24 @@ impl Storage {
         if !base.exists() {
             return Ok(Vec::new());
         }
-        Ok(listed
-            .lines()
-            .filter(|l| !l.is_empty())
-            .map(PathBuf::from)
-            .filter(|p| {
-                page::read_branch_record(p)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|r| same_file(&r.base, base))
-            })
-            .collect())
+        let mut live = Vec::new();
+        for line in listed.lines().filter(|l| !l.is_empty()) {
+            let branch = PathBuf::from(line);
+            match page::read_branch_record(&branch) {
+                Ok(Some(r)) if same_file(&r.base, base) => live.push(branch),
+                Ok(_) => {}
+                Err(MqdbError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+                // A branch that cannot be inspected may still depend on the base.
+                Err(e) => {
+                    return Err(invalid_data(format!(
+                        "cannot tell whether the branch {} still reads {} ({e})",
+                        branch.display(),
+                        base.display()
+                    )));
+                }
+            }
+        }
+        Ok(live)
     }
 
     /// Fails while a branch still reads `base`, which a rewrite would break.
