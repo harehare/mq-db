@@ -8,9 +8,8 @@ use crate::storage::{
     Slot, Superblock,
     catalog::{CatalogData, CatalogRef},
     page::{
-        PAGE_BODY_SIZE, PAGE_HEADER_SIZE, PAGE_SIZE, PAGE_TYPE_BLOCK_DATA, PAGE_TYPE_CATALOG,
-        PAGE_TYPE_FREE, PAGE_TYPE_INDEX, PAGE_TYPE_OVERFLOW, PAGE_TYPE_TABLE_DATA,
-        PAGE_TYPE_TABLE_DIR, PageId, PageType, make_page, parse_page_header, verify_checksum,
+        PAGE_BODY_SIZE, PAGE_HEADER_SIZE, PAGE_SIZE, PageId, PageType, make_page,
+        parse_page_header, verify_checksum,
     },
     testutil::{arb_catalog, arb_page_id, arb_page_link, arb_superblock},
 };
@@ -28,13 +27,13 @@ fn as_ref(data: &CatalogData) -> CatalogRef<'_> {
 
 fn arb_page_type() -> impl Strategy<Value = PageType> {
     prop::sample::select(vec![
-        PAGE_TYPE_FREE,
-        PAGE_TYPE_CATALOG,
-        PAGE_TYPE_BLOCK_DATA,
-        PAGE_TYPE_OVERFLOW,
-        PAGE_TYPE_INDEX,
-        PAGE_TYPE_TABLE_DATA,
-        PAGE_TYPE_TABLE_DIR,
+        PageType::Free,
+        PageType::Catalog,
+        PageType::BlockData,
+        PageType::Overflow,
+        PageType::Index,
+        PageType::TableData,
+        PageType::TableDir,
     ])
 }
 
@@ -153,7 +152,7 @@ proptest! {
         at in 0usize..PAGE_SIZE,
         flip in 1u8..=255,
     ) {
-        let mut page = make_page(PAGE_TYPE_BLOCK_DATA, PageId::new(5), None, &body);
+        let mut page = make_page(PageType::BlockData, PageId::new(5), None, &body);
         page[at] ^= flip;
         prop_assert!(!verify_checksum(&page));
     }

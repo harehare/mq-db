@@ -51,11 +51,16 @@ use crate::storage::wire::{Decoder, PutBytes};
 
 pub const PAGE_SIZE: usize = 8192;
 pub const PAGE_HEADER_SIZE: usize = 16;
-/// Byte ranges of the header fields, each a little-endian `u32`.
-const TYPE_AT: std::ops::Range<usize> = 0..4;
-const CHECKSUM_AT: std::ops::Range<usize> = 4..8;
-const PAGE_ID_AT: std::ops::Range<usize> = 8..12;
-const NEXT_PAGE_AT: std::ops::Range<usize> = 12..16;
+/// Byte ranges of the page header fields, each a little-endian `u32`.
+mod field {
+    use std::ops::Range;
+
+    pub const TYPE: Range<usize> = 0..4;
+    pub const CHECKSUM: Range<usize> = 4..8;
+    pub const PAGE_ID: Range<usize> = 8..12;
+    pub const NEXT_PAGE: Range<usize> = 12..16;
+}
+
 pub const PAGE_BODY_SIZE: usize = PAGE_SIZE - PAGE_HEADER_SIZE;
 
 /// Position of a page in the file. Page 0 is the file header, so 0 is a real
@@ -208,37 +213,62 @@ impl std::fmt::Display for CatalogDigest {
     }
 }
 
-/// On-disk page kind (header bytes 0..4). A newtype, not an enum: a page read from
-/// disk can carry any value, including ones this build doesn't know.
+/// On-disk page kind (header bytes 0..4). A page read from disk can carry any
+/// value, so those this build doesn't know are kept in [`Unknown`](Self::Unknown).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PageType(u32);
+pub enum PageType {
+    Free,
+    FileHeader,
+    Catalog,
+    BlockData,
+    Overflow,
+    Index,
+    TableData,
+    /// Head of a custom table's segment directory. Earlier builds also wrote a
+    /// commit record with this value, so it is accepted as a superblock when reading.
+    TableDir,
+    /// Commit record in page slot 1 or 2.
+    Superblock,
+    Unknown(u32),
+}
 
 impl PageType {
     pub const fn raw(self) -> u32 {
-        self.0
+        match self {
+            Self::Free => 0,
+            Self::FileHeader => 1,
+            Self::Catalog => 2,
+            Self::BlockData => 3,
+            Self::Overflow => 4,
+            Self::Index => 5,
+            Self::TableData => 6,
+            Self::TableDir => 7,
+            Self::Superblock => 8,
+            Self::Unknown(raw) => raw,
+        }
+    }
+
+    pub const fn from_raw(raw: u32) -> Self {
+        match raw {
+            0 => Self::Free,
+            1 => Self::FileHeader,
+            2 => Self::Catalog,
+            3 => Self::BlockData,
+            4 => Self::Overflow,
+            5 => Self::Index,
+            6 => Self::TableData,
+            7 => Self::TableDir,
+            8 => Self::Superblock,
+            raw => Self::Unknown(raw),
+        }
     }
 }
 
 impl std::fmt::Display for PageType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
+        self.raw().fmt(f)
     }
 }
-
-pub const PAGE_TYPE_FREE: PageType = PageType(0);
-pub(crate) const PAGE_TYPE_FILE_HEADER: PageType = PageType(1);
-pub(crate) const PAGE_TYPE_CATALOG: PageType = PageType(2);
-pub(crate) const PAGE_TYPE_BLOCK_DATA: PageType = PageType(3);
-pub(crate) const PAGE_TYPE_OVERFLOW: PageType = PageType(4);
-pub(crate) const PAGE_TYPE_INDEX: PageType = PageType(5);
-pub(crate) const PAGE_TYPE_TABLE_DATA: PageType = PageType(6);
-/// Head of a custom table's segment directory.
-pub(crate) const PAGE_TYPE_TABLE_DIR: PageType = PageType(7);
-/// Commit record in page slot 1 or 2.
-pub(crate) const PAGE_TYPE_SUPERBLOCK: PageType = PageType(8);
-/// How earlier builds wrote a commit record, sharing the value of
-/// `PAGE_TYPE_TABLE_DIR`. Still accepted when reading; never written.
-pub(crate) const PAGE_TYPE_LEGACY_SUPERBLOCK: PageType = PageType(7);
 
 const FILE_MAGIC: u32 = 0x4D51_4442;
 /// Version of the file format, from the file header. A version is bumped whenever
@@ -345,17 +375,21 @@ const LAYOUT_AT: usize = PAGE_BODY_SIZE - LAYOUT_LEN;
 /// Longest chain of branches opened one through another.
 const MAX_BRANCH_DEPTH: usize = 32;
 
-// Widths of the fields stored in the header page, in bytes.
-const PAGE_COUNT_LEN: usize = 4;
-const PAGE_ID_LEN: usize = 4;
-const DIGEST_LEN: usize = 8;
-const PATH_SIZE_LEN: usize = 2;
-
-/// A branch record before the base path: magic | pages | root | digest | layout | path_size
-const BRANCH_FIXED: usize =
-    BRANCH_MAGIC.len() + PAGE_COUNT_LEN + PAGE_ID_LEN + DIGEST_LEN + LAYOUT_LEN + PATH_SIZE_LEN;
-
 impl BranchRecord {
+    // Widths of the fields, in bytes.
+    const PAGE_COUNT_LEN: usize = 4;
+    const PAGE_ID_LEN: usize = 4;
+    const DIGEST_LEN: usize = 8;
+    const PATH_SIZE_LEN: usize = 2;
+
+    /// A branch record before the base path: magic | pages | root | digest | layout | path_size
+    const FIXED: usize = BRANCH_MAGIC.len()
+        + Self::PAGE_COUNT_LEN
+        + Self::PAGE_ID_LEN
+        + Self::DIGEST_LEN
+        + LAYOUT_LEN
+        + Self::PATH_SIZE_LEN;
+
     /// The record as it follows the [`FileHeader`] in page 0's body.
     fn encode(&self) -> Result<Vec<u8>, MqdbError> {
         let path = self
@@ -365,9 +399,9 @@ impl BranchRecord {
             .as_bytes();
         let len = u16::try_from(path.len())
             .ok()
-            .filter(|l| FileHeader::LEN + BRANCH_FIXED + usize::from(*l) <= LAYOUT_AT)
+            .filter(|l| FileHeader::LEN + BranchRecord::FIXED + usize::from(*l) <= LAYOUT_AT)
             .ok_or_else(|| invalid_data("the base path of a branch is too long"))?;
-        let mut out = Vec::with_capacity(BRANCH_FIXED + path.len());
+        let mut out = Vec::with_capacity(BranchRecord::FIXED + path.len());
         out.put_magic(BRANCH_MAGIC);
         out.put_u32(self.pages);
         out.put_page(self.root);
@@ -423,17 +457,21 @@ struct FileHeader {
     catalog_start: u32,
 }
 
-// Widths of the file header fields, in bytes.
-const MAGIC_LEN: usize = 4;
-const VERSION_LEN: usize = 4;
-const PAGE_SIZE_LEN: usize = 4;
-const NUM_PAGES_LEN: usize = 4;
-const CATALOG_START_LEN: usize = 4;
-
 impl FileHeader {
+    // Widths of the fields, in bytes.
+    const MAGIC_LEN: usize = 4;
+    const VERSION_LEN: usize = 4;
+    const PAGE_SIZE_LEN: usize = 4;
+    const NUM_PAGES_LEN: usize = 4;
+    const CATALOG_START_LEN: usize = 4;
+
     /// Where a [`BranchRecord`] starts.
     /// magic | version | page_size | num_pages | catalog_start
-    const LEN: usize = MAGIC_LEN + VERSION_LEN + PAGE_SIZE_LEN + NUM_PAGES_LEN + CATALOG_START_LEN;
+    const LEN: usize = Self::MAGIC_LEN
+        + Self::VERSION_LEN
+        + Self::PAGE_SIZE_LEN
+        + Self::NUM_PAGES_LEN
+        + Self::CATALOG_START_LEN;
 
     fn current(num_pages: u32) -> Self {
         Self {
@@ -509,11 +547,11 @@ fn file_header_body(
 pub fn compute_checksum(page: &[u8; PAGE_SIZE]) -> u32 {
     let mut checksum = 0u32;
     // The checksum field itself is not summed.
-    for byte in &page[TYPE_AT] {
+    for byte in &page[field::TYPE] {
         checksum = checksum.wrapping_add(u32::from(*byte));
     }
 
-    for byte in &page[PAGE_ID_AT.start..] {
+    for byte in &page[field::PAGE_ID.start..] {
         checksum = checksum.wrapping_add(u32::from(*byte));
     }
 
@@ -537,10 +575,10 @@ pub fn parse_page_header(page: &[u8; PAGE_SIZE]) -> PageHeader {
     let word =
         |at: std::ops::Range<usize>| u32::from_le_bytes(page[at].try_into().expect("header word"));
     PageHeader {
-        page_type: PageType(word(TYPE_AT)),
-        checksum: word(CHECKSUM_AT),
-        page_id: PageId(word(PAGE_ID_AT)),
-        next_page: PageId::link(word(NEXT_PAGE_AT)),
+        page_type: PageType::from_raw(word(field::TYPE)),
+        checksum: word(field::CHECKSUM),
+        page_id: PageId(word(field::PAGE_ID)),
+        next_page: PageId::link(word(field::NEXT_PAGE)),
     }
 }
 
@@ -551,15 +589,15 @@ pub fn make_page(
     body: &[u8],
 ) -> [u8; PAGE_SIZE] {
     let mut page = [0u8; PAGE_SIZE];
-    page[TYPE_AT].copy_from_slice(&page_type.raw().to_le_bytes());
-    page[PAGE_ID_AT].copy_from_slice(&page_id.get().to_le_bytes());
-    page[NEXT_PAGE_AT].copy_from_slice(&PageId::raw_link(next_page).to_le_bytes());
+    page[field::TYPE].copy_from_slice(&page_type.raw().to_le_bytes());
+    page[field::PAGE_ID].copy_from_slice(&page_id.get().to_le_bytes());
+    page[field::NEXT_PAGE].copy_from_slice(&PageId::raw_link(next_page).to_le_bytes());
 
     let copy_len = body.len().min(PAGE_BODY_SIZE);
     page[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + copy_len].copy_from_slice(&body[..copy_len]);
 
     let checksum = compute_checksum(&page);
-    page[CHECKSUM_AT].copy_from_slice(&checksum.to_le_bytes());
+    page[field::CHECKSUM].copy_from_slice(&checksum.to_le_bytes());
     page
 }
 
@@ -784,7 +822,7 @@ impl PageFile {
         let PageHeader {
             page_type, page_id, ..
         } = parse_page_header(&page);
-        if page_type != PAGE_TYPE_FILE_HEADER || page_id != PageId::new(0) {
+        if page_type != PageType::FileHeader || page_id != PageId::new(0) {
             return Err(invalid_data("page 0 is not a valid file header page"));
         }
 
@@ -1071,7 +1109,7 @@ impl PageFile {
             self.layout,
             self.branch.as_ref().map(|(r, _)| r),
         )?;
-        let page = make_page(PAGE_TYPE_FILE_HEADER, PageId::new(0), None, &body);
+        let page = make_page(PageType::FileHeader, PageId::new(0), None, &body);
         self.file.seek(SeekFrom::Start(0))?;
         fsio::write_all(&self.file, &page)?;
         Ok(())
@@ -1127,7 +1165,7 @@ mod header_tests {
     fn a_branch_header_is_laid_out_as_documented() {
         let body = file_header_body(7, Layout::NONE, Some(&branch("/b.x"))).unwrap();
         assert_eq!(
-            hex(&body[..FileHeader::LEN + BRANCH_FIXED + 4]),
+            hex(&body[..FileHeader::LEN + BranchRecord::FIXED + 4]),
             concat!(
                 "4244514d",         // magic
                 "09000000",         // version 9
@@ -1155,7 +1193,7 @@ mod header_tests {
     fn a_branch_record_cut_short_is_damage() {
         let mut body = file_header_body(7, Layout::NONE, Some(&branch("/b.x"))).unwrap();
         // Claim a path longer than the page.
-        let len_at = FileHeader::LEN + BRANCH_FIXED - PATH_SIZE_LEN;
+        let len_at = FileHeader::LEN + BranchRecord::FIXED - BranchRecord::PATH_SIZE_LEN;
         body[len_at..len_at + 2].copy_from_slice(&u16::MAX.to_le_bytes());
         assert!(BranchRecord::decode(&body).is_err());
     }

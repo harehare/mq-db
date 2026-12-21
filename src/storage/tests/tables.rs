@@ -5,8 +5,8 @@ fn table_row_chain_round_trip_across_multiple_appends() {
     // Regression test for the incremental INSERT path: each batch is
     // written with `append_table_rows` (mirroring multiple separate SQL
     // INSERTs), and only the very first page of the whole chain should
-    // be tagged PAGE_TYPE_TABLE_DATA; every later page, including the
-    // head of each appended batch, must be PAGE_TYPE_OVERFLOW or the
+    // be tagged PageType::TableData; every later page, including the
+    // head of each appended batch, must be PageType::Overflow or the
     // chain reader rejects it.
     let path = test_file_path("table-row-chain-append");
     cleanup(&path);
@@ -273,7 +273,7 @@ fn read_with_directory(
     let mut storage = Storage::create(&path).unwrap();
     let (data, _) = storage.write_table_rows(&sample_rows(2)).unwrap().unwrap();
     let (dir_page, _) = storage
-        .write_len_prefixed_chain(&dir(data.get()), PAGE_TYPE_TABLE_DIR)
+        .write_len_prefixed_chain(&dir(data.get()), PageType::TableDir)
         .unwrap();
     let result = storage
         .read_table(Some(dir_page), num_rows, 2)

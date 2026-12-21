@@ -63,8 +63,8 @@ use crate::{
     error::MqdbError,
     indexes::TokenizerKind,
     storage::page::{
-        CatalogDigest, PAGE_BODY_SIZE, PAGE_HEADER_SIZE, PAGE_TYPE_CATALOG, PageFile, PageHeader,
-        PageId, make_page, parse_page_header,
+        CatalogDigest, PAGE_BODY_SIZE, PAGE_HEADER_SIZE, PageFile, PageHeader, PageId, PageType,
+        make_page, parse_page_header,
     },
     storage::wire::{Decoder, PutBytes, leading_u64},
 };
@@ -316,7 +316,7 @@ pub fn write_catalog(pf: &mut PageFile, catalog: &CatalogRef) -> Result<(), Mqdb
     page_ids.push(PageId::new(1));
 
     for _ in 1..chunks.len() {
-        let placeholder = make_page(PAGE_TYPE_CATALOG, PageId::new(0), None, &[]);
+        let placeholder = make_page(PageType::Catalog, PageId::new(0), None, &[]);
         let page_id = pf.append_page(&placeholder)?;
         page_ids.push(page_id);
     }
@@ -324,7 +324,7 @@ pub fn write_catalog(pf: &mut PageFile, catalog: &CatalogRef) -> Result<(), Mqdb
     for (index, chunk) in chunks.iter().enumerate() {
         let page_id = page_ids[index];
         let next_page = page_ids.get(index + 1).copied();
-        let page = make_page(PAGE_TYPE_CATALOG, page_id, next_page, chunk);
+        let page = make_page(PageType::Catalog, page_id, next_page, chunk);
         pf.write_page(page_id, &page)?;
     }
 
@@ -370,7 +370,7 @@ fn append_chain(pf: &mut PageFile, bytes: &[u8]) -> Result<PageId, MqdbError> {
         } else {
             None
         };
-        let page = make_page(PAGE_TYPE_CATALOG, page_id, next_page, chunk);
+        let page = make_page(PageType::Catalog, page_id, next_page, chunk);
         let appended = pf.append_page(&page)?;
 
         if appended != page_id {
@@ -521,7 +521,7 @@ fn read_chain(pf: &mut PageFile, start_page: PageId) -> Result<Vec<u8>, MqdbErro
             next_page,
             ..
         } = parse_page_header(&page);
-        if page_type != PAGE_TYPE_CATALOG {
+        if page_type != PageType::Catalog {
             return Err(invalid_data(format!(
                 "page {page_id} is not a catalog page"
             )));
@@ -733,7 +733,7 @@ pub fn read_catalog_segments(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::page::{PAGE_TYPE_CATALOG, PageFile, make_page};
+    use crate::storage::page::{PageFile, PageType, make_page};
     use crate::storage::testutil::test_file_path;
 
     /// Encodes catalog bytes in the format that predates content-hash
@@ -788,7 +788,7 @@ mod tests {
         let bytes = serialize_catalog_pre_hash_format(std::slice::from_ref(&entry));
 
         let mut pf = PageFile::create(&path).unwrap();
-        let page = make_page(PAGE_TYPE_CATALOG, PageId::new(1), None, &bytes);
+        let page = make_page(PageType::Catalog, PageId::new(1), None, &bytes);
         pf.append_page(&page).unwrap();
         pf.sync_header().unwrap();
         drop(pf);
@@ -832,7 +832,7 @@ mod tests {
 
         let mut pf = PageFile::create(&path).unwrap();
         // Reserve page 1 the same way `Storage::create` does.
-        let placeholder = make_page(PAGE_TYPE_CATALOG, PageId::new(1), None, &0u32.to_le_bytes());
+        let placeholder = make_page(PageType::Catalog, PageId::new(1), None, &0u32.to_le_bytes());
         pf.append_page(&placeholder).unwrap();
         write_catalog(
             &mut pf,
@@ -894,7 +894,7 @@ mod tests {
         ];
 
         let mut pf = PageFile::create(&path).unwrap();
-        let placeholder = make_page(PAGE_TYPE_CATALOG, PageId::new(1), None, &0u32.to_le_bytes());
+        let placeholder = make_page(PageType::Catalog, PageId::new(1), None, &0u32.to_le_bytes());
         pf.append_page(&placeholder).unwrap();
         write_catalog(
             &mut pf,
@@ -948,7 +948,7 @@ mod tests {
 
             let mut pf = PageFile::create(&path).unwrap();
             let placeholder =
-                make_page(PAGE_TYPE_CATALOG, PageId::new(1), None, &0u32.to_le_bytes());
+                make_page(PageType::Catalog, PageId::new(1), None, &0u32.to_le_bytes());
             pf.append_page(&placeholder).unwrap();
             write_catalog(
                 &mut pf,
@@ -1197,7 +1197,7 @@ mod golden {
         let path = test_file_path("golden-segmented");
         cleanup(&path);
         let mut pf = PageFile::create(&path).unwrap();
-        pf.append_page(&make_page(PAGE_TYPE_CATALOG, page(1), None, &[]))
+        pf.append_page(&make_page(PageType::Catalog, page(1), None, &[]))
             .unwrap();
         let (root, segments) = append_catalog(
             &mut pf,
