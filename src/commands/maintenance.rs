@@ -136,10 +136,20 @@ pub(crate) fn check(args: CheckArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Exit status of `branch merge --json` when the merge conflicts, apart from
+/// the 1 of every other failure.
+const MERGE_CONFLICT_EXIT: i32 = 2;
+
 pub(crate) fn branch(args: BranchArgs) -> anyhow::Result<()> {
     use crate::cli::BranchAction;
     use mq_db::storage::Storage;
-    let BranchArgs { db, to, action } = args;
+    let BranchArgs {
+        db,
+        to,
+        json,
+        action,
+    } = args;
+    let show = |value: serde_json::Value| println!("{value}");
     match action {
         Some(BranchAction::Reset { branch, to_fork }) => {
             let storage = if to_fork {
@@ -148,33 +158,68 @@ pub(crate) fn branch(args: BranchArgs) -> anyhow::Result<()> {
                 Storage::reset_branch_to_base(&branch)
             }
             .map_err(|e| anyhow::anyhow!("Failed to reset branch: {}", e))?;
-            print_fields(
-                17,
-                &[
-                    ("Branch", branch.display().to_string()),
-                    ("Generation", storage.generation().to_string()),
-                    ("Shared pages", storage.num_pages().to_string()),
-                ],
-            );
+            if json {
+                show(serde_json::json!({
+                    "branch": branch.display().to_string(),
+                    "to_fork": to_fork,
+                    "generation": storage.generation(),
+                    "shared_pages": storage.num_pages(),
+                }));
+            } else {
+                print_fields(
+                    17,
+                    &[
+                        ("Branch", branch.display().to_string()),
+                        ("Generation", storage.generation().to_string()),
+                        ("Shared pages", storage.num_pages().to_string()),
+                    ],
+                );
+            }
         }
         Some(BranchAction::Merge { branch }) => {
             let fail = |e: mq_db::MqdbError| anyhow::anyhow!("Failed to merge branch: {}", e);
             let (base, unmoved) = Storage::branch_fork_state(&branch).map_err(fail)?;
             if unmoved {
                 let (generation, pages) = Storage::fast_forward_branch(&branch).map_err(fail)?;
-                print_fields(
-                    17,
-                    &[
-                        ("Branch", branch.display().to_string()),
-                        ("Base", base.display().to_string()),
-                        ("Strategy", "fast-forward".to_string()),
-                        ("Generation", generation.to_string()),
-                        ("Pages merged", pages.to_string()),
-                    ],
-                );
+                if json {
+                    show(serde_json::json!({
+                        "branch": branch.display().to_string(),
+                        "base": base.display().to_string(),
+                        "strategy": "fast-forward",
+                        "generation": generation,
+                        "pages_merged": pages,
+                    }));
+                } else {
+                    print_fields(
+                        17,
+                        &[
+                            ("Branch", branch.display().to_string()),
+                            ("Base", base.display().to_string()),
+                            ("Strategy", "fast-forward".to_string()),
+                            ("Generation", generation.to_string()),
+                            ("Pages merged", pages.to_string()),
+                        ],
+                    );
+                }
             } else {
                 let report = mq_db::DocumentStore::merge_branch(&branch).map_err(fail)?;
                 if !report.conflicts.is_empty() {
+                    if json {
+                        let conflicts: Vec<_> = report
+                            .conflicts
+                            .iter()
+                            .map(|(p, why)| {
+                                serde_json::json!({ "path": p.display().to_string(), "reason": why })
+                            })
+                            .collect();
+                        show(serde_json::json!({
+                            "branch": branch.display().to_string(),
+                            "base": base.display().to_string(),
+                            "strategy": "by document path",
+                            "conflicts": conflicts,
+                        }));
+                        std::process::exit(MERGE_CONFLICT_EXIT);
+                    }
                     let list: Vec<String> = report
                         .conflicts
                         .iter()
@@ -182,18 +227,33 @@ pub(crate) fn branch(args: BranchArgs) -> anyhow::Result<()> {
                         .collect();
                     anyhow::bail!("Merge conflict, nothing was merged:\n{}", list.join("\n"));
                 }
-                print_fields(
-                    17,
-                    &[
-                        ("Branch", branch.display().to_string()),
-                        ("Base", base.display().to_string()),
-                        ("Strategy", "by document path".to_string()),
-                        ("Added", report.added.len().to_string()),
-                        ("Changed", report.changed.len().to_string()),
-                        ("Deleted", report.deleted.len().to_string()),
-                        ("Already there", report.already_applied.to_string()),
-                    ],
-                );
+                if json {
+                    let paths = |v: &[std::path::PathBuf]| -> Vec<String> {
+                        v.iter().map(|p| p.display().to_string()).collect()
+                    };
+                    show(serde_json::json!({
+                        "branch": branch.display().to_string(),
+                        "base": base.display().to_string(),
+                        "strategy": "by document path",
+                        "added": paths(&report.added),
+                        "changed": paths(&report.changed),
+                        "deleted": paths(&report.deleted),
+                        "already_applied": report.already_applied,
+                    }));
+                } else {
+                    print_fields(
+                        17,
+                        &[
+                            ("Branch", branch.display().to_string()),
+                            ("Base", base.display().to_string()),
+                            ("Strategy", "by document path".to_string()),
+                            ("Added", report.added.len().to_string()),
+                            ("Changed", report.changed.len().to_string()),
+                            ("Deleted", report.deleted.len().to_string()),
+                            ("Already there", report.already_applied.to_string()),
+                        ],
+                    );
+                }
             }
         }
         Some(BranchAction::Revert { branch }) => {
@@ -227,15 +287,24 @@ pub(crate) fn branch(args: BranchArgs) -> anyhow::Result<()> {
             let to = to.expect("clap requires --to without a subcommand");
             let storage = Storage::create_branch(&db, &to)
                 .map_err(|e| anyhow::anyhow!("Failed to create branch: {}", e))?;
-            print_fields(
-                17,
-                &[
-                    ("Branch", to.display().to_string()),
-                    ("Base", db.display().to_string()),
-                    ("Generation", storage.generation().to_string()),
-                    ("Shared pages", storage.num_pages().to_string()),
-                ],
-            );
+            if json {
+                show(serde_json::json!({
+                    "branch": to.display().to_string(),
+                    "base": db.display().to_string(),
+                    "generation": storage.generation(),
+                    "shared_pages": storage.num_pages(),
+                }));
+            } else {
+                print_fields(
+                    17,
+                    &[
+                        ("Branch", to.display().to_string()),
+                        ("Base", db.display().to_string()),
+                        ("Generation", storage.generation().to_string()),
+                        ("Shared pages", storage.num_pages().to_string()),
+                    ],
+                );
+            }
         }
     }
     Ok(())

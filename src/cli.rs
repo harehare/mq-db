@@ -369,6 +369,12 @@ pub(crate) struct BranchArgs {
     #[arg(long, value_name = "FILE", required = true)]
     pub(crate) to: Option<PathBuf>,
 
+    /// Print the result as one JSON object, for a program to read. A merge
+    /// that conflicts prints its conflicts as JSON and exits with status 2,
+    /// where any other failure exits with 1
+    #[arg(long, global = true)]
+    pub(crate) json: bool,
+
     #[command(subcommand)]
     pub(crate) action: Option<BranchAction>,
 }

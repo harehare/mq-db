@@ -201,6 +201,10 @@ Undoes the newest merge of the branch that was made by document path: paths it a
 
 A fast-forward merge is not recorded and cannot be reverted. Custom tables, views and vector indexes are not covered, as in `branch merge`. The record is kept in `<base>.merges` and survives `branch reset`; making a new branch at the same path discards it.
 
+### `--json`
+
+`branch`, `branch reset` and `branch merge` take `--json`, which prints the result as one JSON object for a program to read (`branch`: `branch`, `base`, `generation`, `shared_pages`; `reset`: `branch`, `to_fork`, `generation`, `shared_pages`; `merge`: `strategy` and, for a fast-forward, `generation` and `pages_merged`, or by document path `added`, `changed`, `deleted` and `already_applied`). A merge that conflicts prints `{"conflicts": [{"path", "reason"}]}` on stdout, merges nothing and exits with status **2**; any other failure exits with 1 and prints nothing on stdout.
+
 ## `show`
 
 Show the full block structure of one document by ID (see `list` for IDs).
