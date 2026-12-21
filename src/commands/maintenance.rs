@@ -121,12 +121,14 @@ pub(crate) fn check(args: CheckArgs) -> anyhow::Result<()> {
                 println!("\n  OK");
             } else {
                 println!();
+
                 for p in &report.problems {
                     println!("  PROBLEM  {p}");
                 }
             }
         }
     }
+
     if !report.ok {
         std::process::exit(1);
     }

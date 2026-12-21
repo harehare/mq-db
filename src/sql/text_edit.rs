@@ -12,15 +12,19 @@ fn err(msg: impl Into<String>) -> MqdbError {
 /// inside a surrogate pair.
 pub(super) fn byte_offset(line: &str, col: usize) -> Option<usize> {
     let mut units = 1usize;
+
     for (i, ch) in line.char_indices() {
         if units == col {
             return Some(i);
         }
+
         units += ch.len_utf16();
+
         if units > col {
             return None;
         }
     }
+
     (units == col).then_some(line.len())
 }
 
@@ -42,6 +46,7 @@ pub(super) fn sibling_prefix(prefix: &str) -> Option<String> {
     if !is_list_prefix(prefix) {
         return None;
     }
+
     static CHECKBOX: OnceLock<Regex> = OnceLock::new();
     let checkbox = CHECKBOX.get_or_init(|| Regex::new(r"\[[ xX]\][ \t]+$").unwrap());
     Some(checkbox.replace(prefix, "").into_owned())
@@ -53,8 +58,10 @@ pub(super) fn escape_cell(text: &str) -> Result<String, MqdbError> {
     if text.contains(['\n', '\r']) {
         return Err(err("a table cell cannot contain a line break"));
     }
+
     let mut out = String::with_capacity(text.len());
     let mut escaped = false;
+
     for ch in text.chars() {
         if escaped {
             escaped = false;
@@ -65,6 +72,7 @@ pub(super) fn escape_cell(text: &str) -> Result<String, MqdbError> {
         }
         out.push(ch);
     }
+
     Ok(out)
 }
 
@@ -72,8 +80,10 @@ pub(super) fn escape_cell(text: &str) -> Result<String, MqdbError> {
 fn split_row(line: &str) -> Vec<String> {
     let mut segments = vec![String::new()];
     let mut escaped = false;
+
     for ch in line.chars() {
         let cur = segments.last_mut().unwrap();
+
         if escaped {
             cur.push(ch);
             escaped = false;
@@ -86,6 +96,7 @@ fn split_row(line: &str) -> Vec<String> {
             cur.push(ch);
         }
     }
+
     segments
 }
 
@@ -93,20 +104,24 @@ fn split_row(line: &str) -> Vec<String> {
 pub(super) fn set_table_cell(line: &str, column: usize, text: &str) -> Result<String, MqdbError> {
     let escaped = escape_cell(text)?;
     let mut segments = split_row(line);
+
     if segments.len() < 2 {
         return Err(err("expected a table row containing `|`"));
     }
+
     // A leading/trailing pipe leaves an empty (blank) segment at that end.
     let first = usize::from(segments[0].trim().is_empty());
     let last = segments.len() - usize::from(segments.last().is_some_and(|s| s.trim().is_empty()));
     let cells = first..last.max(first);
     let index = first + column;
+
     if !cells.contains(&index) {
         return Err(err(format!(
             "cannot find cell {column} in the table row `{}`",
             line.trim()
         )));
     }
+
     segments[index] = format!(" {escaped} ");
     Ok(segments.join("|"))
 }
@@ -116,9 +131,11 @@ pub(super) fn set_table_cell(line: &str, column: usize, text: &str) -> Result<St
 pub(super) fn remove_lines(lines: &mut Vec<String>, start: usize, end: usize) {
     lines.splice(start..end, std::iter::empty());
     let blank = |l: &String| l.trim().is_empty();
+
     if start < lines.len() && blank(&lines[start]) && (start == 0 || blank(&lines[start - 1])) {
         lines.remove(start);
     }
+
     if start >= lines.len() {
         while lines.last().is_some_and(blank) {
             lines.pop();

@@ -177,6 +177,7 @@ fn sigterm_stops_cleanly_with_status_zero() {
         if let Some(st) = srv.child.try_wait().unwrap() {
             break st;
         }
+
         assert!(t.elapsed() < Duration::from_secs(10), "did not stop");
         std::thread::sleep(Duration::from_millis(20));
     };
@@ -230,6 +231,7 @@ fn requests_that_outlast_the_grace_period_make_it_exit_with_one() {
         if let Some(st) = srv.child.try_wait().unwrap() {
             break st;
         }
+
         assert!(t.elapsed() < Duration::from_secs(10), "did not give up");
         std::thread::sleep(Duration::from_millis(20));
     };
@@ -462,6 +464,7 @@ fn reads_keep_working_while_documents_are_written() {
     let addr = srv.addr.clone();
     let reader = std::thread::spawn(move || {
         let mut worst = Duration::ZERO;
+
         for _ in 0..200 {
             let t = Instant::now();
             assert_eq!(
@@ -470,6 +473,7 @@ fn reads_keep_working_while_documents_are_written() {
             );
             worst = worst.max(t.elapsed());
         }
+
         worst
     });
     for i in 0..50 {
@@ -483,6 +487,7 @@ fn reads_keep_working_while_documents_are_written() {
             200
         );
     }
+
     let worst = reader.join().unwrap();
     assert_eq!(paths_in(&srv.addr).len(), 51);
     eprintln!("slowest read while writing: {worst:?}");
@@ -575,6 +580,7 @@ fn metrics_report_query_types_zone_maps_and_the_doc_cache() {
     assert_eq!(series(&metrics_text(&srv.addr, None).1, pruned), 0.0);
     // The only document has no rust code.
     assert_eq!(post_sql(&srv.addr, q).0, 200);
+
     for _ in 0..2 {
         assert_eq!(post_sql(&srv.addr, "SELECT content FROM blocks").0, 200);
     }
@@ -792,6 +798,7 @@ fn auth_failures_are_logged_with_their_reason_and_counted() {
         let name = format!("mqdb_auth_failures_total{{reason=\"{reason}\"}}");
         assert_eq!(series(&metrics, &name), 1.0, "{reason}");
     }
+
     assert!(!format!("{lines:?}").contains("not-a-key"));
 }
 
@@ -817,6 +824,7 @@ fn serve_help_does_not_print_secrets_from_the_environment() {
         ],
     );
     assert!(text.contains("MQ_DB_API_KEY"), "{text}");
+
     for secret in ["help-api-secret", "help-read-secret", "help-password"] {
         assert!(!text.contains(secret), "{text}");
     }
@@ -927,6 +935,7 @@ fn a_tls_server_that_ran_longer_than_the_grace_period_still_stops_with_zero() {
         if let Some(st) = child.try_wait().unwrap() {
             break st;
         }
+
         assert!(t.elapsed() < Duration::from_secs(10), "did not stop");
         std::thread::sleep(Duration::from_millis(20));
     };
@@ -1146,6 +1155,7 @@ fn each_scope_allows_exactly_its_requests() {
     for (key, q, want) in table {
         assert_eq!(sql(key, q).0, *want, "{q} with {key}");
     }
+
     let calls: &[(&str, &str, &str, Option<serde_json::Value>, u16)] = &[
         (&reader, "PUT", "/documents", Some(doc.clone()), 403),
         (&writer, "PUT", "/documents", Some(doc.clone()), 403),
@@ -1170,6 +1180,7 @@ fn each_scope_allows_exactly_its_requests() {
             "{method} {path} with {key}"
         );
     }
+
     // The refusals changed nothing; the writes that were allowed did.
     let (_, rows) = sql("root", "SELECT count(*) AS n FROM t");
     assert_eq!(rows[0]["n"].as_i64(), Some(0), "{rows}");
@@ -1223,8 +1234,10 @@ fn sighup_reloads_the_keys_and_a_bad_file_changes_nothing() {
             if ok(key) == want {
                 return;
             }
+
             std::thread::sleep(Duration::from_millis(50));
         }
+
         panic!("{key} never answered {want}");
     };
 
@@ -1246,6 +1259,7 @@ fn sighup_reloads_the_keys_and_a_bad_file_changes_nothing() {
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!((ok(&new), ok(&old), ok("root")), (200, 401, 200), "{bad}");
     }
+
     std::fs::remove_file(&keys).unwrap();
     hup();
     std::thread::sleep(Duration::from_millis(300));
@@ -1280,6 +1294,7 @@ fn a_key_expires_while_the_server_runs() {
         .0
     };
     assert_eq!(code(), 200);
+
     for _ in 0..100 {
         if code() == 401 {
             // The only key has expired; the server must not become open.
@@ -1287,8 +1302,10 @@ fn a_key_expires_while_the_server_runs() {
             assert_eq!(anonymous, 401);
             return;
         }
+
         std::thread::sleep(Duration::from_millis(100));
     }
+
     panic!("the key never expired");
 }
 
@@ -1299,12 +1316,14 @@ fn a_keys_file_that_would_leave_the_server_open_stops_it_starting() {
     let (_, entry) = new_key("a", "read");
     let run = |text: Option<String>, extra: &[&str]| {
         let path = dir.path().join("k.json");
+
         match text {
             Some(t) => std::fs::write(&path, t).unwrap(),
             None => {
                 let _ = std::fs::remove_file(&path);
             }
         }
+
         let out = Command::new(BIN)
             .args(["serve", "--port", "0", "--db"])
             .arg(&db)
@@ -1580,6 +1599,7 @@ fn health_probes_are_not_rate_limited() {
     });
     let limited = (0..5).any(|_| get(&srv.addr, "/version", None).0 == 429);
     assert!(limited);
+
     for path in ["/health/live", "/health/ready", "/healthz", "/readyz"] {
         for _ in 0..3 {
             assert_eq!(get(&srv.addr, path, None).0, 200, "{path}");
@@ -1609,10 +1629,12 @@ fn start_loading(db: &std::path::Path, delay_ms: u64) -> Server {
         addr: format!("127.0.0.1:{port}"),
     };
     let t = Instant::now();
+
     while TcpStream::connect(&srv.addr).is_err() {
         assert!(t.elapsed() < Duration::from_secs(10), "never listened");
         std::thread::sleep(Duration::from_millis(20));
     }
+
     srv
 }
 
@@ -1629,10 +1651,12 @@ fn while_the_store_loads_it_is_live_but_not_ready() {
     assert_eq!(post_sql(&srv.addr, "SELECT 1").0, 503);
 
     let t = Instant::now();
+
     while get(&srv.addr, "/readyz", None).0 != 200 {
         assert!(t.elapsed() < Duration::from_secs(10), "never ready");
         std::thread::sleep(Duration::from_millis(50));
     }
+
     assert_eq!(post_sql(&srv.addr, "SELECT 1").0, 200);
 }
 
@@ -1674,6 +1698,7 @@ fn read_until_closed(s: &mut TcpStream) -> String {
             "the server kept the connection open"
         );
     }
+
     String::from_utf8_lossy(&out).into_owned()
 }
 
@@ -1723,12 +1748,15 @@ fn connections_over_the_cap_are_closed_until_one_is_freed() {
 
     drop(held);
     let deadline = Instant::now() + Duration::from_secs(5);
+
     loop {
         let mut s = TcpStream::connect(&srv.addr).unwrap();
         let _ = s.write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+
         if read_until_closed(&mut s).starts_with("HTTP/1.1 200") {
             break;
         }
+
         assert!(Instant::now() < deadline, "no slot was freed");
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -1884,12 +1912,14 @@ fn a_transaction_needs_every_statements_scope_and_a_writable_server() {
 fn the_server_recovers_from_an_uncertain_commit(#[case] wal: bool, #[case] survivors: usize) {
     let dir = tempfile::tempdir().unwrap();
     let db = make_store(dir.path());
+
     if wal {
         mq_db::DocumentStore::open(&db)
             .unwrap()
             .enable_wal()
             .unwrap();
     }
+
     let fail = dir.path().join("fail-commit");
     let mut srv = start(&db, |c| {
         c.args(["--port", "0", "--writable"])
@@ -1932,10 +1962,12 @@ fn readiness_fails_until_recovery_succeeds() {
     // No SQL traffic from here: the server has to retry on its own.
     std::fs::remove_file(&fail_recovery).unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
+
     while get(&srv.addr, "/readyz", None).0 != 200 {
         assert!(Instant::now() < deadline, "never recovered");
         std::thread::sleep(Duration::from_millis(100));
     }
+
     assert_eq!(post_sql(&srv.addr, "SELECT x FROM t").0, 200);
     stop(&mut srv);
 }
@@ -1962,16 +1994,19 @@ fn a_stalled_recovery_retry_does_not_outlast_the_grace_period() {
     // Only the background retry runs from here.
     std::fs::write(&hang, "").unwrap();
     let t = Instant::now();
+
     while !hang.with_extension("entered").exists() {
         assert!(t.elapsed() < Duration::from_secs(30), "never retried");
         std::thread::sleep(Duration::from_millis(20));
     }
+
     term(&srv.child);
     let t = Instant::now();
     let st = loop {
         if let Some(st) = srv.child.try_wait().unwrap() {
             break st;
         }
+
         assert!(t.elapsed() < Duration::from_secs(10), "did not give up");
         std::thread::sleep(Duration::from_millis(20));
     };
@@ -2295,10 +2330,12 @@ fn removing_a_client_ca_closes_the_connections_it_authenticated() {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut line = String::new();
+
         while output.read_line(&mut line).is_ok_and(|n| n > 0) {
             if line.contains("HTTP/1.1") {
                 tx.send(line.clone()).unwrap();
             }
+
             line.clear();
         }
     });
@@ -2378,12 +2415,15 @@ fn binding_beyond_loopback_without_tls_warns() {
 
 fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
     let end = Instant::now() + Duration::from_secs(15);
+
     while Instant::now() < end {
         if ok() {
             return;
         }
+
         std::thread::sleep(Duration::from_millis(100));
     }
+
     panic!("timed out waiting for {what}");
 }
 
@@ -2541,6 +2581,7 @@ fn a_branch_is_created_over_http_from_a_name_and_can_be_served() {
     assert!(dir.path().join("s.exp.mq-db").exists());
 
     assert_eq!(create("exp").0, 409);
+
     for bad in ["", "../x", "a/b", "a.b", &"x".repeat(65)] {
         assert_eq!(create(bad).0, 400, "{bad:?}");
     }

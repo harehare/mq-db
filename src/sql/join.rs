@@ -120,9 +120,11 @@ pub(super) fn cross_join(left: Vec<Row>, right: Vec<Row>) -> Result<Vec<Row>, Mq
             if limits::stop() {
                 limits::check()?;
             }
+
             out.push(combine_rows(l, r));
         }
     }
+
     Ok(out)
 }
 
@@ -151,11 +153,13 @@ impl<'e> HashProbe<'e> {
     ) -> Self {
         let right_key = CompiledExpr::new(right_key_expr, right_cols);
         let mut buckets: FxHashMap<JoinKey, Vec<usize>> = FxHashMap::default();
+
         for (i, r) in right.iter().enumerate() {
             if let Some(key) = value_join_key(&right_key.eval(r)) {
                 buckets.entry(key).or_default().push(i);
             }
         }
+
         let columns = combined_columns(left_cols, right_cols);
         Self {
             left_key: CompiledExpr::new(left_key_expr, left_cols),
@@ -190,7 +194,9 @@ impl<'e> HashProbe<'e> {
                 if limits::stop() {
                     return ControlFlow::Break(());
                 }
+
                 combine_into(&mut self.scratch, l, &self.right[i]);
+
                 if self.predicate.is_truthy(&self.scratch) {
                     matched = true;
                     emit(&self.scratch)?;
@@ -200,6 +206,7 @@ impl<'e> HashProbe<'e> {
         if self.outer && !matched {
             emit(&null_extend_row(l, &self.ext))?;
         }
+
         ControlFlow::Continue(())
     }
 }
@@ -221,10 +228,12 @@ pub(super) fn hash_equi_join(
         if !outer {
             return Ok(Vec::new());
         }
+
         limits::check_rows(left.len())?;
         let ext = null_extended_columns(first_l, right_cols);
         return Ok(left.iter().map(|l| null_extend_row(l, &ext)).collect());
     }
+
     let right_cols_arc = Arc::clone(&right[0].columns);
     let mut probe = HashProbe::new(
         &first_l.columns,
@@ -236,11 +245,13 @@ pub(super) fn hash_equi_join(
         outer,
     );
     let mut out = Vec::new();
+
     for l in &left {
         let mut capped = Ok(());
         let _ = probe.probe(l, &mut |row| {
             out.push(row.clone());
             capped = limits::check_rows(out.len());
+
             if capped.is_ok() {
                 ControlFlow::Continue(())
             } else {
@@ -248,9 +259,11 @@ pub(super) fn hash_equi_join(
             }
         });
         capped?;
+
         if limits::stop() {
             limits::check()?;
         }
     }
+
     Ok(out)
 }

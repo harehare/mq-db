@@ -13,6 +13,7 @@ fuzz_target!(|sql: &str| {
     if parsed.touches_files() || parsed.is_transaction_control() {
         return;
     }
+
     let mut store = DocumentStore::new();
     store.add_str(DOC).unwrap();
     for setup in [

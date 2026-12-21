@@ -127,6 +127,7 @@ const MIN_SET_SIZE: usize = 32;
 fn compile<'e>(expr: &'e Expr, columns: &[String]) -> Node<'e> {
     let sub = |e: &'e Expr| Box::new(compile(e, columns));
     let col = |found: Option<usize>| found.map_or(Node::Lit(Value::Null), Node::Col);
+
     match expr {
         Expr::Value(v) => Node::Lit(eval_sql_value(&v.value)),
         Expr::Identifier(i) => col(resolve_column(columns, &i.value)),
@@ -239,9 +240,11 @@ fn compile<'e>(expr: &'e Expr, columns: &[String]) -> Node<'e> {
         } => Node::RLike(sub(expr), sub(pattern), *negated),
         Expr::Function(f) => {
             let name = function_name(f).to_ascii_lowercase();
+
             if is_aggregate_name(&name) {
                 return Node::Lit(Value::Int(1));
             }
+
             let alias = matches!(name.as_str(), "match" | "score" | "bm25")
                 .then(|| first_arg_alias(f))
                 .flatten();
@@ -287,6 +290,7 @@ impl Node<'_> {
             Node::InSet(e, set, negated) => {
                 let val = e.eval(row);
                 let found = !val.is_null() && set_key(&val).is_some_and(|k| set.contains(&k));
+
                 if found {
                     Value::Bool(!*negated)
                 } else if val.is_null() || set.contains(&SetKey::Null) {
@@ -309,6 +313,7 @@ impl Node<'_> {
             Node::Cast(e, ty) => eval_cast(e.eval(row), ty),
             Node::Case(operand, whens, else_result) => {
                 let operand = operand.as_ref().map(|o| o.eval(row));
+
                 for (cond, result) in whens {
                     let matched = match &operand {
                         Some(ov) => !ov.is_null() && ov.sql_eq(&cond.eval(row)),
@@ -339,9 +344,11 @@ impl Node<'_> {
                 characters,
             } => {
                 let value = expr.eval(row);
+
                 if value.as_str().is_none() {
                     return Value::Null;
                 }
+
                 let what = what.as_ref().map(|w| w.eval(row));
                 let characters = if what.is_none() {
                     characters
@@ -354,9 +361,11 @@ impl Node<'_> {
             }
             Node::Substring(e, from, take) => {
                 let value = e.eval(row);
+
                 if value.as_str().is_none() {
                     return Value::Null;
                 }
+
                 substring_value(
                     &value,
                     from.as_ref().map(|f| f.eval(row)),
@@ -392,18 +401,22 @@ fn not_value(v: &Value) -> Value {
 /// `AND`, skipping the right side when the left is false.
 fn and_values(l: &Value, r: impl FnOnce() -> Value) -> Value {
     let l = truth(l);
+
     if l == Some(false) {
         return Value::Bool(false);
     }
+
     from_truth(and3(l, truth(&r())))
 }
 
 /// `OR`, skipping the right side when the left is true.
 fn or_values(l: &Value, r: impl FnOnce() -> Value) -> Value {
     let l = truth(l);
+
     if l == Some(true) {
         return Value::Bool(true);
     }
+
     let r = truth(&r());
     from_truth(match (l, r) {
         (_, Some(true)) => Some(true),
@@ -425,6 +438,7 @@ fn like_values(val: &Value, pat: &Value, negated: bool, escape: Option<char>) ->
     if val.is_null() || pat.is_null() {
         return Value::Null;
     }
+
     match (val, pat) {
         (Value::Str(s), Value::Str(p)) => Value::Bool(like_match_str(s, p, escape) != negated),
         _ => Value::Bool(false),
@@ -435,6 +449,7 @@ fn rlike_values(val: &Value, pat: &Value, negated: bool) -> Value {
     if val.is_null() || pat.is_null() {
         return Value::Null;
     }
+
     match (val, pat) {
         (Value::Str(s), Value::Str(p)) => {
             Value::Bool(compile_regex(p).is_some_and(|re| re.is_match(s)) != negated)
@@ -502,6 +517,7 @@ fn substring_value(v: &Value, from: Option<Value>, take: Option<Value>) -> Value
     if start_0based >= chars.len() || end_0based <= start_0based {
         return Value::str(String::new());
     }
+
     Value::str(chars[start_0based..end_0based].iter().collect::<String>())
 }
 
@@ -510,9 +526,11 @@ fn position_value(needle: &Value, haystack: &Value) -> Value {
         (Some(needle), Some(haystack)) => {
             let hay_chars: Vec<char> = haystack.chars().collect();
             let needle_chars: Vec<char> = needle.chars().collect();
+
             if needle_chars.is_empty() || needle_chars.len() > hay_chars.len() {
                 return Value::Int(0);
             }
+
             hay_chars
                 .windows(needle_chars.len())
                 .position(|w| w == needle_chars.as_slice())
@@ -543,6 +561,7 @@ fn ceil_floor_value(v: &Value, field: &CeilFloorKind, is_ceil: bool) -> Value {
         scaled.floor()
     };
     let result = rounded / factor;
+
     if scale <= 0 && result.fract() == 0.0 {
         Value::Int(result as i64)
     } else {
@@ -566,6 +585,7 @@ fn binary_values(op: &BinaryOperator, l: Value, r: Value) -> Value {
         return Value::Null;
     }
     let cmp = |f: fn(std::cmp::Ordering) -> bool| Value::Bool(l.cmp_val(&r).is_some_and(f));
+
     match op {
         BinaryOperator::Eq => Value::Bool(l.sql_eq(&r)),
         BinaryOperator::NotEq => Value::Bool(!l.sql_eq(&r)),
@@ -585,6 +605,7 @@ fn binary_values(op: &BinaryOperator, l: Value, r: Value) -> Value {
         },
         BinaryOperator::Divide => {
             let (l, r) = (numeric(l), numeric(r));
+
             match (&l, &r) {
                 (Value::Int(a), Value::Int(b)) if *b != 0 => Value::Int(a / b),
                 _ => match (l.as_f64(), r.as_f64()) {
@@ -606,6 +627,7 @@ fn eval_cast(v: Value, ty: &DataType) -> Value {
     if matches!(v, Value::Null) {
         return v;
     }
+
     match ty {
         DataType::Int(_)
         | DataType::Integer(_)
@@ -686,6 +708,7 @@ fn arith_op(
     flt_f: impl Fn(f64, f64) -> f64,
 ) -> Value {
     let (lv, rv) = (numeric(lv), numeric(rv));
+
     match (&lv, &rv) {
         (Value::Int(a), Value::Int(b)) => Value::Int(int_f(*a, *b)),
         _ => match (lv.as_f64(), rv.as_f64()) {
@@ -720,6 +743,7 @@ fn first_arg_alias(f: &Function) -> Option<String> {
 /// read for `match`, `score` and `bm25`).
 fn call_function_aliased(f: &Function, alias: Option<&str>, args: &[Value]) -> Value {
     let name = function_name(f);
+
     if name.eq_ignore_ascii_case("match") || name.eq_ignore_ascii_case("score") {
         let _scope = alias
             .and_then(|alias| QUERY_TABLE_TOKENIZERS.with(|m| m.borrow().get(alias).copied()))
@@ -748,14 +772,17 @@ pub(super) fn retain_matching(rows: &mut Vec<Row>, pred: &Expr) {
 /// item is `NULL`, and false for an empty list.
 pub(super) fn in_values(val: &Value, items: impl Iterator<Item = Value>, negated: bool) -> Value {
     let (mut any, mut unknown) = (false, false);
+
     for item in items {
         any = true;
+
         if item.is_null() || val.is_null() {
             unknown = true;
         } else if item.sql_eq(val) {
             return Value::Bool(!negated);
         }
     }
+
     if any && unknown {
         Value::Null
     } else {

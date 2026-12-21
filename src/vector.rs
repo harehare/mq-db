@@ -106,11 +106,13 @@ pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
     let (chunks_a, rest_a) = a.as_chunks::<8>();
     let (chunks_b, rest_b) = b.as_chunks::<8>();
     let mut acc = [0.0f32; 8];
+
     for (x, y) in chunks_a.iter().zip(chunks_b) {
         for i in 0..8 {
             acc[i] += x[i] * y[i];
         }
     }
+
     let tail: f32 = rest_a.iter().zip(rest_b).map(|(x, y)| x * y).sum();
     acc.iter().sum::<f32>() + tail
 }
@@ -123,10 +125,22 @@ pub fn parse_vector_text(text: &str) -> Option<Vec<f32>> {
 /// Unit-length `v`; `None` if empty, zero or non-finite.
 pub fn normalized(v: &[f32]) -> Option<Vec<f32>> {
     let norm = dot(v, v).sqrt();
+
     if v.is_empty() || !norm.is_finite() || norm == 0.0 {
         return None;
     }
+
     Some(v.iter().map(|x| x / norm).collect())
+}
+
+/// A corrupt-index error.
+fn corrupt(msg: &str) -> MqdbError {
+    MqdbError::Storage(format!("corrupt vector index: {msg}"))
+}
+
+/// The decoder only fails while reading by running out of bytes.
+fn truncated(_: MqdbError) -> MqdbError {
+    corrupt("truncated")
 }
 
 impl HnswIndex {
@@ -192,6 +206,7 @@ impl HnswIndex {
         if vector.len() != self.dim {
             return false;
         }
+
         let Some(query) = normalized(vector) else {
             return false;
         };
@@ -208,42 +223,54 @@ impl HnswIndex {
         };
 
         let mut ep = entry;
+
         for l in (level + 1..=self.max_level).rev() {
             ep = self.greedy(&query, ep, l);
         }
+
         let mut eps = vec![ep];
+
         for l in (0..=level.min(self.max_level)).rev() {
             let found = self.search_layer(&query, &eps, self.params.ef_construction, l);
             let chosen = self.select_neighbors(&found, self.params.m);
             self.links[id as usize][l] = chosen.clone();
+
             for &nb in &chosen {
                 self.links[nb as usize][l].push(id);
+
                 if self.links[nb as usize][l].len() > self.max_links(l) {
                     self.prune(nb, l);
                 }
             }
+
             eps = found.iter().map(|c| c.id).collect();
         }
+
         if level > self.max_level {
             self.max_level = level;
             self.entry = Some(id);
         }
+
         true
     }
 
     /// Walks to the neighbour closest to `query` until none is closer.
     fn greedy(&self, query: &[f32], mut cur: u32, level: usize) -> u32 {
         let mut best = self.dist_to(query, cur);
+
         loop {
             let mut moved = false;
+
             for &nb in &self.links[cur as usize][level] {
                 let d = self.dist_to(query, nb);
+
                 if d < best {
                     best = d;
                     cur = nb;
                     moved = true;
                 }
             }
+
             if !moved {
                 return cur;
             }
@@ -256,6 +283,7 @@ impl HnswIndex {
         // Min-heap of nodes still to expand, max-heap of the best `ef` found.
         let mut frontier: BinaryHeap<std::cmp::Reverse<Candidate>> = BinaryHeap::new();
         let mut best: BinaryHeap<Candidate> = BinaryHeap::new();
+
         for &e in eps {
             let c = Candidate {
                 dist: self.dist_to(query, e),
@@ -264,14 +292,17 @@ impl HnswIndex {
             frontier.push(std::cmp::Reverse(c));
             best.push(c);
         }
+
         while let Some(std::cmp::Reverse(cur)) = frontier.pop() {
             if best.len() >= ef && cur.dist > best.peek().map_or(f32::INFINITY, |c| c.dist) {
                 break;
             }
+
             for &nb in &self.links[cur.id as usize][level] {
                 if !visited.insert(nb) {
                     continue;
                 }
+
                 let c = Candidate {
                     dist: self.dist_to(query, nb),
                     id: nb,
@@ -279,12 +310,14 @@ impl HnswIndex {
                 if best.len() < ef || c.dist < best.peek().map_or(f32::INFINITY, |w| w.dist) {
                     frontier.push(std::cmp::Reverse(c));
                     best.push(c);
+
                     if best.len() > ef {
                         best.pop();
                     }
                 }
             }
         }
+
         best.into_sorted_vec()
     }
 
@@ -292,10 +325,12 @@ impl HnswIndex {
     fn select_neighbors(&self, candidates: &[Candidate], m: usize) -> Vec<u32> {
         let mut kept: Vec<Candidate> = Vec::with_capacity(m);
         let mut rejected: Vec<Candidate> = Vec::new();
+
         for &c in candidates {
             if kept.len() >= m {
                 break;
             }
+
             let diverse = kept
                 .iter()
                 .all(|k| c.dist < 1.0 - dot(self.vector(c.id), self.vector(k.id)));
@@ -305,12 +340,15 @@ impl HnswIndex {
                 rejected.push(c);
             }
         }
+
         for c in rejected {
             if kept.len() >= m {
                 break;
             }
+
             kept.push(c);
         }
+
         kept.into_iter().map(|c| c.id).collect()
     }
 
@@ -338,13 +376,16 @@ impl HnswIndex {
         if query.len() != self.dim || k == 0 {
             return Vec::new();
         }
+
         let Some(query) = normalized(query) else {
             return Vec::new();
         };
         let mut ep = entry;
+
         for l in (1..=self.max_level).rev() {
             ep = self.greedy(&query, ep, l);
         }
+
         self.search_layer(&query, &[ep], ef.max(k), 0)
             .into_iter()
             .take(k)
@@ -371,102 +412,122 @@ impl HnswIndex {
         out.put_len_u32(self.keys.len(), "node count");
         out.put_u32(self.entry.unwrap_or(NO_ENTRY));
         out.put_len_u32(self.max_level, "max level");
+
         for &k in &self.keys {
             out.put_u32(k);
         }
+
         for &x in &self.vectors {
             out.put_f32(x);
         }
+
         for node in &self.links {
             out.put_len_u8(node.len(), "node levels");
+
             for level in node {
                 out.put_len_u16(level.len(), "neighbours");
+
                 for &nb in level {
                     out.put_u32(nb);
                 }
             }
         }
+
         out
     }
 
     /// Parses [`HnswIndex::to_bytes`] output (trailing padding ignored), rejecting
     /// inconsistencies.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, MqdbError> {
-        fn bad(msg: &str) -> MqdbError {
-            MqdbError::Storage(format!("corrupt vector index: {msg}"))
-        }
-        // The decoder only fails here by running out of bytes.
-        fn short(_: MqdbError) -> MqdbError {
-            bad("truncated")
+        let mut r = Decoder::new(bytes);
+
+        if !r.read_magic(MAGIC).map_err(truncated)? {
+            return Err(corrupt("bad magic"));
         }
 
-        let mut r = Decoder::new(bytes);
-        if !r.read_magic(MAGIC).map_err(short)? {
-            return Err(bad("bad magic"));
+        if r.read_u8().map_err(truncated)? != FORMAT_VERSION {
+            return Err(corrupt("unsupported version"));
         }
-        if r.read_u8().map_err(short)? != FORMAT_VERSION {
-            return Err(bad("unsupported version"));
-        }
-        let dim = r.read_u32().map_err(short)? as usize;
-        let m = r.read_u32().map_err(short)? as usize;
-        let ef_construction = r.read_u32().map_err(short)? as usize;
-        let n = r.read_u32().map_err(short)? as usize;
-        let entry = r.read_u32().map_err(short)?;
-        let max_level = r.read_u32().map_err(short)? as usize;
+
+        let dim = r.read_u32().map_err(truncated)? as usize;
+        let m = r.read_u32().map_err(truncated)? as usize;
+        let ef_construction = r.read_u32().map_err(truncated)? as usize;
+        let n = r.read_u32().map_err(truncated)? as usize;
+        let entry = r.read_u32().map_err(truncated)?;
+        let max_level = r.read_u32().map_err(truncated)? as usize;
+
         if dim == 0 || !(2..=MAX_M).contains(&m) || max_level > 32 {
-            return Err(bad("invalid header"));
+            return Err(corrupt("invalid header"));
         }
+
         // Check the size before allocating.
         let need = n
             .checked_mul(4 + dim * 4)
-            .ok_or_else(|| bad("size overflow"))?;
+            .ok_or_else(|| corrupt("size overflow"))?;
         if r.remaining() < need {
-            return Err(bad("truncated"));
+            return Err(corrupt("truncated"));
         }
+
         if (entry == NO_ENTRY) != (n == 0) || (entry != NO_ENTRY && entry as usize >= n) {
-            return Err(bad("invalid entry point"));
+            return Err(corrupt("invalid entry point"));
         }
 
         let mut keys = Vec::with_capacity(n);
+
         for _ in 0..n {
-            keys.push(r.read_u32().map_err(short)?);
+            keys.push(r.read_u32().map_err(truncated)?);
         }
+
         let mut vectors = Vec::with_capacity(n * dim);
+
         for _ in 0..n * dim {
-            vectors.push(r.read_f32().map_err(short)?);
+            vectors.push(r.read_f32().map_err(truncated)?);
         }
+
         let mut links = Vec::with_capacity(n);
+
         for _ in 0..n {
-            let levels = r.read_u8().map_err(short)? as usize;
+            let levels = r.read_u8().map_err(truncated)? as usize;
+
             if levels == 0 || levels > max_level + 1 {
-                return Err(bad("invalid node level"));
+                return Err(corrupt("invalid node level"));
             }
+
             let mut node = Vec::with_capacity(levels);
+
             for _ in 0..levels {
-                let count = r.read_u16().map_err(short)? as usize;
+                let count = r.read_u16().map_err(truncated)? as usize;
                 let mut level = Vec::with_capacity(count);
+
                 for _ in 0..count {
-                    let nb = r.read_u32().map_err(short)?;
+                    let nb = r.read_u32().map_err(truncated)?;
+
                     if nb as usize >= n {
-                        return Err(bad("neighbour out of range"));
+                        return Err(corrupt("neighbour out of range"));
                     }
+
                     level.push(nb);
                 }
+
                 node.push(level);
             }
+
             links.push(node);
         }
+
         // A link on level L must point at a node that has that level.
         for node in &links {
             for (l, level) in node.iter().enumerate() {
                 if level.iter().any(|&nb| links[nb as usize].len() <= l) {
-                    return Err(bad("link to a node missing that level"));
+                    return Err(corrupt("link to a node missing that level"));
                 }
             }
         }
+
         if entry != NO_ENTRY && links[entry as usize].len() != max_level + 1 {
-            return Err(bad("entry point is not on the top level"));
+            return Err(corrupt("entry point is not on the top level"));
         }
+
         let mut seed = n as u64;
         Ok(Self {
             dim,

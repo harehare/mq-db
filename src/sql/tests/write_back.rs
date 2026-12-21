@@ -910,6 +910,7 @@ fn write_back_delete_of_any_single_block_removes_only_that_block() {
         .collect();
 
     let mut deleted = 0;
+
     for (i, (pre, block_type, content)) in blocks.iter().enumerate() {
         // A nested parent is only deletable together with its children.
         let has_children = baseline.documents()[0]
@@ -925,6 +926,7 @@ fn write_back_delete_of_any_single_block_removes_only_that_block() {
         if has_children {
             continue;
         }
+
         let dir = tempfile::tempdir().unwrap();
         let path = write_md(&dir, "doc.md", md);
         let mut store = DocumentStore::new();
@@ -952,6 +954,7 @@ fn write_back_delete_of_any_single_block_removes_only_that_block() {
             std::fs::read_to_string(&path).unwrap()
         );
     }
+
     assert!(deleted >= 12, "only {deleted} blocks were exercised");
 }
 
@@ -1101,9 +1104,11 @@ fn write_back_over_several_files_is_all_or_nothing() {
     let result =
         store.execute_sql_mut("UPDATE blocks SET content = 'changed' WHERE content = 'shared'");
     std::fs::set_permissions(dir_b.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+
     if result.is_ok() {
         return; // running as root: directory permissions do not apply
     }
+
     assert_eq!(
         std::fs::read_to_string(&a).unwrap(),
         "# A\n\nshared\n",
@@ -1188,9 +1193,11 @@ fn write_back_in_an_unreadable_directory_fails_without_changing_the_file() {
     std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o300)).unwrap();
     let res = store.execute_sql_mut("UPDATE blocks SET content = 'New' WHERE content = 'Body'");
     std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+
     if res.is_ok() {
         return; // root ignores directory modes
     }
+
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "# A\n\nBody\n");
 }
 
@@ -1276,12 +1283,14 @@ mod write_back_props {
 
             let mut expected = blocks.clone();
             let mut visibles = Vec::new();
+
             for &i in &chosen {
                 let visible = blocks[i].trim_start_matches(['#', '-', ' ']).to_string();
                 let prefix = &blocks[i][..blocks[i].len() - visible.len()];
                 expected[i] = format!("{prefix}NEW");
                 visibles.push(format!("'{visible}'"));
             }
+
             let sql = format!(
                 "UPDATE blocks SET content = 'NEW' WHERE content IN ({})",
                 visibles.join(", ")

@@ -92,9 +92,11 @@ fn table_segments_rewrite_only_what_changed() {
     let (dir3, segs3) = storage.write_table_segments(&rows, &dirty).unwrap();
     assert!(storage.num_pages() - before < full / 4);
     assert_eq!(segs3.len(), segs2.len());
+
     for (i, (a, b)) in segs3.iter().zip(&segs2).enumerate() {
         assert_eq!(a == b, i != hit);
     }
+
     let (read, _) = storage.read_table(dir3, rows.len() as u32, 2).unwrap();
     assert_eq!(read, rows);
 

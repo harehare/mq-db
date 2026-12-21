@@ -30,9 +30,11 @@ pub fn parse_traceparent(value: &str) -> Option<TraceContext> {
     if version == "00" && parts.next().is_some() {
         return None;
     }
+
     if trace.bytes().all(|b| b == b'0') || parent.bytes().all(|b| b == b'0') {
         return None;
     }
+
     Some(TraceContext {
         trace_id: trace.to_string(),
         parent_id: parent.to_string(),
@@ -88,15 +90,19 @@ pub fn render(at: SystemTime, e: &Entry<'_>, slow: bool) -> String {
         v["trace_id"] = t.trace_id.clone().into();
         v["parent_span_id"] = t.parent_id.clone().into();
     }
+
     if let Some(k) = e.key_id {
         v["key_id"] = k.into();
     }
+
     if let Some(f) = e.auth_failure {
         v["reason"] = f.reason().into();
+
         if let AuthFailure::InsufficientScope(scope) = f {
             v["missing_scope"] = scope.into();
         }
     }
+
     v.to_string()
 }
 

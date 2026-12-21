@@ -28,23 +28,28 @@ fn doc(i: usize) -> String {
     );
     for s in 0..6 {
         out.push_str(&format!("\n## Section {s} {}\n\n", word(&mut seed)));
+
         for _ in 0..3 {
             let para: Vec<&str> = (0..40).map(|_| word(&mut seed)).collect();
             out.push_str(&para.join(" "));
             out.push_str("\n\n");
         }
+
         if s % 2 == 0 {
             out.push_str("```rust\nfn f() {}\n```\n");
         }
     }
+
     out
 }
 
 fn build_store() -> DocumentStore {
     let mut store = DocumentStore::new();
+
     for i in 0..DOCS {
         store.add_str(&doc(i)).unwrap();
     }
+
     store
 }
 
@@ -53,9 +58,11 @@ fn bench(c: &mut Criterion) {
     c.bench_function("index_2k_docs", |b| {
         b.iter(|| {
             let mut store = DocumentStore::new();
+
             for d in &docs {
                 store.add_str(d).unwrap();
             }
+
             black_box(store)
         })
     });
@@ -172,6 +179,7 @@ fn vector_store(indexed: bool) -> (DocumentStore, String) {
         .execute("CREATE TABLE emb (id TEXT, v TEXT)")
         .unwrap();
     let mut query = String::new();
+
     for chunk in (0..N).collect::<Vec<_>>().chunks(1000) {
         let rows: Vec<String> = chunk
             .iter()
@@ -184,6 +192,7 @@ fn vector_store(indexed: bool) -> (DocumentStore, String) {
                 if i == 5000 {
                     query = format!("[{}]", v.join(","));
                 }
+
                 format!("('{i}', '[{}]')", v.join(","))
             })
             .collect();
@@ -191,11 +200,13 @@ fn vector_store(indexed: bool) -> (DocumentStore, String) {
             .execute(&format!("INSERT INTO emb VALUES {}", rows.join(",")))
             .unwrap();
     }
+
     if indexed {
         engine
             .execute("CREATE INDEX emb_hnsw ON emb USING hnsw (v)")
             .unwrap();
     }
+
     drop(engine);
     (store, query)
 }

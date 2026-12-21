@@ -25,6 +25,7 @@ const COLUMNS: [&str; 10] = [
 pub(super) fn summarize_query(target: &str) -> String {
     let target = target.trim();
     let upper = target.to_ascii_uppercase();
+
     if upper.starts_with("SELECT") || upper.starts_with("WITH") || target.starts_with('(') {
         target.to_string()
     } else {
@@ -79,16 +80,21 @@ fn summarize_column<'v>(name: &str, values: impl Iterator<Item = &'v Value>) -> 
     let mut freq: FxHashMap<ValueKey, (usize, &Value)> = FxHashMap::default();
     let mut types: Vec<&'static str> = Vec::new();
     let (mut sum, mut numeric) = (0.0, 0usize);
+
     for v in values {
         count += 1;
+
         if v.is_null() {
             nulls += 1;
             continue;
         }
+
         let t = type_name(v);
+
         if !types.contains(&t) {
             types.push(t);
         }
+
         if let Some(x) = matches!(v, Value::Int(_) | Value::Float(_))
             .then(|| v.as_f64())
             .flatten()
@@ -99,11 +105,14 @@ fn summarize_column<'v>(name: &str, values: impl Iterator<Item = &'v Value>) -> 
         if min.is_none_or(|m| v.sort_cmp(m).is_lt()) {
             min = Some(v);
         }
+
         if max.is_none_or(|m| v.sort_cmp(m).is_gt()) {
             max = Some(v);
         }
+
         freq.entry(value_key(v)).or_insert((0, v)).0 += 1;
     }
+
     let column_type = match types.as_slice() {
         [] => "null",
         [t] => t,

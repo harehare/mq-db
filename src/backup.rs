@@ -129,14 +129,18 @@ pub fn take_backup(db: &Path, dir: &Path) -> Result<BackupInfo, MqdbError> {
             "a branch shares pages with its base and cannot be backed up as a file; vacuum it into a standalone store first",
         ));
     }
+
     fs::create_dir_all(dir)?;
+
     for attempt in 0..30 {
         let before = Storage::peek_commit(db)?;
+
         if !before.file_version.is_current() {
             return Err(err(
                 "backup needs the current file format; run any command on it with `--yes` to migrate it first",
             ));
         }
+
         let millis = now_millis();
         let name = base_name(millis, before.generation);
         let tmp = dir.join(format!(".{name}.tmp"));
@@ -161,6 +165,7 @@ pub fn take_backup(db: &Path, dir: &Path) -> Result<BackupInfo, MqdbError> {
                 fsio::write_all(&out, &buf[..n])?;
                 left -= n as u64;
             }
+
             fsio::sync_all(&out)?;
             (total, hex(&h.finalize()))
         };
@@ -214,6 +219,7 @@ pub fn take_backup(db: &Path, dir: &Path) -> Result<BackupInfo, MqdbError> {
         sync_dir(dir)?;
         return Ok(info);
     }
+
     Err(err(
         "the store kept changing while it was being copied; try again",
     ))
@@ -246,12 +252,14 @@ fn log_sources(db: &Path) -> Vec<PathBuf> {
         if let Ok(rd) = fs::read_dir(dir) {
             for e in rd.flatten() {
                 let n = e.file_name().to_string_lossy().into_owned();
+
                 if n.starts_with(&prefix) && n.ends_with(".old") {
                     v.push(e.path());
                 }
             }
         }
     }
+
     v.retain(|p| p.exists());
     v
 }
@@ -280,6 +288,7 @@ pub fn archive_wal(db: &Path, dir: &Path) -> Result<Vec<ArchivedLog>, MqdbError>
         tests::pause_after_scan();
         let have = if mirror.exists() {
             let h = wal::read_header(&mirror)?;
+
             if h != header {
                 return Err(err(format!(
                     "{} is a different log than {}",
@@ -287,13 +296,16 @@ pub fn archive_wal(db: &Path, dir: &Path) -> Result<Vec<ArchivedLog>, MqdbError>
                     src.display()
                 )));
             }
+
             let len = drop_unwritten_tail(&held, &src, &mirror)?;
+
             if len > end {
                 return Err(err(format!(
                     "the archived log {} is longer than its source",
                     mirror.display()
                 )));
             }
+
             // The overlap must be identical, or the archive is not a prefix of the log.
             let probe = len.min(4096);
             let (mut a, mut b) = (vec![0u8; probe as usize], vec![0u8; probe as usize]);
@@ -303,6 +315,7 @@ pub fn archive_wal(db: &Path, dir: &Path) -> Result<Vec<ArchivedLog>, MqdbError>
             let mut s = &held;
             s.seek(SeekFrom::Start(len - probe))?;
             s.read_exact(&mut b)?;
+
             if a != b {
                 return Err(err(format!(
                     "{} does not continue {}",
@@ -310,6 +323,7 @@ pub fn archive_wal(db: &Path, dir: &Path) -> Result<Vec<ArchivedLog>, MqdbError>
                     mirror.display()
                 )));
             }
+
             len
         } else {
             0
@@ -325,6 +339,7 @@ pub fn archive_wal(db: &Path, dir: &Path) -> Result<Vec<ArchivedLog>, MqdbError>
                 mirror.clone()
             };
             let mut options = crate::wal::private_options();
+
             if have == 0 {
                 options.write(true).create(true).truncate(true);
             } else {
@@ -333,13 +348,16 @@ pub fn archive_wal(db: &Path, dir: &Path) -> Result<Vec<ArchivedLog>, MqdbError>
             let out = fsio::open(&options, &target)?;
             fsio::copy(&mut chunk, &out)?;
             fsio::sync_all(&out)?;
+
             if have == 0 {
                 fsio::rename(&target, &mirror)?;
             }
         }
+
         sync_dir(&wal_dir)?;
         done.push(describe_log(&mirror)?);
     }
+
     Ok(done)
 }
 
@@ -362,9 +380,11 @@ fn drop_unwritten_tail(source: &File, src: &Path, mirror: &Path) -> Result<u64, 
     let mut groups = wal::Groups::open(mirror)?;
     while groups.next_group().is_some() {}
     let good = groups.committed_end;
+
     if good >= len || source.metadata()?.len() < len {
         return Ok(len);
     }
+
     let read_tail = |mut f: &File| -> std::io::Result<Vec<u8>> {
         let mut tail = vec![0u8; (len - good) as usize];
         f.seek(SeekFrom::Start(good))?;
@@ -372,6 +392,7 @@ fn drop_unwritten_tail(source: &File, src: &Path, mirror: &Path) -> Result<u64, 
         Ok(tail)
     };
     let (ours, theirs) = (read_tail(&File::open(mirror)?)?, read_tail(source)?);
+
     if ours.iter().zip(&theirs).any(|(a, b)| a != b && *a != 0) {
         return Err(err(format!(
             "{} does not continue {}",
@@ -379,6 +400,7 @@ fn drop_unwritten_tail(source: &File, src: &Path, mirror: &Path) -> Result<u64, 
             mirror.display()
         )));
     }
+
     let f = fsio::open(fs::OpenOptions::new().write(true), mirror)?;
     fsio::set_len(&f, good)?;
     fsio::sync_all(&f)?;
@@ -395,15 +417,18 @@ fn describe_log(path: &Path) -> Result<ArchivedLog, MqdbError> {
     let header = g.header;
     let (mut first, mut last, mut commits) = (None, None::<(Generation, u64)>, 0u64);
     let mut expect = next_generation(header.base_generation)?;
+
     while let Some(group) = g.next_group() {
         if group.commit.generation != expect {
             break; // a gap ends the usable chain
         }
+
         expect = next_generation(expect)?;
         commits += 1;
         first.get_or_insert((group.commit.generation, group.commit.unix_millis));
         last = Some((group.commit.generation, group.commit.unix_millis));
     }
+
     Ok(ArchivedLog {
         timeline: header.timeline.to_string(),
         base_generation: header.base_generation,
@@ -425,6 +450,7 @@ pub struct Listing {
 
 pub fn list_backups(dir: &Path) -> Result<Listing, MqdbError> {
     let mut bases = Vec::new();
+
     for e in fs::read_dir(dir)? {
         let p = e?.path();
         let n = p
@@ -437,8 +463,10 @@ pub fn list_backups(dir: &Path) -> Result<Listing, MqdbError> {
             bases.push(info);
         }
     }
+
     bases.sort_by_key(|b| (b.taken_unix_millis, b.generation));
     let mut logs = Vec::new();
+
     if let Ok(rd) = fs::read_dir(dir.join("wal")) {
         for e in rd.flatten() {
             if e.path().extension().is_some_and(|x| x == "wal") {
@@ -446,6 +474,7 @@ pub fn list_backups(dir: &Path) -> Result<Listing, MqdbError> {
             }
         }
     }
+
     logs.sort_by(|a, b| {
         (a.first_taken_at.clone(), &a.timeline).cmp(&(b.first_taken_at.clone(), &b.timeline))
     });
@@ -564,6 +593,7 @@ struct Plan {
 fn plan(dir: &Path, target: Target) -> Result<Plan, MqdbError> {
     let listing = list_backups(dir)?;
     let mut best: Option<Plan> = None;
+
     for base in listing.bases.iter().filter(|b| target.admits_base(b)) {
         let mut p = Plan {
             base: base.clone(),
@@ -578,21 +608,26 @@ fn plan(dir: &Path, target: Target) -> Result<Plan, MqdbError> {
             if path.exists() && crate::storage::log_continues_store(&path, &dir.join(&base.file)) {
                 let mut g = wal::Groups::open(&path)?;
                 let mut expect = next_generation(base.generation)?;
+
                 while let Some(group) = g.next_group() {
                     if group.commit.generation < expect {
                         continue; // already in the base
                     }
+
                     if group.commit.generation != expect || !target.admits_commit(&group.commit) {
                         break;
                     }
+
                     expect = next_generation(expect)?;
                     p.commits += 1;
                     p.generation = group.commit.generation;
                     p.reached_millis = group.commit.unix_millis;
                 }
+
                 p.log = Some(path);
             }
         }
+
         // Generations restart per timeline, so only compare them for a generation
         // target; otherwise latest time wins, then newer base.
         let score = |p: &Plan| match target {
@@ -603,6 +638,7 @@ fn plan(dir: &Path, target: Target) -> Result<Plan, MqdbError> {
             best = Some(p);
         }
     }
+
     best.ok_or_else(|| match target {
         Target::Latest => err("the backup directory has no base backup"),
         _ => err("no base backup was taken before that point; the oldest one is newer"),
@@ -613,13 +649,17 @@ fn file_sha256(path: &Path) -> Result<String, MqdbError> {
     let mut f = File::open(path)?;
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
+
     loop {
         let n = f.read(&mut buf)?;
+
         if n == 0 {
             break;
         }
+
         h.update(&buf[..n]);
     }
+
     Ok(hex(&h.finalize()))
 }
 
@@ -632,15 +672,18 @@ pub fn restore(dir: &Path, target: Target, output: &Path) -> Result<RestoreRepor
             output.display()
         )));
     }
+
     let plan = plan(dir, target)?;
     let warnings = unreachable_logs(&list_backups(dir)?, target);
     let base_path = dir.join(&plan.base.file);
+
     if file_sha256(&base_path)? != plan.base.sha256 {
         return Err(err(format!(
             "{} does not match its recorded checksum",
             plan.base.file
         )));
     }
+
     let mut tmp_name = output.as_os_str().to_owned();
     tmp_name.push(".restoring");
     let tmp = PathBuf::from(tmp_name);
@@ -658,9 +701,11 @@ pub fn restore(dir: &Path, target: Target, output: &Path) -> Result<RestoreRepor
         fsio::copy(&mut File::open(&base_path)?, &f)?;
         let mut last_millis = plan.base.taken_unix_millis;
         let mut final_pages = plan.base.committed_pages;
+
         if let Some(log) = &plan.log {
             let mut g = wal::Groups::open(log)?;
             let mut applied = 0;
+
             while applied < plan.commits {
                 let group = g
                     .next_group()
@@ -668,10 +713,12 @@ pub fn restore(dir: &Path, target: Target, output: &Path) -> Result<RestoreRepor
                 if group.commit.generation <= plan.base.generation {
                     continue;
                 }
+
                 for (id, image) in &group.pages {
                     f.seek(SeekFrom::Start(u64::from(id.get()) * PAGE_SIZE as u64))?;
                     fsio::write_all(&f, &image[..])?;
                 }
+
                 f.seek(SeekFrom::Start(
                     u64::from(group.commit.slot.page().get()) * PAGE_SIZE as u64,
                 ))?;
@@ -681,23 +728,28 @@ pub fn restore(dir: &Path, target: Target, output: &Path) -> Result<RestoreRepor
                 applied += 1;
             }
         }
+
         fsio::set_len(&f, u64::from(final_pages) * PAGE_SIZE as u64)?;
         fsio::sync_all(&f)?;
         drop(f);
         let state = Storage::peek_commit(&tmp)?;
+
         if state.generation != plan.generation {
             return Err(err(format!(
                 "restored store is at generation {}, expected {}",
                 state.generation, plan.generation
             )));
         }
+
         let report = check_with(&tmp, false);
+
         if !report.ok {
             return Err(err(format!(
                 "restored store failed its check: {}",
                 report.problems.join("; ")
             )));
         }
+
         Ok((last_millis, u64::from(final_pages) * PAGE_SIZE as u64))
     })();
     let (last_millis, bytes) = match result {
@@ -709,9 +761,11 @@ pub fn restore(dir: &Path, target: Target, output: &Path) -> Result<RestoreRepor
     };
     let sha = file_sha256(&tmp)?;
     fsio::rename(&tmp, output)?;
+
     if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
         sync_dir(parent)?;
     }
+
     Ok(RestoreReport {
         output: output.display().to_string(),
         base: plan.base.file,
@@ -798,6 +852,7 @@ fn check_with(path: &Path, require_current: bool) -> CheckReport {
         )),
         Some(_) => {}
     }
+
     let commit = if r
         .store_format
         .and_then(FormatVersion::from_raw)
@@ -826,6 +881,7 @@ fn check_with(path: &Path, require_current: bool) -> CheckReport {
                     r.documents = Some(found.documents);
                     r.blocks = Some(found.blocks);
                 }
+
                 r.superblocks = found.superblocks;
                 r.reachable_pages = Some(found.reachable_pages);
                 r.unreachable_pages = Some(found.unreachable_pages);
@@ -835,6 +891,7 @@ fn check_with(path: &Path, require_current: bool) -> CheckReport {
             Err(e) => r.problems.push(format!("cannot read the contents: {e}")),
         }
     }
+
     check_wal(path, &mut r);
     r.ok = r.problems.is_empty();
     r
@@ -842,9 +899,11 @@ fn check_with(path: &Path, require_current: bool) -> CheckReport {
 
 fn check_wal(path: &Path, r: &mut CheckReport) {
     let wal_path = wal::path_for(path);
+
     if !wal_path.exists() {
         return;
     }
+
     match integrity::inspect_wal(path, &wal_path) {
         Ok(found) => {
             if found.state == "out_of_step" {
@@ -853,6 +912,7 @@ fn check_wal(path: &Path, r: &mut CheckReport) {
                         .into(),
                 );
             }
+
             r.problems.extend(found.problems);
             r.warnings.extend(found.warnings);
             r.wal = Some(WalStatus {

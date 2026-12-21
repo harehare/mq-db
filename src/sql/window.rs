@@ -23,6 +23,7 @@ pub(super) fn has_window_or_qualify(select: &Select, order_by: &Option<OrderBy>)
     if select.qualify.is_some() {
         return true;
     }
+
     let is_window = |e: &Expr| {
         if matches!(e, Expr::Function(f) if f.over.is_some()) {
             ControlFlow::Break(())
@@ -76,21 +77,26 @@ pub(super) fn apply(
             };
         }
     }
+
     let _ = visit_expressions_mut(&mut select.projection, &mut replace);
     let _ = visit_expressions_mut(&mut order_by, &mut replace);
     let _ = visit_expressions_mut(&mut select.qualify, &mut replace);
 
     // Includes hidden columns, even with no rows.
     let mut schema = rows.first().map_or(known_columns, |r| r.columns.to_vec());
+
     if !schema.is_empty() {
         schema.extend((0..calls.len()).map(|i| format!("{HIDDEN_PREFIX}{i}")));
     }
+
     if !calls.is_empty() && !rows.is_empty() {
         let base = Arc::clone(&rows[0].columns);
         let mut values: Vec<Vec<Value>> = Vec::with_capacity(calls.len());
+
         for f in &calls {
             values.push(compute(f, &named, &rows, &base)?);
         }
+
         let columns: Arc<[String]> = base
             .iter()
             .cloned()
@@ -104,11 +110,13 @@ pub(super) fn apply(
 
     if let Some(q) = select.qualify.take() {
         let q = resolve_aliases(q, &select.projection);
+
         if let Some(first) = rows.first() {
             let pred = CompiledExpr::new(&q, &Arc::clone(&first.columns));
             rows.retain(|row| pred.is_truthy(row));
         }
     }
+
     Ok((select, order_by, rows, schema))
 }
 
@@ -134,6 +142,7 @@ fn resolve_aliases(mut expr: Expr, projection: &[SelectItem]) -> Expr {
 
 fn named_windows(select: &Select) -> Result<FxHashMap<String, WindowSpec>, MqdbError> {
     let mut out: FxHashMap<String, WindowSpec> = FxHashMap::default();
+
     for def in &select.named_window {
         let spec = match &def.1 {
             NamedWindowExpr::WindowSpec(spec) => spec.clone(),
@@ -144,6 +153,7 @@ fn named_windows(select: &Select) -> Result<FxHashMap<String, WindowSpec>, MqdbE
         };
         out.insert(def.0.value.to_lowercase(), spec);
     }
+
     Ok(out)
 }
 
@@ -163,15 +173,19 @@ fn window_spec(
             // `OVER (w ORDER BY x)` extends a named window.
             Some(name) => {
                 let mut base = lookup(name)?;
+
                 if !spec.partition_by.is_empty() {
                     base.partition_by = spec.partition_by.clone();
                 }
+
                 if !spec.order_by.is_empty() {
                     base.order_by = spec.order_by.clone();
                 }
+
                 if spec.window_frame.is_some() {
                     base.window_frame = spec.window_frame.clone();
                 }
+
                 Ok(base)
             }
             None => Ok(spec.clone()),
@@ -205,6 +219,7 @@ fn partitions(spec: &WindowSpec, rows: &[Row], columns: &Arc<[String]>) -> Vec<P
         .collect();
     let mut groups: FxHashMap<Vec<ValueKey>, usize> = FxHashMap::default();
     let mut members: Vec<Vec<usize>> = Vec::new();
+
     for (i, row) in rows.iter().enumerate() {
         let key: Vec<Value> = part_exprs.iter().map(|e| e.eval(row)).collect();
         let g = *groups.entry(row_key(&key)).or_insert_with(|| {
@@ -235,10 +250,12 @@ fn partitions(spec: &WindowSpec, rows: &[Row], columns: &Arc<[String]>) -> Vec<P
                 for (k, (_, o)) in order_exprs.iter().enumerate() {
                     let (x, y) = (&keys[a][k], &keys[b][k]);
                     let ord = SortDir::new(o).cmp(x, y);
+
                     if ord.is_ne() {
                         return ord;
                     }
                 }
+
                 std::cmp::Ordering::Equal
             };
             order.sort_by(cmp);
@@ -246,15 +263,18 @@ fn partitions(spec: &WindowSpec, rows: &[Row], columns: &Arc<[String]>) -> Vec<P
             let mut peer_start = vec![0; n];
             let mut peer_end = vec![n; n];
             let mut start = 0;
+
             for pos in 1..=n {
                 if pos == n || cmp(&order[pos - 1], &order[pos]).is_ne() {
                     for p in start..pos {
                         peer_start[p] = start;
                         peer_end[p] = pos;
                     }
+
                     start = pos;
                 }
             }
+
             Partition {
                 order,
                 peer_end,
@@ -304,6 +324,7 @@ fn frame_bounds(
             }
             (WindowFrameBound::Preceding(Some(k)), WindowFrameUnits::Rows) => {
                 let k = usize::try_from(const_int(Some(k), 0)?).unwrap_or(0);
+
                 if is_start {
                     pos.saturating_sub(k)
                 } else {
@@ -312,6 +333,7 @@ fn frame_bounds(
             }
             (WindowFrameBound::Following(Some(k)), WindowFrameUnits::Rows) => {
                 let k = usize::try_from(const_int(Some(k), 0)?).unwrap_or(0);
+
                 if is_start {
                     (pos + k).min(n)
                 } else {
@@ -347,11 +369,14 @@ fn compute(
     let eval0 = |i: usize| arg0.as_ref().map_or(Value::Null, |e| e.eval(&rows[i]));
 
     let mut out = vec![Value::Null; rows.len()];
+
     for part in partitions(&spec, rows, columns) {
         if limits::stop() {
             break;
         }
+
         let n = part.order.len();
+
         match name.as_str() {
             "row_number" => {
                 for (pos, &i) in part.order.iter().enumerate() {
@@ -365,10 +390,12 @@ fn compute(
             }
             "dense_rank" => {
                 let mut rank = 0;
+
                 for (pos, &i) in part.order.iter().enumerate() {
                     if part.peer_start[pos] == pos {
                         rank += 1;
                     }
+
                     out[i] = Value::Int(rank);
                 }
             }
@@ -388,6 +415,7 @@ fn compute(
             }
             "ntile" => {
                 let buckets = const_int(arg_expr(f, 0), 1)?.max(1) as usize;
+
                 for (pos, &i) in part.order.iter().enumerate() {
                     // Earlier buckets take the remainder, as in PostgreSQL.
                     let (q, r) = (n / buckets, n % buckets);
@@ -402,6 +430,7 @@ fn compute(
             "lag" | "lead" => {
                 let offset = const_int(arg_expr(f, 1), 1)?;
                 let default = arg_expr(f, 2).map(|e| CompiledExpr::new(e, columns));
+
                 for (pos, &i) in part.order.iter().enumerate() {
                     let target = if name == "lag" {
                         pos as i64 - offset
@@ -453,6 +482,7 @@ fn compute(
             }
         }
     }
+
     Ok(out)
 }
 
@@ -484,26 +514,33 @@ impl FrameAcc {
 
     fn add(&mut self, v: &Value) {
         self.end += 1;
+
         if v.is_null() {
             return;
         }
+
         self.count += 1;
         self.any = true;
         // Text that reads as a number sums as one.
         let num = numeric(v.clone());
+
         if let Some(x) = num.as_f64() {
             self.sum_any = true;
+
             match &num {
                 Value::Int(i) => self.int_sum = self.int_sum.and_then(|s| s.checked_add(*i)),
                 _ => self.int_sum = None,
             }
+
             self.nums += 1;
             self.num_sum += x;
         }
+
         // Ties keep the first minimum and the last maximum, as `min_by`/`max_by` do.
         if self.min.as_ref().is_none_or(|m| v.sort_cmp(m).is_lt()) {
             self.min = Some(v.clone());
         }
+
         if self.max.as_ref().is_none_or(|m| v.sort_cmp(m).is_ge()) {
             self.max = Some(v.clone());
         }
@@ -534,18 +571,24 @@ fn frame_aggregates(
 ) -> Result<Vec<Value>, MqdbError> {
     let mut acc = FrameAcc::new(0);
     let mut results = Vec::new();
+
     for frame in frames {
         if limits::stop() {
             limits::check()?;
         }
+
         let (s, e) = frame?;
+
         if acc.start != s || e < acc.end {
             acc = FrameAcc::new(s);
         }
+
         for v in &vals[acc.end..e] {
             acc.add(v);
         }
+
         results.push(acc.value(name));
     }
+
     Ok(results)
 }

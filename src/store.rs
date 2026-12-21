@@ -62,12 +62,15 @@ impl DatabaseAlias {
         if raw.is_empty() {
             return Err(MqdbError::SqlExec("database alias cannot be empty".into()));
         }
+
         let lower = raw.to_ascii_lowercase();
+
         if Self::RESERVED.contains(&lower.as_str()) {
             return Err(MqdbError::SqlExec(format!(
                 "'{raw}' is a reserved name and cannot be used as a database alias"
             )));
         }
+
         Ok(Self(lower))
     }
 
@@ -108,6 +111,7 @@ fn persist_unsaved_table_rows(
     custom_tables: &RwLock<FxHashMap<String, CustomTableState>>,
 ) -> Result<Vec<CustomTableEntry>, MqdbError> {
     let mut guard = custom_tables.write().unwrap();
+
     for state in guard.values_mut() {
         if state.first_row_page.is_none() && !state.rows.is_empty() {
             let (first, segments) = storage.write_table_segments(&state.rows, &state.segments)?;
@@ -116,6 +120,7 @@ fn persist_unsaved_table_rows(
             state.segments = segments;
         }
     }
+
     Ok(guard
         .iter()
         .map(|(name, state)| CustomTableEntry {
@@ -329,6 +334,7 @@ fn diff_written_paths(before: &[Document], after: &[Document]) -> Vec<String> {
         .iter()
         .filter_map(|a| {
             let b = before.iter().find(|d| d.id == a.id)?;
+
             if b.blocks != a.blocks {
                 a.path.as_ref().map(|p| p.to_string_lossy().to_string())
             } else {
@@ -403,6 +409,7 @@ impl DocumentStore {
                 "cannot change tokenizer on a store that already has documents".into(),
             ));
         }
+
         self.tokenizer = kind;
         Ok(())
     }
@@ -447,6 +454,7 @@ impl DocumentStore {
                 "database alias '{alias}' is already attached — DETACH it first"
             )));
         }
+
         let mut other = DocumentStore::load(path)?;
         other.load_all_indexes()?;
         self.attached.write().unwrap().insert(alias, other);
@@ -492,6 +500,7 @@ impl DocumentStore {
 
         for doc in &self.documents {
             total_blocks += doc.blocks.len();
+
             for block in &doc.blocks {
                 *type_counts.entry(block.block_type.clone()).or_insert(0) += 1;
                 if block.block_type == BlockType::Code
@@ -531,6 +540,7 @@ impl DocumentStore {
                 doc.blocks = storage.read_blocks(doc.first_block_page, doc.block_count)?;
             }
         }
+
         Ok(())
     }
 
@@ -545,6 +555,7 @@ impl DocumentStore {
             let idx = self.build_or_load_index_at(i)?;
             self.doc_indexes[i] = Some(idx);
         }
+
         Ok(())
     }
 

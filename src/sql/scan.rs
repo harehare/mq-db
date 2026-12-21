@@ -44,6 +44,7 @@ impl<'a> SqlEngine<'a> {
                 values: vec![],
             }]);
         }
+
         // Factors are numbered as in `Pushdown::tables`.
         let joined = from.len() > 1 || !from[0].joins.is_empty();
         let table_rows = |index: usize, factor: &TableFactor, hint, zone_filter| {
@@ -55,6 +56,7 @@ impl<'a> SqlEngine<'a> {
             if joined {
                 prune_to_referenced(&mut rows);
             }
+
             Ok::<_, MqdbError>(rows)
         };
         let mut factor_index = 0;
@@ -69,6 +71,7 @@ impl<'a> SqlEngine<'a> {
         };
         for join in &from[0].joins {
             factor_index += 1;
+
             if matches!(join.relation, TableFactor::UNNEST { .. }) {
                 let (outer, constraint) = match &join.join_operator {
                     JoinOperator::Join(c) | JoinOperator::Inner(c) | JoinOperator::CrossJoin(c) => {
@@ -97,6 +100,7 @@ impl<'a> SqlEngine<'a> {
                 rows = unnest_lateral(rows, &join.relation, outer, on.as_ref())?;
                 continue;
             }
+
             let right = table_rows(factor_index, &join.relation, &IndexHint::FullScan, None)?;
             let outer = matches!(
                 &join.join_operator,
@@ -142,22 +146,27 @@ impl<'a> SqlEngine<'a> {
                             };
                             for l in &rows {
                                 let mut matched = false;
+
                                 for r in &right {
                                     if limits::stop() {
                                         limits::check()?;
                                     }
+
                                     combine_into(&mut scratch, l, r);
+
                                     if predicate.is_truthy(&scratch) {
                                         matched = true;
                                         combined.push(scratch.clone());
                                         limits::check_rows(combined.len())?;
                                     }
                                 }
+
                                 if let Some(ext) = ext.as_ref().filter(|_| outer && !matched) {
                                     combined.push(null_extend_row(l, ext));
                                     limits::check_rows(combined.len())?;
                                 }
                             }
+
                             combined
                         }
                     };
@@ -167,6 +176,7 @@ impl<'a> SqlEngine<'a> {
                 }
             }
         }
+
         for twj in from.iter().skip(1) {
             for factor in
                 std::iter::once(&twj.relation).chain(twj.joins.iter().map(|j| &j.relation))
@@ -180,6 +190,7 @@ impl<'a> SqlEngine<'a> {
                 };
             }
         }
+
         Ok(rows)
     }
 
@@ -220,6 +231,7 @@ impl<'a> SqlEngine<'a> {
                             out.columns.len()
                         )));
                     }
+
                     out.columns = a.columns.iter().map(|c| c.name.value.clone()).collect();
                 }
                 return Ok(into_rows(out, prefix));
@@ -229,12 +241,15 @@ impl<'a> SqlEngine<'a> {
 
         if let Some(func_args) = &func_args {
             let prefix = alias.as_deref().unwrap_or(&table_name).to_string();
+
             if table_name == "vector_search" {
                 return self.vector_search_rows(func_args, &prefix);
             }
+
             if table_name == "export_markdown" {
                 return self.export_markdown_rows(func_args, &prefix);
             }
+
             self.check_files_allowed(&table_name)?;
             return resolve_table_function(&table_name, func_args, &prefix);
         }
@@ -266,6 +281,7 @@ impl<'a> SqlEngine<'a> {
         let rc = scopes.iter_mut().rev().find_map(|s| s.get_mut(name))?;
         let key = std::rc::Rc::as_ptr(rc) as usize;
         let state = self.cte_single_use.borrow().get(&key).copied();
+
         match state {
             Some(true) => {
                 return Some(Err(MqdbError::SqlExec(format!(
@@ -284,6 +300,7 @@ impl<'a> SqlEngine<'a> {
             }
             None => {}
         }
+
         Some(Ok(output_to_rows(rc, prefix)))
     }
 
@@ -326,11 +343,13 @@ impl<'a> SqlEngine<'a> {
         );
         timer.finish("scan", emitted, || {
             let mut d = super::explain::describe_hint(hint);
+
             if zone_filter.is_some() {
                 d.push_str(&format!(
                     "; {pruned}/{docs} document(s) skipped by zone map"
                 ));
             }
+
             d
         });
         result
@@ -349,22 +368,26 @@ impl<'a> SqlEngine<'a> {
         let mut builder = BlockRowBuilder::new(Arc::clone(columns));
         let mut row = builder.scratch();
         let mut global_idx: u32 = 0;
+
         for i in 0..self.store.documents().len() {
             *docs += 1;
             let doc_len = self.store.doc_block_len(i) as u32;
             // Checked before `doc_view`, so a skipped document is never read.
             if let Some(we) = zone_filter {
                 let skip = zone_map_skip(&self.store.documents()[i].zone_maps, we);
+
                 if count {
                     stats::ZONE_MAP_CHECKED.fetch_add(1, Relaxed);
                     stats::ZONE_MAP_PRUNED.fetch_add(u64::from(skip), Relaxed);
                 }
+
                 if skip {
                     *pruned += 1;
                     global_idx += doc_len;
                     continue;
                 }
             }
+
             let view = self.doc_view(i)?;
             let (doc, blocks, doc_idx) = (view.doc(), view.blocks(), view.index());
             let anchors = if builder.needs_anchor() {
@@ -380,6 +403,7 @@ impl<'a> SqlEngine<'a> {
                 if limits::stop() {
                     return ControlFlow::Break(());
                 }
+
                 builder.fill(
                     &mut row,
                     doc.id,
@@ -397,8 +421,10 @@ impl<'a> SqlEngine<'a> {
             if flow.is_break() {
                 return Ok(());
             }
+
             global_idx += doc_len;
         }
+
         Ok(())
     }
 
@@ -418,10 +444,12 @@ impl<'a> SqlEngine<'a> {
         if found {
             return Ok(rows);
         }
+
         if let Some(sql_text) = self.store.views.read().unwrap().get(table_name).cloned() {
             let prefix = alias.unwrap_or(table_name).to_string();
             return self.resolve_view(table_name, &sql_text, &prefix);
         }
+
         Err(MqdbError::SqlExec(format!("unknown table: {table_name}")))
     }
 
@@ -450,6 +478,7 @@ impl<'a> SqlEngine<'a> {
         sink: &mut dyn FnMut(&Row) -> ControlFlow<()>,
     ) -> Result<bool, MqdbError> {
         let prefix = alias.unwrap_or(table_name);
+
         match table_name {
             "blocks" => {
                 let columns = qualified_block_columns(prefix);
@@ -457,19 +486,23 @@ impl<'a> SqlEngine<'a> {
             }
             "links" => {
                 let mut global_idx: u32 = 0;
+
                 for di in 0..self.store.documents().len() {
                     let view = self.doc_view(di)?;
                     let blocks = view.blocks();
+
                     for (i, block) in blocks.iter().enumerate() {
                         if limits::stop() {
                             return Ok(true);
                         }
+
                         for row in link_rows(view.doc().id, block, global_idx + i as u32) {
                             if sink(&qualify_row(row, prefix)).is_break() {
                                 return Ok(true);
                             }
                         }
                     }
+
                     global_idx += blocks.len() as u32;
                 }
             }
@@ -485,6 +518,7 @@ impl<'a> SqlEngine<'a> {
                 if self.store.views.read().unwrap().contains_key(other) {
                     return Ok(false);
                 }
+
                 let guard = self.store.custom_tables.read().unwrap();
                 let Some(state) = guard.get(other) else {
                     return Ok(false);
@@ -503,6 +537,7 @@ impl<'a> SqlEngine<'a> {
                 }
             }
         }
+
         Ok(true)
     }
 
@@ -519,6 +554,7 @@ impl<'a> SqlEngine<'a> {
                 cycle.join(" -> ")
             )));
         }
+
         self.view_stack.borrow_mut().push(name.to_string());
         let outer_needs = QUERY_NEEDS.with(std::cell::Cell::get);
         // The view body names columns the outer statement does not.
@@ -581,6 +617,7 @@ fn unnest_lateral(
             .collect(),
     };
     let numbered = *with_ordinality || *with_offset;
+
     if numbered && names.len() == array_exprs.len() {
         names.push(match with_offset_alias {
             Some(a) => a.value.clone(),
@@ -588,13 +625,16 @@ fn unnest_lateral(
             None => "ordinality".to_string(),
         });
     }
+
     let expected = array_exprs.len() + usize::from(numbered);
+
     if names.len() != expected {
         return Err(MqdbError::SqlExec(format!(
             "UNNEST alias names {} columns but produces {expected}",
             names.len()
         )));
     }
+
     let element_columns: Arc<[String]> = names.iter().map(|n| format!("{prefix}.{n}")).collect();
     let Some(first) = rows.first() else {
         return Ok(rows);
@@ -608,6 +648,7 @@ fn unnest_lateral(
     let predicate =
         on.map(|e| CompiledExpr::new(e, &combined_columns(&left_columns, &element_columns)));
     let mut out = Vec::new();
+
     for row in &rows {
         limits::check()?;
         let before = out.len();
@@ -616,6 +657,7 @@ fn unnest_lateral(
             .map(|e| json_array_elements(&e.eval(row)))
             .collect::<Result<Vec<_>, _>>()?;
         let len = arrays.iter().map(Vec::len).max().unwrap_or(0);
+
         for i in 0..len {
             let mut values: Vec<Value> = arrays
                 .iter()
@@ -624,6 +666,7 @@ fn unnest_lateral(
             if numbered {
                 values.push(Value::Int(i as i64 + i64::from(!*with_offset)));
             }
+
             let combined = combine_rows(
                 row,
                 &Row {
@@ -636,6 +679,7 @@ fn unnest_lateral(
                 limits::check_rows(out.len())?;
             }
         }
+
         if outer && out.len() == before {
             out.push(combine_rows(
                 row,
@@ -646,6 +690,7 @@ fn unnest_lateral(
             ));
         }
     }
+
     Ok(out)
 }
 
@@ -688,6 +733,7 @@ pub(super) fn prune_to_referenced(rows: &mut [Row]) {
     if super::rows::PRUNING_OFF.with(std::cell::Cell::get) {
         return;
     }
+
     let Some(referenced) = QUERY_COLUMNS.with(|c| c.borrow().clone()) else {
         return;
     };
@@ -710,10 +756,12 @@ pub(super) fn prune_to_referenced(rows: &mut [Row]) {
     if keep.iter().all(|&k| k) || !rows.iter().all(|r| Arc::ptr_eq(&r.columns, &first.columns)) {
         return;
     }
+
     // A row with no columns would look like a missing schema.
     if !keep.contains(&true) {
         keep[0] = true;
     }
+
     let columns: Arc<[String]> = first
         .columns
         .iter()

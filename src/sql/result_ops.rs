@@ -31,6 +31,7 @@ impl SortDir {
 
     pub(super) fn cmp(self, a: &Value, b: &Value) -> std::cmp::Ordering {
         use std::cmp::Ordering::{Greater, Less};
+
         match (a, b) {
             (Value::Null, Value::Null) => std::cmp::Ordering::Equal,
             (Value::Null, _) => {
@@ -87,13 +88,16 @@ pub(super) fn sorted_order(
     let cmp = |&a: &usize, &b: &usize| {
         for (i, d) in dirs.iter().enumerate() {
             let ord = d.cmp(&keys[a * n + i], &keys[b * n + i]);
+
             if ord.is_ne() {
                 return ord;
             }
         }
+
         a.cmp(&b)
     };
     let mut order: Vec<usize> = (0..len).collect();
+
     match keep {
         Some(0) => order.clear(),
         Some(k) if k < order.len() => {
@@ -103,6 +107,7 @@ pub(super) fn sorted_order(
         }
         _ => order.sort_unstable_by(cmp),
     }
+
     order
 }
 
@@ -141,10 +146,12 @@ impl<'e> TopK<'e> {
     fn cmp_keys(&self, a: &[Value], b: &[Value]) -> std::cmp::Ordering {
         for (i, d) in self.dirs.iter().enumerate() {
             let ord = d.cmp(&a[i], &b[i]);
+
             if ord.is_ne() {
                 return ord;
             }
         }
+
         std::cmp::Ordering::Equal
     }
 
@@ -158,6 +165,7 @@ impl<'e> TopK<'e> {
             return;
         }
         self.buf.push((keys, self.seq, row.clone()));
+
         if self.buf.len() >= (2 * self.k).max(64) {
             self.compact();
         }
@@ -173,6 +181,7 @@ impl<'e> TopK<'e> {
 
     fn compact(&mut self) {
         let mut buf = std::mem::take(&mut self.buf);
+
         if buf.len() > self.k {
             buf.select_nth_unstable_by(self.k - 1, |a, b| self.order(a, b));
             buf.truncate(self.k);
@@ -181,6 +190,7 @@ impl<'e> TopK<'e> {
                 .max_by(|a, b| self.order(a, b))
                 .map(|e| e.0.clone());
         }
+
         self.buf = buf;
     }
 
@@ -194,9 +204,11 @@ impl<'e> TopK<'e> {
 
 fn multiset_counts(rows: &[Vec<Value>]) -> FxHashMap<Vec<ValueKey>, usize> {
     let mut counts = FxHashMap::default();
+
     for r in rows {
         *counts.entry(row_key(r)).or_insert(0) += 1;
     }
+
     counts
 }
 
@@ -297,9 +309,11 @@ pub(super) fn apply_limit_offset<T>(
 ) -> Vec<T> {
     let (skip, take) = limit_offset_counts(limit, offset);
     rows.drain(..skip.min(rows.len()));
+
     if let Some(take) = take {
         rows.truncate(take);
     }
+
     rows
 }
 

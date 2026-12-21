@@ -29,6 +29,7 @@ pub(super) fn read_markdown_pattern(factor: &TableFactor) -> Option<String> {
     if name.0.last().map(ident_value)?.to_lowercase() != "read_markdown" {
         return None;
     }
+
     table_function_path_arg("read_markdown", args).ok()
 }
 
@@ -47,6 +48,7 @@ pub(super) fn resolve_table_function(
     prefix: &str,
 ) -> Result<Vec<Row>, MqdbError> {
     let path = table_function_path_arg(name, args)?;
+
     match name {
         "read_csv" => read_csv_rows(&path, prefix),
         "read_json" => read_json_rows(&path, prefix),
@@ -114,6 +116,7 @@ pub(super) fn markdown_store(pattern: &str) -> Result<Rc<DocumentStore>, MqdbErr
     let files = crate::discover::expand_markdown_glob(pattern)?;
     let mut contents = Vec::with_capacity(files.len());
     let mut fingerprint = Fingerprint::with_capacity(files.len());
+
     for (path, content) in files.iter().zip(read_files_parallel(&files)) {
         let content = content.map_err(|e| file_error(pattern, path, e))?;
         fingerprint.push((path.clone(), Sha256::digest(content.as_bytes()).into()));
@@ -126,9 +129,11 @@ pub(super) fn markdown_store(pattern: &str) -> Result<Rc<DocumentStore>, MqdbErr
     };
     MARKDOWN_STORES.with(|c| {
         let mut c = c.borrow_mut();
+
         if c.len() >= MARKDOWN_CACHE_CAP {
             c.clear();
         }
+
         c.insert(
             pattern.to_string(),
             CachedStore {
@@ -150,11 +155,13 @@ fn parse_store(
 ) -> Result<DocumentStore, MqdbError> {
     let mut store = DocumentStore::new();
     store.set_tokenizer(crate::indexes::detect_tokenizer_in(contents))?;
+
     for (path, content) in files.iter().zip(contents) {
         store
             .add_str_with_path(content, Some(path.clone()))
             .map_err(|e| file_error(pattern, path, e))?;
     }
+
     Ok(store)
 }
 
@@ -212,6 +219,7 @@ fn parse_csv(text: &str) -> Vec<Vec<String>> {
             }
             continue;
         }
+
         match c {
             '"' => in_quotes = true,
             ',' => record.push(std::mem::take(&mut field)),
@@ -223,10 +231,12 @@ fn parse_csv(text: &str) -> Vec<Vec<String>> {
             _ => field.push(c),
         }
     }
+
     if !field.is_empty() || !record.is_empty() {
         record.push(field);
         records.push(record);
     }
+
     records
 }
 
@@ -283,11 +293,14 @@ fn read_json_rows(path: &str, prefix: &str) -> Result<Vec<Row>, MqdbError> {
 
     let mut columns: Vec<String> = Vec::new();
     let mut objects: Vec<serde_json::Map<String, serde_json::Value>> = Vec::new();
+
     for (i, line) in text.lines().enumerate() {
         let line = line.trim();
+
         if line.is_empty() {
             continue;
         }
+
         let value: serde_json::Value = serde_json::from_str(line)
             .map_err(|e| MqdbError::SqlExec(format!("read_json('{path}'): line {}: {e}", i + 1)))?;
         let serde_json::Value::Object(obj) = value else {
@@ -301,6 +314,7 @@ fn read_json_rows(path: &str, prefix: &str) -> Result<Vec<Row>, MqdbError> {
                 columns.push(key.clone());
             }
         }
+
         objects.push(obj);
     }
 
@@ -349,10 +363,12 @@ impl SqlEngine<'_> {
             .to_vec()
             .into();
         let mut rows = Vec::new();
+
         for (i, d) in self.store.documents().iter().enumerate() {
             if only.is_some_and(|id| i64::from(d.id.get()) != id) {
                 continue;
             }
+
             let view = self.doc_view(i)?;
             let path = d
                 .path
@@ -370,6 +386,7 @@ impl SqlEngine<'_> {
                 prefix,
             ));
         }
+
         Ok(rows)
     }
 }

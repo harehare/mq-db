@@ -30,28 +30,34 @@ pub(crate) fn index(args: IndexArgs) -> anyhow::Result<()> {
         None
     };
     let files = mq_db::discover::collect_markdown_files(&paths, recursive);
+
     if files.is_empty() {
         if let Some(missing) = paths.iter().find(|p| !p.exists()) {
             anyhow::bail!("Path not found: {}", missing.display());
         }
+
         eprintln!("note: no Markdown files found in the specified paths");
     }
 
     let is_new_store = !output.exists();
     let mut store = if is_new_store {
         let mut store = DocumentStore::new();
+
         if no_spans {
             store.set_store_spans(false);
         }
+
         let kind = match tokenizer {
             Some(t) => t.into(),
             None => {
                 let detected = mq_db::indexes::detect_tokenizer(&files);
+
                 if detected != TokenizerKind::Word {
                     eprintln!(
                         "note: CJK text detected, using the {detected:?} tokenizer (override with --tokenizer)"
                     );
                 }
+
                 detected
             }
         };
@@ -63,6 +69,7 @@ pub(crate) fn index(args: IndexArgs) -> anyhow::Result<()> {
             .map_err(|e| anyhow::anyhow!("Failed to open store: {}", e))?;
         if let Some(arg) = tokenizer {
             let requested: TokenizerKind = arg.into();
+
             if requested != store.tokenizer() {
                 eprintln!(
                     "warning: --tokenizer {arg:?} ignored; {} already uses {:?}",
@@ -71,6 +78,7 @@ pub(crate) fn index(args: IndexArgs) -> anyhow::Result<()> {
                 );
             }
         }
+
         store
     };
 
@@ -133,6 +141,7 @@ fn watch_loop(
         || DocumentStore::open(output).map_err(|e| anyhow::anyhow!("Failed to open store: {}", e));
     let mut store = open()?;
     eprintln!("watching for changes (Ctrl-C to stop)");
+
     loop {
         let Poll::Batch(batch) = watcher.poll(std::time::Duration::from_secs(1)) else {
             continue;
@@ -190,6 +199,7 @@ pub(crate) fn embed(args: EmbedArgs) -> anyhow::Result<()> {
     if report.embedded > 0 {
         eprintln!();
     }
+
     println!(
         "{} embedded{}, {} up to date, {} removed → table '{}'{}",
         report.embedded,

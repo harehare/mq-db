@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 /// files are skipped.
 pub fn collect_markdown_files(paths: &[PathBuf], recursive: bool) -> Vec<PathBuf> {
     let mut files = Vec::new();
+
     for path in paths {
         if path.is_file() {
             if is_markdown(path) {
@@ -17,6 +18,7 @@ pub fn collect_markdown_files(paths: &[PathBuf], recursive: bool) -> Vec<PathBuf
             eprintln!("Warning: {} does not exist, skipping", path.display());
         }
     }
+
     files
 }
 
@@ -26,6 +28,7 @@ fn collect_dir(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) {
     };
     for entry in entries.filter_map(Result::ok) {
         let path = entry.path();
+
         if path.is_file() && is_markdown(&path) {
             out.push(path);
         } else if path.is_dir() && recursive {
@@ -47,11 +50,13 @@ fn is_markdown(path: &Path) -> bool {
 pub fn expand_markdown_glob(pattern: &str) -> Result<Vec<PathBuf>, crate::MqdbError> {
     if !pattern.contains(['*', '?']) {
         let path = PathBuf::from(pattern);
+
         if !path.exists() {
             return Err(crate::MqdbError::SqlExec(format!(
                 "no such file or directory: {pattern}"
             )));
         }
+
         let mut files = collect_markdown_files(&[path], true);
         files.sort();
         return Ok(files);
@@ -90,6 +95,7 @@ pub fn expand_markdown_glob(pattern: &str) -> Result<Vec<PathBuf>, crate::MqdbEr
 fn glob_regex(glob: &str) -> Result<regex::Regex, crate::MqdbError> {
     let mut re = String::from("^");
     let mut chars = glob.chars().peekable();
+
     while let Some(c) = chars.next() {
         match c {
             '*' if chars.peek() == Some(&'*') => {
@@ -107,6 +113,7 @@ fn glob_regex(glob: &str) -> Result<regex::Regex, crate::MqdbError> {
             other => re.push_str(&regex::escape(&other.to_string())),
         }
     }
+
     re.push('$');
     regex::Regex::new(&re)
         .map_err(|e| crate::MqdbError::SqlExec(format!("invalid glob '{glob}': {e}")))

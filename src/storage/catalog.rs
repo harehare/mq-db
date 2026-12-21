@@ -147,6 +147,7 @@ fn invalid_data(message: impl Into<String>) -> MqdbError {
 
 fn encode_entry(out: &mut Vec<u8>, entry: &CatalogEntry) {
     out.put_u32(entry.document_id.get());
+
     match &entry.path {
         Some(path) => {
             out.put_bool(true);
@@ -154,6 +155,7 @@ fn encode_entry(out: &mut Vec<u8>, entry: &CatalogEntry) {
         }
         None => out.put_bool(false),
     }
+
     out.put_page_link(entry.first_block_page);
     out.put_u32(entry.num_blocks);
     out.put_len_u32(entry.zone_map_bytes.len(), "zone map length");
@@ -186,9 +188,11 @@ fn decode_entry(decoder: &mut Decoder<'_>) -> Result<CatalogEntry, MqdbError> {
 fn serialize_catalog(catalog: &CatalogRef) -> Vec<u8> {
     let mut out = Vec::new();
     out.put_len_u32(catalog.entries.len(), "catalog entry count");
+
     for entry in catalog.entries {
         encode_entry(&mut out, entry);
     }
+
     serialize_tail(&mut out, catalog);
     out
 }
@@ -204,12 +208,15 @@ fn serialize_tail(out: &mut Vec<u8>, catalog: &CatalogRef) {
         ..
     } = *catalog;
     out.put_len_u32(custom_tables.len(), "custom table count");
+
     for ct in custom_tables {
         out.put_str_u16(&ct.name, "table name length");
         out.put_len_u16(ct.columns.len(), "column count");
+
         for col in &ct.columns {
             out.put_str_u16(col, "column name length");
         }
+
         out.put_page_link(ct.first_row_page);
         out.put_page_link(ct.last_row_page);
         out.put_u32(ct.num_rows);
@@ -217,6 +224,7 @@ fn serialize_tail(out: &mut Vec<u8>, catalog: &CatalogRef) {
 
     // Trailing optional sections, read only if bytes remain, so older blobs parse.
     out.put_len_u32(content_hashes.len(), "content hash count");
+
     for (document_id, hash) in content_hashes {
         out.put_u32(document_id.get());
         out.put_u64(*hash);
@@ -224,6 +232,7 @@ fn serialize_tail(out: &mut Vec<u8>, catalog: &CatalogRef) {
 
     // Views: name -> SELECT text.
     out.put_len_u32(views.len(), "view count");
+
     for view in views {
         out.put_str_u16(&view.name, "view name length");
         out.put_str_u16(&view.sql, "view sql length");
@@ -240,20 +249,25 @@ fn serialize_tail(out: &mut Vec<u8>, catalog: &CatalogRef) {
         .collect();
     if !vector_indexes.is_empty() || !constrained.is_empty() {
         out.put_len_u32(vector_indexes.len(), "vector index count");
+
         for vi in vector_indexes {
             for text in [&vi.name, &vi.table, &vi.column] {
                 out.put_str_u16(text, "vector index name length");
             }
+
             out.put_page(vi.first_page);
             out.put_u32(vi.table_rows);
         }
     }
+
     if !constrained.is_empty() {
         out.put_len_u32(constrained.len(), "constrained table count");
+
         for ct in constrained {
             out.put_str_u16(&ct.name, "table name length");
             encode_columns(out, &ct.not_null);
             out.put_len_u16(ct.unique.len(), "unique group count");
+
             for group in &ct.unique {
                 encode_columns(out, group);
             }
@@ -263,6 +277,7 @@ fn serialize_tail(out: &mut Vec<u8>, catalog: &CatalogRef) {
 
 fn encode_columns(out: &mut Vec<u8>, columns: &[usize]) {
     out.put_len_u16(columns.len(), "constraint column count");
+
     for &column in columns {
         out.put_len_u16(column, "constraint column");
     }
@@ -271,13 +286,17 @@ fn encode_columns(out: &mut Vec<u8>, columns: &[usize]) {
 fn decode_columns(decoder: &mut Decoder<'_>, width: usize) -> Result<Vec<usize>, MqdbError> {
     let count = decoder.read_u16()?;
     let mut columns = Vec::new();
+
     for _ in 0..count {
         let column = usize::from(decoder.read_u16()?);
+
         if column >= width {
             return Err(invalid_data("constraint column out of range"));
         }
+
         columns.push(column);
     }
+
     Ok(columns)
 }
 
@@ -333,6 +352,7 @@ fn append_chain(pf: &mut PageFile, bytes: &[u8]) -> Result<PageId, MqdbError> {
         bytes.chunks(PAGE_BODY_SIZE).collect()
     };
     let first_page = PageId::new(pf.num_pages);
+
     for (index, chunk) in chunks.iter().enumerate() {
         let page_id = first_page
             .get()
@@ -352,10 +372,12 @@ fn append_chain(pf: &mut PageFile, bytes: &[u8]) -> Result<PageId, MqdbError> {
         };
         let page = make_page(PAGE_TYPE_CATALOG, page_id, next_page, chunk);
         let appended = pf.append_page(&page)?;
+
         if appended != page_id {
             return Err(invalid_data("catalog page allocation was not contiguous"));
         }
     }
+
     Ok(first_page)
 }
 
@@ -368,6 +390,7 @@ pub fn append_catalog(
     catalog: &CatalogRef,
 ) -> Result<(PageId, Vec<CatalogSegment>), MqdbError> {
     let entries = catalog.entries;
+
     if entries.len() <= SEGMENT_ENTRIES {
         let bytes = serialize_catalog(catalog);
         return Ok((append_chain(pf, &bytes)?, Vec::new()));
@@ -376,21 +399,27 @@ pub fn append_catalog(
     let mut hashes: std::collections::HashMap<DocumentId, u64> =
         catalog.content_hashes.iter().copied().collect();
     let mut segments: Vec<CatalogSegment> = Vec::new();
+
     for (index, chunk) in entries.chunks(SEGMENT_ENTRIES).enumerate() {
         let mut bytes = Vec::new();
         bytes.put_len_u32(chunk.len(), "segment entry count");
         let mut chunk_hashes = Vec::new();
+
         for entry in chunk {
             encode_entry(&mut bytes, entry);
+
             if let Some(h) = hashes.remove(&entry.document_id) {
                 chunk_hashes.push((entry.document_id, h));
             }
         }
+
         bytes.put_len_u32(chunk_hashes.len(), "segment hash count");
+
         for (id, h) in &chunk_hashes {
             bytes.put_u32(id.get());
             bytes.put_u64(*h);
         }
+
         match previous.get(index) {
             Some(prev) if prev.bytes == bytes => segments.push(prev.clone()),
             _ => {
@@ -407,9 +436,11 @@ pub fn append_catalog(
     let mut root = Vec::new();
     root.put_u32(SEGMENTED_MARKER);
     root.put_len_u32(segments.len(), "catalog segment count");
+
     for seg in &segments {
         root.put_page(seg.first_page);
     }
+
     serialize_tail(
         &mut root,
         &CatalogRef {
@@ -436,6 +467,7 @@ pub(crate) fn catalog_fingerprint(
     if count != SEGMENTED_MARKER {
         return Ok(CatalogDigest::new(crate::wal::digest(&first)));
     }
+
     let root_bytes = read_chain(pf, root)?;
     let mut decoder = Decoder::new(&root_bytes);
     decoder.read_u32()?;
@@ -444,11 +476,13 @@ pub(crate) fn catalog_fingerprint(
     hasher.update(b"mqdb-segmented-catalog");
     hasher.update((root_bytes.len() as u64).to_le_bytes());
     hasher.update(&root_bytes);
+
     for _ in 0..seg_count {
         let seg = read_chain(pf, decoder.read_page()?)?;
         hasher.update((seg.len() as u64).to_le_bytes());
         hasher.update(&seg);
     }
+
     let d = hasher.finalize();
     Ok(CatalogDigest::new(leading_u64(&d)))
 }
@@ -492,6 +526,7 @@ fn read_chain(pf: &mut PageFile, start_page: PageId) -> Result<Vec<u8>, MqdbErro
                 "page {page_id} is not a catalog page"
             )));
         }
+
         if stored_page_id != page_id {
             return Err(invalid_data(format!(
                 "catalog page header mismatch: expected {page_id}, found {stored_page_id}"
@@ -505,6 +540,7 @@ fn read_chain(pf: &mut PageFile, start_page: PageId) -> Result<Vec<u8>, MqdbErro
         };
         page_id = next;
     }
+
     Ok(bytes)
 }
 
@@ -528,20 +564,26 @@ pub fn read_catalog_segments(
     if entry_count == SEGMENTED_MARKER {
         let seg_count = decoder.read_count_u32("catalog segment count")?;
         let mut pages = Vec::new();
+
         for _ in 0..seg_count {
             pages.push(decoder.read_page()?);
         }
+
         for first_page in pages {
             let seg_bytes = read_chain(pf, first_page)?;
             let mut seg = Decoder::new(&seg_bytes);
             let count = seg.read_u32()?;
+
             for _ in 0..count {
                 entries.push(decode_entry(&mut seg)?);
             }
+
             let hash_count = seg.read_u32()?;
+
             for _ in 0..hash_count {
                 seg_hashes.push((DocumentId::new(seg.read_u32()?), seg.read_u64()?));
             }
+
             let used = seg.position();
             segments.push(CatalogSegment {
                 first_page,
@@ -552,6 +594,7 @@ pub fn read_catalog_segments(
         let entry_count = usize::try_from(entry_count)
             .map_err(|_| invalid_data("catalog entry count exceeds usize range"))?;
         entries.reserve(entry_count.min(decoder.remaining()));
+
         for _ in 0..entry_count {
             entries.push(decode_entry(&mut decoder)?);
         }
@@ -560,13 +603,16 @@ pub fn read_catalog_segments(
     let mut custom_tables = if decoder.remaining() >= 4 {
         let count = decoder.read_count_u32("custom table count")?;
         let mut tables = Vec::with_capacity(count.min(decoder.remaining()));
+
         for _ in 0..count {
             let name = decoder.read_str_u16()?;
             let num_cols = usize::from(decoder.read_u16()?);
             let mut columns = Vec::with_capacity(num_cols);
+
             for _ in 0..num_cols {
                 columns.push(decoder.read_str_u16()?);
             }
+
             let first_row_page = decoder.read_page_link()?;
             let last_row_page = decoder.read_page_link()?;
             let num_rows = decoder.read_u32()?;
@@ -580,6 +626,7 @@ pub fn read_catalog_segments(
                 unique: vec![],
             });
         }
+
         tables
     } else {
         vec![]
@@ -588,11 +635,13 @@ pub fn read_catalog_segments(
     let content_hashes = if decoder.remaining() >= 4 {
         let count = decoder.read_count_u32("content hash count")?;
         let mut hashes = Vec::with_capacity(count.min(decoder.remaining()));
+
         for _ in 0..count {
             let document_id = DocumentId::new(decoder.read_u32()?);
             let hash = decoder.read_u64()?;
             hashes.push((document_id, hash));
         }
+
         hashes
     } else {
         vec![]
@@ -607,11 +656,13 @@ pub fn read_catalog_segments(
     let views = if decoder.remaining() >= 4 {
         let count = decoder.read_count_u32("view count")?;
         let mut views = Vec::with_capacity(count.min(decoder.remaining()));
+
         for _ in 0..count {
             let name = decoder.read_str_u16()?;
             let sql = decoder.read_str_u16()?;
             views.push(ViewEntry { name, sql });
         }
+
         views
     } else {
         vec![]
@@ -625,8 +676,10 @@ pub fn read_catalog_segments(
     };
 
     let mut vector_indexes = Vec::new();
+
     if decoder.remaining() >= 4 {
         let count = decoder.read_count_u32("vector index count")?;
+
         for _ in 0..count {
             let name = decoder.read_str_u16()?;
             let table = decoder.read_str_u16()?;
@@ -646,6 +699,7 @@ pub fn read_catalog_segments(
     // Absent sections read as zero from the page padding.
     if decoder.remaining() >= 4 {
         let count = decoder.read_u32()?;
+
         for _ in 0..count {
             let name = decoder.read_str_u16()?;
             let table = custom_tables
@@ -655,6 +709,7 @@ pub fn read_catalog_segments(
             let width = table.columns.len();
             table.not_null = decode_columns(&mut decoder, width)?;
             let groups = decoder.read_u16()?;
+
             for _ in 0..groups {
                 let group = decode_columns(&mut decoder, width)?;
                 table.unique.push(group);

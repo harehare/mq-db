@@ -140,6 +140,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
     if read_api_key.is_some() && read_api_key == api_key {
         anyhow::bail!("--read-api-key must differ from --api-key, or it would not be read-only");
     }
+
     for (flag, key) in [("--api-key", &api_key), ("--read-api-key", &read_api_key)] {
         if key.as_ref().is_some_and(|k| k.len() < keys::MIN_KEY_LEN) {
             eprintln!(
@@ -149,11 +150,14 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
             );
         }
     }
+
     // Keys given on the command line, which a reload of the keys file leaves alone.
     let mut fixed = keys::KeySet::default();
+
     if let Some(k) = &api_key {
         fixed = fixed.with_key("api-key", k, keys::Scopes::all());
     }
+
     if let Some(k) = &read_api_key {
         fixed = fixed.with_key(
             "read-api-key",
@@ -161,6 +165,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
             keys::Scopes::of(&[keys::Scope::Read, keys::Scope::Metrics]),
         );
     }
+
     let initial = match &keys_file {
         Some(path) => fixed.clone().with_file_at(path)?,
         None => fixed.clone(),
@@ -190,6 +195,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         cfg.debounce = Duration::from_millis(watch_debounce_ms);
         live::start(cfg, store.clone(), recovering.clone(), ready.clone())?;
     }
+
     let retries = tokio::spawn(retry_recovery(store.clone(), recovering)).abort_handle();
     let draining = health.draining.clone();
     let app = Router::new()
@@ -235,12 +241,14 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
 
     let grace = Duration::from_secs(shutdown_timeout);
     let tls = tls_cert.is_some();
+
     if !tls && !addr.ip().is_loopback() {
         eprintln!(
             "mq-db: warning: listening on {addr} without TLS; traffic and credentials are sent in the clear. \
              Use --tls-cert/--tls-key or a TLS-terminating proxy"
         );
     }
+
     let signal = shutdown_signal();
     // Writable: keep the file open and locked. Read-only: read on demand.
     let load = move || -> anyhow::Result<DocumentStore> {
@@ -248,6 +256,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         if let Ok(ms) = std::env::var("MQ_DB_TEST_LOAD_DELAY_MS") {
             std::thread::sleep(Duration::from_millis(ms.parse()?));
         }
+
         let mut store = if writable {
             open_store_deferred(&db)?
         } else {
@@ -258,6 +267,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         if auto_vacuum {
             store.set_auto_vacuum(mq_db::AutoVacuum::enabled());
         }
+
         attach_all(&store, &attach)?;
         Ok(store)
     };
@@ -290,6 +300,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
             revoke.clone(),
         );
     }
+
     let tls_config = loaded_tls.map(|(config, _)| config);
     let listener = std::net::TcpListener::bind(addr)
         .map_err(|e| anyhow::anyhow!("Cannot bind {}: {}", addr, e))?;
@@ -351,6 +362,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
     };
     let at = *signalled_at.lock().unwrap();
     r?;
+
     if let Some(at) = at {
         // Blocking work can outlive its request; it holds the store lock until done,
         // and the runtime would wait for it without a limit.
@@ -362,6 +374,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
             std::process::exit(1);
         }
     }
+
     // Don't wait for the load; recovery is redone next start.
     if !ready.load(Ordering::SeqCst) {
         std::process::exit(0);

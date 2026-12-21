@@ -109,8 +109,10 @@ fn crc32(data: &[u8]) -> u32 {
     static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
     let table = TABLE.get_or_init(|| {
         let mut t = [0u32; 256];
+
         for (i, slot) in t.iter_mut().enumerate() {
             let mut c = i as u32;
+
             for _ in 0..8 {
                 c = if c & 1 != 0 {
                     0xEDB8_8320 ^ (c >> 1)
@@ -118,14 +120,18 @@ fn crc32(data: &[u8]) -> u32 {
                     c >> 1
                 };
             }
+
             *slot = c;
         }
+
         t
     });
     let mut c = !0u32;
+
     for b in data {
         c = table[((c ^ u32::from(*b)) & 0xff) as usize] ^ (c >> 8);
     }
+
     !c
 }
 
@@ -189,13 +195,17 @@ impl Header {
 
     fn decode(b: &[u8]) -> Result<Self, MqdbError> {
         let not_a_log = || wal_err("not a write-ahead log");
+
         if b.len() < HEADER_LEN as usize {
             return Err(not_a_log());
         }
+
         let mut d = Decoder::new(&b[..HEADER_LEN as usize]);
+
         if !d.read_magic(MAGIC)? {
             return Err(not_a_log());
         }
+
         let timeline = Timeline::new(d.read_u64()?);
         let base_generation = d.read_generation()?;
         let base_digest = d.read_digest()?;
@@ -205,9 +215,11 @@ impl Header {
         if crc32(&b[..HEADER_LEN as usize - CRC_LEN]) != crc {
             return Err(wal_err("header checksum mismatch"));
         }
+
         if page_size != PAGE_SIZE as u32 {
             return Err(wal_err("unsupported page size"));
         }
+
         Ok(Self {
             timeline,
             base_generation,
@@ -234,6 +246,7 @@ impl Commit {
         if payload.len() != COMMIT_FIXED + PAGE_SIZE {
             return None;
         }
+
         let mut d = Decoder::new(payload);
         let generation = d.read_generation().ok()?;
         let unix_millis = d.read_u64().ok()?;
@@ -348,6 +361,7 @@ pub fn create(path: &Path, header: Header) -> Result<(), MqdbError> {
     if path.try_exists()? {
         return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
     }
+
     start(path, header)
 }
 
@@ -361,9 +375,11 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 /// leaves a whole log or the previous one.
 fn start(path: &Path, header: Header) -> Result<(), MqdbError> {
     let tmp = with_suffix(path, ".tmp");
+
     if tmp.try_exists()? {
         fsio::remove_file(&tmp)?;
     }
+
     let f = fsio::open(private_options().write(true).create_new(true), &tmp)?;
     fsio::write_all(&f, &header.encode())?;
     fsio::sync_all(&f)?;
@@ -376,6 +392,7 @@ fn start(path: &Path, header: Header) -> Result<(), MqdbError> {
 pub(crate) fn rotate(path: &Path, header: Header) -> Result<(), MqdbError> {
     let old = read_header(path)?;
     let kept = with_suffix(path, &format!(".{}.old", old.timeline));
+
     if !kept.try_exists()? && fsio::hard_link(path, &kept).is_err() {
         // No hard links on this file system.
         let tmp = with_suffix(&kept, ".tmp");
@@ -387,6 +404,7 @@ pub(crate) fn rotate(path: &Path, header: Header) -> Result<(), MqdbError> {
         fsio::sync_all(&f)?;
         fsio::rename(&tmp, &kept)?;
     }
+
     sync_dir(path)?;
     start(path, header)
 }
@@ -433,6 +451,7 @@ impl Groups {
     /// Next record, or `None` at the end or on damage (sets `damaged`).
     fn record(&mut self) -> Option<(Record, u64)> {
         let mut head = [0u8; RECORD_HEAD_LEN];
+
         match self.r.read(&mut head[..KIND_LEN]) {
             Ok(0) => return None,
             Ok(_) => {}
@@ -441,10 +460,12 @@ impl Groups {
                 return None;
             }
         }
+
         if self.r.read_exact(&mut head[KIND_LEN..]).is_err() {
             self.damaged = true;
             return None;
         }
+
         let len = Decoder::new(&head[KIND_LEN..])
             .read_u32()
             .expect("a record head holds its length") as usize;
@@ -457,20 +478,24 @@ impl Groups {
             return None;
         };
         let mut payload = vec![0u8; len + CRC_LEN];
+
         if self.r.read_exact(&mut payload).is_err() {
             self.damaged = true;
             return None;
         }
+
         let crc = Decoder::new(&payload[len..])
             .read_u32()
             .expect("a record ends with its checksum");
         payload.truncate(len);
         let mut all = head.to_vec();
         all.extend_from_slice(&payload);
+
         if crc32(&all) != crc {
             self.damaged = true;
             return None;
         }
+
         let Some(record) = Record::decode(kind, &payload) else {
             self.damaged = true;
             return None;
@@ -491,12 +516,14 @@ impl Groups {
     ) -> Result<Option<Group>, MqdbError> {
         let mut pages: Vec<(PageId, PageImage)> = Vec::new();
         let mut consumed = 0u64;
+
         loop {
             poll()?;
             let Some((record, framed)) = self.record() else {
                 return Ok(None);
             };
             consumed += framed;
+
             match record {
                 Record::Page { id, image } => pages.push((id, image)),
                 Record::Commit(commit) => {
@@ -512,16 +539,20 @@ impl Groups {
 pub fn repair(path: &Path) -> Result<Option<Commit>, MqdbError> {
     let mut g = Groups::open(path)?;
     let mut last = None;
+
     while let Some(group) = g.next_group() {
         last = Some(group.commit);
     }
+
     let end = g.committed_end;
     drop(g);
     let f = OpenOptions::new().write(true).open(path)?;
+
     if f.metadata()?.len() != end {
         fsio::set_len(&f, end)?;
         fsio::sync_all(&f)?;
     }
+
     Ok(last)
 }
 
@@ -529,9 +560,11 @@ pub fn repair(path: &Path) -> Result<Option<Commit>, MqdbError> {
 pub fn last_commit(path: &Path) -> Result<Option<Commit>, MqdbError> {
     let mut g = Groups::open(path)?;
     let mut last = None;
+
     while let Some(group) = g.next_group() {
         last = Some(group.commit);
     }
+
     Ok(last)
 }
 
@@ -542,16 +575,20 @@ pub(crate) fn rewrite(path: &Path) -> Result<(), MqdbError> {
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
     let mut buf = vec![0u8; 64 * 1024];
     let mut offset = 0u64;
+
     loop {
         file.seek(SeekFrom::Start(offset))?;
         let n = file.read(&mut buf)?;
+
         if n == 0 {
             break;
         }
+
         file.seek(SeekFrom::Start(offset))?;
         fsio::write_all(&file, &buf[..n])?;
         offset += n as u64;
     }
+
     fsio::sync_all(&file)?;
     Ok(())
 }
@@ -580,9 +617,11 @@ impl Writer {
         let start = self.buf.len();
         self.buf.push(kind as u8);
         self.buf.extend_from_slice(&(len as u32).to_le_bytes());
+
         for p in parts {
             self.buf.extend_from_slice(p);
         }
+
         let crc = crc32(&self.buf[start..]);
         self.buf.extend_from_slice(&crc.to_le_bytes());
     }
@@ -592,6 +631,7 @@ impl Writer {
             fsio::write_all(&self.file, &self.buf)?;
             self.buf.clear();
         }
+
         Ok(())
     }
 
@@ -599,9 +639,11 @@ impl Writer {
         let mut id = Vec::with_capacity(4);
         id.put_page(page_id);
         self.push(Kind::Page, &[&id, image]);
+
         if self.buf.len() >= 4 << 20 {
             self.drain()?;
         }
+
         Ok(())
     }
 

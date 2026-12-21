@@ -52,19 +52,24 @@ impl DocumentStore {
         deny_files: bool,
     ) -> Result<Vec<QueryOutput>, TransactionError> {
         let at = |statement, error| TransactionError { statement, error };
+
         if let Some(i) = statements.iter().position(|s| !s.can_roll_back()) {
             let error = MqdbError::SqlExec("not allowed in a transaction".into());
             return Err(at(Some(i), error));
         }
+
         let mut engine = SqlEngine::new(self).map_err(|e| at(None, e))?;
+
         if deny_files {
             engine = engine.deny_files();
         }
+
         let out = engine.apply_together(statements)?;
         // Already committed; a failed compaction isn't an error.
         if let Err(e) = self.auto_vacuum() {
             eprintln!("mq-db: auto-vacuum failed: {e}");
         }
+
         Ok(out)
     }
 

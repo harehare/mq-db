@@ -102,6 +102,7 @@ fn relation_refs(query: &Query) -> FxHashMap<String, usize> {
         if let Some(last) = name.0.last() {
             *refs.entry(ident_value(last).to_lowercase()).or_insert(0) += 1;
         }
+
         ControlFlow::<()>::Continue(())
     });
     refs
@@ -122,14 +123,18 @@ fn capped_ctes(query: &Query, views: &FxHashMap<String, String>) -> FxHashMap<us
     };
     let refs = relation_refs(query);
     let mut target = sole_table(body);
+
     for (i, cte) in with.cte_tables.iter().enumerate().rev() {
         let name = cte.alias.name.value.to_lowercase();
+
         if target.as_ref() != Some(&name) {
             continue;
         }
+
         if refs.get(&name) != Some(&1) || views.values().any(|v| v.to_lowercase().contains(&name)) {
             break;
         }
+
         let Some(limited) = with_limit(&cte.query, cap) else {
             break;
         };
@@ -145,6 +150,7 @@ fn capped_ctes(query: &Query, views: &FxHashMap<String, String>) -> FxHashMap<us
             _ => None,
         };
     }
+
     capped
 }
 
@@ -190,6 +196,7 @@ fn with_limit(query: &Query, cap: i64) -> Option<Query> {
     if query.limit_clause.is_some() || query.fetch.is_some() {
         return None;
     }
+
     let mut query = query.clone();
     query.limit_clause = Some(LimitClause::LimitOffset {
         limit: Some(int_expr(cap)),
@@ -227,6 +234,7 @@ fn order_set_output(
         values.extend(keys.iter().map(|key| key.eval(&row)));
         *r = std::mem::take(&mut row.values);
     }
+
     let dirs: Vec<SortDir> = exprs.iter().map(SortDir::new).collect();
     let order = sorted_order(&values, &dirs, out.rows.len(), keep);
     reorder(&mut out.rows, order);
@@ -251,9 +259,11 @@ fn bind_to_slots(
     let find = |name: &str| resolve_column(names, name).or_else(|| resolve_column(columns, name));
     let mut referenced = Vec::new();
     collect_column_names(expr, &mut referenced);
+
     if let Some(name) = referenced.iter().find(|name| find(name).is_none()) {
         return Err(MqdbError::SqlExec(format!("unknown column: {name}")));
     }
+
     let mut bound = expr.clone();
     let _ = visit_expressions_mut(&mut bound, |e| {
         let found = match e {
@@ -270,6 +280,7 @@ fn bind_to_slots(
         if let Some(i) = found {
             *e = slot(i);
         }
+
         ControlFlow::<()>::Continue(())
     });
     Ok(bound)
@@ -284,6 +295,7 @@ fn apply_column_aliases(
     if aliases.is_empty() {
         return Ok(());
     }
+
     if aliases.len() != out.columns.len() {
         return Err(MqdbError::SqlExec(format!(
             "CTE '{name}' has {} column aliases but its query returns {} columns",
@@ -291,6 +303,7 @@ fn apply_column_aliases(
             out.columns.len()
         )));
     }
+
     out.columns = aliases.to_vec();
     Ok(())
 }
@@ -300,6 +313,7 @@ fn set_row_cap(query: &Query) -> Option<Expr> {
     if query.order_by.is_some() {
         return None;
     }
+
     let (skip, take) = limit_offset_counts(
         limit_expr_of(query).as_ref(),
         offset_expr_of(query).as_ref(),
@@ -341,6 +355,7 @@ impl<'a> SqlEngine<'a> {
                 single_use_ctes(query, &self.store.views.read().unwrap())
             };
             let capped = capped_ctes(query, &self.store.views.read().unwrap());
+
             for (i, cte) in with.cte_tables.iter().enumerate() {
                 let name = cte.alias.name.value.to_lowercase();
                 let aliases: Vec<String> = cte
@@ -354,23 +369,27 @@ impl<'a> SqlEngine<'a> {
                 let mut out = self.exec_cte_body(&name, body, with.recursive, &aliases)?;
                 apply_column_aliases(&name, &mut out, &aliases)?;
                 let rc = std::rc::Rc::new(out);
+
                 if single_use.contains(&name) {
                     self.cte_single_use
                         .borrow_mut()
                         .insert(std::rc::Rc::as_ptr(&rc) as usize, false);
                     keys.push(std::rc::Rc::as_ptr(&rc) as usize);
                 }
+
                 self.cte_scopes
                     .borrow_mut()
                     .last_mut()
                     .expect("scope frame just pushed above")
                     .insert(name, rc);
             }
+
             self.exec_query_body(query)
         })();
         for k in keys {
             self.cte_single_use.borrow_mut().remove(&k);
         }
+
         self.cte_scopes.borrow_mut().pop();
         result
     }
@@ -400,6 +419,7 @@ impl<'a> SqlEngine<'a> {
                     "recursive CTE '{name}': the anchor (first) branch must not reference '{name}' itself"
                 )));
             }
+
             let all = matches!(set_quantifier, SetQuantifier::All);
             return self.exec_recursive_cte(name, query, anchor, term, all, aliases);
         }
@@ -433,9 +453,11 @@ impl<'a> SqlEngine<'a> {
         let stop_at = keep.filter(|_| query.order_by.is_none());
 
         let mut iterations = 0usize;
+
         while !cancelled() && !working.is_empty() && stop_at.is_none_or(|n| result_rows.len() < n) {
             iterations += 1;
             limits::check()?;
+
             if iterations > MAX_RECURSIVE_CTE_ITERATIONS {
                 return Err(MqdbError::SqlExec(format!(
                     "recursive CTE '{name}' exceeded {MAX_RECURSIVE_CTE_ITERATIONS} iterations \
@@ -481,6 +503,7 @@ impl<'a> SqlEngine<'a> {
         if let Some(order_by) = &query.order_by {
             out = order_set_output(out, &anchor_names, order_by, keep)?;
         }
+
         out.rows = apply_limit_offset(out.rows, limit_expr.as_ref(), offset_expr.as_ref());
         Ok(out)
     }
@@ -503,6 +526,7 @@ impl<'a> SqlEngine<'a> {
                 offset_expr.as_ref(),
             );
         }
+
         let out = match set_row_cap(query) {
             Some(cap) => self.exec_set_expr_capped(&query.body, &cap)?,
             None => self.exec_set_expr(&query.body)?,
@@ -552,6 +576,7 @@ impl<'a> SqlEngine<'a> {
                     .map(|row| row.iter().map(eval_const).collect())
                     .collect();
                 let width = out.first().map_or(0, Vec::len);
+
                 if let Some(bad) = out.iter().position(|r| r.len() != width) {
                     return Err(MqdbError::SqlExec(format!(
                         "VALUES row {} has {} values, expected {width}",
@@ -559,6 +584,7 @@ impl<'a> SqlEngine<'a> {
                         out[bad].len()
                     )));
                 }
+
                 Ok(QueryOutput {
                     columns: (1..=width).map(|i| format!("column{i}")).collect(),
                     rows: out,
@@ -602,6 +628,7 @@ impl<'a> SqlEngine<'a> {
         if let Some(resolved) = self.resolve_projection_subqueries(select)? {
             return self.exec_select_inner(&resolved, order_by, limit, offset);
         }
+
         // FROM's tokenizer is the default; aliases of other tables override it.
         let _tokenizer_scope = TokenizerScope::set(self.tokenizer_for_from(&select.from));
         let _table_tokenizers_scope =
@@ -678,6 +705,7 @@ impl<'a> SqlEngine<'a> {
             if let Some(where_expr) = &select.selection {
                 validate_expr_columns(where_expr, &known_columns)?;
             }
+
             validate_projection_columns(&select.projection, &known_columns)?;
         }
 
@@ -691,6 +719,7 @@ impl<'a> SqlEngine<'a> {
             && from_names_unshadowed_blocks(&select.from[0], &self.cte_scopes.borrow());
         let filter_timer = profile::Timer::start();
         let rows_before_filter = rows.len();
+
         if !where_fully_indexed && let Some(where_expr) = &select.selection {
             let schema_sample;
             let sample = match rows.first() {
@@ -711,16 +740,19 @@ impl<'a> SqlEngine<'a> {
                     let mut subqueries = Vec::new();
                     collect_subqueries(where_expr, &mut subqueries);
                     let mut ctes = Vec::new();
+
                     for q in subqueries {
                         self.check_query_relations(q, &mut ctes)?;
                     }
                 }
+
                 // May be correlated, so resolve per row.
                 let mut err = None;
                 rows.retain(|row| {
                     if err.is_some() || limits::stop() {
                         return false;
                     }
+
                     match self.resolve_subqueries(where_expr, Some(row)) {
                         Ok(resolved) => eval_once(&fold_constants(&resolved), row).is_truthy(),
                         Err(e) => {
@@ -753,10 +785,12 @@ impl<'a> SqlEngine<'a> {
                         .into(),
                 ));
             }
+
             let (select, order_by, rows, known_columns) =
                 window::apply(select, order_by, rows, known_columns)?;
             return self.timed_project(&select, rows, &order_by, limit, offset, &known_columns);
         }
+
         self.timed_project(select, rows, order_by, limit, offset, &known_columns)
     }
 
@@ -787,9 +821,11 @@ impl<'a> SqlEngine<'a> {
             _ => false,
         });
         let in_having = select.having.as_ref().is_some_and(expr_has_subquery);
+
         if !in_projection && !in_having {
             return Ok(None);
         }
+
         let mut resolved = select.clone();
         if let Some(having) = &mut resolved.having
             && in_having
@@ -812,6 +848,7 @@ impl<'a> SqlEngine<'a> {
                 _ => {}
             }
         }
+
         Ok(Some(resolved))
     }
 
@@ -842,6 +879,7 @@ impl<'a> SqlEngine<'a> {
         if shadowed {
             return Vec::new();
         }
+
         let prefix = alias
             .as_ref()
             .map_or(table.as_str(), |a| a.name.value.as_str());
@@ -921,6 +959,7 @@ impl<'a> SqlEngine<'a> {
             if let Some(we) = where_expr {
                 validate_expr_columns(we, &known_columns)?;
             }
+
             validate_projection_columns(&select.projection, &known_columns)?;
         }
 
@@ -936,18 +975,21 @@ impl<'a> SqlEngine<'a> {
         let passes = |row: &Row| filter.as_ref().is_none_or(|f| f.is_truthy(row));
 
         let group_by_exprs = group_by_of(select);
+
         if has_aggregate(&select.projection) || !group_by_exprs.is_empty() {
             if !known_columns.is_empty() {
                 for e in &group_by_exprs {
                     validate_expr_columns(e, &known_columns)?;
                 }
             }
+
             let plan = AggPlan::new(select, &group_by_exprs, order_by)?;
             let mut agg = plan.aggregator();
             self.scan_blocks(&columns, hint, zone_filter, &mut |row| {
                 if passes(row) {
                     agg.push(row);
                 }
+
                 ControlFlow::Continue(())
             })?;
             return agg.finish(limit, offset).map(Some);
@@ -967,19 +1009,24 @@ impl<'a> SqlEngine<'a> {
                 if stop_at.is_some_and(|n| passed >= n) {
                     return ControlFlow::Break(());
                 }
+
                 if !passes(row) {
                     return ControlFlow::Continue(());
                 }
+
                 if distinct {
                     let cells = projector.project(row);
+
                     if seen.insert(row_key(&cells)) {
                         passed += 1;
+
                         if passed > skip {
                             out.push(cells);
                         }
                     }
                 } else {
                     passed += 1;
+
                     if passed > skip {
                         out.push(projector.project(row));
                     }
@@ -991,6 +1038,7 @@ impl<'a> SqlEngine<'a> {
                 rows: out,
             }));
         }
+
         // ORDER BY with a literal LIMIT: keep only the best rows while scanning.
         if select.distinct.is_none()
             && let Some(ob) = order_by
@@ -1009,11 +1057,13 @@ impl<'a> SqlEngine<'a> {
                     validate_expr_columns(&oe.expr, &known_columns)?;
                 }
             }
+
             let mut top = TopK::new(&resolved, &columns, keep);
             self.scan_blocks(&columns, hint, zone_filter, &mut |row| {
                 if passes(row) {
                     top.offer(row);
                 }
+
                 ControlFlow::Continue(())
             })?;
             return self
@@ -1032,6 +1082,7 @@ impl<'a> SqlEngine<'a> {
             if passes(row) {
                 rows.push(row.clone());
             }
+
             ControlFlow::Continue(())
         })?;
         self.project_and_aggregate(select, rows, order_by, limit, offset, &known_columns)
@@ -1083,6 +1134,7 @@ impl<'a> SqlEngine<'a> {
         }
 
         let mut joins = Vec::with_capacity(twj.joins.len());
+
         for join in &twj.joins {
             let (on, outer) = match &join.join_operator {
                 JoinOperator::Inner(JoinConstraint::On(on))
@@ -1094,6 +1146,7 @@ impl<'a> SqlEngine<'a> {
             if !matches!(join.relation, TableFactor::Table { .. }) {
                 return Ok(None);
             }
+
             let on = fold_constants(&self.resolve_subqueries(on, None)?);
             joins.push((&join.relation, on, outer));
         }
@@ -1123,6 +1176,7 @@ impl<'a> SqlEngine<'a> {
         };
         let base_filter = base.and_then(|t| t.filter.as_ref());
         let mut probes = Vec::with_capacity(joins.len());
+
         for (i, (relation, on, outer)) in joins.iter().enumerate() {
             // A CTE's rows can only be taken once, so leave them to the fallback.
             if table_factor_ident(relation).is_some_and(|n| {
@@ -1198,25 +1252,32 @@ impl<'a> SqlEngine<'a> {
                     return ControlFlow::Break(());
                 }
             }
+
             if predicate.as_ref().is_some_and(|p| !p.is_truthy(row)) {
                 return ControlFlow::Continue(());
             }
+
             let cells = if distinct {
                 let cells = projector.project(row);
+
                 if !seen.insert(row_key(&cells)) {
                     return ControlFlow::Continue(());
                 }
+
                 Some(cells)
             } else {
                 None
             };
             passed += 1;
+
             if passed > skip {
                 out.push(cells.unwrap_or_else(|| projector.project(row)));
+
                 if joined {
                     capped = limits::check_rows(out.len());
                 }
             }
+
             if passed >= stop_at || capped.is_err() {
                 ControlFlow::Break(())
             } else {
@@ -1227,16 +1288,20 @@ impl<'a> SqlEngine<'a> {
             if limits::stop() {
                 return ControlFlow::Break(());
             }
+
             probe_chain(&mut probes, row, &mut emit)
         })?;
         if let Some(e) = invalid {
             return Err(e);
         }
+
         capped?;
         limits::check()?;
+
         if !joined_any {
             return Ok(None);
         }
+
         Ok(Some(QueryOutput {
             columns: projection_columns(&select.projection, None, &columns),
             rows: out,
@@ -1263,6 +1328,7 @@ impl<'a> SqlEngine<'a> {
         ctes: &mut Vec<String>,
     ) -> Result<(), MqdbError> {
         let before = ctes.len();
+
         if let Some(with) = &query.with {
             ctes.extend(
                 with.cte_tables
@@ -1270,6 +1336,7 @@ impl<'a> SqlEngine<'a> {
                     .map(|c| c.alias.name.value.to_lowercase()),
             );
         }
+
         let result = match query.body.as_ref() {
             SetExpr::Select(select) => self.check_select_relations(select, ctes),
             _ => Ok(()),
@@ -1314,13 +1381,16 @@ impl<'a> SqlEngine<'a> {
                 }
             }
         }
+
         if let Some(where_expr) = &select.selection {
             let mut nested = Vec::new();
             collect_subqueries(where_expr, &mut nested);
+
             for q in nested {
                 self.check_query_relations(q, ctes)?;
             }
         }
+
         Ok(())
     }
 
@@ -1381,18 +1451,21 @@ impl<'a> SqlEngine<'a> {
             Expr::Subquery(q) => {
                 let q = self.correlate_subquery(q, outer_row);
                 let out = self.exec_query(&q)?;
+
                 if out.columns.len() != 1 {
                     return Err(MqdbError::SqlExec(format!(
                         "scalar subquery must return one column, got {}",
                         out.columns.len()
                     )));
                 }
+
                 if out.rows.len() > 1 {
                     return Err(MqdbError::SqlExec(format!(
                         "scalar subquery returned {} rows, expected at most one",
                         out.rows.len()
                     )));
                 }
+
                 Ok(out
                     .rows
                     .first()

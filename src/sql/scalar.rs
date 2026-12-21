@@ -15,6 +15,7 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
             if args.len() < 4 {
                 return Value::Bool(false);
             }
+
             let (pre, post) = (args[0].as_i64().unwrap_or(0), args[1].as_i64().unwrap_or(0));
             let (ap, aq) = (args[2].as_i64().unwrap_or(0), args[3].as_i64().unwrap_or(0));
             Value::Bool(pre > ap && post < aq)
@@ -23,6 +24,7 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
             if args.len() < 2 {
                 return Value::Null;
             }
+
             let json = args[0].as_str().unwrap_or("");
             let path = args[1].as_str().unwrap_or("");
             extract_json_path(json, path)
@@ -31,13 +33,16 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
             if args.len() < 2 {
                 return Value::Null;
             }
+
             let (Some(a), Some(b)) = (parse_vector(&args[0]), parse_vector(&args[1])) else {
                 return Value::Null;
             };
             if a.len() != b.len() {
                 return Value::Null;
             }
+
             let dot: f64 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
+
             match name.to_lowercase().as_str() {
                 "dot_product" => Value::Float(dot),
                 "l2_distance" => Value::Float(
@@ -50,6 +55,7 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
                 _ => {
                     let norm = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
                     let denom = norm(&a) * norm(&b);
+
                     if denom == 0.0 {
                         Value::Null
                     } else {
@@ -62,6 +68,7 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
             if args.len() < 2 {
                 return Value::Null;
             }
+
             let program = match args[0].as_str() {
                 Some(s) => s.to_string(),
                 None => return Value::Null,
@@ -80,9 +87,11 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
                 return Value::Bool(false);
             };
             let query_terms = tokenize(query, query_tokenizer());
+
             if query_terms.is_empty() {
                 return Value::Bool(false);
             }
+
             let mut found = vec![false; query_terms.len()];
             for_each_token(content, query_tokenizer(), |tok| {
                 for (hit, q) in found.iter_mut().zip(&query_terms) {
@@ -101,14 +110,17 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
                 return Value::Float(0.0);
             };
             let query_terms = tokenize(query, query_tokenizer());
+
             if query_terms.is_empty() {
                 return Value::Float(0.0);
             }
+
             // Term frequency over content length, not BM25: one row has no corpus stats.
             let mut counts = vec![0u32; query_terms.len()];
             let mut total = 0u32;
             for_each_token(content, query_tokenizer(), |tok| {
                 total += 1;
+
                 for (count, q) in counts.iter_mut().zip(&query_terms) {
                     if q == tok {
                         *count += 1;
@@ -118,6 +130,7 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
             if total == 0 {
                 return Value::Float(0.0);
             }
+
             let hits: f64 = counts.iter().map(|&c| f64::from(c)).sum();
             Value::Float(hits / f64::from(total))
         }
@@ -180,6 +193,7 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
             if args.len() < 3 {
                 return Value::Null;
             }
+
             match (args[0].as_str(), args[1].as_str(), args[2].as_str()) {
                 (Some(s), Some(from), Some(to)) => Value::str(s.replace(from, to)),
                 _ => Value::Null,
@@ -200,6 +214,7 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
             if args.len() < 3 {
                 return Value::Null;
             }
+
             match (args[0].as_str(), args[1].as_str(), args[2].as_str()) {
                 (Some(s), Some(pat), Some(rep)) => compile_regex(pat)
                     .map(|re| Value::str(re.replace_all(s, rep).into_owned()))
@@ -237,6 +252,7 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
             if args.len() < 2 {
                 return Value::Null;
             }
+
             match (args[0].as_str(), args[1].as_i64()) {
                 (Some(s), Some(n)) => Value::str(s.repeat(n.max(0) as usize)),
                 _ => Value::Null,
@@ -246,6 +262,7 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
             s.split(' ')
                 .map(|word| {
                     let mut c = word.chars();
+
                     match c.next() {
                         Some(first) => {
                             first.to_uppercase().collect::<String>() + &c.as_str().to_lowercase()
@@ -273,18 +290,22 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
             if args.len() < 2 {
                 return Value::Null;
             }
+
             match (args[0].as_str(), args[1].as_str()) {
                 (Some(haystack), Some(needle)) => {
                     let hay_chars: Vec<char> = haystack.chars().collect();
                     let needle_chars: Vec<char> = needle.chars().collect();
+
                     if needle_chars.is_empty() {
                         return Value::Int(0);
                     }
+
                     for i in 0..=hay_chars.len().saturating_sub(needle_chars.len()) {
                         if hay_chars[i..i + needle_chars.len()] == needle_chars[..] {
                             return Value::Int(i as i64 + 1);
                         }
                     }
+
                     Value::Int(0)
                 }
                 _ => Value::Null,
@@ -294,6 +315,7 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
             if args.len() < 3 {
                 return Value::Null;
             }
+
             match (args[0].as_str(), args[1].as_str(), args[2].as_i64()) {
                 (Some(s), Some(delim), Some(n)) if n > 0 => s
                     .split(delim)
@@ -313,6 +335,7 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
             let scale = args.get(1).and_then(|v| v.as_i64()).unwrap_or(0);
             let factor = 10f64.powi(scale as i32);
             let result = (n * factor).round() / factor;
+
             if scale <= 0 {
                 Value::Int(result as i64)
             } else {
@@ -329,6 +352,7 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
             let scale = args.get(1).and_then(|v| v.as_i64()).unwrap_or(0);
             let factor = 10f64.powi(scale as i32);
             let result = (n * factor).trunc() / factor;
+
             if scale <= 0 {
                 Value::Int(result as i64)
             } else {
@@ -339,6 +363,7 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
             if args.len() < 2 {
                 return Value::Null;
             }
+
             match (&args[0], &args[1]) {
                 (Value::Int(a), Value::Int(b)) if *b != 0 => Value::Int(a % b),
                 _ => match (args[0].as_f64(), args[1].as_f64()) {
@@ -351,6 +376,7 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
             if args.len() < 2 {
                 return Value::Null;
             }
+
             match (args[0].as_f64(), args[1].as_f64()) {
                 (Some(a), Some(b)) => Value::Float(a.powf(b)),
                 _ => Value::Null,
@@ -403,6 +429,7 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
             if args.len() < 2 {
                 return Value::Null;
             }
+
             if args[0].sql_eq(&args[1]) {
                 Value::Null
             } else {
@@ -480,6 +507,7 @@ fn str_int_fn(args: &[Value], f: impl Fn(&[char], i64) -> String) -> Value {
     if args.len() < 2 {
         return Value::Null;
     }
+
     match (args[0].as_str(), args[1].as_i64()) {
         (Some(s), Some(n)) => {
             let chars: Vec<char> = s.chars().collect();
@@ -520,6 +548,7 @@ fn pad_fn(args: &[Value], left: bool) -> Value {
     if args.len() < 2 {
         return Value::Null;
     }
+
     let s = match args[0].as_str() {
         Some(s) => s,
         None => return Value::Null,
@@ -530,16 +559,20 @@ fn pad_fn(args: &[Value], left: bool) -> Value {
     };
     let pad_str = args.get(2).and_then(|v| v.as_str()).unwrap_or(" ");
     let mut chars: Vec<char> = s.chars().collect();
+
     if chars.len() >= target_len {
         chars.truncate(target_len);
         return Value::str(chars.into_iter().collect::<String>());
     }
+
     if pad_str.is_empty() {
         return Value::str(s.to_string());
     }
+
     let pad_chars: Vec<char> = pad_str.chars().collect();
     let needed = target_len - chars.len();
     let padding: Vec<char> = pad_chars.iter().cycle().take(needed).copied().collect();
+
     if left {
         Value::str(padding.into_iter().chain(chars).collect::<String>())
     } else {
@@ -592,10 +625,13 @@ fn parse_vector(value: &Value) -> Option<std::rc::Rc<[f64]>> {
     if hit.is_some() {
         return hit;
     }
+
     let parsed: Vec<f64> = serde_json::from_str(text).ok()?;
+
     if parsed.is_empty() || !parsed.iter().all(|f| f.is_finite()) {
         return None;
     }
+
     let vector: std::rc::Rc<[f64]> = parsed.into();
     RECENT_VECTORS.with(|c| {
         let mut recent = c.borrow_mut();
@@ -614,18 +650,21 @@ fn extract_json_path(json: &str, path: &str) -> Value {
         return Value::Null;
     };
     let path = path.trim().trim_start_matches('$').trim_start_matches('.');
+
     for part in path.split('.').filter(|p| !p.is_empty()) {
         let (key, mut rest) = match part.find('[') {
             Some(i) => (&part[..i], &part[i..]),
             None => (part, ""),
         };
         let key = key.trim_matches('"');
+
         if !key.is_empty() {
             let Some(next) = cur.get(key) else {
                 return Value::Null;
             };
             cur = next.clone();
         }
+
         while let Some(inner) = rest.strip_prefix('[') {
             let Some((idx, tail)) = inner.split_once(']') else {
                 return Value::Null;
@@ -636,10 +675,12 @@ fn extract_json_path(json: &str, path: &str) -> Value {
             cur = next.clone();
             rest = tail;
         }
+
         if !rest.is_empty() {
             return Value::Null;
         }
     }
+
     json_to_value(cur)
 }
 

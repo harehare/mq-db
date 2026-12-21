@@ -38,6 +38,7 @@ pub(super) fn projection_columns(
             .map(|c| c.split('.').next_back().unwrap_or(c).to_string())
             .collect();
     }
+
     projection
         .iter()
         .enumerate()
@@ -101,6 +102,7 @@ impl<'e> Projector<'e> {
         if self.wildcard_only {
             return row.values[..self.visible.min(row.values.len())].to_vec();
         }
+
         self.items
             .iter()
             .map(|item| match item {
@@ -147,6 +149,7 @@ pub(super) fn group_by_of(select: &Select) -> Vec<Expr> {
             if !has_aggregate(&select.projection) {
                 return vec![];
             }
+
             select
                 .projection
                 .iter()
@@ -172,6 +175,7 @@ fn projection_ordinal(expr: &Expr, projection: &[SelectItem]) -> Option<Expr> {
         return None;
     };
     let idx = n.parse::<usize>().ok()?.checked_sub(1)?;
+
     match projection.get(idx)? {
         SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e.clone()),
         _ => None,
@@ -210,12 +214,14 @@ fn validate_agg_projection(
             _ => continue,
         };
         let covered = substitute_grouped(expr, group_by_exprs, &[], &|_| Value::Null);
+
         if has_free_column(&covered) {
             return Err(MqdbError::SqlExec(format!(
                 "column \"{expr}\" must appear in the GROUP BY clause or be used in an aggregate function"
             )));
         }
     }
+
     Ok(())
 }
 
@@ -320,12 +326,14 @@ impl Acc {
                     if *any {
                         out.push_str(sep);
                     }
+
                     out.push_str(&v.display());
                     *any = true;
                 }
             }
             Acc::Sum(sum, int_sum, any) => {
                 let v = numeric(v);
+
                 if let Some(x) = v.as_f64() {
                     *sum += x;
                     *any = true;
@@ -338,12 +346,14 @@ impl Acc {
             Acc::Min(_) | Acc::Max(_) if v.is_null() => {}
             Acc::Min(cur) => {
                 let keep = cur.as_ref().is_some_and(|c| cmp_or_equal(c, &v).is_le());
+
                 if !keep {
                     *cur = Some(v);
                 }
             }
             Acc::Max(cur) => {
                 let keep = cur.as_ref().is_some_and(|c| cmp_or_equal(c, &v).is_gt());
+
                 if !keep {
                     *cur = Some(v);
                 }
@@ -374,6 +384,47 @@ impl Acc {
     }
 }
 
+/// Rewrites grouped expressions and aggregate calls to their values.
+struct Subst<'a> {
+    group_by: &'a [Expr],
+    keys: &'a [Value],
+    agg_value: &'a dyn Fn(&Function) -> Value,
+    in_subquery: usize,
+}
+impl VisitorMut for Subst<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+        self.in_subquery += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+        self.in_subquery -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        if self.in_subquery > 0 {
+            return ControlFlow::Continue(());
+        }
+
+        let value = match &*expr {
+            Expr::Function(f) if is_agg_expr(expr) => Some((self.agg_value)(f)),
+            other => self
+                .group_by
+                .iter()
+                .position(|g| expr_structurally_eq(g, other))
+                .map(|i| self.keys.get(i).cloned().unwrap_or(Value::Null)),
+        };
+        if let Some(value) = value {
+            *expr = value_to_expr(&value);
+        }
+
+        ControlFlow::Continue(())
+    }
+}
+
 /// Replaces each aggregate call and each subexpression equal to a `GROUP BY`
 /// expression by its value, so what is left reads no column. Subqueries are
 /// left alone.
@@ -383,43 +434,6 @@ fn substitute_grouped(
     key_vals: &[Value],
     agg_value: &dyn Fn(&Function) -> Value,
 ) -> Expr {
-    struct Subst<'a> {
-        group_by: &'a [Expr],
-        keys: &'a [Value],
-        agg_value: &'a dyn Fn(&Function) -> Value,
-        in_subquery: usize,
-    }
-    impl VisitorMut for Subst<'_> {
-        type Break = ();
-
-        fn pre_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
-            self.in_subquery += 1;
-            ControlFlow::Continue(())
-        }
-
-        fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
-            self.in_subquery -= 1;
-            ControlFlow::Continue(())
-        }
-
-        fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
-            if self.in_subquery > 0 {
-                return ControlFlow::Continue(());
-            }
-            let value = match &*expr {
-                Expr::Function(f) if is_agg_expr(expr) => Some((self.agg_value)(f)),
-                other => self
-                    .group_by
-                    .iter()
-                    .position(|g| expr_structurally_eq(g, other))
-                    .map(|i| self.keys.get(i).cloned().unwrap_or(Value::Null)),
-            };
-            if let Some(value) = value {
-                *expr = value_to_expr(&value);
-            }
-            ControlFlow::Continue(())
-        }
-    }
     let mut out = expr.clone();
     let _ = VisitMut::visit(
         &mut out,
@@ -433,59 +447,64 @@ fn substitute_grouped(
     out
 }
 
+/// Counts open subqueries; breaks on a column read outside any.
+struct Free(usize);
+impl Visitor for Free {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+        self.0 += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+        self.0 -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        if self.0 == 0 && matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+            return ControlFlow::Break(());
+        }
+
+        ControlFlow::Continue(())
+    }
+}
+
 /// Whether `expr` still names a column outside any subquery.
 fn has_free_column(expr: &Expr) -> bool {
-    struct Free(usize);
-    impl Visitor for Free {
-        type Break = ();
-
-        fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
-            self.0 += 1;
-            ControlFlow::Continue(())
-        }
-
-        fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
-            self.0 -= 1;
-            ControlFlow::Continue(())
-        }
-
-        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
-            if self.0 == 0 && matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
-                return ControlFlow::Break(());
-            }
-            ControlFlow::Continue(())
-        }
-    }
     expr.visit(&mut Free(0)).is_break()
+}
+
+/// Collects aggregate calls outside any subquery (`.1` is the subquery depth).
+struct Collect<'a>(&'a mut Vec<Function>, usize);
+impl Visitor for Collect<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+        self.1 += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+        self.1 -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        if self.1 == 0
+            && let Expr::Function(f) = expr
+            && is_agg_expr(expr)
+            && !self.0.contains(f)
+        {
+            self.0.push(f.clone());
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 /// Adds the aggregate calls in `expr`, outside any subquery, to `out`.
 fn collect_aggregates(expr: &Expr, out: &mut Vec<Function>) {
-    struct Collect<'a>(&'a mut Vec<Function>, usize);
-    impl Visitor for Collect<'_> {
-        type Break = ();
-
-        fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
-            self.1 += 1;
-            ControlFlow::Continue(())
-        }
-
-        fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
-            self.1 -= 1;
-            ControlFlow::Continue(())
-        }
-
-        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
-            if self.1 == 0
-                && let Expr::Function(f) = expr
-                && is_agg_expr(expr)
-                && !self.0.contains(f)
-            {
-                self.0.push(f.clone());
-            }
-            ControlFlow::Continue(())
-        }
-    }
     let _ = expr.visit(&mut Collect(out, 0));
 }
 
@@ -539,17 +558,21 @@ impl<'q> AggPlan<'q> {
             _ => Vec::new(),
         };
         let mut specs: Vec<Function> = Vec::new();
+
         for item in &select.projection {
             if let SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } = item {
                 collect_aggregates(e, &mut specs);
             }
         }
+
         if let Some(h) = &select.having {
             collect_aggregates(h, &mut specs);
         }
+
         for (e, _) in &order_by {
             collect_aggregates(e, &mut specs);
         }
+
         Ok(Self {
             select,
             group_by,
@@ -569,6 +592,7 @@ impl<'q> AggPlan<'q> {
         if self.group_by.is_empty() {
             agg.groups.push(agg.new_group(Vec::new()));
         }
+
         agg
     }
 }
@@ -635,6 +659,7 @@ impl<'p> Aggregator<'p> {
         };
         let compiled = self.compiled.as_ref().expect("compiled above");
         let group = &mut self.groups[idx];
+
         for (acc, arg) in group.accs.iter_mut().zip(&compiled.args) {
             let v = if acc.needs_arg() {
                 arg.eval(row)
@@ -691,14 +716,17 @@ impl<'p> Aggregator<'p> {
             order.sort_by(|&a, &b| {
                 for (i, (_, dir)) in plan.order_by.iter().enumerate() {
                     let ord = dir.cmp(&keys[a][i], &keys[b][i]);
+
                     if ord.is_ne() {
                         return ord;
                     }
                 }
+
                 std::cmp::Ordering::Equal
             });
             kept = order.into_iter().map(|i| kept[i]).collect();
         }
+
         let out_rows: Vec<Vec<Value>> = kept
             .iter()
             .take_while(|_| !limits::stop())
@@ -716,6 +744,7 @@ pub(super) fn resolve_order_expr_alias(expr: &Expr, projection: &[SelectItem]) -
     if let Some(e) = projection_ordinal(expr, projection) {
         return e;
     }
+
     if let Expr::Identifier(id) = expr {
         for item in projection {
             if let SelectItem::ExprWithAlias { expr: inner, alias } = item
@@ -725,6 +754,7 @@ pub(super) fn resolve_order_expr_alias(expr: &Expr, projection: &[SelectItem]) -
             }
         }
     }
+
     expr.clone()
 }
 
@@ -765,6 +795,7 @@ impl<'a> SqlEngine<'a> {
                     validate_expr_columns(e, known_columns)?;
                 }
             }
+
             return self.aggregate(select, rows, order_by, limit, offset, &group_by_exprs);
         }
 
@@ -789,6 +820,7 @@ impl<'a> SqlEngine<'a> {
                     validate_expr_columns(&oe.expr, known_columns)?;
                 }
             }
+
             let keep = take.filter(|_| !distinct).map(|t| t.saturating_add(skip));
             apply_order_by_exprs(&mut rows, &resolved, keep);
         }
@@ -831,12 +863,15 @@ impl<'a> SqlEngine<'a> {
     ) -> Result<QueryOutput, MqdbError> {
         let plan = AggPlan::new(select, group_by_exprs, order_by)?;
         let mut agg = plan.aggregator();
+
         for row in &rows {
             if limits::stop() {
                 limits::check()?;
             }
+
             agg.push(row);
         }
+
         agg.finish(limit, offset)
     }
 }

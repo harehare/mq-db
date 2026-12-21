@@ -15,6 +15,7 @@ impl DocumentStore {
             .into_iter()
             .map(|root| {
                 let root = root.as_ref();
+
                 match std::fs::canonicalize(root) {
                     Ok(dir) if dir.is_dir() => Ok(dir),
                     _ => Err(MqdbError::SqlExec(format!(
@@ -51,12 +52,14 @@ impl DocumentStore {
                 if new.symlink_metadata().is_ok() {
                     return Err(refuse("it is a link that cannot be resolved"));
                 }
+
                 new
             }
         };
         if !roots.iter().any(|root| resolved.starts_with(root)) {
             return Err(refuse("outside the allowed write directories"));
         }
+
         // Writing in place would also change the other names of a hard-linked file.
         // An existing file whose link count is unknown is refused too.
         if in_place && resolved.exists() {
@@ -66,6 +69,7 @@ impl DocumentStore {
                 None => return Err(refuse("its hard links cannot be checked")),
             }
         }
+
         Ok(resolved)
     }
 }
@@ -94,9 +98,11 @@ fn link_count(path: &Path) -> Option<u64> {
         .open(path)
         .ok()?;
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
         return None;
     }
+
     Some(info.nNumberOfLinks as u64)
 }
 

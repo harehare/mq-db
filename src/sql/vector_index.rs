@@ -25,6 +25,7 @@ fn err(msg: impl Into<String>) -> MqdbError {
 /// Reads `WITH (m = 16, ef_construction = 200)`.
 fn index_params(with: &[Expr]) -> Result<HnswParams, MqdbError> {
     let mut params = HnswParams::default();
+
     for option in with {
         let Expr::BinaryOp {
             left,
@@ -56,6 +57,7 @@ fn index_params(with: &[Expr]) -> Result<HnswParams, MqdbError> {
             }
         }
     }
+
     Ok(params)
 }
 
@@ -70,11 +72,13 @@ impl SqlEngine<'_> {
                 "only `CREATE INDEX ... USING hnsw (column)` is supported (a vector index on a custom table column)",
             ));
         }
+
         if ci.unique || ci.predicate.is_some() || !ci.include.is_empty() {
             return Err(err(
                 "UNIQUE, WHERE and INCLUDE are not supported for hnsw indexes",
             ));
         }
+
         let [column] = ci.columns.as_slice() else {
             return Err(err("an hnsw index covers exactly one column"));
         };
@@ -90,11 +94,13 @@ impl SqlEngine<'_> {
         };
         let column = column.value.clone();
         let table = require_unqualified(&ci.table_name)?;
+
         if matches!(table.as_str(), "blocks" | "documents" | "links") {
             return Err(err(format!(
                 "cannot index built-in table '{table}'; vector indexes are for custom tables (see `mq-db embed`)"
             )));
         }
+
         let name = match &ci.name {
             Some(n) => require_unqualified(n)?,
             None => format!("{table}_{}_hnsw", column.to_lowercase()),
@@ -102,6 +108,7 @@ impl SqlEngine<'_> {
         let params = index_params(&ci.with)?;
 
         let _catalog_guard = self.store.catalog_commit.lock().unwrap();
+
         if self.store.has_vector_index(&name) {
             if ci.if_not_exists {
                 return Ok(QueryOutput {
@@ -109,8 +116,10 @@ impl SqlEngine<'_> {
                     rows: vec![vec![Value::str("already exists".to_string())]],
                 });
             }
+
             return Err(err(format!("index '{name}' already exists")));
         }
+
         let (index, skipped, table_rows) =
             self.store.build_vector_index(&table, &column, params)?;
         let summary = format!(
@@ -130,6 +139,7 @@ impl SqlEngine<'_> {
             self.store.drop_vector_index(&name);
             return Err(e);
         }
+
         self.store.note_catalog_mutation(self.session_id);
         Ok(QueryOutput {
             columns: vec!["result".to_string()],
@@ -154,13 +164,16 @@ impl SqlEngine<'_> {
         limits::commit_point()?;
         let removed = self.store.take_vector_indexes(&names);
         let dropped = removed.len();
+
         if dropped > 0 {
             if let Err(e) = self.store.flush_catalog_for(self.session_id) {
                 self.store.restore_vector_indexes(removed);
                 return Err(e);
             }
+
             self.store.note_catalog_mutation(self.session_id);
         }
+
         Ok(QueryOutput {
             columns: vec!["result".to_string()],
             rows: vec![vec![Value::str(format!("{dropped} index(es) dropped"))]],
@@ -186,6 +199,7 @@ impl SqlEngine<'_> {
         if !(4..=5).contains(&exprs.len()) {
             return Err(err(format!("usage: {USAGE}")));
         }
+
         let text = |i: usize, what: &str| {
             match exprs[i] {
                 Expr::Identifier(id) => Some(ident_value_of(id)),

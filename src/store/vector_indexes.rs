@@ -24,6 +24,7 @@ pub(super) fn persist_unsaved_vector_indexes(
     indexes: &RwLock<FxHashMap<String, VectorIndexState>>,
 ) -> Result<Vec<VectorIndexEntry>, MqdbError> {
     let mut guard = indexes.write().unwrap();
+
     for state in guard.values_mut() {
         if state.first_page.is_none()
             && let Some(index) = &state.index
@@ -31,6 +32,7 @@ pub(super) fn persist_unsaved_vector_indexes(
             state.first_page = Some(storage.write_index(&index.to_bytes())?);
         }
     }
+
     Ok(entries_of(&guard))
 }
 
@@ -84,6 +86,7 @@ impl DocumentStore {
             if let Some(index) = &state.index {
                 return Ok(Some(index.clone()));
             }
+
             state.first_page.ok_or_else(|| {
                 MqdbError::Storage(format!("vector index '{name}' has no stored pages"))
             })?
@@ -100,6 +103,7 @@ impl DocumentStore {
         if let Some(state) = self.vector_indexes.write().unwrap().get_mut(name) {
             state.index = Some(index.clone());
         }
+
         Ok(Some(index))
     }
 
@@ -163,10 +167,12 @@ impl DocumentStore {
             })?;
         let mut index: Option<HnswIndex> = None;
         let mut skipped = 0usize;
+
         for (row_no, row) in state.rows.iter().enumerate() {
             if crate::sql::limits::stop() {
                 crate::sql::limits::check()?;
             }
+
             let Some(vec) = row.get(col).and_then(|v| parse_vector_text(v.as_deref()?)) else {
                 skipped += 1;
                 continue;
@@ -176,11 +182,14 @@ impl DocumentStore {
                 skipped += 1;
                 continue;
             }
+
             let idx = index.get_or_insert_with(|| HnswIndex::new(vec.len(), params));
+
             if !idx.insert(row_no as u32, &vec) {
                 skipped += 1;
             }
         }
+
         let index = index.filter(|i| !i.is_empty()).ok_or_else(|| {
             MqdbError::SqlExec(format!(
                 "'{table}.{column}' holds no vectors (expected JSON arrays such as [0.1, 0.2])"
@@ -253,6 +262,7 @@ impl DocumentStore {
             };
             // Cheap unless a search is holding the index right now.
             let idx = Arc::make_mut(&mut index);
+
             for (offset, row) in new_rows.iter().enumerate() {
                 if let Some(vec) = row.get(col).and_then(|v| parse_vector_text(v.as_deref()?)) {
                     // A vector of the wrong length or with no direction is
@@ -260,6 +270,7 @@ impl DocumentStore {
                     idx.insert((first_new_row + offset) as u32, &vec);
                 }
             }
+
             state.index = Some(index);
             state.table_rows = (first_new_row + new_rows.len()) as u32;
             state.first_page = None;

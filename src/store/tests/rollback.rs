@@ -139,6 +139,7 @@ fn reads_are_refused_after_an_uncertain_commit() {
     use crate::sql::{ParsedStatement, SqlEngine};
 
     let inserts = ["INSERT INTO t VALUES ('a')", "INSERT INTO t VALUES ('b')"];
+
     for batched in [true, false] {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("s.mq-db");
@@ -222,9 +223,11 @@ fn reopening_rewrites_a_commit_whose_sync_failed() {
         let db = dir.path().join("s.mq-db");
         DocumentStore::new().save(&db).unwrap();
         let mut store = DocumentStore::open(&db).unwrap();
+
         if wal {
             store.enable_wal().unwrap();
         }
+
         store.execute_sql_mut("CREATE TABLE t (x TEXT)").unwrap();
         store
             .storage
@@ -285,6 +288,7 @@ fn constraints_survive_reopening_whether_or_not_the_commit_applied() {
         {
             let mut guard = store.storage.lock().unwrap();
             let storage = guard.as_mut().unwrap();
+
             if applied {
                 storage.fail_superblock_sync_for_test();
             } else {
@@ -307,6 +311,7 @@ fn constraints_survive_reopening_whether_or_not_the_commit_applied() {
         }
         let tables = store.custom_tables.read().unwrap();
         assert_eq!(tables.contains_key("u"), applied);
+
         if applied {
             assert_eq!(tables["u"].not_null, [0]);
         }

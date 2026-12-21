@@ -73,9 +73,11 @@ fn parse_datetime(s: &str) -> Option<(i64, i64)> {
     let y: i64 = parts.next()?.parse().ok()?;
     let m: u32 = parts.next()?.parse().ok()?;
     let d: u32 = parts.next()?.parse().ok()?;
+
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
         return None;
     }
+
     let days = days_from_civil(y, m, d);
     let secs = match time_part {
         Some(tp) => {
@@ -130,6 +132,7 @@ pub(super) fn extract_value(field: &DateTimeField, v: &Value) -> Value {
         return Value::Null;
     };
     let (y, m, d) = civil_from_days(days);
+
     match field {
         DateTimeField::Year | DateTimeField::Years => Value::Int(y),
         DateTimeField::Month | DateTimeField::Months => Value::Int(m as i64),
@@ -158,6 +161,7 @@ pub(super) fn eval_date_trunc(unit: &str, date: &str) -> Value {
         return Value::Null;
     };
     let (y, m, _) = civil_from_days(days);
+
     match unit.to_lowercase().as_str() {
         "year" => Value::str(format_date(days_from_civil(y, 1, 1))),
         "month" => Value::str(format_date(days_from_civil(y, m, 1))),
@@ -224,11 +228,13 @@ pub(super) fn eval_strftime(format: &str, date: &str) -> Value {
     let doy = days - days_from_civil(y, 1, 1) + 1;
     let mut out = String::new();
     let mut chars = format.chars().peekable();
+
     while let Some(c) = chars.next() {
         if c != '%' {
             out.push(c);
             continue;
         }
+
         match chars.next() {
             Some('Y') => out.push_str(&format!("{y:04}")),
             Some('m') => out.push_str(&format!("{m:02}")),
@@ -248,5 +254,6 @@ pub(super) fn eval_strftime(format: &str, date: &str) -> Value {
             None => out.push('%'),
         }
     }
+
     Value::str(out)
 }

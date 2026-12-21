@@ -18,6 +18,44 @@ use sqlparser::ast::{ObjectType, Statement};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Restores the query tokenizer on drop, so a nested engine (e.g.
+/// `read_markdown()`'s scratch store) doesn't leak its own to the outer query.
+struct TokenizerRestore(TokenizerKind);
+
+impl Drop for TokenizerRestore {
+    fn drop(&mut self) {
+        QUERY_TOKENIZER.with(|c| c.set(self.0));
+    }
+}
+
+/// Restores the BM25 flag on drop and clears the BM25 cache.
+struct Bm25QueryScope(bool);
+
+impl Drop for Bm25QueryScope {
+    fn drop(&mut self) {
+        QUERY_HAS_BM25.with(|c| c.set(self.0));
+        BM25_CACHE.with(|c| c.borrow_mut().clear());
+    }
+}
+
+/// Restores the column needs on drop.
+struct ColumnNeedsScope(ColumnNeeds);
+
+impl Drop for ColumnNeedsScope {
+    fn drop(&mut self) {
+        QUERY_NEEDS.with(|c| c.set(self.0));
+    }
+}
+
+/// Restores the referenced columns on drop.
+struct QueryColumnsScope(Option<ReferencedColumns>);
+
+impl Drop for QueryColumnsScope {
+    fn drop(&mut self) {
+        QUERY_COLUMNS.with(|c| *c.borrow_mut() = self.0.take());
+    }
+}
+
 /// SQL engine over a [`DocumentStore`]; secondary indexes are built once.
 pub struct SqlEngine<'a> {
     pub(super) store: &'a DocumentStore,
@@ -59,6 +97,7 @@ impl<'a> SqlEngine<'a> {
                 if store.is_lazy_doc(i) {
                     return None;
                 }
+
                 Some(match store.get_doc_index(i) {
                     Some(idx) => std::borrow::Cow::Borrowed(idx),
                     None => std::borrow::Cow::Owned(DocumentIndex::build(
@@ -112,6 +151,7 @@ impl<'a> SqlEngine<'a> {
                 "{what}: file access is disabled for this connection"
             )));
         }
+
         Ok(())
     }
 
@@ -119,10 +159,12 @@ impl<'a> SqlEngine<'a> {
     /// if the store is lazy.
     pub(super) fn doc_view(&self, i: usize) -> Result<DocView<'_>, MqdbError> {
         let doc = &self.store.documents()[i];
+
         match &self.indexes[i] {
             Some(index) => Ok(DocView::Resident { doc, index }),
             None => {
                 let (data, cached) = self.store.load_lazy_doc(i)?;
+
                 if self.read_docs.borrow_mut().insert(i) {
                     let counter = if cached {
                         &stats::DOC_CACHE_HITS
@@ -131,6 +173,7 @@ impl<'a> SqlEngine<'a> {
                     };
                     counter.fetch_add(1, Ordering::Relaxed);
                 }
+
                 Ok(DocView::Lazy { doc, data })
             }
         }
@@ -154,18 +197,11 @@ impl<'a> SqlEngine<'a> {
         if parsed.class() == StatementClass::Read && cancelled() {
             return Err(MqdbError::SqlExec("query cancelled".into()));
         }
+
         result
     }
 
     fn execute_scoped(&self, parsed: &ParsedStatement) -> Result<QueryOutput, MqdbError> {
-        // A nested engine (e.g. `read_markdown()`'s scratch store) must not
-        // leave its tokenizer behind for the rest of the outer query.
-        struct TokenizerRestore(TokenizerKind);
-        impl Drop for TokenizerRestore {
-            fn drop(&mut self) {
-                QUERY_TOKENIZER.with(|c| c.set(self.0));
-            }
-        }
         // Reads too: memory may hold rows that a reopen would not.
         self.store.check_commit_certain()?;
         let _limit_scope = self.limits.map(LimitScope::enter);
@@ -176,34 +212,15 @@ impl<'a> SqlEngine<'a> {
             Kind::Sql(stmt, facts) => (stmt.as_ref(), facts),
         };
 
-        struct Bm25QueryScope(bool);
-        impl Drop for Bm25QueryScope {
-            fn drop(&mut self) {
-                QUERY_HAS_BM25.with(|c| c.set(self.0));
-                BM25_CACHE.with(|c| c.borrow_mut().clear());
-            }
-        }
         let prev_has_bm25 = QUERY_HAS_BM25.with(std::cell::Cell::get);
         QUERY_HAS_BM25.with(|c| c.set(facts.uses_bm25));
         let _bm25_guard = Bm25QueryScope(prev_has_bm25);
         let _markdown_scope = super::external::MarkdownQueryScope::enter();
 
-        struct ColumnNeedsScope(ColumnNeeds);
-        impl Drop for ColumnNeedsScope {
-            fn drop(&mut self) {
-                QUERY_NEEDS.with(|c| c.set(self.0));
-            }
-        }
         let prev_needs = QUERY_NEEDS.with(std::cell::Cell::get);
         QUERY_NEEDS.with(|c| c.set(facts.needs));
         let _needs_guard = ColumnNeedsScope(prev_needs);
 
-        struct QueryColumnsScope(Option<ReferencedColumns>);
-        impl Drop for QueryColumnsScope {
-            fn drop(&mut self) {
-                QUERY_COLUMNS.with(|c| *c.borrow_mut() = self.0.take());
-            }
-        }
         let _columns_guard =
             QueryColumnsScope(QUERY_COLUMNS.with(|c| c.replace(facts.referenced.clone())));
 
@@ -290,6 +307,7 @@ impl<'a> SqlEngine<'a> {
 
     fn exec_meta(&self, trimmed: &str) -> Result<QueryOutput, MqdbError> {
         let upper = trimmed.to_ascii_uppercase();
+
         if upper.starts_with("DESC ") || upper.starts_with("DESCRIBE ") {
             let name = trimmed
                 .split_whitespace()
@@ -298,15 +316,19 @@ impl<'a> SqlEngine<'a> {
                 .to_lowercase();
             return self.exec_desc(&name);
         }
+
         if let Some(target) = upper.strip_prefix("SUMMARIZE ").map(|_| &trimmed[10..]) {
             return self.exec_summarize(target);
         }
+
         if upper == "SHOW TABLES" {
             return self.exec_show_tables();
         }
+
         if upper == "SHOW INDEXES" || upper == "SHOW INDEX" {
             return self.exec_show_indexes();
         }
+
         self.exec_detach(trimmed)
     }
 }

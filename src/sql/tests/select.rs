@@ -246,9 +246,11 @@ fn test_sql_order_by_desc() {
 #[test]
 fn test_sql_engine_zero_copy() {
     let mut store = DocumentStore::new();
+
     for _ in 0..100 {
         store.add_str("# Heading\n\nParagraph text\n").unwrap();
     }
+
     let start = std::time::Instant::now();
     let _engine = SqlEngine::new(&store).unwrap();
     let elapsed = start.elapsed();

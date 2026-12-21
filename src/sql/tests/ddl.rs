@@ -196,6 +196,7 @@ fn concurrent_create_table_statements_all_survive_a_reopen() {
     let reopened = DocumentStore::open(&db_path).unwrap();
     let engine = SqlEngine::new(&reopened).unwrap();
     let out = engine.execute("SHOW TABLES").unwrap();
+
     for i in 0..N {
         assert!(
             out.text_rows().iter().any(|r| r[0] == format!("t{i}")),

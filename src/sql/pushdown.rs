@@ -126,6 +126,7 @@ fn pushable_columns(expr: &Expr, out: &mut Vec<String>) -> bool {
         } => return pushable_columns(expr, out),
         _ => return false,
     }
+
     true
 }
 
@@ -165,13 +166,16 @@ impl SqlEngine<'_> {
         selection: Option<&Expr>,
     ) -> Option<Pushdown> {
         let (first, rest) = from.split_first()?;
+
         if first.joins.is_empty() && rest.is_empty() {
             return None;
         }
+
         // (factor, whether a LEFT JOIN may NULL-extend it)
         let mut factors = vec![(&first.relation, false)];
         // (table index of the join, its `ON`, whether it is an inner join)
         let mut ons: Vec<(usize, &Expr, bool)> = Vec::new();
+
         for join in &first.joins {
             let index = factors.len();
             let nullable = match &join.join_operator {
@@ -190,19 +194,24 @@ impl SqlEngine<'_> {
             };
             factors.push((&join.relation, nullable));
         }
+
         for twj in rest {
             if !twj.joins.is_empty() {
                 return None;
             }
+
             factors.push((&twj.relation, false));
         }
 
         let mut tables: Vec<PushedTable> = Vec::with_capacity(factors.len());
+
         for (factor, _) in &factors {
             let (name, alias) = plain_table(factor)?;
+
             if tables.iter().any(|t| t.alias.eq_ignore_ascii_case(&alias)) {
                 return None;
             }
+
             let columns = self.static_columns(&name, &alias)?;
             tables.push(PushedTable {
                 name,
@@ -237,9 +246,11 @@ impl SqlEngine<'_> {
         // The single table a pushable conjunct reads, if any.
         let sole_owner = |conjunct: &Expr| {
             let mut names = Vec::new();
+
             if !pushable_columns(conjunct, &mut names) {
                 return None;
             }
+
             // Resolved as on the joined row, so both runs read the same column.
             let mut owners = names
                 .iter()
@@ -263,10 +274,12 @@ impl SqlEngine<'_> {
                 push(owner, conjunct);
             }
         }
+
         // An `ON` conjunct only decides which rows pair up, so it may drop rows
         // of its own table; for an inner join, of any earlier table that is
         // not NULL-extended too.
         let mut on_conjuncts: Vec<(usize, bool, Expr)> = Vec::new();
+
         for &(index, on, inner) in &ons {
             for conjunct in flatten_and_conjuncts(on) {
                 let conjunct = fold_constants(conjunct);
@@ -278,6 +291,7 @@ impl SqlEngine<'_> {
                 on_conjuncts.push((index, inner, conjunct));
             }
         }
+
         // `x = 1` with `x = y` gives `y = 1`, for integer columns only, where
         // equality is transitive.
         let int_column = |expr: &Expr| -> Option<(usize, Expr)> {
@@ -306,6 +320,7 @@ impl SqlEngine<'_> {
         let mut equalities: Vec<((usize, Expr), (usize, Expr))> = Vec::new();
         // `LEFT JOIN` equalities, kept side by side: (preserved, optional).
         let mut outer_edges: Vec<((usize, Expr), (usize, Expr))> = Vec::new();
+
         for conjunct in &where_conjuncts {
             let Expr::BinaryOp {
                 left,
@@ -322,6 +337,7 @@ impl SqlEngine<'_> {
                 (None, None) => {}
             }
         }
+
         for (index, inner, conjunct) in &on_conjuncts {
             if let Expr::BinaryOp {
                 left,
@@ -334,6 +350,7 @@ impl SqlEngine<'_> {
                     equalities.push((l, r));
                     continue;
                 }
+
                 // Only matched pairs satisfy a `LEFT JOIN` equality.
                 match (owner_of(l.0), owner_of(r.0)) {
                     (Some(lo), Some(ro)) if ro == *index && lo < *index => outer_edges.push((l, r)),
@@ -342,25 +359,31 @@ impl SqlEngine<'_> {
                 }
             }
         }
+
         // Constants only come from the `WHERE`, which every result row satisfies.
         // Directed edges `from -> to`. A value known for an optional column holds
         // for its partner too: the row matched, or the `WHERE` would drop it.
         let mut edges: Vec<((usize, Expr), (usize, Expr))> = Vec::new();
+
         for (a, b) in &equalities {
             edges.push((a.clone(), b.clone()));
             edges.push((b.clone(), a.clone()));
         }
+
         for (p, o) in &outer_edges {
             edges.push((o.clone(), p.clone()));
         }
+
         let eq = |to_expr: &Expr, value: Expr| Expr::BinaryOp {
             left: Box::new(to_expr.clone()),
             op: BinaryOperator::Eq,
             right: Box::new(value),
         };
         let mut derived = Vec::new();
+
         for _ in 0..=edges.len() {
             let mut changed = false;
+
             for ((from, _), (to, to_expr)) in &edges {
                 let Some((_, value)) = known.iter().find(|(c, _)| c == from).cloned() else {
                     continue;
@@ -368,14 +391,17 @@ impl SqlEngine<'_> {
                 if known.iter().any(|(c, _)| c == to) {
                     continue;
                 }
+
                 known.push((*to, value.clone()));
                 derived.push((*to, eq(to_expr, value)));
                 changed = true;
             }
+
             if !changed {
                 break;
             }
         }
+
         // The other way only filters the optional table: its rows can match
         // just the preserved rows that survive, but the value is not a fact
         // about the output rows.
@@ -386,17 +412,21 @@ impl SqlEngine<'_> {
                 derived.push((*to, eq(to_expr, value.clone())));
             }
         }
+
         for (at, filter) in derived {
             if let Some(owner) = owner_of(at) {
                 push(owner, &filter);
             }
         }
+
         if filters.iter().all(Option::is_none) {
             return None;
         }
+
         for (table, filter) in tables.iter_mut().zip(filters) {
             table.filter = filter;
         }
+
         Some(Pushdown { tables, columns })
     }
 
@@ -441,9 +471,11 @@ impl SqlEngine<'_> {
         match &table.filter {
             Some(filter) if table.name == "blocks" => {
                 let mut candidates = candidate_hints_for_where(filter);
+
                 if !priced {
                     candidates.truncate(1);
                 }
+
                 self.choose_best_hint(candidates, Some(filter))
             }
             _ => Ok(IndexHint::FullScan),
@@ -468,6 +500,7 @@ impl SqlEngine<'_> {
                 if predicate.is_truthy(row) {
                     rows.push(row.clone());
                 }
+
                 ControlFlow::Continue(())
             },
         )?;

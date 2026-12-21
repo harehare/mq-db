@@ -20,11 +20,13 @@ impl SourceLines {
     pub(super) fn parse(text: &str) -> Result<Self, MqdbError> {
         let crlf_count = text.matches("\r\n").count();
         let lf_count = text.matches('\n').count();
+
         if crlf_count > 0 && crlf_count != lf_count {
             return Err(err(
                 "the file mixes `\\n` and `\\r\\n` line endings; make them consistent before using write-back",
             ));
         }
+
         Ok(Self {
             lines: text.lines().map(str::to_string).collect(),
             crlf: crlf_count > 0,
@@ -51,6 +53,7 @@ impl SourceLines {
         if self.trailing_newline && !self.lines.is_empty() {
             out.push_str(eol);
         }
+
         out
     }
 }
@@ -67,17 +70,20 @@ pub(super) fn ensure_fresh(doc: &Document, current: &str) -> Result<(), MqdbErro
     let md = Markdown::from_markdown_str(current)
         .map_err(|e| err(format!("cannot parse {}: {e}", describe())))?;
     let mut fresh = index::build_blocks(doc.id, &md.nodes);
+
     if doc.blocks.iter().all(|b| b.span.is_none()) {
         for block in &mut fresh {
             block.span = None;
         }
     }
+
     if fresh != doc.blocks {
         return Err(err(format!(
             "{} changed since it was indexed; run `mq-db index` again before writing back",
             describe()
         )));
     }
+
     Ok(())
 }
 
@@ -118,6 +124,7 @@ pub(super) fn write_atomic(path: &Path, contents: &str) -> Result<(), MqdbError>
         let _ = fsio::remove_file(&tmp);
         return Err(err(format!("cannot write {}: {e}", target.display())));
     }
+
     Ok(())
 }
 

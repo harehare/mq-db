@@ -30,16 +30,19 @@ static BASE: LazyLock<Vec<u8>> = LazyLock::new(|| {
 
 fuzz_target!(|patches: Vec<(u32, Vec<u8>)>| {
     let mut db = BASE.clone();
+
     for (at, bytes) in patches.iter().take(16) {
         let at = *at as usize % db.len();
         let end = db.len().min(at + bytes.len().min(64));
         db[at..end].copy_from_slice(&bytes[..end - at]);
     }
+
     for chunk in db.chunks_exact_mut(page::PAGE_SIZE) {
         let page: &mut [u8; page::PAGE_SIZE] = chunk.try_into().unwrap();
         let sum = page::compute_checksum(page);
         page[4..8].copy_from_slice(&sum.to_le_bytes());
     }
+
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db.mq-db");
     std::fs::write(&path, db).unwrap();

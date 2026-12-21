@@ -103,6 +103,7 @@ fn test_sql_zone_map_skip_preserves_block_ids() {
         .execute("SELECT id, content FROM blocks WHERE lang = 'rust'")
         .unwrap();
     assert_eq!(filtered.text_rows().len(), 2);
+
     for row in &filtered.text_rows() {
         let same_id = full
             .text_rows()
@@ -254,6 +255,7 @@ fn test_sql_limit_pushdown_matches_unlimited(#[case] sql: &str) {
     let store = make_multi_doc_store();
     let engine = SqlEngine::new(&store).unwrap();
     let all = engine.execute(sql).unwrap();
+
     for (limit, offset) in [(0, 0), (1, 0), (2, 1), (4, 3), (100, 0), (1, 100)] {
         let out = engine
             .execute(&format!("{sql} LIMIT {limit} OFFSET {offset}"))

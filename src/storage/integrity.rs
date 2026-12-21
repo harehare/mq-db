@@ -46,11 +46,13 @@ impl Owners {
         let result = read(storage);
         let mut ids = storage.page_file.read_log.take().unwrap_or_default();
         ids.sort_unstable();
+
         for id in ids {
             if id.get() >= self.committed {
                 out.problems
                     .push(format!("{name}: page {id} is past the committed end"));
             }
+
             if let Some(other) = self.pages.insert(id, name.to_string()) {
                 out.problems.push(if other == name {
                     format!("page {id} is referenced twice by {name}")
@@ -59,6 +61,7 @@ impl Owners {
                 });
             }
         }
+
         result
             .map_err(|e| out.problems.push(format!("{name}: {e}")))
             .ok()
@@ -68,6 +71,7 @@ impl Owners {
 fn inspect_superblocks(page_file: &mut PageFile, out: &mut Inspection) -> Option<Superblock> {
     let mut slots: [Option<Superblock>; 2] = [None; 2];
     let mut states = ["damaged"; 2];
+
     for (i, slot) in Slot::BOTH.into_iter().enumerate() {
         let name = ["A", "B"][i];
         let page = page_file.read_page(slot.page());
@@ -78,15 +82,18 @@ fn inspect_superblocks(page_file: &mut PageFile, out: &mut Inspection) -> Option
             continue;
         };
         let fields = SuperblockFields::read(&page).expect("a page holds a superblock body");
+
         if fields.is_blank() {
             states[i] = "unused";
         } else if let Some(sb) = Superblock::decode(slot, &page, page_file.num_pages) {
             let generation = sb.generation;
+
             if slot != Slot::for_generation(generation) {
                 out.problems.push(format!(
                     "superblock {name} holds generation {generation}, which belongs in the other slot"
                 ));
             }
+
             slots[i] = Some(sb);
         } else if fields.has_magic() && fields.committed_pages > page_file.num_pages {
             out.problems.push(format!(
@@ -98,7 +105,9 @@ fn inspect_superblocks(page_file: &mut PageFile, out: &mut Inspection) -> Option
                 .push(format!("superblock {name} is not a valid commit record"));
         }
     }
+
     let newest = slots.iter().flatten().copied().max_by_key(|s| s.generation);
+
     for i in 0..2 {
         if let Some(s) = slots[i] {
             states[i] = if Some(s) == newest {
@@ -108,6 +117,7 @@ fn inspect_superblocks(page_file: &mut PageFile, out: &mut Inspection) -> Option
             };
         }
     }
+
     if let Some(newest) = newest
         && newest.generation > Generation::FIRST
         && states.contains(&"unused")
@@ -124,6 +134,7 @@ fn inspect_superblocks(page_file: &mut PageFile, out: &mut Inspection) -> Option
                 .push(format!("the previous commit cannot be read: {e}"));
         }
     }
+
     out.superblocks = Some(states);
     newest
 }
@@ -137,12 +148,14 @@ pub(crate) fn inspect(path: &Path) -> Result<Inspection, MqdbError> {
     let length = std::fs::metadata(path)?.len();
 
     let mut committed = storage.page_file.num_pages;
+
     if version.has_superblocks() {
         if let Some(sb) = inspect_superblocks(&mut storage.page_file, &mut out) {
             storage.generation = sb.generation;
             storage.catalog_root = sb.catalog_root;
             committed = sb.committed_pages;
         }
+
         if length % PAGE_SIZE as u64 != 0 {
             out.warnings
                 .push("the file ends in a partial page".to_string());
@@ -164,12 +177,15 @@ pub(crate) fn inspect(path: &Path) -> Result<Inspection, MqdbError> {
         } = catalog;
         out.documents = documents.len();
         let mut seen = HashSet::new();
+
         for entry in &documents {
             limits::check()?;
             let name = format!("document {}", entry.document_id);
+
             if !seen.insert(entry.document_id) {
                 out.problems.push(format!("{name} is catalogued twice"));
             }
+
             let blocks = owners.track(&mut storage, &name, &mut out, |s| {
                 // An empty document still owns a page, which `read_blocks` skips.
                 if entry.num_blocks == 0
@@ -202,13 +218,16 @@ pub(crate) fn inspect(path: &Path) -> Result<Inspection, MqdbError> {
                 .flatten();
             let Some(blocks) = blocks else { continue };
             out.blocks += blocks.len();
+
             if blocks.iter().any(|b| b.document_id != entry.document_id) {
                 out.problems
                     .push(format!("{name} holds blocks of another document"));
             }
+
             if let Some(stored) = zone_map {
                 compare_zone_maps(&name, stored, ZoneMaps::build(&blocks), &mut out);
             }
+
             if let Some(index) = index
                 && index.to_bytes() != DocumentIndex::build(&blocks, tokenizer).to_bytes()
             {
@@ -218,6 +237,7 @@ pub(crate) fn inspect(path: &Path) -> Result<Inspection, MqdbError> {
         }
 
         let mut table_rows = HashMap::new();
+
         for table in &tables {
             limits::check()?;
             let name = format!("table {}", table.name);
@@ -235,6 +255,7 @@ pub(crate) fn inspect(path: &Path) -> Result<Inspection, MqdbError> {
                 ));
             }
         }
+
         for entry in &vector_indexes {
             limits::check()?;
             let name = format!("vector index {}", entry.name);
@@ -261,23 +282,29 @@ pub(crate) fn inspect(path: &Path) -> Result<Inspection, MqdbError> {
         PageId::new(1)
     };
     let mut damaged = Vec::new();
+
     for id in (first_data_page.get()..storage.page_file.num_pages).map(PageId::new) {
         if owners.pages.contains_key(&id) {
             continue;
         }
+
         limits::check()?;
         out.unreachable_pages += 1;
+
         if storage.page_file.read_page(id).is_err() {
             damaged.push(id);
         }
     }
+
     out.reachable_pages = storage.page_file.num_pages - out.unreachable_pages;
+
     if let Some(first) = damaged.first() {
         out.warnings.push(format!(
             "{} unreachable pages are damaged (first: page {first})",
             damaged.len()
         ));
     }
+
     Ok(out)
 }
 
@@ -286,11 +313,13 @@ fn compare_zone_maps(name: &str, mut stored: ZoneMaps, built: ZoneMaps, out: &mu
         out.problems.push(format!("{name}: {e}"));
         return;
     }
+
     if stored.frontmatter.is_empty() && !built.frontmatter.is_empty() {
         out.warnings
             .push(format!("the zone map of {name} lacks front-matter values"));
         stored.frontmatter = built.frontmatter.clone();
     }
+
     if encode_zone_map(&stored) != encode_zone_map(&built) {
         out.problems
             .push(format!("the zone map of {name} does not match its blocks"));
@@ -318,18 +347,21 @@ pub(crate) fn inspect_wal(path: &Path, wal_path: &Path) -> Result<WalInspection,
     let mut problems = Vec::new();
     let mut last: Option<wal::Commit> = None;
     let mut at_store: Option<wal::Commit> = None;
+
     while let Some(group) = groups.next_group_polled(limits::check)? {
         let c = group.commit;
         let previous = last
             .as_ref()
             .map_or(header.base_generation, |l| l.generation);
         let retry = last.is_some() && c.generation == previous;
+
         if Some(c.generation) != previous.next() && !retry {
             problems.push(format!(
                 "the log jumps from generation {previous} to {}",
                 c.generation
             ));
         }
+
         if !Superblock::decode(c.slot, &c.superblock, u32::MAX)
             .is_some_and(|sb| (sb.generation, sb.catalog_root) == (c.generation, c.catalog_root))
         {
@@ -341,8 +373,10 @@ pub(crate) fn inspect_wal(path: &Path, wal_path: &Path) -> Result<WalInspection,
         if c.generation == generation {
             at_store = Some(c.clone());
         }
+
         last = Some(c);
     }
+
     let last_generation = last.as_ref().map(|l| l.generation);
     if last_generation.is_some_and(|g| Some(g) > generation.next())
         && Storage::peek_commit(path).is_ok_and(|c| c.generation > generation)
@@ -351,6 +385,7 @@ pub(crate) fn inspect_wal(path: &Path, wal_path: &Path) -> Result<WalInspection,
     }
     let _ = page_file.refresh_len();
     let mut warnings = Vec::new();
+
     if groups.damaged {
         warnings.push("the log ends in an unfinished or damaged record".to_string());
     }

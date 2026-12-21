@@ -44,9 +44,11 @@ pub(super) fn splice_paragraph(
     let doc = Markdown::from_markdown_str(original).ok()?;
     let mut plain = String::new();
     let mut segments = Vec::new();
+
     for node in nodes_on_lines(&doc, span.start_line, span.end_line) {
         walk(node, 0, &source, &offset, &mut plain, &mut segments);
     }
+
     if plain != old {
         return None;
     }
@@ -71,14 +73,18 @@ pub(super) fn splice_paragraph(
     let before = span.start_line - 1;
     let after = (span.start_line - 1 + lines.len()).min(all.len());
     let mut edited = all[..before].join("\n");
+
     if before > 0 {
         edited.push('\n');
     }
+
     edited.push_str(&spliced);
+
     for line in &all[after..] {
         edited.push('\n');
         edited.push_str(line);
     }
+
     let end_line = span.start_line + spliced.lines().count().max(1) - 1;
     let reparsed = Markdown::from_markdown_str(&edited).ok()?;
     let nodes: Vec<Node> = nodes_on_lines(&reparsed, span.start_line, end_line)
@@ -98,6 +104,7 @@ fn link_targets<'a>(nodes: impl Iterator<Item = &'a Node>) -> Vec<String> {
             Node::LinkRef(l) => out.push(format!("ref:{}", l.ident)),
             _ => {}
         }
+
         node.children().iter().for_each(|c| go(c, out));
     }
     let mut out = Vec::new();
@@ -128,6 +135,7 @@ fn walk(
         )
     };
     let start = plain.len();
+
     match node {
         Node::Link(l) => l
             .values
@@ -193,12 +201,15 @@ fn changed_range(old: &str, new: &str) -> (usize, usize, usize) {
         .sum();
     let room = old.len().min(new.len()) - prefix;
     let mut suffix = 0;
+
     for (a, b) in old.chars().rev().zip(new.chars().rev()) {
         if a != b || suffix + a.len_utf8() > room {
             break;
         }
+
         suffix += a.len_utf8();
     }
+
     (prefix, old.len() - suffix, new.len() - suffix)
 }
 

@@ -136,6 +136,7 @@ fn pruning_does_not_change_results(#[case] sql: &str) {
     let pruned = run(&engine, sql, true);
     let full = run(&engine, sql, false);
     assert_eq!(pruned.columns, full.columns, "{sql}");
+
     if sql.contains("ORDER BY") && !sql.contains("UNION") {
         assert_eq!(pruned.rows, full.rows, "{sql}");
     } else {
@@ -150,6 +151,7 @@ fn pruning_does_not_change_results(#[case] sql: &str) {
 fn unknown_columns_still_fail(#[case] sql: &str) {
     let store = fixture();
     let engine = SqlEngine::new(&store).unwrap();
+
     for pruning in [true, false] {
         PRUNING_OFF.with(|c| c.set(!pruning));
         let error = engine.execute(sql).unwrap_err();

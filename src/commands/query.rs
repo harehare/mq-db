@@ -14,6 +14,7 @@ pub(crate) fn list(args: ListArgs) -> anyhow::Result<()> {
     let ListArgs { db, format } = args;
     // Catalog-only: skip deserialising all block data for a listing.
     let store = load_catalog_store(&db)?;
+
     if store.is_empty() {
         println!("(no documents indexed)");
         return Ok(());
@@ -150,6 +151,7 @@ pub(crate) fn find(args: FindArgs) -> anyhow::Result<()> {
     match format {
         OutputFormat::Table => {
             let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+
             for hit in &hits {
                 let (snippet, ranges) = mq_db::search::snippet(&hit.content, &query, 100);
                 let snippet = if color {
@@ -165,6 +167,7 @@ pub(crate) fn find(args: FindArgs) -> anyhow::Result<()> {
                     snippet
                 );
             }
+
             println!(
                 "\n{} match{}",
                 hits.len(),
@@ -226,6 +229,7 @@ pub(crate) fn sql(args: SqlArgs) -> anyhow::Result<()> {
     };
 
     let parsed = ParsedStatement::parse(&sql).map_err(|e| anyhow::anyhow!("{}", e))?;
+
     if !write_back && parsed.needs_write_back() {
         anyhow::bail!(
             "UPDATE/DELETE would write back to the source Markdown file; pass --write-back to allow this."
@@ -236,10 +240,13 @@ pub(crate) fn sql(args: SqlArgs) -> anyhow::Result<()> {
         if !files.is_empty() {
             anyhow::bail!("PRAGMA integrity_check checks a store file, not --files");
         }
+
         let db = db.unwrap_or_else(|| DEFAULT_DB.into());
+
         if !db.exists() {
             anyhow::bail!("Store file not found: {}", db.display());
         }
+
         let out = mq_db::sql::integrity_check(&db, Default::default(), Default::default())
             .map_err(|e| anyhow::anyhow!("{}", e))?;
         print_output(&out, format);
@@ -284,6 +291,7 @@ fn restrict_writes(store: &mut DocumentStore, roots: &[std::path::PathBuf]) -> a
             .restrict_writes_to(roots)
             .map_err(|e| anyhow::anyhow!("--allow-root: {e}"))?;
     }
+
     Ok(())
 }
 
@@ -309,9 +317,11 @@ pub(crate) fn repl(args: ReplArgs) -> anyhow::Result<()> {
     let mut store = open_store_for_sql(&db)?;
     attach_all(&store, &attach)?;
     restrict_writes(&mut store, &allow_roots)?;
+
     if auto_vacuum {
         store.set_auto_vacuum(mq_db::AutoVacuum::enabled());
     }
+
     run_repl(store, write_back)?;
 
     Ok(())
@@ -329,10 +339,12 @@ pub(crate) fn export(args: ExportArgs) -> anyhow::Result<()> {
         .get_document(mq_db::DocumentId::new(doc_id))
         .ok_or_else(|| anyhow::anyhow!("Document {} not found", doc_id))?;
     let md = mq_db::export::document_to_markdown(doc);
+
     match output {
         Some(p) => std::fs::write(p, md)?,
         None => print!("{md}"),
     }
+
     Ok(())
 }
 
@@ -350,13 +362,17 @@ pub(crate) fn show(args: ShowArgs) -> anyhow::Result<()> {
         .unwrap_or_else(|| format!("<doc {}>", doc.id));
 
     let mut fields = Vec::new();
+
     if let Some(title) = &doc.zone_maps.title {
         fields.push(("title", title.clone()));
     }
+
     fields.push(("blocks", doc.blocks.len().to_string()));
+
     if !doc.zone_maps.tags.is_empty() {
         fields.push(("tags", doc.zone_maps.tags.join(", ")));
     }
+
     println!("  {path}");
     print_fields(10, &fields);
     println!();

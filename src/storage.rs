@@ -49,20 +49,25 @@ impl RowSegment {
     pub(crate) fn truncate(segments: &mut Vec<RowSegment>, rows: usize) {
         let mut covered = 0usize;
         let mut keep = 0usize;
+
         for seg in segments.iter_mut() {
             if covered >= rows {
                 break;
             }
+
             let end = covered + seg.len as usize;
+
             if end > rows {
                 *seg = RowSegment {
                     first_page: None,
                     len: (rows - covered) as u32,
                 };
             }
+
             covered = end.min(rows);
             keep += 1;
         }
+
         segments.truncate(keep);
     }
 }
@@ -182,9 +187,11 @@ pub(crate) fn file_inode_key(file: &File) -> Option<String> {
     };
 
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
         return None;
     }
+
     let file_index = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
     Some(format!("w{:x}.{:x}", info.dwVolumeSerialNumber, file_index))
 }
@@ -207,6 +214,7 @@ fn normalized_path_identity(path: &Path) -> Result<PathBuf, MqdbError> {
     if let Ok(canonical) = path.canonicalize() {
         return Ok(canonical);
     }
+
     let file_name = path.file_name().ok_or_else(|| {
         invalid_data(format!(
             "database path has no file name: {}",
@@ -225,6 +233,7 @@ fn resolve_identity(path: &Path) -> Result<FileIdentity, MqdbError> {
     if let Some(key) = inode_key(path) {
         return Ok(FileIdentity::Inode(key));
     }
+
     Ok(FileIdentity::Path(normalized_path_identity(path)?))
 }
 
@@ -250,6 +259,7 @@ fn open_and_lock(lock_path: &Path) -> Result<File, MqdbError> {
 fn open_and_lock_settling(lock_path: &Path) -> Result<File, MqdbError> {
     const ATTEMPTS: u32 = 20;
     let mut attempt = 1;
+
     loop {
         match open_and_lock(lock_path) {
             Err(MqdbError::Storage(_)) if attempt < ATTEMPTS => {
@@ -293,18 +303,22 @@ impl DatabaseLock {
         if self._inode_file.is_some() {
             return Ok(());
         }
+
         const ATTEMPTS: u32 = 20;
+
         for _ in 0..ATTEMPTS {
             let Some(key) = inode_key(path) else {
                 return Ok(());
             };
             let file = open_and_lock_settling(&inode_lock_path(&key))?;
+
             if inode_key(path).as_deref() == Some(key.as_str()) {
                 self._inode_file = Some(file);
                 self.inode_key = Some(key);
                 return Ok(());
             }
         }
+
         Err(MqdbError::Storage(format!(
             "database was replaced while locking: {}",
             path.display()
@@ -413,6 +427,7 @@ impl Superblock {
         }
 
         let fields = SuperblockFields::read(page)?;
+
         if !fields.has_magic() {
             return None;
         }
@@ -497,6 +512,7 @@ fn newest_superblock(
     page_file: &mut PageFile,
 ) -> Option<(Generation, Slot, Box<[u8; crate::storage::page::PAGE_SIZE]>)> {
     let mut best = None;
+
     for slot in Slot::BOTH {
         if let Ok(page) = page_file.read_page(slot.page())
             && let Some(sb) = Superblock::decode(slot, &page, page_file.num_pages)
@@ -505,6 +521,7 @@ fn newest_superblock(
             best = Some((sb.generation, slot, Box::new(page)));
         }
     }
+
     best
 }
 
@@ -561,6 +578,7 @@ pub fn log_continues_store(wal_path: &Path, store: &Path) -> bool {
             proven |= commit_matches_file(&g.commit, slot, &image, &mut page_file);
         }
     }
+
     proven
 }
 
@@ -591,9 +609,11 @@ fn redo_pending_commit(
     if weak && !allow_weak {
         return Ok(Redo::Ambiguous);
     }
+
     for (id, image) in &g.pages {
         page_file.redo_page(*id, image)?;
     }
+
     page_file.redo_page(g.commit.slot.page(), &g.commit.superblock)?;
     page_file.sync_all()?;
     Ok(Redo::Done)
@@ -609,18 +629,23 @@ fn pending_commit(
     use crate::wal;
     let db_generation = db.as_ref().map_or(Generation::ZERO, |(g, _, _)| *g);
     let Some(c) = last else { return Ok(None) };
+
     if Some(c.generation) != db_generation.next() || db_generation == Generation::ZERO {
         return Ok(None);
     }
+
     let mut groups = wal::Groups::open(wal_path)?;
     let mut redo = None;
     let mut at_store = None;
+
     while let Some(g) = groups.next_group() {
         if g.commit.generation == db_generation {
             at_store = Some(g.commit.clone());
         }
+
         redo = Some(g);
     }
+
     // Redo only if the log provably continues this file.
     let weak = log_continuation(header, at_store.as_ref(), db, page_file);
     Ok(redo.zip(weak))
@@ -635,6 +660,7 @@ fn log_continuation(
     page_file: &mut PageFile,
 ) -> Option<bool> {
     let (generation, slot, image) = db.as_ref()?;
+
     match at_store {
         Some(c) => commit_matches_file(c, *slot, image, page_file).then_some(false),
         None => (header.base_generation == *generation
@@ -649,13 +675,17 @@ fn log_continuation(
 pub(crate) fn recover_legacy_commit(path: &Path, replay_unproven: bool) -> Result<(), MqdbError> {
     use crate::wal;
     let wal_path = wal::path_for(path);
+
     if !wal_path.exists() {
         return Ok(());
     }
+
     let mut page_file = PageFile::open(path)?;
+
     if !page_file.version.has_superblocks() {
         return Ok(());
     }
+
     let header = wal::read_header(&wal_path)?;
     let last = wal::repair(&wal_path)?;
     let db = newest_superblock(&mut page_file);
@@ -686,9 +716,11 @@ fn recover_wal(
 ) -> Result<Option<crate::wal::Writer>, MqdbError> {
     use crate::wal;
     let wal_path = wal::path_for(path);
+
     if !wal_path.exists() {
         return Ok(None);
     }
+
     let header = wal::read_header(&wal_path)?;
     let last = wal::repair(&wal_path)?;
     let db = newest_superblock(page_file);
@@ -750,6 +782,7 @@ impl Storage {
         if self.commit_uncertain {
             return Err(MqdbError::ReopenRequired);
         }
+
         Ok(())
     }
 
@@ -780,9 +813,11 @@ impl Storage {
     /// sync alone would not write them.
     pub(crate) fn settle_commit(&mut self) -> Result<(), MqdbError> {
         let wal_path = crate::wal::path_for(&self.path);
+
         if wal_path.exists() {
             crate::wal::rewrite(&wal_path)?;
         }
+
         let (_, slot, image) = newest_superblock(&mut self.page_file)
             .filter(|(generation, ..)| *generation == self.generation)
             .ok_or_else(|| invalid_data("the commit record changed during recovery"))?;
@@ -793,6 +828,7 @@ impl Storage {
             && Path::new(&f).exists()
         {
             std::fs::write(Path::new(&f).with_extension("entered"), "")?;
+
             while Path::new(&f).exists() {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
@@ -802,10 +838,12 @@ impl Storage {
         if std::env::var_os("MQ_DB_TEST_FAIL_RECOVERY").is_some_and(|f| Path::new(&f).exists()) {
             return Err(std::io::Error::other("injected recovery failure").into());
         }
+
         #[cfg(test)]
         if FAIL_SETTLE.get() {
             return Err(std::io::Error::other("injected recovery failure").into());
         }
+
         self.page_file.sync_all()
     }
 
@@ -815,6 +853,7 @@ impl Storage {
         let mut page_file = PageFile::open_read_only(path)?;
         let physical_pages = page_file.num_pages;
         let mut best: Option<CommitState> = None;
+
         for slot in Slot::BOTH {
             if let Ok(page) = page_file.read_page(slot.page())
                 && let Some(sb) = Superblock::decode(slot, &page, physical_pages)
@@ -829,6 +868,7 @@ impl Storage {
                 });
             }
         }
+
         best.ok_or_else(|| invalid_data("no valid superblock found"))
     }
 }
@@ -840,16 +880,19 @@ impl Storage {
         if self._lock.is_none() {
             return Err(invalid_data("the write-ahead log needs a writable store"));
         }
+
         if self.page_file.branch_record().is_some() {
             return Err(invalid_data(
                 "a branch has no write-ahead log; vacuum it into a standalone store first",
             ));
         }
+
         if self.generation == Generation::ZERO || !self.page_file.version.is_current() {
             return Err(invalid_data(
                 "the write-ahead log needs the current file format; run any command on it with `--yes` to migrate it first",
             ));
         }
+
         let wal_path = crate::wal::path_for(&self.path);
         let header = self.new_wal_header();
         crate::wal::create(&wal_path, header)?;
@@ -908,6 +951,7 @@ impl Storage {
         }
         let (catalog_root, generation) = {
             let mut candidates = Vec::new();
+
             for slot in Slot::BOTH {
                 if let Ok(page) = page_file.read_page(slot.page())
                     && let Some(candidate) = Superblock::decode(slot, &page, page_file.num_pages)
@@ -915,6 +959,7 @@ impl Storage {
                     candidates.push(candidate);
                 }
             }
+
             if let Some(newest) = candidates.into_iter().max_by_key(|sb| sb.generation) {
                 (newest.catalog_root, newest.generation)
             } else if page_file.version.has_superblocks() {
@@ -945,10 +990,12 @@ impl Storage {
         // Reserve both superblock pages; zero-magic pages are never selected.
         for slot in Slot::BOTH {
             let page = make_page(PAGE_TYPE_SUPERBLOCK, slot.page(), None, &[]);
+
             if page_file.append_page(&page)? != slot.page() {
                 return Err(invalid_data("superblock page allocation failed"));
             }
         }
+
         let (catalog_root, _) = append_catalog(&mut page_file, &[], &CatalogRef::default())?;
         page_file.sync_all()?;
         let committed_pages = page_file.num_pages;
@@ -1000,16 +1047,19 @@ impl Storage {
     /// caller holds the base's registry lock and registers the branch.
     fn build_branch(base: &Path, path: &Path) -> Result<Self, MqdbError> {
         let mut base_file = PageFile::open_as_branch_base(base, path)?;
+
         if !base_file.version.is_current() {
             return Err(invalid_data(
                 "a branch needs the current file format; run any command on the base with `--yes` to migrate it first",
             ));
         }
+
         if base_file.layout().is_none() {
             return Err(invalid_data(
                 "the base predates branch support; vacuum it first to make it branchable",
             ));
         }
+
         let (generation, slot, image) = newest_superblock(&mut base_file)
             .ok_or_else(|| invalid_data("no valid superblock found"))?;
         let Superblock {
@@ -1031,6 +1081,7 @@ impl Storage {
             if other == slot {
                 return *image;
             }
+
             match base_file.read_page(other.page()) {
                 Ok(page)
                     if Superblock::decode(other, &page, pages)
@@ -1045,12 +1096,15 @@ impl Storage {
         let mut page_file = PageFile::create_branch(path, record, base_file)?;
         let init = (|| {
             lock.acquire_inode_lock(path)?;
+
             for slot in Slot::BOTH {
                 let page = superblocks[slot.index()];
+
                 if page_file.append_page(&page)? != slot.page() {
                     return Err(invalid_data("superblock page allocation failed"));
                 }
             }
+
             page_file.share_base_pages()?;
             page_file.sync_all()?;
             // The new name is durable only once its directory is synced.
@@ -1308,8 +1362,10 @@ impl Storage {
     /// Opens an existing file, including legacy versions (see [`Storage::file_version`]).
     pub fn open(path: &Path) -> Result<Self, MqdbError> {
         let mut attempt = 1;
+
         loop {
             let lock = DatabaseLock::acquire(path)?;
+
             match Self::open_with_lock(path, Some(lock)) {
                 Err(MqdbError::Storage(m)) if m == REPLACED_WHILE_OPENING && attempt < 20 => {
                     attempt += 1;
@@ -1364,6 +1420,7 @@ impl Storage {
         if old_header.is_some() {
             error = replacement.rotate_wal().err();
         }
+
         (replacement, error)
     }
 
@@ -1385,6 +1442,7 @@ impl Storage {
     pub fn write_document(&mut self, doc: &Document) -> Result<PageId, MqdbError> {
         self.check_commit_certain()?;
         let mut bytes = Vec::new();
+
         for block in &doc.blocks {
             bytes.extend_from_slice(&encode_block(block));
         }
@@ -1430,6 +1488,7 @@ impl Storage {
         let bytes = self.read_block_chain(first_page)?;
         let mut blocks = Vec::with_capacity((num_blocks as usize).min(bytes.len()));
         let mut offset = 0usize;
+
         for _ in 0..num_blocks {
             let (block, consumed) = decode_block(&bytes[offset..])?;
             offset = offset
@@ -1469,6 +1528,7 @@ impl Storage {
                     "unexpected page type {page_type} in block chain; expected {expected_type}"
                 )));
             }
+
             if stored_page_id != page_id {
                 return Err(invalid_data(format!(
                     "block page header mismatch: expected {page_id}, found {stored_page_id}"
@@ -1491,11 +1551,13 @@ impl Storage {
     pub fn flush_catalog(&mut self, catalog: &CatalogRef) -> Result<(), MqdbError> {
         self.check_commit_certain()?;
         let version = self.page_file.version;
+
         if version.has_superblocks() && !version.is_current() {
             return Err(invalid_data(format!(
                 "store file is format v{version}; migrate it before writing"
             )));
         }
+
         if !version.is_current() {
             write_catalog(&mut self.page_file, catalog)?;
             return self.page_file.sync_header();
@@ -1524,6 +1586,7 @@ impl Storage {
             self.commit_uncertain = true;
             return Err(MqdbError::CommitUncertain(e.to_string()));
         }
+
         self.catalog_root = catalog_root;
         self.generation = generation;
         self.catalog_segments = segments;
@@ -1540,6 +1603,7 @@ impl Storage {
         if let Some(record) = record {
             self.page_file.wal_commit(&record)?;
         }
+
         // Lets server tests fail one commit: the named file is consumed.
         #[cfg(debug_assertions)]
         if std::env::var_os("MQ_DB_TEST_FAIL_COMMIT")
@@ -1551,12 +1615,14 @@ impl Storage {
         if self.fail_superblock_write {
             return Err(std::io::Error::other("injected superblock write failure").into());
         }
+
         self.page_file
             .write_page_unlogged(slot.page(), superblock)?;
         #[cfg(test)]
         if self.fail_superblock_sync {
             return Err(std::io::Error::other("injected superblock sync failure").into());
         }
+
         self.page_file.sync_all()
     }
 
@@ -1630,6 +1696,7 @@ impl Storage {
                     "unexpected page type {page_type} in index chain; expected {expected}"
                 )));
             }
+
             if stored_page_id != page_id {
                 return Err(invalid_data(format!(
                     "index page header mismatch: expected {page_id}, found {stored_page_id}"
@@ -1686,6 +1753,7 @@ impl Storage {
         if rows.is_empty() {
             return Ok(None);
         }
+
         self.write_len_prefixed_chain(&encode_table_rows(rows), head_page_type)
             .map(Some)
     }
@@ -1730,6 +1798,7 @@ impl Storage {
         if rows.is_empty() {
             return Ok((None, Vec::new()));
         }
+
         let covered: usize = old.iter().map(|s| s.len as usize).sum();
         let old = if covered > rows.len() { &[] } else { old };
         let covered = if old.is_empty() { 0 } else { covered };
@@ -1738,18 +1807,22 @@ impl Storage {
         // Start of the pending run of rows that must be (re)written.
         let mut run_start: Option<usize> = None;
         let mut pos = 0usize;
+
         for seg in old {
             let end = pos + seg.len as usize;
+
             if seg.first_page.is_none() {
                 run_start.get_or_insert(pos);
             } else {
                 if let Some(start) = run_start.take() {
                     self.write_segment_run(&rows[start..pos], &mut out)?;
                 }
+
                 out.push(*seg);
             }
             pos = end;
         }
+
         if covered < rows.len() {
             // Top up a short clean tail segment instead of leaving a sliver.
             if run_start.is_none()
@@ -1761,15 +1834,18 @@ impl Storage {
             }
             run_start.get_or_insert(covered);
         }
+
         if let Some(start) = run_start {
             self.write_segment_run(&rows[start..], &mut out)?;
         }
 
         let mut dir = Vec::with_capacity(out.len() * 8);
+
         for seg in &out {
             dir.extend_from_slice(&PageId::raw_link(seg.first_page).to_le_bytes());
             dir.extend_from_slice(&seg.len.to_le_bytes());
         }
+
         let (dir_first, _) = self.write_len_prefixed_chain(&dir, PAGE_TYPE_TABLE_DIR)?;
         Ok((Some(dir_first), out))
     }
@@ -1782,12 +1858,14 @@ impl Storage {
     ) -> Result<(), MqdbError> {
         let mut start = 0usize;
         let mut bytes = 0usize;
+
         for (i, row) in rows.iter().enumerate() {
             bytes += row
                 .iter()
                 .map(|c| c.as_ref().map_or(0, String::len) + 4)
                 .sum::<usize>();
             let count = i + 1 - start;
+
             if bytes >= SEGMENT_TARGET_BYTES || count >= MAX_SEGMENT_ROWS || i + 1 == rows.len() {
                 let (first, _) = self.write_len_prefixed_chain(
                     &encode_table_rows(&rows[start..=i]),
@@ -1801,6 +1879,7 @@ impl Storage {
                 bytes = 0;
             }
         }
+
         Ok(())
     }
 
@@ -1871,6 +1950,7 @@ impl Storage {
         if !dir.len().is_multiple_of(SEGMENT_ENTRY_LEN) {
             return Err(invalid_data("table segment directory length"));
         }
+
         // A row is at least one byte per column on disk, in some page.
         let mut rows = Vec::with_capacity(num_rows.min(1 << 16) as usize);
         let mut segments = Vec::with_capacity(dir.len() / SEGMENT_ENTRY_LEN);
@@ -1922,11 +2002,13 @@ impl Storage {
                 ..
             } = parse_page_header(&page);
             let expected_type = if first { head_type } else { PAGE_TYPE_OVERFLOW };
+
             if page_type != expected_type {
                 return Err(invalid_data(format!(
                     "unexpected page type {page_type} in table row chain; expected {expected_type}"
                 )));
             }
+
             if stored_page_id != page_id {
                 return Err(invalid_data(format!(
                     "table row page header mismatch: expected {page_id}, found {stored_page_id}"
@@ -1941,6 +2023,7 @@ impl Storage {
             if chunk_end > body.len() {
                 return Err(invalid_data("table row page chunk length out of bounds"));
             }
+
             bytes.extend_from_slice(&body[TABLE_CHUNK_SIZE_LEN..chunk_end]);
 
             let Some(next) = next_page else {
@@ -1949,6 +2032,7 @@ impl Storage {
             page_id = next;
             first = false;
         }
+
         Ok(bytes)
     }
 }

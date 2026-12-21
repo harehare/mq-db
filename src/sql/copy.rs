@@ -70,9 +70,11 @@ impl SqlEngine<'_> {
                     .into(),
             ));
         }
+
         if matches!(target, CopyTarget::File { .. }) {
             self.check_files_allowed("COPY ... TO file")?;
         }
+
         let out = match source {
             CopySource::Query(q) => self.exec_query(q)?,
             CopySource::Table {
@@ -104,6 +106,7 @@ impl SqlEngine<'_> {
 
         let mut format = Format::from_extension(path);
         let mut header = true;
+
         for option in options {
             match option {
                 CopyOption::Format(name) => format = Format::parse(&name.value)?,

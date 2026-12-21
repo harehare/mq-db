@@ -7,11 +7,24 @@ fn check_document_encodable(doc: &Document) -> Result<(), MqdbError> {
     check_zone_map_encodable(&doc.zone_maps)
 }
 
+/// One applied step of `reindex_changed`, kept to roll the batch back.
+enum Undo {
+    Replaced(
+        DocumentId,
+        Box<Document>,
+        Option<DocumentIndex>,
+        Option<u64>,
+    ),
+    Added(DocumentId),
+    Removed(usize, Box<Document>, Option<DocumentIndex>, Option<u64>),
+}
+
 impl DocumentStore {
     /// Parses and adds a Markdown file.
     pub fn add_file(&mut self, path: impl AsRef<Path>) -> Result<DocumentId, MqdbError> {
         let path = path.as_ref();
         let content = std::fs::read_to_string(path)?;
+
         self.add_str_with_path(&content, Some(path.to_path_buf()))
     }
 
@@ -28,17 +41,20 @@ impl DocumentStore {
     ) -> Result<DocumentId, MqdbError> {
         let md =
             Markdown::from_markdown_str(content).map_err(|e| MqdbError::Parse(e.to_string()))?;
-
         let doc_id = self.next_doc_id;
+
         self.next_doc_id = doc_id.next();
 
         let mut blocks = index::build_blocks(doc_id, &md.nodes);
+
         if !self.store_spans {
             for block in &mut blocks {
                 block.span = None;
             }
         }
+
         let doc = Document::new(doc_id, path, blocks);
+
         self.documents.push(doc);
         self.doc_indexes.push(None);
 
@@ -55,6 +71,7 @@ impl DocumentStore {
     pub fn append_file(&mut self, path: impl AsRef<Path>) -> Result<DocumentId, MqdbError> {
         let path = path.as_ref();
         let content = std::fs::read_to_string(path)?;
+
         self.do_append(&content, Some(path.to_path_buf()), true)
     }
 
@@ -68,9 +85,11 @@ impl DocumentStore {
         let md =
             Markdown::from_markdown_str(content).map_err(|e| MqdbError::Parse(e.to_string()))?;
         let doc_id = self.next_doc_id;
+
         self.next_doc_id = doc_id.next();
 
         let mut blocks = index::build_blocks(doc_id, &md.nodes);
+
         if !self.store_spans {
             for block in &mut blocks {
                 block.span = None;
@@ -89,6 +108,7 @@ impl DocumentStore {
         flush: bool,
     ) -> Result<DocumentId, MqdbError> {
         let mut doc = Document::new(doc_id, md_path, blocks);
+
         if let Err(e) = check_document_encodable(&doc) {
             self.next_doc_id = doc_id;
             return Err(e);
@@ -96,14 +116,16 @@ impl DocumentStore {
 
         let idx_opt = {
             let mut storage_guard = self.storage.lock().unwrap();
+
             if let Some(storage) = storage_guard.as_mut() {
                 let first_block_page = storage.write_document(&doc)?;
+
                 doc.first_block_page = Some(first_block_page);
 
                 let idx = DocumentIndex::build(&doc.blocks, self.tokenizer);
                 let index_start_page = storage.write_index(&idx.to_bytes())?;
-                doc.index_start_page = Some(index_start_page);
 
+                doc.index_start_page = Some(index_start_page);
                 Some(idx)
             } else {
                 None
@@ -118,6 +140,7 @@ impl DocumentStore {
             self.next_doc_id = doc_id;
             return Err(err);
         }
+
         Ok(doc_id)
     }
 
@@ -139,6 +162,7 @@ impl DocumentStore {
         items: &[(DocumentId, String, Option<PathBuf>)],
     ) -> Result<(), MqdbError> {
         let mut saved = Vec::with_capacity(items.len());
+
         for (id, _, _) in items {
             let pos = self
                 .documents
@@ -151,6 +175,7 @@ impl DocumentStore {
                 self.doc_indexes[pos].clone(),
             ));
         }
+
         let saved_hashes: Vec<_> = items
             .iter()
             .map(|(id, _, _)| (*id, self.content_hashes.get(id).copied()))
@@ -165,9 +190,11 @@ impl DocumentStore {
                     self.content_hashes
                         .insert(*id, super::hash_bytes(content.as_bytes()));
                 }
+
                 Ok(())
             })
             .and_then(|()| self.flush_catalog_to_storage());
+
         if result.is_err() {
             for (id, hash) in saved_hashes {
                 match hash {
@@ -175,11 +202,13 @@ impl DocumentStore {
                     None => self.content_hashes.remove(&id),
                 };
             }
+
             for (pos, doc, idx) in saved {
                 self.documents[pos] = doc;
                 self.doc_indexes[pos] = idx;
             }
         }
+
         result
     }
 
@@ -212,6 +241,7 @@ impl DocumentStore {
         let md =
             Markdown::from_markdown_str(content).map_err(|e| MqdbError::Parse(e.to_string()))?;
         let mut blocks = index::build_blocks(doc_id, &md.nodes);
+
         if !self.store_spans {
             for block in &mut blocks {
                 block.span = None;
@@ -234,14 +264,15 @@ impl DocumentStore {
 
         let idx_opt = {
             let mut storage_guard = self.storage.lock().unwrap();
+
             if let Some(storage) = storage_guard.as_mut() {
                 let first_block_page = storage.write_document(&doc)?;
                 doc.first_block_page = Some(first_block_page);
 
                 let idx = DocumentIndex::build(&doc.blocks, self.tokenizer);
                 let index_start_page = storage.write_index(&idx.to_bytes())?;
-                doc.index_start_page = Some(index_start_page);
 
+                doc.index_start_page = Some(index_start_page);
                 Some(idx)
             } else {
                 None
@@ -256,6 +287,7 @@ impl DocumentStore {
             self.doc_indexes[pos] = previous_idx;
             return Err(err);
         }
+
         Ok(())
     }
 
@@ -272,10 +304,12 @@ impl DocumentStore {
             .iter()
             .find(|d| d.path.as_deref() == Some(path))
             .map(|d| d.id);
+
         // The flush publishes the hash, so set it first.
         match existing {
             Some(id) => {
                 let previous = self.content_hashes.insert(id, hash);
+
                 if let Err(e) = self.do_replace(id, content, Some(path.to_path_buf()), true) {
                     match previous {
                         Some(h) => self.content_hashes.insert(id, h),
@@ -283,16 +317,20 @@ impl DocumentStore {
                     };
                     return Err(e);
                 }
+
                 Ok((id, false))
             }
             None => {
                 let id = self.next_doc_id;
+
                 self.content_hashes.insert(id, hash);
+
                 let added = if self.storage.lock().unwrap().is_some() {
                     self.do_append(content, Some(path.to_path_buf()), true)
                 } else {
                     self.add_str_with_path(content, Some(path.to_path_buf()))
                 };
+
                 match added {
                     Ok(got) => {
                         debug_assert_eq!(got, id);
@@ -385,17 +423,21 @@ impl DocumentStore {
         else {
             return Ok(false);
         };
+
         let doc = self.documents.remove(pos);
         let idx = self.doc_indexes.remove(pos);
         let hash = self.content_hashes.remove(&doc.id);
+
         if let Err(err) = self.flush_catalog_to_storage() {
             if let Some(h) = hash {
                 self.content_hashes.insert(doc.id, h);
             }
+
             self.documents.insert(pos, doc);
             self.doc_indexes.insert(pos, idx);
             return Err(err);
         }
+
         Ok(true)
     }
 
@@ -405,16 +447,6 @@ impl DocumentStore {
     /// One flush covers the batch; if it fails the store is as it was. Paths are
     /// matched against stored document paths as given.
     pub fn reindex_changed(&mut self, paths: &[PathBuf]) -> Result<ReindexReport, MqdbError> {
-        enum Undo {
-            Replaced(
-                DocumentId,
-                Box<Document>,
-                Option<DocumentIndex>,
-                Option<u64>,
-            ),
-            Added(DocumentId),
-            Removed(usize, Box<Document>, Option<DocumentIndex>, Option<u64>),
-        }
         let mut report = ReindexReport::default();
         let mut seen = HashSet::with_capacity(paths.len());
         let paths: Vec<&PathBuf> = paths.iter().filter(|p| seen.insert(*p)).collect();
@@ -451,6 +483,7 @@ impl DocumentStore {
                     if position.is_some() {
                         report.unchanged += 1;
                     }
+
                     continue;
                 }
                 Some(r) => Some(r),
@@ -465,11 +498,13 @@ impl DocumentStore {
                     report.removed.push(path.clone());
                     undo.push(Undo::Removed(pos, Box::new(doc), idx, hash));
                 }
+
                 continue;
             };
             let result = (|| -> Result<(), MqdbError> {
                 let content = content?;
                 let hash = hash_bytes(content.as_bytes());
+
                 match position {
                     Some(pos)
                         if self.content_hashes.get(&self.documents[pos].id) == Some(&hash) =>
@@ -497,6 +532,7 @@ impl DocumentStore {
                         report.added.push(path.clone());
                     }
                 }
+
                 Ok(())
             })();
             if let Err(e) = result {
@@ -507,6 +543,7 @@ impl DocumentStore {
         if undo.is_empty() {
             return Ok(report);
         }
+
         if let Err(err) = self.flush_catalog_to_storage() {
             for step in undo.into_iter().rev() {
                 match step {
@@ -515,6 +552,7 @@ impl DocumentStore {
                             self.documents[pos] = *doc;
                             self.doc_indexes[pos] = idx;
                         }
+
                         restore_hash(&mut self.content_hashes, id, hash);
                     }
                     Undo::Added(id) => {
@@ -522,6 +560,7 @@ impl DocumentStore {
                             self.documents.remove(pos);
                             self.doc_indexes.remove(pos);
                         }
+
                         self.content_hashes.remove(&id);
                     }
                     Undo::Removed(pos, doc, idx, hash) => {
@@ -531,8 +570,10 @@ impl DocumentStore {
                     }
                 }
             }
+
             return Err(err);
         }
+
         Ok(report)
     }
 
@@ -586,6 +627,7 @@ impl DocumentStore {
                         report.added.push(path.clone());
                     }
                 }
+
                 Ok(())
             })();
 
@@ -607,6 +649,7 @@ impl DocumentStore {
                 let removed_doc = self.documents.remove(i);
                 self.doc_indexes.remove(i);
                 self.content_hashes.remove(&doc_id);
+
                 if let Some(p) = removed_doc.path {
                     report.removed.push(p);
                 }
@@ -619,6 +662,7 @@ impl DocumentStore {
             self.content_hashes = content_hashes_snapshot;
             return Err(err);
         }
+
         Ok(report)
     }
 }

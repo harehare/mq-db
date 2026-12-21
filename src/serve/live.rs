@@ -36,11 +36,13 @@ pub(crate) fn start(
         while !ready.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+
         let rescan = || Batch {
             paths: Vec::new(),
             rescan: true,
         };
         let mut pending = Some(rescan());
+
         loop {
             let mut batch = match pending.take() {
                 Some(b) => b,
@@ -52,6 +54,7 @@ pub(crate) fn start(
             while let Ok(more) = rx.try_recv() {
                 batch.merge(more);
             }
+
             let (c, b) = (cfg.clone(), batch);
             let result =
                 change_store(store.clone(), recovering.clone(), move |s| apply(s, &c, &b)).await;
@@ -60,12 +63,15 @@ pub(crate) fn start(
                     for p in &report.added {
                         eprintln!("mq-db: watch: + {}", p.display());
                     }
+
                     for p in &report.updated {
                         eprintln!("mq-db: watch: ~ {}", p.display());
                     }
+
                     for p in &report.removed {
                         eprintln!("mq-db: watch: - {}", p.display());
                     }
+
                     for (p, e) in &report.failed {
                         eprintln!("mq-db: watch: cannot index {}: {e}", p.display());
                     }

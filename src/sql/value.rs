@@ -173,14 +173,18 @@ fn cmp_num(a: SortNum, b: SortNum) -> std::cmp::Ordering {
 fn cmp_i64_f64(i: i64, f: f64) -> std::cmp::Ordering {
     use std::cmp::Ordering::*;
     const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+
     if f.is_nan() || f >= TWO_POW_63 {
         return Less;
     }
+
     if f < -TWO_POW_63 {
         return Greater;
     }
+
     // In range, so the truncation is exact.
     let t = f.trunc();
+
     match i.cmp(&(t as i64)) {
         Equal => 0.0f64.partial_cmp(&(f - t)).unwrap_or(Equal),
         o => o,
@@ -236,6 +240,7 @@ pub(super) fn resolve_column(columns: &[String], col: &str) -> Option<usize> {
     if let Some(i) = columns.iter().position(|c| c.eq_ignore_ascii_case(col)) {
         return Some(i);
     }
+
     let short = col.rsplit('.').next().unwrap_or(col);
     columns.iter().position(|c| {
         c.rsplit('.')
@@ -250,6 +255,7 @@ pub(super) fn numeric(v: Value) -> Value {
     match &v {
         Value::Str(s) => {
             let t = s.trim();
+
             if let Ok(n) = t.parse::<i64>() {
                 Value::Int(n)
             } else if let Some(f) = t.parse::<f64>().ok().filter(|f| f.is_finite()) {

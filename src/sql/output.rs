@@ -113,6 +113,7 @@ impl QueryOutput {
         if self.rows.is_empty() {
             return "[]\n".to_string();
         }
+
         let objects: Vec<String> = self
             .rows
             .iter()
@@ -132,9 +133,11 @@ impl QueryOutput {
     /// Render as newline-delimited JSON, one object per line.
     pub fn to_ndjson(&self) -> String {
         let mut out = String::new();
+
         for row in &self.rows {
             push_ndjson_line(&mut out, &self.columns, row);
         }
+
         out
     }
 
@@ -145,9 +148,11 @@ impl QueryOutput {
         let mut rows = self.rows.into_iter();
         std::iter::from_fn(move || {
             let mut out = String::new();
+
             for row in rows.by_ref().take(rows_per_chunk.max(1)) {
                 push_ndjson_line(&mut out, &columns, &row);
             }
+
             (!out.is_empty()).then_some(out)
         })
     }
@@ -155,12 +160,15 @@ impl QueryOutput {
     /// Render as RFC 4180 CSV with a header row.
     pub fn to_csv(&self) -> String {
         let mut out = String::new();
+
         if !self.columns.is_empty() {
             out.push_str(&csv_row(&self.columns));
         }
+
         for row in &self.rows {
             out.push_str(&csv_row(row));
         }
+
         out
     }
 
@@ -169,16 +177,19 @@ impl QueryOutput {
     /// `\n` and `\r`, so every record stays on one line.
     pub fn to_tsv(&self) -> String {
         let mut out = String::new();
+
         if !self.columns.is_empty() {
             let cells: Vec<String> = self.columns.iter().map(|c| tsv_escape(c)).collect();
             out.push_str(&cells.join("\t"));
             out.push('\n');
         }
+
         for row in &self.rows {
             let cells: Vec<String> = row.iter().map(|v| tsv_escape(&v.display())).collect();
             out.push_str(&cells.join("\t"));
             out.push('\n');
         }
+
         out
     }
 
@@ -187,8 +198,10 @@ impl QueryOutput {
         if self.columns.is_empty() {
             return String::new();
         }
+
         let rows = self.text_rows();
         let mut widths: Vec<usize> = self.columns.iter().map(|h| h.len().max(3)).collect();
+
         for row in &rows {
             for (i, cell) in row.iter().enumerate() {
                 if i < widths.len() {
@@ -199,19 +212,24 @@ impl QueryOutput {
 
         let mut out = String::new();
         out.push('|');
+
         for (i, h) in self.columns.iter().enumerate() {
             out.push_str(&format!(" {:<w$} |", h, w = widths[i]));
         }
+
         out.push('\n');
 
         out.push('|');
+
         for &w in &widths {
             out.push_str(&format!(" {} |", "-".repeat(w)));
         }
+
         out.push('\n');
 
         for row in &rows {
             out.push('|');
+
             for (i, &w) in widths.iter().enumerate() {
                 let cell = row.get(i).map(String::as_str).unwrap_or("");
                 let escaped = cell
@@ -220,30 +238,40 @@ impl QueryOutput {
                     .replace('\r', "");
                 out.push_str(&format!(" {:<w$} |", escaped, w = w));
             }
+
             out.push('\n');
         }
+
         out
     }
 
     /// Render as an HTML `<table>`.
     pub fn to_html_table(&self) -> String {
         let mut out = String::from("<table>\n");
+
         if !self.columns.is_empty() {
             out.push_str("<thead><tr>");
+
             for h in &self.columns {
                 out.push_str(&format!("<th>{}</th>", html_escape(h)));
             }
+
             out.push_str("</tr></thead>\n");
         }
+
         out.push_str("<tbody>\n");
+
         for row in &self.text_rows() {
             out.push_str("<tr>");
+
             for (i, _) in self.columns.iter().enumerate() {
                 let cell = row.get(i).map(String::as_str).unwrap_or("");
                 out.push_str(&format!("<td>{}</td>", html_escape(cell)));
             }
+
             out.push_str("</tr>\n");
         }
+
         out.push_str("</tbody>\n</table>\n");
         out
     }
@@ -255,12 +283,14 @@ impl QueryOutput {
         if self.columns.is_empty() {
             return "(no columns)\n".to_string();
         }
+
         if self.rows.is_empty() {
             return "(0 rows)\n".to_string();
         }
 
         let rows = self.text_rows();
         let mut widths: Vec<usize> = self.columns.iter().map(|h| h.len()).collect();
+
         for row in &rows {
             for (i, cell) in row.iter().enumerate() {
                 if i < widths.len() {
@@ -274,27 +304,34 @@ impl QueryOutput {
         let mut out = String::new();
 
         out.push('┌');
+
         for (i, &w) in widths.iter().enumerate() {
             out.push_str(&"─".repeat(w + 2));
             out.push(if i + 1 < col_count { '┬' } else { '┐' });
         }
+
         out.push('\n');
 
         out.push('│');
+
         for (i, h) in self.columns.iter().enumerate() {
             out.push_str(&format!(" {:<width$} │", h, width = widths[i]));
         }
+
         out.push('\n');
 
         out.push('├');
+
         for (i, &w) in widths.iter().enumerate() {
             out.push_str(&"─".repeat(w + 2));
             out.push(if i + 1 < col_count { '┼' } else { '┤' });
         }
+
         out.push('\n');
 
         for row in &rows {
             out.push('│');
+
             for (i, &w) in widths.iter().enumerate() {
                 let cell = row.get(i).map(String::as_str).unwrap_or("");
                 let cell = cell.replace('\r', "").replace('\n', " ");
@@ -307,14 +344,17 @@ impl QueryOutput {
                 };
                 out.push_str(&format!(" {:<width$} │", truncated, width = w));
             }
+
             out.push('\n');
         }
 
         out.push('└');
+
         for (i, &w) in widths.iter().enumerate() {
             out.push_str(&"─".repeat(w + 2));
             out.push(if i + 1 < col_count { '┴' } else { '┘' });
         }
+
         out.push('\n');
         out.push_str(&format!(
             "({} row{})\n",
@@ -327,6 +367,7 @@ impl QueryOutput {
 
 fn tsv_escape(cell: &str) -> String {
     let mut out = String::with_capacity(cell.len());
+
     for c in cell.chars() {
         match c {
             '\\' => out.push_str("\\\\"),
@@ -336,5 +377,6 @@ fn tsv_escape(cell: &str) -> String {
             _ => out.push(c),
         }
     }
+
     out
 }

@@ -42,6 +42,7 @@ fn single_table_name(twj: &TableWithJoins) -> Result<String, MqdbError> {
             "UPDATE/DELETE with write-back do not support joins".into(),
         ));
     }
+
     match &twj.relation {
         TableFactor::Table { name, .. } => require_unqualified(name),
         _ => Err(MqdbError::SqlExec(
@@ -58,6 +59,7 @@ pub fn statement_needs_write_back(sql: &str) -> bool {
 
 pub(super) fn statement_writes_markdown(stmt: &Statement) -> bool {
     let is_blocks = |twj: &TableWithJoins| single_table_name(twj).is_ok_and(|n| n == "blocks");
+
     match stmt {
         Statement::Update(update) => {
             single_table_name(&update.table).map_or(true, |n| n == "blocks")
@@ -85,6 +87,7 @@ fn collect_matched_edits(
     set_value: Option<&Expr>,
 ) -> Result<Vec<MatchedBlockEdit>, MqdbError> {
     let table_name = single_table_name(target)?;
+
     if table_name != "blocks" {
         return Err(MqdbError::SqlExec(format!(
             "UPDATE/DELETE with write-back is only supported on 'blocks' (got '{table_name}')"
@@ -102,6 +105,7 @@ fn collect_matched_edits(
         let resolved = fold_constants(&engine.resolve_subqueries(sel, None)?);
         retain_matching(&mut rows, &resolved);
     }
+
     limits::check()?;
 
     let set_value = set_value
@@ -112,6 +116,7 @@ fn collect_matched_edits(
             if limits::stop() {
                 limits::check()?;
             }
+
             let document_id = DocumentId::new(
                 row.get("document_id")
                     .and_then(Value::as_i64)
@@ -189,10 +194,12 @@ fn render_markdown_for(
             let longest_run = content.split(|c| c != '`').map(str::len).max().unwrap_or(0);
             let fence = "`".repeat((longest_run + 1).max(3));
             let mut info = opts.lang.clone().unwrap_or_default();
+
             if let Some(meta) = opts.meta.as_deref().filter(|m| !m.is_empty()) {
                 info.push(' ');
                 info.push_str(meta);
             }
+
             Ok(format!("{fence}{info}\n{content}\n{fence}"))
         }
         BlockType::Math => Ok(format!("$$\n{content}\n$$")),
@@ -281,6 +288,7 @@ fn single_line(what: &str, text: &str) -> Result<(), MqdbError> {
             "{what} content must be a single line"
         )));
     }
+
     Ok(())
 }
 
@@ -307,6 +315,7 @@ fn plan_edit(
             }
             BlockType::List => {
                 let nested = list_descendants(blocks, block);
+
                 if nested.iter().any(|b| !matched.contains(&b.pre)) {
                     return Err(MqdbError::SqlExec(format!(
                         "list item '{}' has nested items; delete those in the same \
@@ -317,6 +326,7 @@ fn plan_edit(
             }
             _ => {}
         }
+
         return Ok(Action::RemoveLines {
             start_line: span.start_line,
             end_line: span.end_line,
@@ -416,6 +426,7 @@ fn apply_action(lines: &mut Vec<String>, action: &Action) -> Result<(), MqdbErro
         } => {
             let start = start_line.saturating_sub(1);
             let end = (*end_line).min(lines.len());
+
             if start < end && start < lines.len() {
                 lines.splice(start..end, std::iter::once(text.clone()));
             }
@@ -426,6 +437,7 @@ fn apply_action(lines: &mut Vec<String>, action: &Action) -> Result<(), MqdbErro
         } => {
             let start = start_line.saturating_sub(1);
             let end = (*end_line).min(lines.len());
+
             if start < end && start < lines.len() {
                 text_edit::remove_lines(lines, start, end);
             }
@@ -438,13 +450,16 @@ fn apply_action(lines: &mut Vec<String>, action: &Action) -> Result<(), MqdbErro
             if first > last || last >= lines.len() {
                 return Err(stale(start.0));
             }
+
             let from =
                 text_edit::byte_offset(&lines[first], start.1).ok_or_else(|| stale(start.0))?;
             let to = text_edit::byte_offset(&lines[last], end.1).ok_or_else(|| stale(end.0))?;
             let prefix = &lines[first][..from];
+
             if !text_edit::is_list_prefix(prefix) {
                 return Err(stale(start.0));
             }
+
             let replaced = format!("{prefix}{text}{}", &lines[last][to..]);
             lines.splice(first..=last, std::iter::once(replaced));
         }
@@ -454,6 +469,7 @@ fn apply_action(lines: &mut Vec<String>, action: &Action) -> Result<(), MqdbErro
             lines[idx] = text_edit::set_table_cell(&lines[idx], *column, text)?;
         }
     }
+
     Ok(())
 }
 
@@ -470,9 +486,11 @@ struct Patch {
 /// resolving to one file are refused.
 fn commit_patches(store: &mut DocumentStore, patches: &[Patch]) -> Result<(), MqdbError> {
     let mut seen = FxHashSet::default();
+
     for p in patches {
         store.writable_path(&p.path, false)?;
         let target = std::fs::canonicalize(&p.path)?;
+
         if !seen.insert(target.clone()) {
             return Err(MqdbError::SqlExec(format!(
                 "several documents in this statement share the source file {}; edit them in separate statements",
@@ -480,6 +498,7 @@ fn commit_patches(store: &mut DocumentStore, patches: &[Patch]) -> Result<(), Mq
             )));
         }
     }
+
     // The last chance to abort: files are written from here on.
     limits::commit_point()?;
     let restore = |patches: &[Patch]| -> Vec<String> {
@@ -507,6 +526,7 @@ fn commit_patches(store: &mut DocumentStore, patches: &[Patch]) -> Result<(), Mq
             return Err(with_failures(e, failed));
         }
     }
+
     let items: Vec<_> = patches
         .iter()
         .map(|p| (p.doc_id, p.patched.clone(), Some(p.path.clone())))
@@ -515,6 +535,7 @@ fn commit_patches(store: &mut DocumentStore, patches: &[Patch]) -> Result<(), Mq
         let failed = restore(patches);
         return Err(with_failures(e, failed));
     }
+
     Ok(())
 }
 
@@ -525,12 +546,14 @@ fn apply_matched_edits(
     edits: Vec<MatchedBlockEdit>,
 ) -> Result<usize, MqdbError> {
     let mut by_doc: FxHashMap<DocumentId, Vec<MatchedBlockEdit>> = FxHashMap::default();
+
     for edit in edits {
         by_doc.entry(edit.document_id).or_default().push(edit);
     }
 
     let mut affected = 0usize;
     let mut patches = Vec::with_capacity(by_doc.len());
+
     for (doc_id, doc_edits) in by_doc {
         limits::check()?;
         let (path, original, mut actions) = {
@@ -548,6 +571,7 @@ fn apply_matched_edits(
 
             let matched: FxHashSet<u32> = doc_edits.iter().map(|e| e.pre).collect();
             let mut actions = Vec::with_capacity(doc_edits.len());
+
             for edit in &doc_edits {
                 let block = doc
                     .blocks
@@ -556,15 +580,18 @@ fn apply_matched_edits(
                     .ok_or_else(|| MqdbError::SqlExec("matched block no longer exists".into()))?;
                 actions.push(plan_edit(&doc.blocks, block, edit, &matched, &original)?);
             }
+
             (path, original, actions)
         };
 
         let mut source = source_file::SourceLines::parse(&original)?;
         // Bottom-up so positions don't shift.
         actions.sort_by_key(|a| std::cmp::Reverse(a.position()));
+
         for action in &actions {
             apply_action(&mut source.lines, action)?;
         }
+
         affected += doc_edits.len();
         patches.push(Patch {
             doc_id,
@@ -610,6 +637,7 @@ fn collect_new_blocks(ins: &Insert) -> Result<Vec<NewBlockSpec>, MqdbError> {
             "write-back INSERT INTO blocks requires an explicit column list".into(),
         ));
     }
+
     let col_names: Vec<String> = ins
         .columns
         .iter()
@@ -653,6 +681,7 @@ fn collect_new_blocks(ins: &Insert) -> Result<Vec<NewBlockSpec>, MqdbError> {
 
             for (name, expr) in col_names.iter().zip(row.iter()) {
                 let value = eval_const(expr);
+
                 match name.as_str() {
                     "document_id" => {
                         document_id = Some(value.as_i64().ok_or_else(|| {
@@ -718,6 +747,7 @@ fn collect_new_blocks(ins: &Insert) -> Result<Vec<NewBlockSpec>, MqdbError> {
             if block_type == BlockType::List {
                 single_line("list item", &content)?;
             }
+
             match block_type {
                 BlockType::Heading => match depth {
                     None => {
@@ -740,6 +770,7 @@ fn collect_new_blocks(ins: &Insert) -> Result<Vec<NewBlockSpec>, MqdbError> {
                 }
                 _ => {}
             }
+
             if lang.is_some() && block_type != BlockType::Code {
                 return Err(MqdbError::SqlExec(
                     "lang is only valid for block_type 'code'".into(),
@@ -759,6 +790,26 @@ fn collect_new_blocks(ins: &Insert) -> Result<Vec<NewBlockSpec>, MqdbError> {
         .collect()
 }
 
+/// What to write for one inserted block.
+enum Rendered {
+    /// Ready-made text, separated from its neighbours by blank lines.
+    Block(String),
+    /// A sibling list item: copies the indent and marker of the item at
+    /// (`marker_line`, `text_col`), with no blank lines.
+    ListItem {
+        marker_line: usize,
+        text_col: usize,
+        content: String,
+    },
+}
+
+struct Insertion {
+    /// 0-indexed line to insert before; `usize::MAX` = end of file.
+    at: usize,
+    row_index: usize,
+    rendered: Rendered,
+}
+
 /// Splices rendered blocks into source files and re-parses them. Returns the
 /// number of blocks inserted.
 fn apply_new_blocks(
@@ -766,34 +817,16 @@ fn apply_new_blocks(
     specs: Vec<NewBlockSpec>,
 ) -> Result<usize, MqdbError> {
     let mut by_doc: FxHashMap<DocumentId, Vec<NewBlockSpec>> = FxHashMap::default();
+
     for spec in specs {
         by_doc.entry(spec.document_id).or_default().push(spec);
     }
 
     let mut inserted = 0usize;
     let mut patches = Vec::with_capacity(by_doc.len());
+
     for (doc_id, doc_specs) in by_doc {
         limits::check()?;
-        /// What to write for one inserted block.
-        enum Rendered {
-            /// Ready-made text, separated from its neighbours by blank lines.
-            Block(String),
-            /// A sibling list item: copies the indent and marker of the item at
-            /// (`marker_line`, `text_col`), with no blank lines.
-            ListItem {
-                marker_line: usize,
-                text_col: usize,
-                content: String,
-            },
-        }
-
-        struct Insertion {
-            /// 0-indexed line to insert before; `usize::MAX` = end of file.
-            at: usize,
-            row_index: usize,
-            rendered: Rendered,
-        }
-
         let (path, original, mut insertions) = {
             let doc = store
                 .get_document(doc_id)
@@ -808,6 +841,7 @@ fn apply_new_blocks(
             source_file::ensure_fresh(doc, &original)?;
 
             let mut insertions = Vec::with_capacity(doc_specs.len());
+
             for spec in &doc_specs {
                 let anchor = match spec.after_pre {
                     Some(pre) => {
@@ -868,6 +902,7 @@ fn apply_new_blocks(
                     rendered,
                 });
             }
+
             (path, original, insertions)
         };
 
@@ -904,16 +939,20 @@ fn apply_new_blocks(
                 }
             };
             let mut new_lines = vec![text];
+
             if !tight {
                 let needs_leading_blank = at > 0 && !lines[at - 1].trim().is_empty();
                 let needs_trailing_blank = at < lines.len() && !lines[at].trim().is_empty();
+
                 if needs_trailing_blank {
                     new_lines.push(String::new());
                 }
+
                 if needs_leading_blank {
                     new_lines.insert(0, String::new());
                 }
             }
+
             lines.splice(at..at, new_lines);
         }
 
@@ -956,6 +995,7 @@ impl DocumentStore {
         if let Err(e) = self.auto_vacuum() {
             eprintln!("mq-db: auto-vacuum failed: {e}");
         }
+
         Ok(out)
     }
 
@@ -981,6 +1021,7 @@ impl DocumentStore {
             return SqlEngine::with_session(self, self.write_session)?.execute_parsed(parsed);
         };
         let writes_markdown = statement_writes_markdown(stmt);
+
         match stmt.as_ref() {
             Statement::Update(_) | Statement::Delete(_) if !writes_markdown => {
                 SqlEngine::with_session(self, self.write_session)?.execute_parsed(parsed)
@@ -991,12 +1032,14 @@ impl DocumentStore {
                         "UPDATE ... FROM is not supported for write-back".into(),
                     ));
                 }
+
                 if update.assignments.len() != 1 {
                     return Err(MqdbError::SqlExec(
                         "write-back UPDATE supports exactly one assignment: SET content = ..."
                             .into(),
                     ));
                 }
+
                 let assignment = &update.assignments[0];
                 let column = match &assignment.target {
                     AssignmentTarget::ColumnName(name) => {
@@ -1037,6 +1080,7 @@ impl DocumentStore {
                         "write-back DELETE supports exactly one target table".into(),
                     ));
                 }
+
                 let edits =
                     collect_matched_edits(self, &tables[0], delete.selection.as_ref(), None)?;
                 let n = apply_matched_edits(self, edits)?;
@@ -1063,6 +1107,7 @@ impl DocumentStore {
             }
             Statement::Rollback { .. } => {
                 let unrevertable = self.rollback_transaction()?;
+
                 if unrevertable.is_empty() {
                     Ok(ok_result())
                 } else {

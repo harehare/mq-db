@@ -67,8 +67,10 @@ type Snap = Vec<(String, String)>;
 
 fn history(e: &Env, store: &mut DocumentStore, n: usize) -> Vec<(Generation, Snap, u64)> {
     let mut out = Vec::new();
+
     for i in 0..n {
         sleep(Duration::from_millis(8));
+
         match i % 3 {
             0 => drop(
                 store
@@ -86,10 +88,12 @@ fn history(e: &Env, store: &mut DocumentStore, n: usize) -> Vec<(Generation, Sna
                     .unwrap(),
             ),
         }
+
         sleep(Duration::from_millis(8));
         out.push((store.generation().unwrap(), snapshot(&e.db), millis()));
         sleep(Duration::from_millis(8));
     }
+
     out
 }
 
@@ -98,6 +102,7 @@ fn dir_listing(dir: &Path) -> Vec<(String, u64)> {
     fn walk(p: &Path, base: &Path, v: &mut Vec<(String, u64)>) {
         for e in std::fs::read_dir(p).unwrap().flatten() {
             let m = e.metadata().unwrap();
+
             if m.is_dir() {
                 walk(&e.path(), base, v);
             } else {
@@ -158,6 +163,7 @@ fn any_commit_can_be_restored_by_generation_or_by_time() {
         backup::restore(&e.backups, Target::Time(*after), &by_time).unwrap();
         assert_eq!(&snapshot(&by_time), snap, "by time, commit {i}");
     }
+
     let latest = e.root.join("latest.mq-db");
     let r = backup::restore(&e.backups, Target::Latest, &latest).unwrap();
     assert_eq!(r.generation, hist.last().unwrap().0);
@@ -378,6 +384,7 @@ fn a_read_only_backup_still_replays_its_archived_commits() {
         for entry in walk_files(&e.backups) {
             std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(file_mode)).unwrap();
         }
+
         for entry in walk_dirs(&e.backups) {
             std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(dir_mode)).unwrap();
         }
@@ -395,6 +402,7 @@ fn a_read_only_backup_still_replays_its_archived_commits() {
 #[cfg(unix)]
 fn walk_files(dir: &Path) -> Vec<PathBuf> {
     let mut v = Vec::new();
+
     for e in std::fs::read_dir(dir).unwrap().flatten() {
         if e.metadata().unwrap().is_dir() {
             v.extend(walk_files(&e.path()));
@@ -402,17 +410,20 @@ fn walk_files(dir: &Path) -> Vec<PathBuf> {
             v.push(e.path());
         }
     }
+
     v
 }
 
 #[cfg(unix)]
 fn walk_dirs(dir: &Path) -> Vec<PathBuf> {
     let mut v = vec![dir.to_path_buf()];
+
     for e in std::fs::read_dir(dir).unwrap().flatten() {
         if e.metadata().unwrap().is_dir() {
             v.extend(walk_dirs(&e.path()));
         }
     }
+
     v
 }
 

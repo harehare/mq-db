@@ -6,6 +6,7 @@ pub(crate) fn bar(count: usize, max: usize, width: usize) -> String {
     if max == 0 {
         return " ".repeat(width);
     }
+
     let filled = (count * width / max).min(width);
     let empty = width - filled;
     format!("{}{}", "█".repeat(filled), "░".repeat(empty))
@@ -15,10 +16,12 @@ pub(crate) fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut size = bytes as f64;
     let mut unit = 0;
+
     while size >= 1024.0 && unit < UNITS.len() - 1 {
         size /= 1024.0;
         unit += 1;
     }
+
     if unit == 0 {
         format!("{bytes} B")
     } else {
@@ -32,25 +35,32 @@ pub(crate) fn highlight_ansi(text: &str, ranges: &[(usize, usize)]) -> String {
     if ranges.is_empty() {
         return text.to_string();
     }
+
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len() + ranges.len() * 9);
     let mut i = 0;
+
     for &(s, e) in ranges {
         let s = s.min(chars.len());
         let e = e.min(chars.len());
+
         if s > i {
             out.extend(&chars[i..s]);
         }
+
         if e > s {
             out.push_str("\x1b[1;33m");
             out.extend(&chars[s..e]);
             out.push_str("\x1b[0m");
         }
+
         i = i.max(e);
     }
+
     if i < chars.len() {
         out.extend(&chars[i..]);
     }
+
     out
 }
 
@@ -98,9 +108,11 @@ pub(crate) fn digits(n: u32) -> usize {
 /// Prints `label` and value pairs as aligned rows, the value starting `width` columns in.
 pub(crate) fn print_fields<V: std::fmt::Display>(width: usize, fields: &[(&str, V)]) {
     let mut out = String::new();
+
     for (label, value) in fields {
         out.push_str(&format!("  {label:<width$}{value}\n", width = width - 2));
     }
+
     print!("{out}");
 }
 
@@ -119,5 +131,6 @@ pub(crate) fn print_changes(report: &mq_db::ReindexReport) {
     for (path, err) in &report.failed {
         out.push_str(&format!("  ✗ {}: {err}\n", path.display()));
     }
+
     eprint!("{out}");
 }
