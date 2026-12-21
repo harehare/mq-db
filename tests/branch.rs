@@ -687,3 +687,138 @@ fn a_fast_forward_cannot_be_reverted() {
     let err = DocumentStore::revert_branch(&br).unwrap_err().to_string();
     assert!(err.contains("fast-forward"), "{err}");
 }
+
+/// The `branch` command as a program runs it.
+mod cli {
+    use super::*;
+    use std::process::{Command, Output};
+
+    const BIN: &str = env!("CARGO_BIN_EXE_mq-db");
+
+    fn run(args: &[&std::ffi::OsStr]) -> Output {
+        Command::new(BIN).args(args).output().unwrap()
+    }
+
+    fn json(o: &Output) -> serde_json::Value {
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        serde_json::from_slice(&o.stdout)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&o.stdout)))
+    }
+
+    fn os(s: &str) -> &std::ffi::OsStr {
+        std::ffi::OsStr::new(s)
+    }
+
+    #[test]
+    fn create_reset_and_merge_print_json() {
+        let (dir, db) = base_store();
+        let br = dir.path().join("exp.mq-db");
+
+        let made = json(&run(&[
+            os("branch"),
+            os("--json"),
+            os("--db"),
+            db.as_os_str(),
+            os("--to"),
+            br.as_os_str(),
+        ]));
+        assert_eq!(made["base"], db.display().to_string());
+        assert!(made["generation"].is_u64() && made["shared_pages"].is_u64());
+
+        commit_to(&br, "new.md", "# New\n");
+        let ff = json(&run(&[
+            os("branch"),
+            os("merge"),
+            os("--json"),
+            br.as_os_str(),
+        ]));
+        assert_eq!(ff["strategy"], "fast-forward");
+        assert!(ff["pages_merged"].as_u64().unwrap() > 0);
+        assert!(names(&db).iter().any(|t| t.starts_with("new.md")));
+
+        let reset = json(&run(&[
+            os("branch"),
+            os("reset"),
+            os("--json"),
+            br.as_os_str(),
+        ]));
+        assert_eq!(reset["to_fork"], false);
+    }
+
+    #[test]
+    fn a_merge_by_path_lists_what_it_applied() {
+        let (dir, db) = base_store();
+        let br = dir.path().join("exp.mq-db");
+        Storage::create_branch(&db, &br).unwrap();
+        commit_to(&br, "from-branch.md", "# B\n");
+        commit_to(&db, "from-base.md", "# M\n");
+
+        let out = json(&run(&[
+            os("branch"),
+            os("merge"),
+            br.as_os_str(),
+            os("--json"),
+        ]));
+        assert_eq!(out["strategy"], "by document path");
+        assert_eq!(out["added"], serde_json::json!(["from-branch.md"]));
+        assert_eq!(out["changed"], serde_json::json!([]));
+        assert_eq!(out["deleted"], serde_json::json!([]));
+        assert_eq!(out["already_applied"], 0);
+    }
+
+    #[test]
+    fn a_conflict_is_json_on_stdout_and_status_2() {
+        let (dir, db) = base_store();
+        let br = dir.path().join("exp.mq-db");
+        Storage::create_branch(&db, &br).unwrap();
+        commit_to(&br, "d1.md", "# One way\n");
+        commit_to(&db, "d1.md", "# Another way\n");
+        let before = names(&db);
+
+        let o = run(&[os("branch"), os("merge"), os("--json"), br.as_os_str()]);
+        assert_eq!(
+            o.status.code(),
+            Some(2),
+            "{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        let out: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(out["conflicts"][0]["path"], "d1.md");
+        assert!(
+            out["conflicts"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("both sides")
+        );
+        assert_eq!(names(&db), before, "a conflict merges nothing");
+    }
+
+    #[test]
+    fn another_failure_is_status_1_and_not_a_conflict() {
+        let (dir, _) = base_store();
+        let nowhere = dir.path().join("no-such.mq-db");
+
+        let o = run(&[os("branch"), os("merge"), os("--json"), nowhere.as_os_str()]);
+        assert_eq!(o.status.code(), Some(1));
+        assert!(o.stdout.is_empty());
+    }
+
+    #[test]
+    fn without_json_the_output_is_as_it_was() {
+        let (dir, db) = base_store();
+        let br = dir.path().join("exp.mq-db");
+        let o = run(&[
+            os("branch"),
+            os("--db"),
+            db.as_os_str(),
+            os("--to"),
+            br.as_os_str(),
+        ]);
+        assert!(o.status.success());
+        let text = String::from_utf8_lossy(&o.stdout);
+        assert!(
+            text.contains("Shared pages") && !text.trim_start().starts_with('{'),
+            "{text}"
+        );
+    }
+}
