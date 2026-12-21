@@ -18,9 +18,7 @@ use crate::{
         codec::{Cell, decode_block, decode_table_rows, encode_block, encode_table_rows},
         page::{
             BranchRecord, CatalogDigest, FormatVersion, Generation, PAGE_BODY_SIZE,
-            PAGE_HEADER_SIZE, PAGE_TYPE_BLOCK_DATA, PAGE_TYPE_INDEX, PAGE_TYPE_LEGACY_SUPERBLOCK,
-            PAGE_TYPE_OVERFLOW, PAGE_TYPE_SUPERBLOCK, PAGE_TYPE_TABLE_DATA, PAGE_TYPE_TABLE_DIR,
-            PageFile, PageHeader, PageId, PageType, make_page, parse_page_header,
+            PAGE_HEADER_SIZE, PageFile, PageHeader, PageId, PageType, make_page, parse_page_header,
         },
         wire::{Decoder, PutBytes},
     },
@@ -406,7 +404,7 @@ impl Superblock {
         body.put_page(self.catalog_root);
         body.put_u32(self.committed_pages);
         body.resize(PAGE_BODY_SIZE, 0);
-        make_page(PAGE_TYPE_SUPERBLOCK, slot.page(), None, &body)
+        make_page(PageType::Superblock, slot.page(), None, &body)
     }
 
     /// `None` unless `page` is a valid superblock for `slot` that fits in `physical_pages`.
@@ -417,10 +415,9 @@ impl Superblock {
     ) -> Option<Self> {
         let header = parse_page_header(page);
 
-        if !matches!(
-            header.page_type,
-            PAGE_TYPE_SUPERBLOCK | PAGE_TYPE_LEGACY_SUPERBLOCK
-        ) || header.page_id != slot.page()
+        // `TableDir` is how earlier builds wrote a commit record; never written now.
+        if !matches!(header.page_type, PageType::Superblock | PageType::TableDir)
+            || header.page_id != slot.page()
             || header.next_page.is_some()
         {
             return None;
@@ -989,7 +986,7 @@ impl Storage {
         lock.acquire_inode_lock(path)?;
         // Reserve both superblock pages; zero-magic pages are never selected.
         for slot in Slot::BOTH {
-            let page = make_page(PAGE_TYPE_SUPERBLOCK, slot.page(), None, &[]);
+            let page = make_page(PageType::Superblock, slot.page(), None, &[]);
 
             if page_file.append_page(&page)? != slot.page() {
                 return Err(invalid_data("superblock page allocation failed"));
@@ -1089,7 +1086,7 @@ impl Storage {
                 {
                     page
                 }
-                _ => make_page(PAGE_TYPE_SUPERBLOCK, other.page(), None, &[]),
+                _ => make_page(PageType::Superblock, other.page(), None, &[]),
             }
         });
         let mut lock = DatabaseLock::acquire(path)?;
@@ -1167,7 +1164,7 @@ impl Storage {
             .into_iter()
             .find(|s| *s != slot)
             .expect("two slots");
-        let blank = make_page(PAGE_TYPE_SUPERBLOCK, other.page(), None, &[]);
+        let blank = make_page(PageType::Superblock, other.page(), None, &[]);
         storage
             .page_file
             .write_page_unlogged(other.page(), &blank)?;
@@ -1459,9 +1456,9 @@ impl Storage {
             let page_id = page_ids[index];
             let next_page = page_ids.get(index + 1).copied();
             let page_type = if index == 0 {
-                PAGE_TYPE_BLOCK_DATA
+                PageType::BlockData
             } else {
-                PAGE_TYPE_OVERFLOW
+                PageType::Overflow
             };
             let page = make_page(page_type, page_id, next_page, chunk);
             self.page_file.append_page(&page)?;
@@ -1519,9 +1516,9 @@ impl Storage {
                 ..
             } = parse_page_header(&page);
             let expected_type = if first {
-                PAGE_TYPE_BLOCK_DATA
+                PageType::BlockData
             } else {
-                PAGE_TYPE_OVERFLOW
+                PageType::Overflow
             };
             if page_type != expected_type {
                 return Err(invalid_data(format!(
@@ -1652,9 +1649,9 @@ impl Storage {
             let page_id = page_ids[i];
             let next_page = page_ids.get(i + 1).copied();
             let page_type = if i == 0 {
-                PAGE_TYPE_INDEX
+                PageType::Index
             } else {
-                PAGE_TYPE_OVERFLOW
+                PageType::Overflow
             };
             let page = make_page(page_type, page_id, next_page, chunk);
             self.page_file.append_page(&page)?;
@@ -1687,9 +1684,9 @@ impl Storage {
             } = parse_page_header(&page);
 
             let expected = if first {
-                PAGE_TYPE_INDEX
+                PageType::Index
             } else {
-                PAGE_TYPE_OVERFLOW
+                PageType::Overflow
             };
             if page_type != expected {
                 return Err(invalid_data(format!(
@@ -1721,7 +1718,7 @@ impl Storage {
         &mut self,
         rows: &[Vec<Cell>],
     ) -> Result<Option<(PageId, PageId)>, MqdbError> {
-        self.write_table_row_chunks(rows, PAGE_TYPE_TABLE_DATA)
+        self.write_table_row_chunks(rows, PageType::TableData)
     }
 
     /// Append `rows` after an existing table-row chain by writing new pages
@@ -1738,7 +1735,7 @@ impl Storage {
 
         // Appended pages are all OVERFLOW; only a table's head is TABLE_DATA.
         let (first_new, last_new) =
-            self.write_len_prefixed_chain(&encode_table_rows(rows), PAGE_TYPE_OVERFLOW)?;
+            self.write_len_prefixed_chain(&encode_table_rows(rows), PageType::Overflow)?;
         self.relink_next(tail_page, Some(first_new))?;
         Ok(last_new)
     }
@@ -1773,7 +1770,7 @@ impl Storage {
             let page_type = if index == 0 {
                 head_page_type
             } else {
-                PAGE_TYPE_OVERFLOW
+                PageType::Overflow
             };
             let mut body = Vec::with_capacity(TABLE_CHUNK_SIZE_LEN + chunk.len());
             body.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
@@ -1846,7 +1843,7 @@ impl Storage {
             dir.extend_from_slice(&seg.len.to_le_bytes());
         }
 
-        let (dir_first, _) = self.write_len_prefixed_chain(&dir, PAGE_TYPE_TABLE_DIR)?;
+        let (dir_first, _) = self.write_len_prefixed_chain(&dir, PageType::TableDir)?;
         Ok((Some(dir_first), out))
     }
 
@@ -1869,7 +1866,7 @@ impl Storage {
             if bytes >= SEGMENT_TARGET_BYTES || count >= MAX_SEGMENT_ROWS || i + 1 == rows.len() {
                 let (first, _) = self.write_len_prefixed_chain(
                     &encode_table_rows(&rows[start..=i]),
-                    PAGE_TYPE_TABLE_DATA,
+                    PageType::TableData,
                 )?;
                 out.push(RowSegment {
                     first_page: Some(first),
@@ -1937,15 +1934,15 @@ impl Storage {
             ..
         } = parse_page_header(&self.page_file.probe_page(first_page)?);
 
-        if head_type != PAGE_TYPE_TABLE_DIR {
-            let bytes = self.read_len_prefixed_chain(first_page, PAGE_TYPE_TABLE_DATA)?;
+        if head_type != PageType::TableDir {
+            let bytes = self.read_len_prefixed_chain(first_page, PageType::TableData)?;
             return Ok((
                 decode_table_rows(&bytes, num_rows as usize, num_cols)?,
                 Vec::new(),
             ));
         }
 
-        let dir = self.read_len_prefixed_chain(first_page, PAGE_TYPE_TABLE_DIR)?;
+        let dir = self.read_len_prefixed_chain(first_page, PageType::TableDir)?;
 
         if !dir.len().is_multiple_of(SEGMENT_ENTRY_LEN) {
             return Err(invalid_data("table segment directory length"));
@@ -1964,7 +1961,7 @@ impl Storage {
             else {
                 return Err(invalid_data("table segment directory entry"));
             };
-            let bytes = self.read_len_prefixed_chain(first_page, PAGE_TYPE_TABLE_DATA)?;
+            let bytes = self.read_len_prefixed_chain(first_page, PageType::TableData)?;
             rows.extend(decode_table_rows(&bytes, len as usize, num_cols)?);
             segments.push(RowSegment {
                 first_page: Some(first_page),
@@ -2001,7 +1998,7 @@ impl Storage {
                 next_page,
                 ..
             } = parse_page_header(&page);
-            let expected_type = if first { head_type } else { PAGE_TYPE_OVERFLOW };
+            let expected_type = if first { head_type } else { PageType::Overflow };
 
             if page_type != expected_type {
                 return Err(invalid_data(format!(

@@ -497,7 +497,7 @@ mod tests {
             .unwrap();
         let entry = [segment.get().to_le_bytes(), 1u32.to_le_bytes()].concat();
         let (directory, _) = storage
-            .write_len_prefixed_chain(&entry.repeat(2), PAGE_TYPE_TABLE_DIR)
+            .write_len_prefixed_chain(&entry.repeat(2), PageType::TableDir)
             .unwrap();
         assert_eq!(
             inspect_table(&mut storage, table("t", Some(directory), 2)),
@@ -580,7 +580,7 @@ mod tests {
     fn a_superblock_with_no_magic_is_unused() {
         let dir = tempfile::tempdir().unwrap();
         let db = two_commit_db(dir.path());
-        let blank = make_page(PAGE_TYPE_SUPERBLOCK, Slot::B.page(), None, &[]);
+        let blank = make_page(PageType::Superblock, Slot::B.page(), None, &[]);
         overwrite_slot(&db, Slot::B, &blank);
         let found = inspect(&db).unwrap();
         assert_eq!(found.superblocks, Some(["current", "unused"]));

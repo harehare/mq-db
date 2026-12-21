@@ -10,7 +10,7 @@ use crate::{
     storage::{
         Slot, Superblock,
         codec::{encode_table_rows, encode_zone_map},
-        page::{PAGE_TYPE_BLOCK_DATA, PageFile, PageId, make_page, parse_page_header},
+        page::{PageFile, PageId, PageType, make_page, parse_page_header},
     },
 };
 
@@ -66,7 +66,7 @@ fn table_rows() {
 
 #[test]
 fn page_header_and_body() {
-    let image = make_page(PAGE_TYPE_BLOCK_DATA, page(9), Some(page(10)), b"body");
+    let image = make_page(PageType::BlockData, page(9), Some(page(10)), b"body");
     assert_eq!(
         hex(&image[..24]),
         "03000000c4010000090000000a000000626f647900000000"
@@ -117,10 +117,7 @@ fn file_header() {
 /// keep opening; nothing writes that type any more.
 #[test]
 fn a_superblock_with_the_legacy_page_type_still_decodes() {
-    use crate::storage::page::{
-        PAGE_HEADER_SIZE, PAGE_TYPE_INDEX, PAGE_TYPE_LEGACY_SUPERBLOCK, PAGE_TYPE_SUPERBLOCK,
-        PAGE_TYPE_TABLE_DIR,
-    };
+    use crate::storage::page::{PAGE_HEADER_SIZE, PageType};
     let sb = Superblock {
         generation: Generation::FIRST,
         catalog_root: page(3),
@@ -128,17 +125,17 @@ fn a_superblock_with_the_legacy_page_type_still_decodes() {
     };
     let current = sb.encode(Slot::A);
     let body = &current[PAGE_HEADER_SIZE..];
-    let legacy = make_page(PAGE_TYPE_LEGACY_SUPERBLOCK, Slot::A.page(), None, body);
+    let legacy = make_page(PageType::TableDir, Slot::A.page(), None, body);
     assert_eq!(Superblock::decode(Slot::A, &legacy, 4), Some(sb));
     assert_eq!(Superblock::decode(Slot::A, &current, 4), Some(sb));
     assert_eq!(
         parse_page_header(&current).page_type,
-        PAGE_TYPE_SUPERBLOCK,
+        PageType::Superblock,
         "new commits are written with the distinct type"
     );
-    assert_ne!(PAGE_TYPE_SUPERBLOCK, PAGE_TYPE_TABLE_DIR);
+    assert_ne!(PageType::Superblock, PageType::TableDir);
 
     // Any other type in a slot is not a commit record.
-    let other = make_page(PAGE_TYPE_INDEX, Slot::A.page(), None, body);
+    let other = make_page(PageType::Index, Slot::A.page(), None, body);
     assert_eq!(Superblock::decode(Slot::A, &other, 4), None);
 }
