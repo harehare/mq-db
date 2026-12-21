@@ -36,6 +36,22 @@ pub struct MergeReport {
     pub conflicts: Vec<(PathBuf, String)>,
 }
 
+/// The outcome of [`DocumentStore::revert_branch`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RevertReport {
+    /// Paths the merge added that are removed again.
+    pub removed: Vec<PathBuf>,
+    /// Paths the merge changed that hold their earlier content again.
+    pub reverted: Vec<PathBuf>,
+    /// Paths the merge deleted that are back.
+    pub restored: Vec<PathBuf>,
+    /// Paths that already held their earlier content.
+    pub already_reverted: usize,
+    /// Paths changed since the merge to something else. Nothing was undone
+    /// when this is not empty.
+    pub conflicts: Vec<(PathBuf, String)>,
+}
+
 fn views(catalog: &CatalogData) -> Map<PathBuf, View> {
     let hashes: Map<_, _> = catalog.content_hashes.iter().copied().collect();
     catalog
@@ -115,12 +131,14 @@ impl DocumentStore {
             .map(|s| s.same_backing_file(&recorded_base))
             .transpose()?
             .unwrap_or(false);
+
         if !is_base {
             return Err(MqdbError::Storage(format!(
                 "{} is not a branch of this store",
                 branch.display()
             )));
         }
+
         let fork = views(&storage.catalog_at(root)?);
         let head = views(&storage.load_catalog()?);
         let current: Map<PathBuf, View> = base
@@ -141,11 +159,13 @@ impl DocumentStore {
         };
 
         let mut paths: Vec<&PathBuf> = fork.keys().chain(head.keys()).collect();
+
         paths.sort();
         paths.dedup();
 
         let mut report = MergeReport::default();
         let mut changes = Vec::new();
+
         for path in paths {
             let (f, h, b) = (fork.get(path), head.get(path), current.get(path));
             let untouched = match (f, h) {
@@ -153,9 +173,11 @@ impl DocumentStore {
                 (Some(f), Some(h)) => m.same((Side::Fork, *f), (Side::Head, *h))?,
                 _ => false,
             };
+
             if untouched {
                 continue;
             }
+
             let base_is = |m: &mut Merge, s: Side, v: Option<&View>| -> Result<bool, MqdbError> {
                 match (b, v) {
                     (None, None) => Ok(true),
@@ -163,12 +185,15 @@ impl DocumentStore {
                     _ => Ok(false),
                 }
             };
+
             let at_fork = base_is(&mut m, Side::Fork, f)?;
             let at_head = base_is(&mut m, Side::Head, h)?;
+
             if at_head {
                 report.already_applied += 1;
                 continue;
             }
+
             if !at_fork {
                 let why = match (f, h, b) {
                     (_, Some(_), None) => "deleted in the base, changed in the branch",
@@ -179,6 +204,7 @@ impl DocumentStore {
                 report.conflicts.push((path.clone(), why.to_string()));
                 continue;
             }
+
             match h {
                 Some(h) => {
                     let blocks = m.blocks(Side::Head, *h)?;
@@ -198,15 +224,180 @@ impl DocumentStore {
                 }
             }
         }
+
         if !report.conflicts.is_empty() {
             report.added.clear();
             report.changed.clear();
             report.deleted.clear();
             return Ok(report);
         }
+
         if !changes.is_empty() {
+            let before = m.base.catalog_root()?;
             m.base.apply_changes(changes)?;
+            let (base_path, after) = m.base.backing()?;
+            Storage::record_merge(&base_path, branch, before, after)?;
         }
+
         Ok(report)
+    }
+
+    /// Undoes the newest recorded merge of the branch at `branch` on its
+    /// base, which may have moved on since: each path the merge changed goes
+    /// back to its content before it. A path changed since to something
+    /// else is a conflict, and then nothing is undone. Only merges by
+    /// document path are recorded, so a fast-forward cannot be reverted.
+    pub fn revert_branch(branch: impl AsRef<Path>) -> Result<RevertReport, MqdbError> {
+        let branch = branch.as_ref();
+        let base_path = Storage::branch_fork_state(branch)?.0;
+        let mut base = DocumentStore::open(&base_path)?;
+        base.revert_from(branch)
+    }
+
+    /// [`revert_branch`](Self::revert_branch) on this store, which must be the
+    /// file the branch was cut from.
+    pub fn revert_from(&mut self, branch: impl AsRef<Path>) -> Result<RevertReport, MqdbError> {
+        let branch = branch.as_ref();
+        let (base_path, _) = self.backing()?;
+        let recorded = Storage::branch_base(branch)?
+            .ok_or_else(|| MqdbError::Storage(format!("{} is not a branch", branch.display())))?;
+
+        if !self.same_file_as(&recorded)? {
+            return Err(MqdbError::Storage(format!(
+                "{} is not a branch of this store",
+                branch.display()
+            )));
+        }
+
+        let (before, after) = Storage::last_merge(&base_path, branch)?.ok_or_else(|| {
+            MqdbError::Storage(format!(
+                "no merge of {} by document path is recorded; a fast-forward cannot be reverted",
+                branch.display()
+            ))
+        })?;
+        let (pre, post) = {
+            let mut guard = self.storage.lock().unwrap();
+            let storage = guard.as_mut().expect("backing() found the storage");
+            (
+                views(&storage.catalog_at(before)?),
+                views(&storage.catalog_at(after)?),
+            )
+        };
+        let current: Map<PathBuf, View> = self
+            .documents
+            .iter()
+            .filter_map(|d| {
+                let view = View {
+                    hash: self.content_hashes.get(&d.id).copied(),
+                    first_page: d.first_block_page,
+                    blocks: d.block_count,
+                };
+                Some((d.path.clone()?, view))
+            })
+            .collect();
+
+        let mut paths: Vec<&PathBuf> = pre.keys().chain(post.keys()).collect();
+        paths.sort();
+        paths.dedup();
+
+        let mut report = RevertReport::default();
+        let mut changes = Vec::new();
+
+        for path in paths {
+            let (p, q, c) = (pre.get(path), post.get(path), current.get(path));
+
+            if self.same_views(p, q)? {
+                continue;
+            }
+
+            if self.same_views(c, p)? {
+                report.already_reverted += 1;
+                continue;
+            }
+
+            if !self.same_views(c, q)? {
+                report
+                    .conflicts
+                    .push((path.clone(), "changed since the merge".to_string()));
+                continue;
+            }
+
+            match p {
+                Some(p) => {
+                    let blocks = self.base_blocks(*p)?;
+                    changes.push(DocumentChange::Put {
+                        path: path.clone(),
+                        blocks,
+                        hash: p.hash,
+                    });
+                    match q {
+                        None => report.restored.push(path.clone()),
+                        Some(_) => report.reverted.push(path.clone()),
+                    }
+                }
+                None => {
+                    changes.push(DocumentChange::Remove { path: path.clone() });
+                    report.removed.push(path.clone());
+                }
+            }
+        }
+
+        if !report.conflicts.is_empty() {
+            report.restored.clear();
+            report.reverted.clear();
+            report.removed.clear();
+            return Ok(report);
+        }
+
+        if !changes.is_empty() {
+            self.apply_changes(changes)?;
+        }
+
+        Storage::forget_last_merge(&base_path, branch)?;
+        Ok(report)
+    }
+
+    fn backing(&self) -> Result<(PathBuf, PageId), MqdbError> {
+        let guard = self.storage.lock().unwrap();
+        let storage = guard
+            .as_ref()
+            .ok_or_else(|| MqdbError::Storage("the base store has no backing file".into()))?;
+        Ok((storage.path().to_path_buf(), storage.catalog_root()))
+    }
+
+    fn catalog_root(&self) -> Result<PageId, MqdbError> {
+        Ok(self.backing()?.1)
+    }
+
+    fn same_file_as(&self, path: &Path) -> Result<bool, MqdbError> {
+        let guard = self.storage.lock().unwrap();
+        match guard.as_ref() {
+            Some(s) => s.same_backing_file(path),
+            None => Ok(false),
+        }
+    }
+
+    fn base_blocks(&self, v: View) -> Result<Vec<Block>, MqdbError> {
+        let mut guard = self.storage.lock().unwrap();
+        let storage = guard
+            .as_mut()
+            .ok_or_else(|| MqdbError::Storage("the base store has no backing file".into()))?;
+        let mut blocks = storage.read_blocks(v.first_page, v.blocks)?;
+
+        for b in &mut blocks {
+            b.document_id = DocumentId::new(0);
+        }
+        Ok(blocks)
+    }
+
+    fn same_views(&self, a: Option<&View>, b: Option<&View>) -> Result<bool, MqdbError> {
+        match (a, b) {
+            (None, None) => Ok(true),
+            (Some(a), Some(b)) => match (a.hash, b.hash) {
+                (Some(x), Some(y)) => Ok(x == y),
+                _ => Ok(self.base_blocks(*a)? == self.base_blocks(*b)?),
+            },
+            _ => Ok(false),
+        }
     }
 }

@@ -196,6 +196,33 @@ pub(crate) fn branch(args: BranchArgs) -> anyhow::Result<()> {
                 );
             }
         }
+        Some(BranchAction::Revert { branch }) => {
+            let fail = |e: mq_db::MqdbError| anyhow::anyhow!("Failed to revert merge: {}", e);
+            let (base, _) = Storage::branch_fork_state(&branch).map_err(fail)?;
+            let report = mq_db::DocumentStore::revert_branch(&branch).map_err(fail)?;
+            if !report.conflicts.is_empty() {
+                let list: Vec<String> = report
+                    .conflicts
+                    .iter()
+                    .map(|(p, why)| format!("  {}: {why}", p.display()))
+                    .collect();
+                anyhow::bail!(
+                    "Revert conflict, nothing was reverted:\n{}",
+                    list.join("\n")
+                );
+            }
+            print_fields(
+                17,
+                &[
+                    ("Branch", branch.display().to_string()),
+                    ("Base", base.display().to_string()),
+                    ("Removed", report.removed.len().to_string()),
+                    ("Reverted", report.reverted.len().to_string()),
+                    ("Restored", report.restored.len().to_string()),
+                    ("Already there", report.already_reverted.to_string()),
+                ],
+            );
+        }
         None => {
             let to = to.expect("clap requires --to without a subcommand");
             let storage = Storage::create_branch(&db, &to)

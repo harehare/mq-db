@@ -464,6 +464,59 @@ fn branch_registry(base: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+fn merge_log(base: &Path) -> PathBuf {
+    let mut name = branch_registry(base).into_os_string();
+    name.push(".merges");
+    PathBuf::from(name)
+}
+
+fn merge_key(branch: &Path) -> Result<String, MqdbError> {
+    let branch = branch
+        .canonicalize()
+        .unwrap_or_else(|_| branch.to_path_buf());
+    branch
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| invalid_data("a branch path must be valid UTF-8"))
+}
+
+fn merge_records(base: &Path) -> Result<Vec<(String, u32, u32)>, MqdbError> {
+    let text = match std::fs::read_to_string(merge_log(base)) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    Ok(text
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.rsplitn(3, '\t');
+            let after = parts.next()?.parse().ok()?;
+            let before = parts.next()?.parse().ok()?;
+            Some((parts.next()?.to_owned(), before, after))
+        })
+        .collect())
+}
+
+fn write_merge_records(base: &Path, records: &[(String, u32, u32)]) -> Result<(), MqdbError> {
+    let log = merge_log(base);
+    if records.is_empty() {
+        return match std::fs::remove_file(&log) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        };
+    }
+    let text: String = records
+        .iter()
+        .map(|(branch, before, after)| format!("{branch}\t{before}\t{after}\n"))
+        .collect();
+    let mut tmp = log.clone().into_os_string();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, &log)?;
+    Ok(())
+}
+
 /// Held while a base's branch list is read and the base is rewritten or
 /// branched, so a rewrite cannot slip past a branch being created. It is not
 /// the writer lock: branches can be cut while a service appends to the base.
@@ -1035,7 +1088,7 @@ impl Storage {
         }
         let _registry = BranchRegistryLock::acquire(base)?;
         let storage = Self::build_branch(base, path)?;
-        if let Err(e) = register_branch(base, path) {
+        if let Err(e) = register_branch(base, path).and_then(|()| Self::forget_merges(base, path)) {
             drop(storage);
             let _ = crate::fsio::remove_file(path);
             return Err(e);
@@ -1286,6 +1339,62 @@ impl Storage {
             return Err(MqdbError::CommitUncertain(e.to_string()));
         }
         Ok((generation, own_end - record.pages))
+    }
+
+    /// Remembers that `branch` was merged onto `base`, whose catalog was at
+    /// `before` and is now at `after`, so the merge can be reverted.
+    pub(crate) fn record_merge(
+        base: &Path,
+        branch: &Path,
+        before: PageId,
+        after: PageId,
+    ) -> Result<(), MqdbError> {
+        let _registry = BranchRegistryLock::acquire(base)?;
+        let mut records = merge_records(base)?;
+        records.push((merge_key(branch)?, before.get(), after.get()));
+        write_merge_records(base, &records)
+    }
+
+    /// The catalog roots of the newest recorded merge of `branch` onto `base`.
+    pub(crate) fn last_merge(
+        base: &Path,
+        branch: &Path,
+    ) -> Result<Option<(PageId, PageId)>, MqdbError> {
+        let key = merge_key(branch)?;
+        Ok(merge_records(base)?
+            .into_iter()
+            .rev()
+            .find(|(b, _, _)| *b == key)
+            .map(|(_, before, after)| (PageId::new(before), PageId::new(after))))
+    }
+
+    /// Drops the newest recorded merge of `branch`, once it is reverted.
+    pub(crate) fn forget_last_merge(base: &Path, branch: &Path) -> Result<(), MqdbError> {
+        let _registry = BranchRegistryLock::acquire(base)?;
+        let key = merge_key(branch)?;
+        let mut records = merge_records(base)?;
+        if let Some(i) = records.iter().rposition(|(b, _, _)| *b == key) {
+            records.remove(i);
+        }
+        write_merge_records(base, &records)
+    }
+
+    /// Drops every recorded merge of `branch`: a new branch at its path is a
+    /// different branch.
+    fn forget_merges(base: &Path, branch: &Path) -> Result<(), MqdbError> {
+        let key = merge_key(branch)?;
+        let mut records = merge_records(base)?;
+        let before = records.len();
+        records.retain(|(b, _, _)| *b != key);
+        if records.len() == before {
+            return Ok(());
+        }
+        write_merge_records(base, &records)
+    }
+
+    /// Root of the newest committed catalog.
+    pub(crate) fn catalog_root(&self) -> PageId {
+        self.catalog_root
     }
 
     /// The base of the branch at `path` and whether it still stands at the

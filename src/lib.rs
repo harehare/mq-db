@@ -66,5 +66,5 @@ pub use storage::Storage;
 pub use storage::catalog::CatalogEntry;
 pub use store::{
     AutoVacuum, DatabaseAlias, DocumentChange, DocumentStore, MergeReport, ReindexReport,
-    StoreStats,
+    RevertReport, StoreStats,
 };
