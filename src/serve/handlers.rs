@@ -741,6 +741,96 @@ pub(crate) async fn serve_create_branch(
     ))
 }
 
+/// An existing branch of the served store, by name.
+fn served_branch(
+    state: &ServeState,
+    name: &str,
+) -> Result<PathBuf, (StatusCode, Json<serde_json::Value>)> {
+    let file = branch_file(&state.db, name).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let base = mq_db::storage::Storage::branch_base(&file).map_err(|e| match e {
+        MqdbError::Io(ref io) if io.kind() == std::io::ErrorKind::NotFound => {
+            err(StatusCode::NOT_FOUND, format!("no branch named {name}"))
+        }
+        e => err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    })?;
+    match base {
+        Some(b) if mq_db::storage::same_file(&b, &state.db) => Ok(file),
+        _ => Err(err(
+            StatusCode::NOT_FOUND,
+            format!("no branch of this store named {name}"),
+        )),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ResetBranch {
+    /// Back to the commit the branch was cut from, not the base's newest.
+    #[serde(default)]
+    pub(crate) to_fork: bool,
+}
+
+pub(crate) async fn serve_reset_branch(
+    State(state): State<ServeState>,
+    Extension(access): Extension<Access>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    axum::extract::Query(req): axum::extract::Query<ResetBranch>,
+) -> ApiResult {
+    require(&access, Scope::Schema)?;
+    require_writable(&state)?;
+    let file = served_branch(&state, &name)?;
+    let generation = tokio::task::spawn_blocking(move || {
+        if req.to_fork {
+            mq_db::storage::Storage::reset_branch_to_fork(&file)
+        } else {
+            mq_db::storage::Storage::reset_branch_to_base(&file)
+        }
+        .map(|s| s.generation())
+    })
+    .await
+    .map_err(panicked)?
+    .map_err(|e| err(failure_status(&e), e))?;
+    Ok(Json(
+        serde_json::json!({ "name": name, "to_fork": req.to_fork, "generation": generation }),
+    ))
+}
+
+/// Merges the branch into the served store by document path. A conflict is
+/// a `409` that lists the paths and merges nothing.
+pub(crate) async fn serve_merge_branch(
+    State(state): State<ServeState>,
+    Extension(access): Extension<Access>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> ApiResult {
+    require(&access, Scope::Schema)?;
+    require(&access, Scope::Documents)?;
+    require_writable(&state)?;
+    let file = served_branch(&state, &name)?;
+    let report = change_store(state.store, state.recovering, move |s| s.merge_from(&file))
+        .await
+        .map_err(panicked)?
+        .map_err(|e| err(failure_status(&e), e))?;
+    let paths =
+        |v: &[PathBuf]| -> Vec<String> { v.iter().map(|p| p.display().to_string()).collect() };
+    if !report.conflicts.is_empty() {
+        let conflicts: Vec<_> = report
+            .conflicts
+            .iter()
+            .map(|(p, why)| serde_json::json!({ "path": p.display().to_string(), "reason": why }))
+            .collect();
+        let mut body = err(StatusCode::CONFLICT, "merge conflict, nothing was merged").1;
+        body.0["conflicts"] = conflicts.into();
+        return Err((StatusCode::CONFLICT, body));
+    }
+    Ok(Json(serde_json::json!({
+        "name": name,
+        "added": paths(&report.added),
+        "changed": paths(&report.changed),
+        "deleted": paths(&report.deleted),
+        "already_applied": report.already_applied,
+    })))
+}
+
 pub(crate) fn err(
     status: StatusCode,
     e: impl std::fmt::Display,

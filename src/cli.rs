@@ -359,14 +359,38 @@ pub(crate) struct VacuumArgs {
 }
 
 #[derive(Args)]
+#[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
 pub(crate) struct BranchArgs {
     /// Path to the .mq-db store to branch from
     #[arg(short, long, default_value = "store.mq-db")]
     pub(crate) db: PathBuf,
 
     /// Path of the new branch file (must not exist)
-    #[arg(long, value_name = "FILE")]
-    pub(crate) to: PathBuf,
+    #[arg(long, value_name = "FILE", required = true)]
+    pub(crate) to: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub(crate) action: Option<BranchAction>,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum BranchAction {
+    /// Discard the branch's commits: back to the base's newest commit, or
+    /// with `--to-fork` to the commit it was cut from
+    Reset {
+        /// The branch file
+        branch: PathBuf,
+
+        /// Return to the fork point instead of the base's newest commit
+        #[arg(long)]
+        to_fork: bool,
+    },
+    /// Publish the branch's commits on its base. Only possible while the
+    /// base has not committed since the branch was created
+    Merge {
+        /// The branch file
+        branch: PathBuf,
+    },
 }
 
 #[cfg(feature = "embed")]

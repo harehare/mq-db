@@ -64,4 +64,7 @@ pub use error::MqdbError;
 pub use sql::{QueryLimits, QueryOutput, SqlEngine};
 pub use storage::Storage;
 pub use storage::catalog::CatalogEntry;
-pub use store::{AutoVacuum, DatabaseAlias, DocumentStore, ReindexReport, StoreStats};
+pub use store::{
+    AutoVacuum, DatabaseAlias, DocumentChange, DocumentStore, MergeReport, ReindexReport,
+    StoreStats,
+};

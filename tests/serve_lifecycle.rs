@@ -2568,3 +2568,67 @@ fn a_read_only_server_does_not_create_branches() {
     assert_eq!(code, 403);
     assert!(!dir.path().join("s.exp.mq-db").exists());
 }
+
+#[test]
+fn a_branch_is_merged_and_reset_over_http() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let main = start(&db, |c| {
+        c.args(["--port", "0", "--writable"]);
+    });
+    let post = |path: &str| send(&main.addr, "POST", path, None);
+    let (code, body) = send(
+        &main.addr,
+        "POST",
+        "/branches",
+        Some(serde_json::json!({ "name": "exp" })),
+    );
+    assert_eq!(code, 200, "{body}");
+    let branch = dir.path().join("s.exp.mq-db");
+
+    {
+        let mut s = mq_db::DocumentStore::open(&branch).unwrap();
+        s.upsert_document(std::path::Path::new("from-branch.md"), "# b\n")
+            .unwrap();
+        s.upsert_document(std::path::Path::new("clash.md"), "# branch\n")
+            .unwrap();
+    }
+    assert_eq!(put_doc(&main.addr, "from-main.md", "# m\n").0, 200);
+    assert_eq!(put_doc(&main.addr, "clash.md", "# main\n\nmore\n").0, 200);
+
+    // A conflict merges nothing.
+    let (code, body) = post("/branches/exp/merge");
+    assert_eq!(code, 409, "{body}");
+    assert_eq!(body["conflicts"][0]["path"], "clash.md");
+    assert!(!paths_in(&main.addr).contains(&"from-branch.md".to_string()));
+
+    // Resolve by resetting the branch, then merge what it adds afterwards.
+    assert_eq!(post("/branches/exp/reset").0, 200);
+    {
+        let mut s = mq_db::DocumentStore::open(&branch).unwrap();
+        s.upsert_document(std::path::Path::new("from-branch.md"), "# b\n")
+            .unwrap();
+    }
+    let (code, body) = post("/branches/exp/merge");
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["added"], serde_json::json!(["from-branch.md"]));
+    let now = paths_in(&main.addr);
+    assert!(now.contains(&"from-branch.md".to_string()));
+    assert!(now.contains(&"from-main.md".to_string()));
+
+    assert_eq!(post("/branches/exp/reset?to_fork=true").0, 200);
+    assert_eq!(post("/branches/nope/merge").0, 404);
+    assert_eq!(post("/branches/a.b/merge").0, 400);
+}
+
+#[test]
+fn a_read_only_server_does_not_merge_or_reset_branches() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let srv = start(&db, |c| {
+        c.args(["--port", "0"]);
+    });
+    for path in ["/branches/exp/merge", "/branches/exp/reset"] {
+        assert_eq!(send(&srv.addr, "POST", path, None).0, 403, "{path}");
+    }
+}

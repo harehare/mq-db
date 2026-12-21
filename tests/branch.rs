@@ -34,6 +34,14 @@ fn base_store() -> (tempfile::TempDir, PathBuf) {
     (dir, db)
 }
 
+/// Drops the base's list of branches, as if they were made elsewhere or moved,
+/// so a rewrite of the base is no longer refused.
+fn forget_branches(db: &Path) {
+    let mut name = db.as_os_str().to_owned();
+    name.push(".branches");
+    std::fs::remove_file(name).unwrap();
+}
+
 fn commit_to(db: &Path, path: &str, text: &str) {
     let mut s = DocumentStore::open(db).unwrap();
     s.upsert_document(Path::new(path), text).unwrap();
@@ -132,6 +140,7 @@ fn a_branch_whose_base_was_vacuumed_refuses_to_open() {
     let br = dir.path().join("exp.mq-db");
     Storage::create_branch(&db, &br).unwrap();
     commit_to(&db, "y.md", "# Y\n");
+    forget_branches(&db);
     DocumentStore::open(&db).unwrap().vacuum(&db).unwrap();
     let err = DocumentStore::load(&br).err().expect("must not open");
     assert!(err.to_string().contains("base of this branch"), "{err}");
@@ -154,6 +163,7 @@ fn a_base_rewritten_to_the_same_layout_is_refused() {
     let (dir, db) = base_store();
     let br = dir.path().join("exp.mq-db");
     Storage::create_branch(&db, &br).unwrap();
+    forget_branches(&db);
     DocumentStore::open(&db).unwrap().vacuum(&db).unwrap();
     let err = DocumentStore::load(&br).err().expect("must not open");
     assert!(err.to_string().contains("base of this branch"), "{err}");
@@ -230,4 +240,370 @@ fn a_failed_branch_leaves_an_existing_destination_alone() {
     std::os::unix::fs::symlink(dir.path().join("missing"), &link).unwrap();
     assert!(Storage::create_branch(&db, &link).is_err());
     assert!(std::fs::symlink_metadata(&link).is_ok());
+}
+
+#[test]
+fn a_branch_resets_to_its_fork_point() {
+    let (dir, db) = base_store();
+    let br = dir.path().join("exp.mq-db");
+    let before = texts(&db);
+    Storage::create_branch(&db, &br).unwrap();
+    let fresh = std::fs::metadata(&br).unwrap().len();
+    commit_to(&br, "x.md", "# X\n");
+    commit_to(&br, "y.md", "# Y\n");
+    commit_to(&db, "only-base.md", "# M\n");
+    Storage::reset_branch_to_fork(&br).unwrap();
+    assert_eq!(texts(&br), before);
+    assert_eq!(std::fs::metadata(&br).unwrap().len(), fresh);
+    assert!(backup::check(&br).ok, "{:?}", backup::check(&br).problems);
+    commit_to(&br, "z.md", "# Z\n");
+    assert!(texts(&br).iter().any(|t| t.starts_with("z.md")));
+    assert!(!texts(&br).iter().any(|t| t.starts_with("x.md")));
+}
+
+#[test]
+fn a_branch_resets_to_the_newest_commit_of_its_base() {
+    let (dir, db) = base_store();
+    let br = dir.path().join("exp.mq-db");
+    Storage::create_branch(&db, &br).unwrap();
+    commit_to(&br, "x.md", "# X\n");
+    commit_to(&db, "only-base.md", "# M\n");
+    Storage::reset_branch_to_base(&br).unwrap();
+    assert_eq!(texts(&br), texts(&db));
+    assert!(!br.with_extension("mq-db.reset").exists());
+    assert!(backup::check(&br).ok);
+}
+
+#[test]
+fn resetting_a_store_that_is_no_branch_is_refused() {
+    let (_dir, db) = base_store();
+    assert!(Storage::reset_branch_to_fork(&db).is_err());
+    assert!(Storage::reset_branch_to_base(&db).is_err());
+}
+
+#[test]
+fn a_branch_fast_forwards_its_base() {
+    let (dir, db) = base_store();
+    let br = dir.path().join("exp.mq-db");
+    Storage::create_branch(&db, &br).unwrap();
+    commit_to(&br, "x.md", "# X\n");
+    commit_to(&br, "y.md", "# Y\n");
+    let want = texts(&br);
+    let (_, pages) = Storage::fast_forward_branch(&br).unwrap();
+    assert!(pages > 0);
+    assert_eq!(texts(&db), want);
+    assert!(backup::check(&db).ok, "{:?}", backup::check(&db).problems);
+    // the branch is still readable and can be reset onto the merged base
+    assert_eq!(texts(&br), want);
+    Storage::reset_branch_to_base(&br).unwrap();
+    assert_eq!(texts(&br), want);
+}
+
+#[test]
+fn a_branch_cannot_fast_forward_a_base_that_moved_on() {
+    let (dir, db) = base_store();
+    let br = dir.path().join("exp.mq-db");
+    Storage::create_branch(&db, &br).unwrap();
+    commit_to(&br, "x.md", "# X\n");
+    commit_to(&db, "only-base.md", "# M\n");
+    let before = texts(&db);
+    assert!(Storage::fast_forward_branch(&br).is_err());
+    assert_eq!(texts(&db), before);
+}
+
+#[test]
+fn a_branch_without_commits_has_nothing_to_merge() {
+    let (dir, db) = base_store();
+    let br = dir.path().join("exp.mq-db");
+    Storage::create_branch(&db, &br).unwrap();
+    assert!(Storage::fast_forward_branch(&br).is_err());
+}
+
+#[test]
+fn a_stacked_branch_fast_forwards_onto_its_parent_branch() {
+    let (dir, db) = base_store();
+    let (b1, b2) = (dir.path().join("b1.mq-db"), dir.path().join("b2.mq-db"));
+    Storage::create_branch(&db, &b1).unwrap();
+    commit_to(&b1, "one.md", "# One\n");
+    Storage::create_branch(&b1, &b2).unwrap();
+    commit_to(&b2, "two.md", "# Two\n");
+    let want = texts(&b2);
+    Storage::fast_forward_branch(&b2).unwrap();
+    assert_eq!(texts(&b1), want);
+    assert!(backup::check(&b1).ok, "{:?}", backup::check(&b1).problems);
+}
+
+fn remove_from(db: &Path, path: &str) {
+    let mut s = DocumentStore::open(db).unwrap();
+    assert!(s.remove_document(Path::new(path)).unwrap());
+}
+
+fn names(db: &Path) -> Vec<String> {
+    texts(db)
+}
+
+#[test]
+fn a_diverged_branch_merges_by_document_path() {
+    let (dir, db) = base_store();
+    let br = dir.path().join("exp.mq-db");
+    Storage::create_branch(&db, &br).unwrap();
+    commit_to(&br, "new-b.md", "# B\n");
+    commit_to(&br, "d1.md", "# Doc 1\n\na\n\nb\n\nc\n");
+    remove_from(&br, "d2.md");
+    commit_to(&db, "new-m.md", "# M\n");
+    commit_to(&db, "d3.md", "# Doc 3\n\na\n\nb\n");
+
+    let report = DocumentStore::merge_branch(&br).unwrap();
+    assert!(report.conflicts.is_empty(), "{report:?}");
+    assert_eq!(report.added.len(), 1);
+    assert_eq!(report.changed.len(), 1);
+    assert_eq!(report.deleted.len(), 1);
+
+    let merged = names(&db);
+    assert!(merged.iter().any(|t| t.starts_with("new-b.md")));
+    assert!(merged.iter().any(|t| t.starts_with("new-m.md")));
+    assert!(!merged.iter().any(|t| t.starts_with("d2.md")));
+    let blocks = |p: &str| {
+        merged
+            .iter()
+            .find(|t| t.starts_with(p))
+            .unwrap()
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(blocks("d1.md"), texts_blocks(&br, "d1.md"));
+    assert_ne!(blocks("d1.md"), blocks("d0.md"));
+    assert!(backup::check(&db).ok, "{:?}", backup::check(&db).problems);
+
+    // merging again finds everything already there
+    let again = DocumentStore::merge_branch(&br).unwrap();
+    assert!(again.added.is_empty() && again.changed.is_empty() && again.deleted.is_empty());
+    assert_eq!(again.already_applied, 3);
+}
+
+fn texts_blocks(db: &Path, path: &str) -> String {
+    texts(db)
+        .into_iter()
+        .find(|t| t.starts_with(path))
+        .unwrap()
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn the_same_path_changed_differently_on_both_sides_conflicts() {
+    let (dir, db) = base_store();
+    let br = dir.path().join("exp.mq-db");
+    Storage::create_branch(&db, &br).unwrap();
+    commit_to(&br, "d1.md", "# Doc 1\n\nbranch\n");
+    commit_to(&br, "only-branch.md", "# B\n");
+    commit_to(&db, "d1.md", "# Doc 1\n\nbase\n\nmore\n");
+    let before = names(&db);
+    let report = DocumentStore::merge_branch(&br).unwrap();
+    assert_eq!(report.conflicts.len(), 1);
+    assert_eq!(report.conflicts[0].0, Path::new("d1.md"));
+    assert!(report.added.is_empty());
+    assert_eq!(names(&db), before, "a conflict merges nothing");
+}
+
+#[test]
+fn a_document_deleted_on_one_side_and_changed_on_the_other_conflicts() {
+    let (dir, db) = base_store();
+    let br = dir.path().join("exp.mq-db");
+    Storage::create_branch(&db, &br).unwrap();
+    remove_from(&br, "d1.md");
+    commit_to(&db, "d1.md", "# Doc 1\n\nchanged\n\nmore\n");
+    let report = DocumentStore::merge_branch(&br).unwrap();
+    assert_eq!(report.conflicts.len(), 1);
+}
+
+#[test]
+fn an_identical_change_on_both_sides_is_not_a_conflict() {
+    let (dir, db) = base_store();
+    let br = dir.path().join("exp.mq-db");
+    Storage::create_branch(&db, &br).unwrap();
+    commit_to(&br, "same.md", "# Same\n");
+    commit_to(&db, "same.md", "# Same\n");
+    commit_to(&db, "other.md", "# Other\n");
+    let report = DocumentStore::merge_branch(&br).unwrap();
+    assert!(report.conflicts.is_empty());
+    assert_eq!(report.already_applied, 1);
+}
+
+#[test]
+fn branch_fork_state_tells_whether_the_base_moved() {
+    let (dir, db) = base_store();
+    let br = dir.path().join("exp.mq-db");
+    Storage::create_branch(&db, &br).unwrap();
+    assert!(Storage::branch_fork_state(&br).unwrap().1);
+    commit_to(&db, "m.md", "# M\n");
+    assert!(!Storage::branch_fork_state(&br).unwrap().1);
+}
+
+#[test]
+fn a_base_with_a_live_branch_is_not_rewritten() {
+    let (dir, db) = base_store();
+    let br = dir.path().join("exp.mq-db");
+    Storage::create_branch(&db, &br).unwrap();
+    let before = std::fs::read(&db).unwrap();
+    let err = DocumentStore::open(&db).unwrap().vacuum(&db).unwrap_err();
+    assert!(err.to_string().contains("exp.mq-db"), "{err}");
+    assert!(DocumentStore::load(&db).unwrap().save(&db).is_err());
+    assert_eq!(std::fs::read(&db).unwrap(), before);
+    assert!(DocumentStore::load(&br).is_ok());
+    assert_eq!(Storage::live_branches(&db).unwrap().len(), 1);
+}
+
+#[test]
+fn a_base_can_be_rewritten_once_its_branches_are_gone_or_standalone() {
+    let (dir, db) = base_store();
+    let (b1, b2) = (dir.path().join("b1.mq-db"), dir.path().join("b2.mq-db"));
+    Storage::create_branch(&db, &b1).unwrap();
+    Storage::create_branch(&db, &b2).unwrap();
+    std::fs::remove_file(&b1).unwrap();
+    assert!(DocumentStore::open(&db).unwrap().vacuum(&db).is_err());
+    DocumentStore::open(&b2).unwrap().vacuum(&b2).unwrap();
+    assert!(Storage::live_branches(&db).unwrap().is_empty());
+    DocumentStore::open(&db).unwrap().vacuum(&db).unwrap();
+}
+
+#[test]
+fn a_reset_branch_is_listed_once() {
+    let (dir, db) = base_store();
+    let br = dir.path().join("exp.mq-db");
+    Storage::create_branch(&db, &br).unwrap();
+    Storage::reset_branch_to_base(&br).unwrap();
+    assert_eq!(Storage::live_branches(&db).unwrap().len(), 1);
+}
+
+#[test]
+fn a_branch_stacked_on_a_branch_guards_that_branch() {
+    let (dir, db) = base_store();
+    let (b1, b2) = (dir.path().join("b1.mq-db"), dir.path().join("b2.mq-db"));
+    Storage::create_branch(&db, &b1).unwrap();
+    Storage::create_branch(&b1, &b2).unwrap();
+    assert!(DocumentStore::open(&b1).unwrap().vacuum(&b1).is_err());
+}
+
+#[test]
+fn resetting_a_branch_that_has_children_is_refused() {
+    let (dir, db) = base_store();
+    let exp = dir.path().join("exp.mq-db");
+    let follow = dir.path().join("follow.mq-db");
+    Storage::create_branch(&db, &exp).unwrap();
+    commit_to(&exp, "own.md", "# own\n");
+    Storage::create_branch(&exp, &follow).unwrap();
+    let before = texts(&follow);
+
+    assert!(Storage::reset_branch_to_fork(&exp).is_err());
+    assert!(Storage::reset_branch_to_base(&exp).is_err());
+    assert_eq!(texts(&follow), before);
+    assert!(texts(&exp).iter().any(|t| t.starts_with("own.md")));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_base_reached_through_a_symlink_keeps_its_branches_protected() {
+    let (dir, db) = base_store();
+    let link = dir.path().join("current.mq-db");
+    std::os::unix::fs::symlink(&db, &link).unwrap();
+    let br = dir.path().join("exp.mq-db");
+    Storage::create_branch(&link, &br).unwrap();
+    let before = texts(&br);
+
+    for name in [&link, &db] {
+        let mut s = DocumentStore::open(name).unwrap();
+        assert!(s.vacuum(name).is_err());
+    }
+    assert_eq!(texts(&br), before);
+}
+
+#[test]
+fn a_reset_leaves_no_stray_files_and_keeps_the_branch_openable() {
+    let (dir, db) = base_store();
+    let br = dir.path().join("exp.mq-db");
+    Storage::create_branch(&db, &br).unwrap();
+    commit_to(&br, "own.md", "# own\n");
+    // A file that happens to share the old staging name is not ours to touch.
+    std::fs::write(dir.path().join("exp.mq-db.reset"), b"junk").unwrap();
+    Storage::reset_branch_to_base(&br).unwrap();
+    Storage::reset_branch_to_base(&br).unwrap();
+    assert_eq!(
+        std::fs::read(dir.path().join("exp.mq-db.reset")).unwrap(),
+        b"junk"
+    );
+    let strays = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains("reset-"))
+        .count();
+    assert_eq!(strays, 0);
+    assert!(!texts(&br).iter().any(|t| t.starts_with("own.md")));
+}
+
+#[test]
+fn reset_does_not_repeat_the_branch_name_in_its_staging_path() {
+    let (dir, db) = base_store();
+    // A long name must reset fine; the staging path no longer repeats it.
+    let br = dir.path().join(format!("{}.mq-db", "b".repeat(200)));
+    Storage::create_branch(&db, &br).unwrap();
+    commit_to(&br, "own.md", "# own\n");
+    Storage::reset_branch_to_base(&br).unwrap();
+    assert!(!texts(&br).iter().any(|t| t.starts_with("own.md")));
+    assert!(backup::check(&br).ok);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_branch_that_cannot_be_inspected_still_guards_its_base() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, db) = base_store();
+    let br = dir.path().join("exp.mq-db");
+    Storage::create_branch(&db, &br).unwrap();
+    std::fs::set_permissions(&br, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Root reads through the mode bits, so there is nothing to test then.
+    let unreadable = std::fs::File::open(&br).is_err();
+    let result = Storage::live_branches(&db);
+    std::fs::set_permissions(&br, std::fs::Permissions::from_mode(0o600)).unwrap();
+    if unreadable {
+        assert!(result.is_err());
+    }
+}
+
+#[test]
+fn reset_leaves_a_base_named_like_the_staging_file_alone() {
+    let (dir, orig) = base_store();
+    let db = dir.path().join("project.reset");
+    std::fs::rename(&orig, &db).unwrap();
+    let br = dir.path().join("project");
+    Storage::create_branch(&db, &br).unwrap();
+    Storage::reset_branch_to_base(&br).unwrap();
+    assert!(db.exists());
+    assert!(backup::check(&br).ok);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_branch_reset_through_a_symlink_keeps_its_base_protected() {
+    let (dir, db) = base_store();
+    let br = dir.path().join("exp.mq-db");
+    let link = dir.path().join("current.mq-db");
+    Storage::create_branch(&db, &br).unwrap();
+    std::os::unix::fs::symlink(&br, &link).unwrap();
+    Storage::reset_branch_to_base(&link).unwrap();
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(
+        Storage::live_branches(&db)
+            .unwrap()
+            .contains(&br.canonicalize().unwrap())
+    );
 }

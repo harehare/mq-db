@@ -1,4 +1,5 @@
 use super::*;
+use crate::block::Block;
 
 fn check_document_encodable(doc: &Document) -> Result<(), MqdbError> {
     use crate::storage::codec::{check_block_encodable, check_zone_map_encodable};
@@ -75,6 +76,18 @@ impl DocumentStore {
                 block.span = None;
             }
         }
+        self.append_blocks(doc_id, blocks, md_path, flush)
+    }
+
+    /// Stores `blocks` as the new document `doc_id`, which the caller took
+    /// from `next_doc_id`; a failure hands the id back.
+    fn append_blocks(
+        &mut self,
+        doc_id: DocumentId,
+        blocks: Vec<Block>,
+        md_path: Option<PathBuf>,
+        flush: bool,
+    ) -> Result<DocumentId, MqdbError> {
         let mut doc = Document::new(doc_id, md_path, blocks);
         if let Err(e) = check_document_encodable(&doc) {
             self.next_doc_id = doc_id;
@@ -204,6 +217,18 @@ impl DocumentStore {
                 block.span = None;
             }
         }
+        self.replace_blocks_at(pos, doc_id, blocks, path, flush)
+    }
+
+    /// [`do_replace_at`](Self::do_replace_at) for blocks already built.
+    fn replace_blocks_at(
+        &mut self,
+        pos: usize,
+        doc_id: DocumentId,
+        blocks: Vec<Block>,
+        path: Option<PathBuf>,
+        flush: bool,
+    ) -> Result<(), MqdbError> {
         let mut doc = Document::new(doc_id, path, blocks);
         check_document_encodable(&doc)?;
 
@@ -278,6 +303,74 @@ impl DocumentStore {
                         Err(e)
                     }
                 }
+            }
+        }
+    }
+
+    /// Applies `changes` with one catalog flush, all or nothing. A put of a
+    /// path the store holds replaces that document; otherwise it adds one.
+    /// Blocks are renumbered to the document they land in.
+    pub fn apply_changes(&mut self, changes: Vec<DocumentChange>) -> Result<(), MqdbError> {
+        let saved = (
+            self.documents.clone(),
+            self.doc_indexes.clone(),
+            self.content_hashes.clone(),
+            self.next_doc_id,
+        );
+        let result = changes
+            .into_iter()
+            .try_for_each(|change| self.apply_change(change))
+            .and_then(|()| self.flush_catalog_to_storage());
+        if result.is_err() {
+            (
+                self.documents,
+                self.doc_indexes,
+                self.content_hashes,
+                self.next_doc_id,
+            ) = saved;
+        }
+        result
+    }
+
+    fn apply_change(&mut self, change: DocumentChange) -> Result<(), MqdbError> {
+        let position = |s: &Self, path: &Path| {
+            s.documents
+                .iter()
+                .position(|d| d.path.as_deref() == Some(path))
+        };
+        match change {
+            DocumentChange::Remove { path } => {
+                if let Some(pos) = position(self, &path) {
+                    let doc = self.documents.remove(pos);
+                    self.doc_indexes.remove(pos);
+                    self.content_hashes.remove(&doc.id);
+                }
+                Ok(())
+            }
+            DocumentChange::Put {
+                path,
+                mut blocks,
+                hash,
+            } => {
+                let id = match position(self, &path) {
+                    Some(pos) => self.documents[pos].id,
+                    None => self.next_doc_id,
+                };
+                for block in &mut blocks {
+                    block.document_id = id;
+                }
+                match position(self, &path) {
+                    Some(pos) => self.replace_blocks_at(pos, id, blocks, Some(path), false)?,
+                    None => {
+                        self.next_doc_id = id.next();
+                        self.append_blocks(id, blocks, Some(path), false)?;
+                    }
+                }
+                match hash {
+                    Some(h) => self.content_hashes.insert(id, h),
+                    None => self.content_hashes.remove(&id),
+                };
+                Ok(())
             }
         }
     }
@@ -752,4 +845,19 @@ mod vacuum_then_write_tests {
         paths.sort();
         assert_eq!(paths, ["a.md", "c.md", "d.md"]);
     }
+}
+
+/// One document's change, for [`DocumentStore::apply_changes`].
+#[derive(Debug, Clone)]
+pub enum DocumentChange {
+    /// Adds or replaces the document at `path` with `blocks`; `hash` is the
+    /// content hash of its source, if known.
+    Put {
+        path: PathBuf,
+        blocks: Vec<Block>,
+        hash: Option<u64>,
+    },
+    Remove {
+        path: PathBuf,
+    },
 }

@@ -40,6 +40,9 @@ pub(crate) struct TxSnapshot {
 use mq_markdown::Markdown;
 
 mod ingest;
+mod merge;
+pub use ingest::DocumentChange;
+pub use merge::MergeReport;
 pub(crate) mod lazy;
 mod persist;
 mod transaction;
