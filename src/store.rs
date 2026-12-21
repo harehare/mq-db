@@ -42,7 +42,7 @@ use mq_markdown::Markdown;
 mod ingest;
 mod merge;
 pub use ingest::DocumentChange;
-pub use merge::MergeReport;
+pub use merge::{MergeReport, RevertReport};
 pub(crate) mod lazy;
 mod persist;
 mod transaction;

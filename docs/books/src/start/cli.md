@@ -191,6 +191,16 @@ Publishes the branch's commits on its base.
 
 The branch stays after a merge; `branch reset` brings it up to the base.
 
+### `branch revert`
+
+```bash
+mq-db branch revert experiment.mq-db
+```
+
+Undoes the newest merge of the branch that was made by document path: paths it added are removed, paths it changed or deleted get their earlier content back. The base may have committed since; paths the merge did not touch stay as they are. A path changed since the merge to something else is a conflict, and the command lists the paths and reverts nothing.
+
+A fast-forward merge is not recorded and cannot be reverted. Custom tables, views and vector indexes are not covered, as in `branch merge`. The record is kept in `<base>.merges` and survives `branch reset`; making a new branch at the same path discards it.
+
 ## `show`
 
 Show the full block structure of one document by ID (see `list` for IDs).

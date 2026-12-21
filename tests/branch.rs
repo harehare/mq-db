@@ -615,3 +615,75 @@ fn a_branch_reset_through_a_symlink_keeps_its_base_protected() {
             .contains(&br.canonicalize().unwrap())
     );
 }
+
+fn diverged() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let (dir, db) = base_store();
+    let br = dir.path().join("exp.mq-db");
+    Storage::create_branch(&db, &br).unwrap();
+    commit_to(&br, "new-b.md", "# B\n");
+    commit_to(&br, "d1.md", "# Doc 1\n\na\n\nb\n\nc\n");
+    remove_from(&br, "d2.md");
+    commit_to(&db, "new-m.md", "# M\n");
+    (dir, db, br)
+}
+
+#[test]
+fn a_merge_by_document_path_can_be_reverted() {
+    let (_dir, db, br) = diverged();
+    let before = names(&db);
+    DocumentStore::merge_branch(&br).unwrap();
+    assert_ne!(names(&db), before);
+
+    let report = DocumentStore::revert_branch(&br).unwrap();
+    assert!(report.conflicts.is_empty(), "{report:?}");
+    assert_eq!(report.removed.len(), 1);
+    assert_eq!(report.reverted.len(), 1);
+    assert_eq!(report.restored.len(), 1);
+    assert_eq!(names(&db), before);
+    assert!(backup::check(&db).ok, "{:?}", backup::check(&db).problems);
+}
+
+#[test]
+fn a_revert_leaves_what_the_base_committed_after_the_merge() {
+    let (_dir, db, br) = diverged();
+    DocumentStore::merge_branch(&br).unwrap();
+    commit_to(&db, "later.md", "# Later\n");
+    DocumentStore::revert_branch(&br).unwrap();
+    let after = names(&db);
+    assert!(after.iter().any(|t| t.starts_with("later.md")));
+    assert!(after.iter().any(|t| t.starts_with("d2.md")));
+    assert!(!after.iter().any(|t| t.starts_with("new-b.md")));
+}
+
+#[test]
+fn a_path_changed_after_the_merge_blocks_the_revert() {
+    let (_dir, db, br) = diverged();
+    DocumentStore::merge_branch(&br).unwrap();
+    commit_to(&db, "new-b.md", "# B edited\n\nmore\n");
+    let merged = names(&db);
+    let report = DocumentStore::revert_branch(&br).unwrap();
+    assert_eq!(report.conflicts.len(), 1);
+    assert_eq!(names(&db), merged, "a conflict reverts nothing");
+}
+
+#[test]
+fn a_merge_is_reverted_once_and_survives_a_branch_reset() {
+    let (_dir, db, br) = diverged();
+    let before = names(&db);
+    DocumentStore::merge_branch(&br).unwrap();
+    Storage::reset_branch_to_base(&br).unwrap();
+    DocumentStore::revert_branch(&br).unwrap();
+    assert_eq!(names(&db), before);
+    assert!(DocumentStore::revert_branch(&br).is_err());
+}
+
+#[test]
+fn a_fast_forward_cannot_be_reverted() {
+    let (dir, db) = base_store();
+    let br = dir.path().join("exp.mq-db");
+    Storage::create_branch(&db, &br).unwrap();
+    commit_to(&br, "new-b.md", "# B\n");
+    Storage::fast_forward_branch(&br).unwrap();
+    let err = DocumentStore::revert_branch(&br).unwrap_err().to_string();
+    assert!(err.contains("fast-forward"), "{err}");
+}

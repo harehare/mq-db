@@ -391,6 +391,12 @@ pub(crate) enum BranchAction {
         /// The branch file
         branch: PathBuf,
     },
+    /// Undo the newest merge of the branch by document path. A fast-forward
+    /// merge cannot be reverted
+    Revert {
+        /// The branch file
+        branch: PathBuf,
+    },
 }
 
 #[cfg(feature = "embed")]
