@@ -8,9 +8,9 @@ pub(super) fn json_extract(args: &[Value]) -> Value {
         return Value::Null;
     }
 
-    let json = args[0].as_str().unwrap_or("");
-    let path = args[1].as_str().unwrap_or("");
-    extract_json_path(json, path)
+    let json = args[0].as_text().unwrap_or_default();
+    let path = args[1].as_text().unwrap_or_default();
+    extract_json_path(&json, &path)
 }
 
 pub(super) fn minify(args: &[Value]) -> Value {
@@ -188,7 +188,7 @@ pub(super) fn json_set(args: &[Value]) -> Value {
 }
 
 fn parse_json(v: &Value) -> Option<serde_json::Value> {
-    serde_json::from_str(v.as_str()?).ok()
+    serde_json::from_str(&v.as_text()?).ok()
 }
 
 /// Looks up `path` (`key`, `$.a.b`, `a[0].b`) in `json`.
@@ -251,8 +251,8 @@ fn json_to_value(v: serde_json::Value) -> Value {
 /// (`as_text = true`, typed SQL value out). `key` is an object key or array index.
 pub(in crate::sql) fn json_arrow(json: &Value, key: &Value, as_text: bool) -> Value {
     let Some(parsed) = json
-        .as_str()
-        .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+        .as_text()
+        .and_then(|j| serde_json::from_str::<serde_json::Value>(&j).ok())
     else {
         return Value::Null;
     };

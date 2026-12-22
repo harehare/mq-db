@@ -20,19 +20,19 @@ pub(super) fn l2_distance(args: &[Value]) -> Value {
 
 pub(super) fn matches(args: &[Value]) -> Value {
     let (Some(content), Some(query)) = (
-        args.first().and_then(Value::as_str),
-        args.get(1).and_then(Value::as_str),
+        args.first().and_then(Value::as_text),
+        args.get(1).and_then(Value::as_text),
     ) else {
         return Value::Bool(false);
     };
-    let query_terms = tokenize(query, query_tokenizer());
+    let query_terms = tokenize(&query, query_tokenizer());
 
     if query_terms.is_empty() {
         return Value::Bool(false);
     }
 
     let mut found = vec![false; query_terms.len()];
-    for_each_token(content, query_tokenizer(), |tok| {
+    for_each_token(&content, query_tokenizer(), |tok| {
         for (hit, q) in found.iter_mut().zip(&query_terms) {
             if q == tok {
                 *hit = true;
@@ -44,12 +44,12 @@ pub(super) fn matches(args: &[Value]) -> Value {
 
 pub(super) fn score(args: &[Value]) -> Value {
     let (Some(content), Some(query)) = (
-        args.first().and_then(Value::as_str),
-        args.get(1).and_then(Value::as_str),
+        args.first().and_then(Value::as_text),
+        args.get(1).and_then(Value::as_text),
     ) else {
         return Value::Float(0.0);
     };
-    let query_terms = tokenize(query, query_tokenizer());
+    let query_terms = tokenize(&query, query_tokenizer());
 
     if query_terms.is_empty() {
         return Value::Float(0.0);
@@ -58,7 +58,7 @@ pub(super) fn score(args: &[Value]) -> Value {
     // Term frequency over content length, not BM25: one row has no corpus stats.
     let mut counts = vec![0u32; query_terms.len()];
     let mut total = 0u32;
-    for_each_token(content, query_tokenizer(), |tok| {
+    for_each_token(&content, query_tokenizer(), |tok| {
         total += 1;
 
         for (count, q) in counts.iter_mut().zip(&query_terms) {
@@ -77,15 +77,15 @@ pub(super) fn score(args: &[Value]) -> Value {
 
 pub(super) fn bm25(args: &[Value]) -> Value {
     let (Some(content), Some(query)) = (
-        args.first().and_then(Value::as_str),
-        args.get(1).and_then(Value::as_str),
+        args.first().and_then(Value::as_text),
+        args.get(1).and_then(Value::as_text),
     ) else {
         return Value::Float(0.0);
     };
     let score = BM25_CORPUS.with(|c| {
         c.borrow()
             .as_ref()
-            .map(|corpus| corpus.score(content, query))
+            .map(|corpus| corpus.score(&content, &query))
     });
     Value::Float(score.unwrap_or(0.0))
 }
@@ -148,8 +148,8 @@ const DEFAULT_SNIPPET_CHARS: usize = 100;
 /// `content` with the tokens of the query wrapped in the markers at `args[markers..]`.
 fn mark_matches(args: &[Value], markers: usize, window: Option<usize>) -> Value {
     let (Some(content), Some(query)) = (
-        args.first().and_then(Value::as_str),
-        args.get(1).and_then(Value::as_str),
+        args.first().and_then(Value::as_text),
+        args.get(1).and_then(Value::as_text),
     ) else {
         return Value::Null;
     };
@@ -159,8 +159,8 @@ fn mark_matches(args: &[Value], markers: usize, window: Option<usize>) -> Value 
     let close = args
         .get(markers + 1)
         .map_or_else(|| open.clone(), Value::display);
-    let terms = tokenize(query, query_tokenizer());
-    let ranges = match_ranges(content, &terms, query_tokenizer());
+    let terms = tokenize(&query, query_tokenizer());
+    let ranges = match_ranges(&content, &terms, query_tokenizer());
     let chars: Vec<char> = content.chars().collect();
     let (text, ranges) = match window {
         Some(window) => window_around(&chars, ranges, window),

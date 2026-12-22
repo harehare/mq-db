@@ -17,7 +17,7 @@ use sqlparser::ast::{
     GroupByExpr, InTarget, Insert, JoinOperator, LimitClause, OnConflictAction, OnInsert,
     OrderByKind, Query, Select, SelectFlavor, SelectItem, SetExpr, SetQuantifier, SqliteOnConflict,
     Statement, TableConstraint, TableFactor, UnaryOperator, Update, Visit, Visitor,
-    WildcardAdditionalOptions,
+    WildcardAdditionalOptions, visit_expressions,
 };
 use std::ops::ControlFlow;
 
@@ -217,6 +217,8 @@ impl Visitor for Checker {
 impl Checker {
     fn note_interval_operand(&mut self, left: &Expr, op: &BinaryOperator, right: &Expr) {
         let operands = match op {
+            // Two intervals added together have no date to move.
+            BinaryOperator::Plus if is_interval(left) && is_interval(right) => return,
             BinaryOperator::Plus => [Some(left), Some(right)],
             BinaryOperator::Minus => [None, Some(right)],
             _ => return,
@@ -232,6 +234,14 @@ impl Checker {
             }
         }
     }
+}
+
+fn is_interval(mut e: &Expr) -> bool {
+    while let Expr::Nested(inner) = e {
+        e = inner;
+    }
+
+    matches!(e, Expr::Interval(_))
 }
 
 fn supported_binary(op: &BinaryOperator) -> bool {
@@ -515,7 +525,12 @@ fn insert(i: &Insert) -> Check {
 fn row_expr(e: &Expr, clause: &str) -> Check {
     reject(expr_has_subquery(e), &format!("a subquery in {clause}"))?;
     let aggregate = has_aggregate(&[SelectItem::UnnamedExpr(e.clone())]);
-    reject(aggregate, &format!("an aggregate in {clause}"))
+    reject(aggregate, &format!("an aggregate in {clause}"))?;
+    let window = visit_expressions(e, |e| match e {
+        Expr::Function(f) if f.over.is_some() => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    });
+    reject(window.is_break(), &format!("a window function in {clause}"))
 }
 
 fn returning_list(items: Option<&[SelectItem]>) -> Check {

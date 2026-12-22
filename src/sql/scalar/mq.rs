@@ -9,8 +9,8 @@ pub(super) fn mq(args: &[Value]) -> Value {
         return Value::Null;
     }
 
-    match (args[0].as_str(), args[1].as_str()) {
-        (Some(program), Some(content)) => eval_mq_scalar(program, content),
+    match (args[0].as_str(), args[1].as_text()) {
+        (Some(program), Some(content)) => eval_mq_scalar(program, &content),
         _ => Value::Null,
     }
 }

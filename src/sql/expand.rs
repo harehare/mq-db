@@ -36,6 +36,11 @@ pub(super) fn is_expansion(factor: &TableFactor) -> bool {
     }
 }
 
+/// The columns `factor` adds, known even when it produces no row.
+pub(super) fn expansion_columns(factor: &TableFactor) -> Result<Arc<[String]>, MqdbError> {
+    Ok(Expansion::of(factor)?.columns)
+}
+
 /// Joins each of `rows` with what `factor` produces from it. `outer` keeps a row
 /// that produces nothing.
 pub(super) fn expand_lateral(

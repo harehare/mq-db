@@ -12,7 +12,7 @@ use super::limits::join_within_limit;
 use super::pattern::{compile_regex, like_match_str};
 use super::scalar::{ScalarFn, json_arrow, scalar_function};
 use super::value::eval_sql_value;
-use super::value::{Row, Value, canonical_int, numeric, resolve_column};
+use super::value::{JoinKey, Row, Value, numeric, resolve_column, value_join_key};
 use rustc_hash::FxHashSet;
 use sqlparser::ast::{
     BinaryOperator, CeilFloorKind, DataType, DateTimeField, Expr, Function, FunctionArg,
@@ -65,27 +65,13 @@ pub(super) fn eval_once(expr: &Expr, row: &Row) -> Value {
     CompiledExpr::new(expr, &row.columns).eval(row)
 }
 
-#[derive(PartialEq, Eq, Hash)]
-enum SetKey {
-    Str(Arc<str>),
-    Int(i64),
-    Float(u64),
-    Bool(bool),
-    Null,
-}
-
-fn set_key(v: &Value) -> Option<SetKey> {
-    Some(match v {
-        Value::Str(s) => match canonical_int(s) {
-            Some(i) => SetKey::Int(i),
-            None => SetKey::Str(Arc::clone(s)),
-        },
-        Value::Int(i) => SetKey::Int(*i),
-        Value::Float(f) if f.is_nan() => return None,
-        Value::Float(f) => SetKey::Float(if *f == 0.0 { 0 } else { f.to_bits() }),
-        Value::Bool(b) => SetKey::Bool(*b),
-        Value::Null => SetKey::Null,
-    })
+/// The key of an item of a long `IN` list, matching [`Value::sql_eq`]; `NULL`
+/// is kept as `None`, and `NaN`, which equals nothing, has no entry.
+fn set_key(v: &Value) -> Option<Option<JoinKey>> {
+    match value_join_key(v) {
+        Some(key) => Some(Some(key)),
+        None => v.is_null().then_some(None),
+    }
 }
 
 enum FuncScope {
@@ -104,7 +90,7 @@ enum Node<'e> {
     Binary(&'e BinaryOperator, Box<Node<'e>>, Box<Node<'e>>),
     IsNull(Box<Node<'e>>, bool),
     InList(Box<Node<'e>>, Vec<Node<'e>>, bool),
-    InSet(Box<Node<'e>>, FxHashSet<SetKey>, bool),
+    InSet(Box<Node<'e>>, FxHashSet<Option<JoinKey>>, bool),
     Between(Box<Node<'e>>, Box<Node<'e>>, Box<Node<'e>>, bool),
     Like(Box<Node<'e>>, Box<Node<'e>>, bool, Option<char>),
     RLike(Box<Node<'e>>, Box<Node<'e>>, bool),
@@ -347,11 +333,11 @@ impl Node<'_> {
             }
             Node::InSet(e, set, negated) => {
                 let val = e.eval(row);
-                let found = !val.is_null() && set_key(&val).is_some_and(|k| set.contains(&k));
+                let found = value_join_key(&val).is_some_and(|k| set.contains(&Some(k)));
 
                 if found {
                     Value::Bool(!*negated)
-                } else if val.is_null() || set.contains(&SetKey::Null) {
+                } else if val.is_null() || set.contains(&None) {
                     Value::Null
                 } else {
                     Value::Bool(*negated)
@@ -720,6 +706,7 @@ fn eval_cast(v: Value, ty: &DataType) -> Value {
         DataType::Boolean | DataType::Bool => match &v {
             Value::Bool(_) => v,
             Value::Int(i) => Value::Bool(*i != 0),
+            Value::Float(f) if !f.is_nan() => Value::Bool(*f != 0.0),
             Value::Str(s) => match s.trim().to_ascii_lowercase().as_str() {
                 "true" | "t" | "1" => Value::Bool(true),
                 "false" | "f" | "0" => Value::Bool(false),

@@ -14,8 +14,8 @@ use crate::storage::RowSegment;
 use crate::storage::catalog::ColumnType;
 use crate::store::CustomTableState;
 use sqlparser::ast::{
-    ColumnDef, ColumnOption, CreateTable, CreateView, Expr, IndexColumn, Insert, ObjectName,
-    TableConstraint, TableObject,
+    ColumnDef, ColumnOption, CreateTable, CreateView, Expr, IndexColumn, Insert, ObjectName, Query,
+    SelectItem, SetExpr, SqliteOnConflict, TableConstraint, TableFactor, TableObject,
 };
 
 /// Table name for DDL/DML targets, which must be unqualified; writes
@@ -109,9 +109,14 @@ fn declared_types(columns: &[ColumnDef]) -> Vec<ColumnType> {
     typed_or_empty(types.collect())
 }
 
-/// The types of `CREATE TABLE AS`: a column holding only numbers is numeric.
-fn inferred_types(width: usize, rows: &[Vec<Value>]) -> Vec<ColumnType> {
-    let types = (0..width).map(|i| {
+/// The types of `CREATE TABLE AS`: those `copied` from the source, else numeric
+/// for a column holding only numbers.
+fn result_types(copied: &[Option<ColumnType>], rows: &[Vec<Value>]) -> Vec<ColumnType> {
+    let types = copied.iter().enumerate().map(|(i, copied)| {
+        if let Some(ty) = copied {
+            return *ty;
+        }
+
         let values = || {
             rows.iter()
                 .filter_map(|row| row.get(i))
@@ -141,6 +146,67 @@ fn typed_or_empty(types: Vec<ColumnType>) -> Vec<ColumnType> {
 }
 
 impl<'a> SqlEngine<'a> {
+    /// For each of the `width` columns of `query`, the type of the custom table
+    /// column it copies; `None` for anything computed.
+    fn copied_types(&self, query: &Query, width: usize) -> Vec<Option<ColumnType>> {
+        let unknown = vec![None; width];
+        let SetExpr::Select(select) = query.body.as_ref() else {
+            return unknown;
+        };
+        let [from] = select.from.as_slice() else {
+            return unknown;
+        };
+        let TableFactor::Table {
+            name, args: None, ..
+        } = &from.relation
+        else {
+            return unknown;
+        };
+
+        if query.with.is_some() || !from.joins.is_empty() || name.0.len() != 1 {
+            return unknown;
+        }
+
+        let table = ident_value(&name.0[0]).to_lowercase();
+        let tables = self.store.custom_tables.read().unwrap();
+        let Some(state) = tables.get(&table) else {
+            return unknown;
+        };
+        let type_at = |i: usize| state.types.get(i).copied().unwrap_or_default();
+
+        if let [SelectItem::Wildcard(_)] = select.projection.as_slice()
+            && state.columns.len() == width
+        {
+            return (0..width).map(|i| Some(type_at(i))).collect();
+        }
+
+        if select.projection.len() != width {
+            return unknown;
+        }
+
+        select
+            .projection
+            .iter()
+            .map(|item| {
+                let (SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }) = item
+                else {
+                    return None;
+                };
+                let column = match expr {
+                    Expr::Identifier(i) => &i.value,
+                    Expr::CompoundIdentifier(parts) => &parts.last()?.value,
+                    _ => return None,
+                };
+
+                state
+                    .columns
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(column))
+                    .map(type_at)
+            })
+            .collect()
+    }
+
     /// `DETACH [DATABASE] <alias>`: not parsed generically by `sqlparser`
     /// under `GenericDialect`, so handled here like `DESC`/`SHOW TABLES`.
     pub(super) fn exec_detach(&self, trimmed: &str) -> Result<QueryOutput, MqdbError> {
@@ -323,7 +389,8 @@ impl<'a> SqlEngine<'a> {
 
             let result = self.exec_query(query)?;
             let n = result.rows.len();
-            let types = inferred_types(result.columns.len(), &result.rows);
+            let copied = self.copied_types(query, result.columns.len());
+            let types = result_types(&copied, &result.rows);
             let rows: Vec<Vec<Cell>> = result
                 .rows
                 .iter()
@@ -695,6 +762,16 @@ impl<'a> SqlEngine<'a> {
                 }
 
                 new_rows.push(row);
+            }
+
+            // SQLite's OR IGNORE also skips these; ON CONFLICT DO NOTHING does not.
+            if matches!(ins.or, Some(SqliteOnConflict::Ignore)) || ins.ignore {
+                new_rows.retain(|row| {
+                    !state
+                        .not_null
+                        .iter()
+                        .any(|&idx| cell_is_missing(row.get(idx)))
+                });
             }
 
             for row in &new_rows {

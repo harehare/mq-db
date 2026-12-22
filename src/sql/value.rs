@@ -147,7 +147,8 @@ impl std::fmt::Display for Value {
 }
 
 /// Hashable identity of a value for `DISTINCT`, set operations and recursive
-/// CTE dedup: same type and same value (floats by bits, `-0.0` as `0.0`).
+/// CTE dedup: same type and same value, except that a float equal to an integer
+/// is that integer.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) enum ValueKey {
     Str(std::sync::Arc<str>),
@@ -161,7 +162,10 @@ pub(super) fn value_key(v: &Value) -> ValueKey {
     match v {
         Value::Str(s) => ValueKey::Str(std::sync::Arc::clone(s)),
         Value::Int(i) => ValueKey::Int(*i),
-        Value::Float(f) => ValueKey::Float(if *f == 0.0 { 0 } else { f.to_bits() }),
+        Value::Float(f) => match exact_int(*f) {
+            Some(i) => ValueKey::Int(i),
+            None => ValueKey::Float(f.to_bits()),
+        },
         Value::Bool(b) => ValueKey::Bool(*b),
         Value::Null => ValueKey::Null,
     }

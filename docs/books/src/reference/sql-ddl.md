@@ -30,14 +30,14 @@ A column declared as an integer (`INTEGER`, `BIGINT`, …) or a real number (`RE
 - A value that is not a number is kept as text, as in SQLite.
 - A number is stored in one spelling (`007` becomes `7`), so `UNIQUE` sees equal numbers as equal. More than 15 significant digits that don't fit an integer are kept as written and read as text.
 - `REAL` and `DECIMAL` values are floating point, not exact decimals.
-- `CREATE TABLE … AS SELECT` makes a column numeric when all of its values are numbers.
+- `CREATE TABLE … AS SELECT` from one table keeps the types of the columns it copies; any other column is numeric when all of its values are numbers.
 - Tables created by earlier versions have no types; all their columns are text. Writing to a store with an earlier version drops the types.
 
 In arithmetic a text cell holding a number counts as that number.
 
 ## Conflicts and `RETURNING`
 
-These apply to custom tables. A conflict is a repeated `UNIQUE` or `PRIMARY KEY`; a `NOT NULL` violation is always an error.
+These apply to custom tables. A conflict is a repeated `UNIQUE` or `PRIMARY KEY`. A `NOT NULL` violation is an error, except that `INSERT OR IGNORE` skips the row.
 
 | Statement | A conflicting row |
 | --- | --- |

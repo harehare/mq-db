@@ -21,6 +21,7 @@ mod null_semantics;
 mod planner;
 mod pruning;
 mod pushdown;
+mod review_findings;
 mod scalar_robustness;
 mod select;
 mod subquery;

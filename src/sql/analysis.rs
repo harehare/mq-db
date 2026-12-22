@@ -4,8 +4,8 @@ use super::parsed::ParsedStatement;
 use super::value::Value;
 use crate::MqdbError;
 use sqlparser::ast::{
-    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, InTarget, ObjectNamePart, Query, Select,
-    SelectItem, TableFactor, Value as SqlValue, Visit, Visitor,
+    Expr, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, InTarget,
+    ObjectNamePart, Query, Select, SelectItem, TableFactor, Value as SqlValue, Visit, Visitor,
 };
 use std::ops::ControlFlow;
 
@@ -153,6 +153,16 @@ pub(super) fn collect_column_names(expr: &Expr, out: &mut Vec<String>) {
             }
             if let Some(filter) = &f.filter {
                 collect_column_names(filter, out);
+            }
+
+            if let FunctionArguments::List(al) = &f.args {
+                for clause in &al.clauses {
+                    if let FunctionArgumentClause::OrderBy(exprs) = clause {
+                        for order in exprs {
+                            collect_column_names(&order.expr, out);
+                        }
+                    }
+                }
             }
         }
         // Subqueries carry their own, independently-checked scope.

@@ -2,7 +2,7 @@
 
 use super::analysis::ident_value;
 use super::engine::SqlEngine;
-use super::expand::{expand_lateral, is_expansion};
+use super::expand::{expand_lateral, expansion_columns, is_expansion};
 use super::external::{resolve_file_function, unknown_table_function};
 use super::join::{
     EMPTY_SCHEMA, Keep, combined_columns, cross_join, into_rows, merge_using, natural_keys,
@@ -71,7 +71,14 @@ impl<'a> SqlEngine<'a> {
         } else {
             table_rows(0, &from[0].relation, hint, zone_filter)?
         };
-        let mut columns = schema_of(&rows).unwrap_or_else(|| self.schema(&from[0].relation));
+        let mut columns = match schema_of(&rows) {
+            Some(columns) => columns,
+            None if is_expansion(&from[0].relation) => expansion_columns(&from[0].relation)?,
+            None => self.schema(&from[0].relation),
+        };
+        // Cleared when a side with no rows has no declared columns either.
+        let mut schema_known = !columns.is_empty();
+
         for join in &from[0].joins {
             factor_index += 1;
 
@@ -101,7 +108,7 @@ impl<'a> SqlEngine<'a> {
                     }
                 };
                 rows = expand_lateral(rows, &join.relation, outer, on.as_ref())?;
-                columns = schema_of(&rows).unwrap_or(columns);
+                columns = combined_columns(&columns, &expansion_columns(&join.relation)?);
                 continue;
             }
 
@@ -115,6 +122,7 @@ impl<'a> SqlEngine<'a> {
                         .map(|t| Arc::from(t.columns.to_vec()))
                 })
                 .unwrap_or_else(|| self.schema(&join.relation));
+            schema_known &= !right_cols.is_empty();
             let (keep, constraint) = match &join.join_operator {
                 JoinOperator::Inner(c) | JoinOperator::Join(c) => ((false, false), c),
                 JoinOperator::Left(c) | JoinOperator::LeftOuter(c) => ((true, false), c),
@@ -141,6 +149,13 @@ impl<'a> SqlEngine<'a> {
                 }
             };
 
+            // An empty side with unknown columns has no key to check, and an
+            // inner join with it has no rows.
+            if using.is_some() && !schema_known && right.is_empty() && !keep.left {
+                rows = Vec::new();
+                continue;
+            }
+
             if let Some(keys) = using {
                 let keys: Vec<String> = keys;
                 let (predicate, pairs) = using_predicate(&keys, &columns, &right_cols)?;
@@ -158,7 +173,7 @@ impl<'a> SqlEngine<'a> {
             }
         }
 
-        if rows.is_empty() && !from[0].joins.is_empty() {
+        if rows.is_empty() && !from[0].joins.is_empty() && schema_known && from.len() == 1 {
             EMPTY_SCHEMA.with(|s| *s.borrow_mut() = Some(columns));
         }
 
