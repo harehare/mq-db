@@ -5,8 +5,9 @@ use super::value::Value;
 use crate::MqdbError;
 use sqlparser::ast::{
     Expr, FunctionArg, FunctionArgExpr, FunctionArguments, InTarget, ObjectNamePart, Query, Select,
-    SelectItem, TableFactor, Value as SqlValue,
+    SelectItem, TableFactor, Value as SqlValue, Visit, Visitor,
 };
+use std::ops::ControlFlow;
 
 pub(super) fn ident_value(part: &ObjectNamePart) -> &str {
     match part {
@@ -235,39 +236,19 @@ pub(super) fn map_null_safe_operands<E>(
     })
 }
 
-/// Whether `expr` has a subquery, gating the slow per-row path.
+/// Whether a subquery appears anywhere in `expr`.
 pub(super) fn expr_has_subquery(expr: &Expr) -> bool {
-    if let Some(ops) = null_safe_operands(expr) {
-        return ops.into_iter().any(expr_has_subquery);
+    struct FindQuery;
+
+    impl Visitor for FindQuery {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            ControlFlow::Break(())
+        }
     }
 
-    match expr {
-        Expr::Subquery(_)
-        | Expr::In {
-            target: InTarget::Subquery(_),
-            ..
-        }
-        | Expr::Exists { .. } => true,
-        Expr::BinaryOp { left, right, .. } => expr_has_subquery(left) || expr_has_subquery(right),
-        Expr::UnaryOp { expr, .. }
-        | Expr::IsNull(expr)
-        | Expr::IsNotNull(expr)
-        | Expr::Nested(expr)
-        | Expr::Cast { expr, .. } => expr_has_subquery(expr),
-        Expr::In {
-            expr,
-            target: InTarget::List(list),
-            ..
-        } => expr_has_subquery(expr) || list.iter().any(expr_has_subquery),
-        Expr::Between {
-            expr, low, high, ..
-        } => expr_has_subquery(expr) || expr_has_subquery(low) || expr_has_subquery(high),
-        Expr::Function(f) => matches!(&f.args, FunctionArguments::List(al) if al
-            .args
-            .iter()
-            .any(|a| matches!(a, FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) if expr_has_subquery(e)))),
-        _ => false,
-    }
+    expr.visit(&mut FindQuery).is_break()
 }
 
 /// Pushes every subquery in `expr` onto `out`.
@@ -297,6 +278,23 @@ pub(super) fn collect_subqueries<'e>(expr: &'e Expr, out: &mut Vec<&'e Query>) {
         | Expr::IsNotNull(expr)
         | Expr::Nested(expr)
         | Expr::Cast { expr, .. } => collect_subqueries(expr, out),
+        Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            operand.iter().for_each(|e| collect_subqueries(e, out));
+            for w in conditions {
+                collect_subqueries(&w.condition, out);
+                collect_subqueries(&w.result, out);
+            }
+            else_result.iter().for_each(|e| collect_subqueries(e, out));
+        }
+        Expr::Like { expr, pattern, .. } => {
+            collect_subqueries(expr, out);
+            collect_subqueries(pattern, out);
+        }
         Expr::In {
             expr,
             target: InTarget::List(list),

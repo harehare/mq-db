@@ -339,3 +339,25 @@ fn correlated_exists_on_empty_tables_returns_no_rows() {
         .unwrap();
     assert!(out.text_rows().is_empty());
 }
+
+#[rstest::rstest]
+#[case("SELECT CAST((SELECT 2) AS TEXT)", "2")]
+#[case("SELECT CASE WHEN EXISTS (SELECT 1) THEN 'y' ELSE 'n' END", "y")]
+#[case("SELECT CASE (SELECT 1) WHEN 1 THEN (SELECT 'one') END", "one")]
+#[case("SELECT (SELECT 'abc') LIKE 'a%'", "true")]
+fn subquery_nested_in_an_expression_is_evaluated(#[case] sql: &str, #[case] expected: &str) {
+    let store = DocumentStore::new();
+    let out = SqlEngine::new(&store).unwrap().execute(sql).unwrap();
+    assert_eq!(out.text_rows(), vec![vec![expected.to_string()]]);
+}
+
+#[test]
+fn subquery_in_an_unhandled_position_is_an_error() {
+    let store = DocumentStore::new();
+    let err = SqlEngine::new(&store)
+        .unwrap()
+        .execute("SELECT coalesce(trim((SELECT 'a')), 'x')")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("unsupported: subquery inside"), "{err}");
+}

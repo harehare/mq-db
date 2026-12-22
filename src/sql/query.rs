@@ -34,7 +34,7 @@ use crate::MqdbError;
 use crate::indexes::IndexHint;
 use rustc_hash::FxHashMap;
 use sqlparser::ast::{
-    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, InTarget,
+    CaseWhen, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, InTarget,
     JoinConstraint, JoinOperator, LimitClause, OrderByExpr, OrderByKind, Query, Select, SelectItem,
     SetExpr, SetOperator, SetQuantifier, TableFactor, TableWithJoins, Value as SqlValue, Values,
     visit_expressions_mut,
@@ -1543,6 +1543,62 @@ impl<'a> SqlEngine<'a> {
                     ..f.clone()
                 }))
             }
+            Expr::Cast {
+                kind,
+                expr: e,
+                data_type,
+                format,
+            } => Ok(Expr::Cast {
+                kind: kind.clone(),
+                expr: Box::new(self.resolve_subqueries(e, outer_row)?),
+                data_type: data_type.clone(),
+                format: format.clone(),
+            }),
+            Expr::Case {
+                case_token,
+                end_token,
+                operand,
+                conditions,
+                else_result,
+            } => {
+                let boxed = |e: &Option<Box<Expr>>| {
+                    e.as_ref()
+                        .map(|e| self.resolve_subqueries(e, outer_row).map(Box::new))
+                        .transpose()
+                };
+
+                Ok(Expr::Case {
+                    case_token: case_token.clone(),
+                    end_token: end_token.clone(),
+                    operand: boxed(operand)?,
+                    conditions: conditions
+                        .iter()
+                        .map(|w| {
+                            Ok::<_, MqdbError>(CaseWhen {
+                                condition: self.resolve_subqueries(&w.condition, outer_row)?,
+                                result: self.resolve_subqueries(&w.result, outer_row)?,
+                            })
+                        })
+                        .collect::<Result<_, _>>()?,
+                    else_result: boxed(else_result)?,
+                })
+            }
+            Expr::Like {
+                negated,
+                any,
+                expr: e,
+                pattern,
+                escape_char,
+            } => Ok(Expr::Like {
+                negated: *negated,
+                any: *any,
+                expr: Box::new(self.resolve_subqueries(e, outer_row)?),
+                pattern: Box::new(self.resolve_subqueries(pattern, outer_row)?),
+                escape_char: escape_char.clone(),
+            }),
+            other if expr_has_subquery(other) => Err(MqdbError::SqlExec(format!(
+                "unsupported: subquery inside {other}"
+            ))),
             other => Ok(other.clone()),
         }
     }
