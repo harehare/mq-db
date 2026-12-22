@@ -416,7 +416,8 @@ fn normalize_number(text: &str) -> Option<String> {
         .count();
     let float: f64 = trimmed.parse().ok()?;
 
-    (float.is_finite() && digits <= 15).then(|| float.to_string())
+    // Adding zero turns -0.0 into 0.
+    (float.is_finite() && digits <= 15).then(|| (float + 0.0).to_string())
 }
 
 /// Prefixes each column name with `prefix.`; consecutive rows of one table share the result.

@@ -149,6 +149,27 @@ impl Keys<'_> {
         }
     }
 
+    /// Fails if a row other than the one at `at` holds a key of `row`. A later
+    /// row could free that key and hide the clash from the final check.
+    fn check(
+        &self,
+        table: &str,
+        columns: &[String],
+        row: &[Cell],
+        at: usize,
+    ) -> Result<(), MqdbError> {
+        for (g, group) in self.unique.iter().enumerate() {
+            if self.holder(row, g).is_some_and(|h| h != at) {
+                let cols: Vec<&str> = group.iter().map(|&i| columns[i].as_str()).collect();
+                return Err(MqdbError::SqlExec(format!(
+                    "UNIQUE constraint failed: {table}.{}",
+                    cols.join(", ")
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn holder(&self, row: &[Cell], group: usize) -> Option<usize> {
         key(row, &self.unique[group]).and_then(|k| self.maps[group].get(&k).copied())
     }
@@ -258,6 +279,7 @@ pub(super) fn merge(
                         updated[*index] = typed_cell(&expr.eval(&row), ty);
                     }
 
+                    keys.check(table, columns, &updated, at)?;
                     keys.remove(&existing);
                     keys.add(&updated, at);
 
@@ -274,6 +296,7 @@ pub(super) fn merge(
             }
         }
 
+        keys.check(table, columns, &new, slots.len())?;
         keys.add(&new, slots.len());
         written.push(new.clone());
         slots.push(Some(new));

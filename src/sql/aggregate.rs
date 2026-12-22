@@ -18,7 +18,7 @@ use super::value::numeric;
 use super::value::{Row, Value, ValueKey, row_key, value_key};
 use super::window::HIDDEN_PREFIX;
 use crate::MqdbError;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use sqlparser::ast::{
     Distinct, DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr,
     FunctionArgumentClause, FunctionArguments, GroupByExpr, OrderByExpr, OrderByKind, Query,
@@ -321,7 +321,7 @@ fn cmp_or_equal(a: &Value, b: &Value) -> std::cmp::Ordering {
 enum Acc {
     Count(i64),
     // Passes each value to the inner accumulator once.
-    Distinct(Vec<Value>, Box<Acc>),
+    Distinct(FxHashSet<ValueKey>, Box<Acc>),
     Array(Vec<serde_json::Value>),
     Object(serde_json::Map<String, serde_json::Value>),
     Median(Vec<f64>),
@@ -390,7 +390,7 @@ impl Acc {
         };
 
         let acc = if is_distinct(f) {
-            Acc::Distinct(Vec::new(), Box::new(acc))
+            Acc::Distinct(FxHashSet::default(), Box::new(acc))
         } else {
             acc
         };
@@ -412,8 +412,7 @@ impl Acc {
         match self {
             Acc::Count(n) => *n += i64::from(!v.is_null()),
             Acc::Distinct(seen, inner) => {
-                if !seen.contains(&v) {
-                    seen.push(v.clone());
+                if seen.insert(value_key(&v)) {
                     inner.push(v);
                 }
             }

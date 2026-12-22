@@ -79,11 +79,20 @@ impl<'a> SqlEngine<'a> {
         // Cleared when a side with no rows has no declared columns either.
         let mut schema_known = !columns.is_empty();
 
-        for join in &from[0].joins {
+        // As in SQLite, a comma is a cross join in one left-to-right chain.
+        let comma = JoinOperator::CrossJoin(JoinConstraint::None);
+        let steps = from.iter().enumerate().flat_map(|(i, twj)| {
+            (i > 0)
+                .then_some((&twj.relation, &comma))
+                .into_iter()
+                .chain(twj.joins.iter().map(|j| (&j.relation, &j.join_operator)))
+        });
+
+        for (relation, join_operator) in steps {
             factor_index += 1;
 
-            if is_expansion(&join.relation) {
-                let (outer, constraint) = match &join.join_operator {
+            if is_expansion(relation) {
+                let (outer, constraint) = match join_operator {
                     JoinOperator::Join(c) | JoinOperator::Inner(c) | JoinOperator::CrossJoin(c) => {
                         (false, c)
                     }
@@ -107,13 +116,13 @@ impl<'a> SqlEngine<'a> {
                         ));
                     }
                 };
-                rows = expand_lateral(rows, &join.relation, outer, on.as_ref())?;
-                columns = combined_columns(&columns, &expansion_columns(&join.relation)?);
+                rows = expand_lateral(rows, relation, outer, on.as_ref())?;
+                columns = combined_columns(&columns, &expansion_columns(relation)?);
                 continue;
             }
 
             EMPTY_SCHEMA.with(|s| s.borrow_mut().take());
-            let right = table_rows(factor_index, &join.relation, &IndexHint::FullScan, None)?;
+            let right = table_rows(factor_index, relation, &IndexHint::FullScan, None)?;
             // A pre-filtered table may be empty but still has columns to NULL-extend.
             let right_cols = schema_of(&right)
                 .or_else(|| {
@@ -121,9 +130,9 @@ impl<'a> SqlEngine<'a> {
                         .and_then(|p| p.tables.get(factor_index))
                         .map(|t| Arc::from(t.columns.to_vec()))
                 })
-                .unwrap_or_else(|| self.schema(&join.relation));
+                .unwrap_or_else(|| self.schema(relation));
             schema_known &= !right_cols.is_empty();
-            let (keep, constraint) = match &join.join_operator {
+            let (keep, constraint) = match join_operator {
                 JoinOperator::Inner(c) | JoinOperator::Join(c) => ((false, false), c),
                 JoinOperator::Left(c) | JoinOperator::LeftOuter(c) => ((true, false), c),
                 JoinOperator::Right(c) | JoinOperator::RightOuter(c) => ((false, true), c),
@@ -173,23 +182,10 @@ impl<'a> SqlEngine<'a> {
             }
         }
 
-        if rows.is_empty() && !from[0].joins.is_empty() && schema_known && from.len() == 1 {
-            EMPTY_SCHEMA.with(|s| *s.borrow_mut() = Some(columns));
-        }
-
-        for twj in from.iter().skip(1) {
-            for factor in
-                std::iter::once(&twj.relation).chain(twj.joins.iter().map(|j| &j.relation))
-            {
-                factor_index += 1;
-                rows = if is_expansion(factor) {
-                    expand_lateral(rows, factor, false, None)?
-                } else {
-                    let right = table_rows(factor_index, factor, &IndexHint::FullScan, None)?;
-                    cross_join(rows, right)?
-                };
-            }
-        }
+        // Publishes this FROM's schema, replacing any left by one of its factors.
+        let publish =
+            rows.is_empty() && schema_known && (joined || is_expansion(&from[0].relation));
+        EMPTY_SCHEMA.with(|s| *s.borrow_mut() = publish.then_some(columns));
 
         Ok(rows)
     }

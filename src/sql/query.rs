@@ -12,6 +12,7 @@ use super::cancel::cancelled;
 use super::compiled::{CompiledExpr, eval_const, eval_once};
 use super::compiled::{in_values, retain_matching};
 use super::engine::SqlEngine;
+use super::expand::is_expansion;
 use super::external::table_factor_ident;
 use super::fts::{
     Bm25CorpusScope, QUERY_HAS_BM25, TableBm25Scope, TableTokenizersScope, TokenizerScope,
@@ -34,10 +35,10 @@ use crate::MqdbError;
 use crate::indexes::IndexHint;
 use rustc_hash::FxHashMap;
 use sqlparser::ast::{
-    CaseWhen, Distinct, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident,
-    InTarget, JoinConstraint, JoinOperator, LimitClause, OrderByExpr, OrderByKind, Query, Select,
-    SelectItem, SetExpr, SetOperator, SetQuantifier, TableFactor, TableWithJoins,
-    Value as SqlValue, Values, visit_expressions_mut,
+    CaseWhen, Distinct, Expr, FunctionArg, FunctionArgExpr, FunctionArgumentClause,
+    FunctionArguments, Ident, InTarget, JoinConstraint, JoinOperator, LimitClause, OrderByExpr,
+    OrderByKind, Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier, TableFactor,
+    TableWithJoins, Value as SqlValue, Values, visit_expressions_mut,
 };
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -713,7 +714,7 @@ impl<'a> SqlEngine<'a> {
         limits::check()?;
         let joined_schema = EMPTY_SCHEMA
             .with(|s| s.borrow_mut().take())
-            .filter(|_| rows.is_empty() && !select.from.iter().all(|t| t.joins.is_empty()));
+            .filter(|_| rows.is_empty());
 
         // Skipped when empty (no FROM, or no rows and no declared schema).
         let known_columns: Vec<String> = match rows.first() {
@@ -1166,7 +1167,8 @@ impl<'a> SqlEngine<'a> {
                 | JoinOperator::LeftOuter(JoinConstraint::On(on)) => (on, true),
                 _ => return Ok(None),
             };
-            if !matches!(join.relation, TableFactor::Table { .. }) {
+            // An expansion needs its left row, which a hashed side never sees.
+            if !matches!(join.relation, TableFactor::Table { .. }) || is_expansion(&join.relation) {
                 return Ok(None);
             }
 
@@ -1538,33 +1540,29 @@ impl<'a> SqlEngine<'a> {
                 self.resolve_subqueries(inner, outer_row)?,
             ))),
             Expr::Function(f) => {
-                let new_args = match &f.args {
-                    FunctionArguments::List(al) => {
-                        let resolved: Result<Vec<_>, _> = al
-                            .args
-                            .iter()
-                            .map(|a| match a {
-                                FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => {
-                                    Ok::<FunctionArg, MqdbError>(FunctionArg::Unnamed(
-                                        FunctionArgExpr::Expr(
-                                            self.resolve_subqueries(e, outer_row)?,
-                                        ),
-                                    ))
-                                }
-                                _ => Ok(a.clone()),
-                            })
-                            .collect();
-                        FunctionArguments::List(sqlparser::ast::FunctionArgumentList {
-                            args: resolved?,
-                            ..al.clone()
-                        })
+                let mut out = f.clone();
+                if let FunctionArguments::List(al) = &mut out.args {
+                    for arg in &mut al.args {
+                        if let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) = arg {
+                            *e = self.resolve_subqueries(e, outer_row)?;
+                        }
                     }
-                    other => other.clone(),
-                };
-                Ok(Expr::Function(Function {
-                    args: new_args,
-                    ..f.clone()
-                }))
+                    for clause in &mut al.clauses {
+                        if let FunctionArgumentClause::OrderBy(exprs) = clause {
+                            for o in exprs {
+                                o.expr = self.resolve_subqueries(&o.expr, outer_row)?;
+                            }
+                        }
+                    }
+                }
+                let out = Expr::Function(out);
+                // A subquery left behind would be rewritten again forever.
+                if expr_has_subquery(&out) {
+                    return Err(MqdbError::SqlExec(format!(
+                        "unsupported: subquery inside {out}"
+                    )));
+                }
+                Ok(out)
             }
             Expr::Cast {
                 kind,

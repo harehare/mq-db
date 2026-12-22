@@ -128,14 +128,15 @@ fn parse_path(path: &str) -> Option<Vec<PathStep>> {
     Some(steps)
 }
 
-/// Writes `value` at `steps`, creating missing members. A step that does not fit
-/// the value there, or an index past the end of an array, changes nothing.
-fn set_path(target: &mut serde_json::Value, steps: &[PathStep], value: serde_json::Value) {
+/// Writes `value` at `steps`, creating missing members, and returns whether it
+/// did. A step that does not fit the value there, or an index past the end of an
+/// array, changes nothing.
+fn set_path(target: &mut serde_json::Value, steps: &[PathStep], value: serde_json::Value) -> bool {
     use serde_json::Value as Json;
 
     let Some((step, rest)) = steps.split_first() else {
         *target = value;
-        return;
+        return true;
     };
     let empty = || match rest.first() {
         None => Some(Json::Null),
@@ -147,24 +148,31 @@ fn set_path(target: &mut serde_json::Value, steps: &[PathStep], value: serde_jso
     match (step, target) {
         (PathStep::Key(key), Json::Object(map)) => {
             if let Some(child) = map.get_mut(key) {
-                set_path(child, rest, value);
-            } else if let Some(mut child) = empty() {
-                set_path(&mut child, rest, value);
+                return set_path(child, rest, value);
+            }
+            if let Some(mut child) = empty()
+                && set_path(&mut child, rest, value)
+            {
                 map.insert(key.clone(), child);
+                return true;
             }
         }
         (PathStep::Index(i), Json::Array(items)) => {
             if let Some(child) = items.get_mut(*i) {
-                set_path(child, rest, value);
-            } else if *i == items.len()
+                return set_path(child, rest, value);
+            }
+            if *i == items.len()
                 && let Some(mut child) = empty()
+                && set_path(&mut child, rest, value)
             {
-                set_path(&mut child, rest, value);
                 items.push(child);
+                return true;
             }
         }
         _ => {}
     }
+
+    false
 }
 
 /// `json_set(json, path, value [, path, value]...)`.

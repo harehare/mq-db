@@ -134,3 +134,92 @@ fn insert_or_ignore_skips_rows_missing_a_not_null_value() {
             .is_err()
     );
 }
+
+#[rstest::rstest]
+#[case(
+    "SELECT x FROM a WHERE x IN (SELECT json_array_length(array_agg(x ORDER BY (SELECT 1))) FROM a)"
+)]
+#[case("SELECT array_agg(x ORDER BY (SELECT 1)) FROM a")]
+fn subqueries_in_aggregate_clauses_are_resolved(#[case] sql: &str) {
+    if let Err(e) = store().execute_sql_mut(sql) {
+        panic!("{sql}: {e}");
+    }
+}
+
+#[test]
+fn a_subquery_in_a_window_specification_is_an_error() {
+    let error = store()
+        .execute_sql_mut("SELECT sum(x) OVER (ORDER BY (SELECT 1)) FROM a")
+        .unwrap_err()
+        .to_string();
+
+    assert!(error.contains("subquery inside"), "{error}");
+}
+
+#[rstest::rstest]
+#[case("INSERT INTO z VALUES ('-0.0')")]
+#[case("INSERT INTO z VALUES (-0.0)")]
+fn negative_zero_clashes_with_zero(#[case] sql: &str) {
+    let mut store = store();
+    store
+        .execute_sql_mut("CREATE TABLE z (id INTEGER PRIMARY KEY)")
+        .unwrap();
+    store.execute_sql_mut("INSERT INTO z VALUES (0)").unwrap();
+
+    assert!(store.execute_sql_mut(sql).is_err(), "{sql}");
+}
+
+#[rstest::rstest]
+#[case("(1, 'b'), (2, 'c')")]
+#[case("(3, 'a'), (1, 'z')")]
+fn an_upsert_fails_at_the_first_uniqueness_violation(#[case] values: &str) {
+    let mut store = store();
+    store
+        .execute_sql_mut("CREATE TABLE u (id INTEGER PRIMARY KEY, name TEXT UNIQUE)")
+        .unwrap();
+    store
+        .execute_sql_mut("INSERT INTO u VALUES (1, 'a'), (2, 'b')")
+        .unwrap();
+    let sql = format!(
+        "INSERT INTO u VALUES {values} ON CONFLICT (id) DO UPDATE SET name = excluded.name"
+    );
+
+    assert!(store.execute_sql_mut(&sql).is_err(), "{sql}");
+    assert_eq!(
+        rows(&mut store, "SELECT * FROM u ORDER BY id"),
+        ["1,a", "2,b"]
+    );
+}
+
+#[test]
+fn a_limited_join_expands_json_for_each_left_row() {
+    let mut store = store();
+    store.add_str("# a").unwrap();
+    let sql = "SELECT e.key FROM documents d JOIN json_each(json_object('id', d.id)) e \
+               ON d.id = e.value LIMIT 1";
+
+    assert_eq!(rows(&mut store, sql), ["id"]);
+}
+
+#[rstest::rstest]
+#[case("SELECT e.key FROM a, b LEFT JOIN json_each('{\"k\":1}') e ON false", &["NULL"])]
+#[case("SELECT e.key FROM a, b LEFT JOIN json_each('{}') e ON true", &["NULL"])]
+#[case("SELECT b.y FROM a, b LEFT JOIN nn ON nn.id = b.y", &["2"])]
+#[case("SELECT nn.id FROM a, b LEFT JOIN nn ON nn.id = b.y", &["NULL"])]
+#[case("SELECT b.y FROM a, b JOIN a AS c ON false", &[])]
+#[case("WITH j(k, v, t) AS (SELECT * FROM json_each('{}')) SELECT * FROM j", &[])]
+#[case("SELECT sum(DISTINCT v) FROM (VALUES (1), (1.0), (2)) t(v)", &["3"])]
+#[case("SELECT json_set('{}', '$.a.b[9]', 1)", &["{}"])]
+#[case("SELECT json_set('[]', '$[0].a[9]', 1)", &["[]"])]
+fn joins_and_functions_from_review(#[case] sql: &str, #[case] expected: &[&str]) {
+    assert_eq!(rows(&mut store(), sql), expected, "{sql}");
+}
+
+#[rstest::rstest]
+#[case("SELECT * FROM json_each('{}')")]
+#[case("SELECT * FROM a, json_each('{}') e")]
+fn empty_json_expansions_keep_their_columns(#[case] sql: &str) {
+    let columns = store().execute_sql_mut(sql).unwrap().columns;
+
+    assert!(columns.iter().any(|c| c.ends_with("type")), "{columns:?}");
+}
