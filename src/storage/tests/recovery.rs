@@ -256,3 +256,21 @@ fn inode_key_does_not_block_on_a_fifo_without_a_writer() {
 
     cleanup(&path);
 }
+
+#[test]
+fn dropping_a_lock_releases_it_while_a_duplicate_handle_is_open() {
+    let path = test_file_path("unlock-on-drop");
+    cleanup(&path);
+    drop(Storage::create(&path).unwrap());
+
+    // A spawned child holds such duplicates until it execs.
+    let lock = DatabaseLock::acquire(&path).unwrap();
+    let _duplicates = [
+        lock._file.try_clone().unwrap(),
+        lock._inode_file.as_ref().unwrap().try_clone().unwrap(),
+    ];
+    drop(lock);
+
+    DatabaseLock::acquire(&path).unwrap();
+    cleanup(&path);
+}

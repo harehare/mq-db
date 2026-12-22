@@ -65,17 +65,24 @@ pub fn check_block_encodable(block: &Block) -> Result<(), MqdbError> {
 /// Same as [`check_block_encodable`] for a document's zone maps.
 pub fn check_zone_map_encodable(zm: &ZoneMaps) -> Result<(), MqdbError> {
     let fits = |s: &str| u16::try_from(s.len()).is_ok();
-    let ok = [
-        zm.heading_slugs.len(),
-        zm.heading_contents.len(),
-        zm.code_languages.len(),
-        zm.frontmatter_keys.len(),
-        zm.tags.len(),
-        zm.frontmatter.len(),
-    ]
-    .iter()
-    .all(|n| u16::try_from(*n).is_ok())
-        && zm.heading_slugs.iter().all(|s| fits(s))
+
+    for (count, what) in [
+        (zm.heading_slugs.len(), "distinct heading slugs"),
+        (zm.heading_contents.len(), "distinct headings"),
+        (zm.code_languages.len(), "code languages"),
+        (zm.frontmatter_keys.len(), "frontmatter keys"),
+        (zm.tags.len(), "tags"),
+        (zm.frontmatter.len(), "frontmatter entries"),
+    ] {
+        if u16::try_from(count).is_err() {
+            return Err(invalid_data(format!(
+                "a document can store at most {} {what}, found {count}",
+                u16::MAX
+            )));
+        }
+    }
+
+    let ok = zm.heading_slugs.iter().all(|s| fits(s))
         && zm.heading_contents.iter().all(|s| fits(s))
         && zm.code_languages.iter().all(|s| fits(s))
         && zm.frontmatter_keys.iter().all(|s| fits(s))

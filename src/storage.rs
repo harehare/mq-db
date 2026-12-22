@@ -138,9 +138,9 @@ impl Slot {
 const REPLACED_WHILE_OPENING: &str = "database was replaced while opening";
 
 pub(crate) struct DatabaseLock {
-    _file: File,
+    _file: LockFile,
     /// Inode-keyed lock so hard links contend too; `None` if the file didn't exist.
-    _inode_file: Option<File>,
+    _inode_file: Option<LockFile>,
     /// The key `_inode_file` locks, to detect the path being replaced.
     inode_key: Option<String>,
 }
@@ -235,7 +235,25 @@ fn resolve_identity(path: &Path) -> Result<FileIdentity, MqdbError> {
     Ok(FileIdentity::Path(normalized_path_identity(path)?))
 }
 
-fn open_and_lock(lock_path: &Path) -> Result<File, MqdbError> {
+/// Unlocks on drop: closing alone keeps the lock while a child being spawned
+/// still holds a duplicate of the handle.
+pub(crate) struct LockFile(File);
+
+impl std::ops::Deref for LockFile {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+impl Drop for LockFile {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self.0);
+    }
+}
+
+fn open_and_lock(lock_path: &Path) -> Result<LockFile, MqdbError> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -249,12 +267,12 @@ fn open_and_lock(lock_path: &Path) -> Result<File, MqdbError> {
             lock_path.display()
         ))
     })?;
-    Ok(file)
+    Ok(LockFile(file))
 }
 
 /// Retries briefly: an inode number freed by a rename can be reused while its
 /// previous owner still holds the key, until that owner adopts its replacement.
-fn open_and_lock_settling(lock_path: &Path) -> Result<File, MqdbError> {
+fn open_and_lock_settling(lock_path: &Path) -> Result<LockFile, MqdbError> {
     const ATTEMPTS: u32 = 20;
     let mut attempt = 1;
 
@@ -334,13 +352,13 @@ impl DatabaseLock {
         self.inode_key.is_none() || file_inode_key(file) == self.inode_key
     }
 
-    fn take_inode_lock(&mut self) -> Option<(File, Option<String>)> {
+    fn take_inode_lock(&mut self) -> Option<(LockFile, Option<String>)> {
         let file = self._inode_file.take()?;
         Some((file, self.inode_key.take()))
     }
 
     /// Adopts a held inode lock, avoiding a re-acquire gap.
-    fn adopt_inode_lock(&mut self, inode: Option<(File, Option<String>)>) {
+    fn adopt_inode_lock(&mut self, inode: Option<(LockFile, Option<String>)>) {
         (self._inode_file, self.inode_key) = match inode {
             Some((file, key)) => (Some(file), key),
             None => (None, None),
@@ -517,7 +535,7 @@ fn write_merge_records(base: &Path, records: &[(String, u32, u32)]) -> Result<()
 /// Held while a base's branch list is read and the base is rewritten or
 /// branched, so a rewrite cannot slip past a branch being created. It is not
 /// the writer lock: branches can be cut while a service appends to the base.
-pub(crate) struct BranchRegistryLock(#[allow(dead_code)] File);
+pub(crate) struct BranchRegistryLock(#[allow(dead_code)] LockFile);
 
 impl BranchRegistryLock {
     pub(crate) fn acquire(base: &Path) -> Result<Self, MqdbError> {

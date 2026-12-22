@@ -1,7 +1,7 @@
 use super::*;
 use crate::block::Block;
 
-fn check_document_encodable(doc: &Document) -> Result<(), MqdbError> {
+pub(super) fn check_document_encodable(doc: &Document) -> Result<(), MqdbError> {
     use crate::storage::codec::{check_block_encodable, check_zone_map_encodable};
     doc.blocks.iter().try_for_each(check_block_encodable)?;
     check_zone_map_encodable(&doc.zone_maps)
@@ -39,6 +39,16 @@ impl DocumentStore {
         content: &str,
         path: Option<std::path::PathBuf>,
     ) -> Result<DocumentId, MqdbError> {
+        let doc = self.parse_document(content, path)?;
+        Ok(self.push_in_memory(doc))
+    }
+
+    /// Takes the next document id for `content`; nothing is added yet.
+    fn parse_document(
+        &mut self,
+        content: &str,
+        path: Option<std::path::PathBuf>,
+    ) -> Result<Document, MqdbError> {
         let md =
             Markdown::from_markdown_str(content).map_err(|e| MqdbError::Parse(e.to_string()))?;
         let doc_id = self.next_doc_id;
@@ -53,12 +63,31 @@ impl DocumentStore {
             }
         }
 
-        let doc = Document::new(doc_id, path, blocks);
+        Ok(Document::new(doc_id, path, blocks))
+    }
 
+    fn push_in_memory(&mut self, doc: Document) -> DocumentId {
+        let doc_id = doc.id;
         self.documents.push(doc);
         self.doc_indexes.push(None);
+        doc_id
+    }
 
-        Ok(doc_id)
+    /// [`add_str_with_path`](Self::add_str_with_path), refusing a document that
+    /// could not be saved.
+    pub(super) fn add_storable(
+        &mut self,
+        content: &str,
+        path: PathBuf,
+    ) -> Result<DocumentId, MqdbError> {
+        let doc = self.parse_document(content, Some(path))?;
+
+        if let Err(e) = check_document_encodable(&doc) {
+            self.next_doc_id = doc.id;
+            return Err(e);
+        }
+
+        Ok(self.push_in_memory(doc))
     }
 
     /// Appends Markdown to the open `.mq-db` file; same as
@@ -525,7 +554,7 @@ impl DocumentStore {
                         let id = if self.storage.lock().unwrap().is_some() {
                             self.do_append(&content, Some(path.clone()), false)?
                         } else {
-                            self.add_str_with_path(&content, Some(path.clone()))?
+                            self.add_storable(&content, path.clone())?
                         };
                         self.content_hashes.insert(id, hash);
                         undo.push(Undo::Added(id));
@@ -620,7 +649,7 @@ impl DocumentStore {
                         let doc_id = if self.storage.lock().unwrap().is_some() {
                             self.do_append(&content, Some(path.clone()), false)?
                         } else {
-                            self.add_str_with_path(&content, Some(path.clone()))?
+                            self.add_storable(&content, path.clone())?
                         };
                         self.content_hashes.insert(doc_id, hash);
                         by_path.insert(path.clone(), (doc_id, self.documents.len() - 1));

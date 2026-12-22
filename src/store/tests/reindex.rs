@@ -396,3 +396,28 @@ fn reindex_changed_keeps_a_document_whose_symlink_target_is_missing() {
     let report = store.reindex_changed(std::slice::from_ref(&link)).unwrap();
     assert_eq!(report.removed, vec![link]);
 }
+
+#[test]
+fn a_document_with_too_many_headings_is_an_error_not_a_panic() {
+    let dir = tempfile::tempdir().unwrap();
+    let huge = dir.path().join("huge.md");
+    let small = dir.path().join("small.md");
+    let headings: String = (0..=u16::MAX).map(|i| format!("# h{i}\n\n")).collect();
+    std::fs::write(&huge, &headings).unwrap();
+    std::fs::write(&small, "# ok\n").unwrap();
+
+    let mut store = crate::DocumentStore::new();
+    let report = store.reindex_paths(&[huge.clone(), small], false).unwrap();
+    assert_eq!(report.added.len(), 1);
+    assert!(report.failed[0].1.contains("at most 65535"), "{report:?}");
+    store.save(dir.path().join("a.mq-db")).unwrap();
+
+    // Still queryable in memory, but refused by `save`.
+    let mut store = crate::DocumentStore::new();
+    store.add_file(&huge).unwrap();
+    let error = store
+        .save(dir.path().join("b.mq-db"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("huge.md"), "{error}");
+}
