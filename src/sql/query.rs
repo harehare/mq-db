@@ -1,12 +1,13 @@
 //! `SELECT` execution: CTEs, set expressions and subqueries.
 
 use super::aggregate::{
-    AggPlan, Projector, group_by_of, has_aggregate, projection_columns, resolve_order_expr_alias,
+    AggPlan, Projector, collect_aggregates, group_by_of, has_aggregate, projection_columns,
+    resolve_order_expr_alias,
 };
 use super::analysis::ident_value;
 use super::analysis::{
-    collect_column_names, collect_subqueries, expr_has_subquery, validate_expr_columns,
-    validate_projection_columns, value_to_expr,
+    collect_column_names, collect_subqueries, expr_has_subquery, has_correlated_subquery,
+    select_own_aliases, validate_expr_columns, validate_projection_columns, value_to_expr,
 };
 use super::cancel::cancelled;
 use super::compiled::{CompiledExpr, eval_const, eval_once};
@@ -848,6 +849,25 @@ impl<'a> SqlEngine<'a> {
 
         if !in_projection && !in_having {
             return Ok(None);
+        }
+
+        // These are resolved once, before there is a row to aggregate.
+        let outer = select_own_aliases(select);
+        let items = select.projection.iter().filter_map(|item| match item {
+            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e),
+            _ => None,
+        });
+        let mut calls = Vec::new();
+        for e in items.chain(&select.having) {
+            collect_aggregates(e, &mut calls);
+        }
+        if calls
+            .into_iter()
+            .any(|f| has_correlated_subquery(&Expr::Function(f), &outer))
+        {
+            return Err(MqdbError::SqlExec(
+                "unsupported: a correlated subquery inside an aggregate".into(),
+            ));
         }
 
         let mut resolved = select.clone();

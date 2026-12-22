@@ -5,7 +5,8 @@ use super::value::Value;
 use crate::MqdbError;
 use sqlparser::ast::{
     Expr, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, InTarget,
-    ObjectNamePart, Query, Select, SelectItem, TableFactor, Value as SqlValue, Visit, Visitor,
+    ObjectNamePart, Query, Select, SelectItem, SetExpr, TableFactor, Value as SqlValue, Visit,
+    Visitor,
 };
 use std::ops::ControlFlow;
 
@@ -262,6 +263,72 @@ pub(super) fn expr_has_subquery(expr: &Expr) -> bool {
     }
 
     expr.visit(&mut FindQuery).is_break()
+}
+
+/// Whether a subquery in `expr` reads a column of the surrounding row: one
+/// qualified by an `outer` alias, or any column if no enclosing subquery has a `FROM`.
+pub(super) fn has_correlated_subquery(expr: &Expr, outer: &[String]) -> bool {
+    struct Correlated<'o> {
+        outer: &'o [String],
+        // The `FROM` aliases of each enclosing subquery.
+        scopes: Vec<Vec<String>>,
+    }
+
+    fn aliases(body: &SetExpr, out: &mut Vec<String>) {
+        match body {
+            SetExpr::Select(select) => out.extend(select_own_aliases(select)),
+            SetExpr::SetOperation { left, right, .. } => {
+                aliases(left, out);
+                aliases(right, out);
+            }
+            _ => {}
+        }
+    }
+
+    impl Visitor for Correlated<'_> {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+            let mut own = Vec::new();
+            aliases(&query.body, &mut own);
+            self.scopes.push(own);
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            self.scopes.pop();
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            if self.scopes.is_empty() {
+                return ControlFlow::Continue(());
+            }
+            let no_from = self.scopes.iter().all(Vec::is_empty);
+            let correlated = match expr {
+                Expr::Identifier(_) => no_from,
+                Expr::CompoundIdentifier(parts) => {
+                    let qualifier = parts[parts.len().saturating_sub(2)].value.to_lowercase();
+                    no_from
+                        || (self.outer.contains(&qualifier)
+                            && !self.scopes.iter().any(|s| s.contains(&qualifier)))
+                }
+                _ => false,
+            };
+
+            if correlated {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        }
+    }
+
+    expr.visit(&mut Correlated {
+        outer,
+        scopes: Vec::new(),
+    })
+    .is_break()
 }
 
 /// Pushes every subquery in `expr` onto `out`.

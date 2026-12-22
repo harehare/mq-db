@@ -83,13 +83,22 @@ impl<'a> SqlEngine<'a> {
         let comma = JoinOperator::CrossJoin(JoinConstraint::None);
         let steps = from.iter().enumerate().flat_map(|(i, twj)| {
             (i > 0)
-                .then_some((&twj.relation, &comma))
+                .then_some((&twj.relation, &comma, true))
                 .into_iter()
-                .chain(twj.joins.iter().map(|j| (&j.relation, &j.join_operator)))
+                .chain(
+                    twj.joins
+                        .iter()
+                        .map(|j| (&j.relation, &j.join_operator, false)),
+                )
         });
+        // Where the current comma item's columns begin.
+        let mut item_start = 0;
 
-        for (relation, join_operator) in steps {
+        for (relation, join_operator, new_item) in steps {
             factor_index += 1;
+            if new_item {
+                item_start = columns.len();
+            }
 
             if is_expansion(relation) {
                 let (outer, constraint) = match join_operator {
@@ -169,7 +178,8 @@ impl<'a> SqlEngine<'a> {
                 let keys: Vec<String> = keys;
                 let (predicate, pairs) = using_predicate(&keys, &columns, &right_cols)?;
                 let joined = predicate_join(rows, &columns, right, &right_cols, &predicate, keep)?;
-                (rows, columns) = merge_using(joined, &keys, &pairs, &columns, &right_cols);
+                (rows, columns, item_start) =
+                    merge_using(joined, &keys, &pairs, &columns, &right_cols, item_start);
             } else if let JoinConstraint::On(on) = constraint {
                 let on = fold_constants(&self.resolve_subqueries(on, None)?);
                 rows = predicate_join(rows, &columns, right, &right_cols, &on, keep)?;

@@ -223,3 +223,62 @@ fn empty_json_expansions_keep_their_columns(#[case] sql: &str) {
 
     assert!(columns.iter().any(|c| c.ends_with("type")), "{columns:?}");
 }
+#[rstest::rstest]
+#[case("SELECT * FROM l, m JOIN n USING (id)", &["label", "id"], "tag,1")]
+#[case("SELECT * FROM l, m NATURAL JOIN n", &["label", "id"], "tag,1")]
+#[case("SELECT * FROM l, m JOIN n USING (id) JOIN m AS o USING (id)", &["label", "id"], "tag,1")]
+#[case("SELECT * FROM m, l JOIN n ON true", &["id", "label", "id"], "1,tag,1")]
+#[case("SELECT * FROM m JOIN n USING (id), l", &["id", "label"], "1,tag")]
+#[case("SELECT * FROM l, m, m AS o JOIN n USING (id)", &["label", "id", "id"], "tag,1,1")]
+fn using_keys_stay_in_their_comma_item(
+    #[case] sql: &str,
+    #[case] columns: &[&str],
+    #[case] row: &str,
+) {
+    let mut store = store();
+    for setup in [
+        "CREATE TABLE l (label TEXT)",
+        "CREATE TABLE m (id INTEGER)",
+        "CREATE TABLE n (id INTEGER)",
+        "CREATE TABLE copy (label TEXT, id TEXT)",
+        "INSERT INTO l VALUES ('tag')",
+        "INSERT INTO m VALUES (1)",
+        "INSERT INTO n VALUES (1)",
+    ] {
+        store.execute_sql_mut(setup).unwrap();
+    }
+
+    assert_eq!(
+        store.execute_sql_mut(sql).unwrap().columns,
+        columns,
+        "{sql}"
+    );
+    assert_eq!(rows(&mut store, sql), [row], "{sql}");
+
+    if columns == ["label", "id"] {
+        store
+            .execute_sql_mut(&format!("INSERT INTO copy {sql}"))
+            .unwrap();
+        assert_eq!(rows(&mut store, "SELECT * FROM copy"), [row], "{sql}");
+    }
+}
+
+#[rstest::rstest]
+#[case("SELECT array_agg(x ORDER BY (SELECT -a.x), x) FROM a")]
+#[case("SELECT array_agg(x ORDER BY (SELECT -x)) FROM a")]
+#[case("SELECT array_agg((SELECT -a.x)) FROM a")]
+#[case("SELECT sum((SELECT max(y) FROM b WHERE y > a.x)) FROM a")]
+#[case("SELECT count(*) FROM a HAVING max((SELECT a.x)) > 0")]
+fn correlated_subqueries_inside_aggregates_are_errors(#[case] sql: &str) {
+    let error = store().execute_sql_mut(sql).unwrap_err().to_string();
+
+    assert!(error.contains("correlated subquery"), "{sql}: {error}");
+}
+
+#[rstest::rstest]
+#[case("SELECT (SELECT max(a.x) FROM a) FROM a", "2")]
+#[case("SELECT (SELECT (SELECT max(y) FROM b)) FROM a", "2")]
+#[case("SELECT array_agg(x ORDER BY (SELECT max(y) FROM b)) FROM a", "[2.0]")]
+fn uncorrelated_subqueries_in_the_select_list_still_run(#[case] sql: &str, #[case] expected: &str) {
+    assert_eq!(rows(&mut store(), sql), [expected], "{sql}");
+}

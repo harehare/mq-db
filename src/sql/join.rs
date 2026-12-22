@@ -288,22 +288,43 @@ pub(super) fn natural_keys(left_cols: &[String], right_cols: &[String]) -> Vec<S
     keys
 }
 
-/// Puts one coalesced column per `USING` key in front, and hides both sources from `*`.
+/// Puts one coalesced column per `USING` key at `start`, where the join's comma
+/// item begins, or at its left source if that is earlier. Hides both sources from
+/// `*` and returns the new `start`.
 pub(super) fn merge_using(
     rows: Vec<Row>,
     keys: &[String],
     pairs: &[(usize, usize)],
     left_cols: &[String],
     right_cols: &[String],
-) -> (Vec<Row>, Columns) {
+    start: usize,
+) -> (Vec<Row>, Columns, usize) {
     let combined: Vec<&String> = left_cols.iter().chain(right_cols).collect();
     let kept: Vec<usize> = (0..combined.len())
         .filter(|&i| !keys.iter().any(|k| k.eq_ignore_ascii_case(combined[i])))
         .collect();
-    let columns: Columns = keys
+    // Each output column is a merged key (`Ok`) or a combined column (`Err`).
+    let mut layout: Vec<Result<usize, usize>> = Vec::with_capacity(keys.len() + kept.len());
+    let mut new_start = 0;
+    for i in 0..combined.len() {
+        if i == start {
+            new_start = layout.len();
+        }
+        layout.extend(
+            (0..pairs.len())
+                .filter(|&k| pairs[k].0.min(start) == i)
+                .map(Ok),
+        );
+        if kept.contains(&i) {
+            layout.push(Err(i));
+        }
+    }
+    let columns: Columns = layout
         .iter()
-        .cloned()
-        .chain(kept.iter().map(|&i| combined[i].clone()))
+        .map(|&slot| match slot {
+            Ok(k) => keys[k].clone(),
+            Err(i) => combined[i].clone(),
+        })
         .collect();
 
     USING_HIDDEN.with(|hidden| {
@@ -319,12 +340,18 @@ pub(super) fn merge_using(
     let rows = rows
         .into_iter()
         .map(|row| {
-            let merged = pairs.iter().map(|&(l, r)| match &row.values[l] {
-                Value::Null => row.values[left_cols.len() + r].clone(),
-                v => v.clone(),
-            });
-            let values = merged
-                .chain(kept.iter().map(|&i| row.values[i].clone()))
+            let values = layout
+                .iter()
+                .map(|&slot| match slot {
+                    Ok(k) => {
+                        let (l, r) = pairs[k];
+                        match &row.values[l] {
+                            Value::Null => row.values[left_cols.len() + r].clone(),
+                            v => v.clone(),
+                        }
+                    }
+                    Err(i) => row.values[i].clone(),
+                })
                 .collect();
             Row {
                 columns: Arc::clone(&columns),
@@ -333,7 +360,7 @@ pub(super) fn merge_using(
         })
         .collect();
 
-    (rows, columns)
+    (rows, columns, new_start)
 }
 
 /// Which unmatched rows a join keeps, NULL-extended.
