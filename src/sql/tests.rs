@@ -7,6 +7,7 @@ mod ddl;
 mod dml;
 mod explain;
 mod fts;
+mod function_coverage;
 mod functions;
 mod group_by_expressions;
 mod hybrid;
