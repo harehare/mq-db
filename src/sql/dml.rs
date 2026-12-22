@@ -7,6 +7,7 @@ use super::engine::SqlEngine;
 use super::limits;
 use super::output::QueryOutput;
 use super::rows::{Cell, cell_is_missing, cell_text, cell_value, qualify_row};
+use super::upsert::{self, Fate};
 use super::value::{Row, Value};
 use crate::MqdbError;
 use crate::storage::RowSegment;
@@ -57,11 +58,7 @@ fn row_of(columns: &[String], cells: &[Cell], prefix: &str) -> Row {
 
 impl SqlEngine<'_> {
     pub(super) fn exec_update(&self, update: &Update) -> Result<QueryOutput, MqdbError> {
-        if update.from.is_some()
-            || update.returning.is_some()
-            || !update.order_by.is_empty()
-            || update.limit.is_some()
-        {
+        if update.from.is_some() || !update.order_by.is_empty() || update.limit.is_some() {
             return Err(MqdbError::SqlExec(
                 "UPDATE supports only SET and WHERE".into(),
             ));
@@ -74,20 +71,27 @@ impl SqlEngine<'_> {
             .iter()
             .map(|(idx, expr)| (*idx, CompiledExpr::new(expr, &row_columns)))
             .collect();
-        let n = self.rewrite_rows(&table, &prefix, update.selection.as_ref(), |row, cells| {
-            for (idx, expr) in &assignments {
-                cells[*idx] = cell_text(&expr.eval(row));
-            }
+        if let Some(items) = &update.returning {
+            upsert::returning(items, &prefix, &columns, &[])?;
+        }
 
-            true
-        })?;
-        Ok(count_result("updated", n))
+        let hits =
+            self.rewrite_rows(&table, &prefix, update.selection.as_ref(), |row, cells| {
+                for (idx, expr) in &assignments {
+                    cells[*idx] = cell_text(&expr.eval(row));
+                }
+
+                true
+            })?;
+        match &update.returning {
+            Some(items) => upsert::returning(items, &prefix, &columns, &hits),
+            None => Ok(count_result("updated", hits.len())),
+        }
     }
 
     pub(super) fn exec_delete(&self, delete: &Delete) -> Result<QueryOutput, MqdbError> {
         if !delete.tables.is_empty()
             || delete.using.is_some()
-            || delete.returning.is_some()
             || !delete.order_by.is_empty()
             || delete.limit.is_some()
         {
@@ -102,9 +106,17 @@ impl SqlEngine<'_> {
             ));
         };
         let (table, prefix) = target(twj)?;
-        self.table_columns(&table)?;
-        let n = self.rewrite_rows(&table, &prefix, delete.selection.as_ref(), |_, _| false)?;
-        Ok(count_result("deleted", n))
+        let columns = self.table_columns(&table)?;
+
+        if let Some(items) = &delete.returning {
+            upsert::returning(items, &prefix, &columns, &[])?;
+        }
+
+        let hits = self.rewrite_rows(&table, &prefix, delete.selection.as_ref(), |_, _| false)?;
+        match &delete.returning {
+            Some(items) => upsert::returning(items, &prefix, &columns, &hits),
+            None => Ok(count_result("deleted", hits.len())),
+        }
     }
 
     fn table_columns(&self, table: &str) -> Result<Vec<String>, MqdbError> {
@@ -118,14 +130,15 @@ impl SqlEngine<'_> {
     }
 
     /// Applies `edit` to matching rows (returns whether to keep) and persists.
-    /// Predicates and values see the pre-statement table. Returns the match count.
+    /// Predicates and values see the pre-statement table. Returns the matches,
+    /// as updated, or as they were if deleted.
     fn rewrite_rows(
         &self,
         table: &str,
         prefix: &str,
         selection: Option<&Expr>,
         edit: impl Fn(&Row, &mut Vec<Cell>) -> bool,
-    ) -> Result<usize, MqdbError> {
+    ) -> Result<Vec<Vec<Cell>>, MqdbError> {
         // Serialize mutate+flush+rollback against other catalog writers.
         let _catalog_guard = self.store.catalog_commit.lock().unwrap();
 
@@ -141,7 +154,7 @@ impl SqlEngine<'_> {
             )
         };
 
-        let mut matched = 0;
+        let mut hits = Vec::new();
         let mut new_rows = Vec::with_capacity(old_rows.len());
         let mut fates = vec![Fate::Same; old_rows.len()];
 
@@ -163,28 +176,39 @@ impl SqlEngine<'_> {
                 continue;
             }
 
-            matched += 1;
             let mut updated = cells.clone();
 
             if !edit(&row, &mut updated) {
                 fates[i] = Fate::Deleted;
+                hits.push(updated);
             } else {
                 if updated != *cells {
                     fates[i] = Fate::Changed;
                 }
 
+                hits.push(updated.clone());
                 new_rows.push(updated);
             }
         }
 
         limits::check()?;
 
-        if matched == 0 {
-            return Ok(0);
+        if hits.is_empty() {
+            return Ok(hits);
         }
 
         let new_segments = surviving_segments(&old_segments, &fates);
+        self.replace_rows(table, new_rows, new_segments)?;
+        Ok(hits)
+    }
 
+    /// Swaps in `new_rows` and persists them; the caller holds `catalog_commit`.
+    pub(super) fn replace_rows(
+        &self,
+        table: &str,
+        new_rows: Vec<Vec<Cell>>,
+        new_segments: Vec<RowSegment>,
+    ) -> Result<(), MqdbError> {
         let previous = {
             let mut guard = self.store.custom_tables.write().unwrap();
             let state = guard
@@ -221,21 +245,13 @@ impl SqlEngine<'_> {
             return Err(err);
         }
         self.store.note_catalog_mutation(self.session_id);
-        Ok(matched)
+        Ok(())
     }
-}
-
-/// What a statement did to one old row.
-#[derive(Clone, Copy, PartialEq)]
-enum Fate {
-    Same,
-    Changed,
-    Deleted,
 }
 
 /// Segment layout after a statement: untouched segments stay clean. Empty
 /// (rewrite all) if `old` doesn't match the previous rows.
-fn surviving_segments(old: &[RowSegment], fates: &[Fate]) -> Vec<RowSegment> {
+pub(super) fn surviving_segments(old: &[RowSegment], fates: &[Fate]) -> Vec<RowSegment> {
     if old.iter().map(|s| s.len as usize).sum::<usize>() != fates.len() {
         return Vec::new();
     }
@@ -265,7 +281,7 @@ fn surviving_segments(old: &[RowSegment], fates: &[Fate]) -> Vec<RowSegment> {
     out
 }
 
-fn resolve_assignments(
+pub(super) fn resolve_assignments(
     table: &str,
     columns: &[String],
     assignments: &[Assignment],
@@ -289,7 +305,7 @@ fn resolve_assignments(
 }
 
 /// Mirrors the checks `INSERT` applies, over the whole resulting table.
-fn check_constraints(
+pub(super) fn check_constraints(
     table: &str,
     state: &CustomTableState,
     rows: &[Vec<Cell>],

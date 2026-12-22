@@ -12,9 +12,10 @@ use sqlparser::ast::helpers::stmt_create_table::CreateTableBuilder;
 use sqlparser::ast::{
     BinaryOperator, ColumnOption, CreateTable, CreateView, Delete, Distinct, DuplicateTreatment,
     Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments,
-    GroupByExpr, InTarget, Insert, JoinOperator, LimitClause, OrderByKind, Query, Select,
-    SelectFlavor, SelectItem, SetExpr, SetQuantifier, Statement, TableConstraint, TableFactor,
-    UnaryOperator, Update, Visit, Visitor, WildcardAdditionalOptions,
+    GroupByExpr, InTarget, Insert, JoinOperator, LimitClause, OnConflictAction, OnInsert,
+    OrderByKind, Query, Select, SelectFlavor, SelectItem, SetExpr, SetQuantifier, SqliteOnConflict,
+    Statement, TableConstraint, TableFactor, UnaryOperator, Update, Visit, Visitor,
+    WildcardAdditionalOptions,
 };
 use std::ops::ControlFlow;
 
@@ -439,10 +440,36 @@ fn create_view(c: &CreateView) -> Check {
 }
 
 fn insert(i: &Insert) -> Check {
-    reject(i.or.is_some() || i.replace_into, "INSERT OR ... / REPLACE")?;
-    reject(i.ignore, "INSERT IGNORE")?;
-    reject(i.on.is_some(), "ON CONFLICT / ON DUPLICATE KEY")?;
-    reject(i.returning.is_some(), "RETURNING")?;
+    reject(
+        !matches!(
+            i.or,
+            None | Some(SqliteOnConflict::Ignore | SqliteOnConflict::Replace)
+        ),
+        "INSERT OR ROLLBACK / ABORT / FAIL",
+    )?;
+    reject(
+        matches!(i.on, Some(OnInsert::DuplicateKeyUpdate(_))),
+        "ON DUPLICATE KEY UPDATE (use ON CONFLICT)",
+    )?;
+    let clauses = [i.or.is_some(), i.replace_into, i.ignore, i.on.is_some()];
+    reject(
+        clauses.iter().filter(|c| **c).count() > 1,
+        "more than one conflict clause",
+    )?;
+
+    if let Some(OnInsert::OnConflict(on)) = &i.on
+        && let OnConflictAction::DoUpdate(update) = &on.action
+    {
+        for a in &update.assignments {
+            row_expr(&a.value, "DO UPDATE")?;
+        }
+
+        if let Some(e) = &update.selection {
+            row_expr(e, "DO UPDATE")?;
+        }
+    }
+
+    returning_list(i.returning.as_deref())?;
     reject(i.output.is_some(), "OUTPUT")?;
     reject(i.overwrite, "INSERT OVERWRITE")?;
     reject(i.by_name, "BY NAME")?;
@@ -452,10 +479,27 @@ fn insert(i: &Insert) -> Check {
     reject(i.insert_alias.is_some(), "INSERT aliases")
 }
 
+/// An expression over one row of the target table: no subquery or aggregate.
+fn row_expr(e: &Expr, clause: &str) -> Check {
+    reject(expr_has_subquery(e), &format!("a subquery in {clause}"))?;
+    let aggregate = has_aggregate(&[SelectItem::UnnamedExpr(e.clone())]);
+    reject(aggregate, &format!("an aggregate in {clause}"))
+}
+
+fn returning_list(items: Option<&[SelectItem]>) -> Check {
+    for item in items.unwrap_or_default() {
+        if let SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } = item {
+            row_expr(e, "RETURNING")?;
+        }
+    }
+
+    ControlFlow::Continue(())
+}
+
 fn update(u: &Update) -> Check {
     reject(u.or.is_some(), "UPDATE OR ...")?;
     reject(u.from.is_some(), "UPDATE ... FROM")?;
-    reject(u.returning.is_some(), "RETURNING")?;
+    returning_list(u.returning.as_deref())?;
     reject(u.output.is_some(), "OUTPUT")?;
     reject(!u.order_by.is_empty(), "UPDATE ... ORDER BY")?;
     reject(u.limit.is_some(), "UPDATE ... LIMIT")
@@ -463,7 +507,7 @@ fn update(u: &Update) -> Check {
 
 fn delete(d: &Delete) -> Check {
     reject(d.using.is_some(), "DELETE ... USING")?;
-    reject(d.returning.is_some(), "RETURNING")?;
+    returning_list(d.returning.as_deref())?;
     reject(d.output.is_some(), "OUTPUT")?;
     reject(!d.order_by.is_empty(), "DELETE ... ORDER BY")?;
     reject(d.limit.is_some(), "DELETE ... LIMIT")

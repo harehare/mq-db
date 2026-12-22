@@ -251,10 +251,17 @@ impl ParsedStatement {
         match &self.kind {
             Kind::Meta(_) => false,
             Kind::Sql(stmt, _) => match &**stmt {
-                Statement::Insert(i) => i
-                    .source
-                    .as_ref()
-                    .is_some_and(|q| !matches!(*q.body, sqlparser::ast::SetExpr::Values(_))),
+                // A conflict clause or `RETURNING` reports on rows already there.
+                Statement::Insert(i) => {
+                    i.on.is_some()
+                        || i.or.is_some()
+                        || i.replace_into
+                        || i.ignore
+                        || i.returning.is_some()
+                        || i.source
+                            .as_ref()
+                            .is_some_and(|q| !matches!(*q.body, sqlparser::ast::SetExpr::Values(_)))
+                }
                 Statement::Update(_) | Statement::Delete(_) => true,
                 Statement::CreateTable(c) => c.query.is_some(),
                 Statement::CreateView { .. } => true,

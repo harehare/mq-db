@@ -31,9 +31,7 @@ use super::*;
     "CREATE TABLE t (a TEXT, FOREIGN KEY (a) REFERENCES u(id))",
     "constraint"
 )]
-#[case("INSERT INTO t VALUES (1) RETURNING *", "RETURNING")]
-#[case("INSERT INTO t VALUES (1) ON CONFLICT DO NOTHING", "ON CONFLICT")]
-#[case("INSERT OR IGNORE INTO t VALUES (1)", "INSERT OR")]
+#[case("INSERT OR ABORT INTO t VALUES (1)", "INSERT OR")]
 #[case("DROP TABLE t CASCADE", "CASCADE")]
 #[case("ROLLBACK TO SAVEPOINT s", "SAVEPOINT")]
 fn unimplemented_sql_is_an_error(#[case] sql: &str, #[case] expected: &str) {

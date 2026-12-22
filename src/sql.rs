@@ -93,6 +93,7 @@ mod supported;
 mod tests;
 mod text_edit;
 mod transaction;
+mod upsert;
 mod value;
 mod vector_index;
 mod window;

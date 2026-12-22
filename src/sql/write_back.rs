@@ -79,6 +79,17 @@ pub(super) fn statement_writes_markdown(stmt: &Statement) -> bool {
     }
 }
 
+fn has_row_clauses(stmt: &Statement) -> bool {
+    match stmt {
+        Statement::Insert(i) => {
+            i.returning.is_some() || i.on.is_some() || i.or.is_some() || i.replace_into || i.ignore
+        }
+        Statement::Update(u) => u.returning.is_some(),
+        Statement::Delete(d) => d.returning.is_some(),
+        _ => false,
+    }
+}
+
 /// Collects matched rows, evaluating `set_value` per row (`None` for `DELETE`).
 fn collect_matched_edits(
     store: &DocumentStore,
@@ -1021,6 +1032,12 @@ impl DocumentStore {
             return SqlEngine::with_session(self, self.write_session)?.execute_parsed(parsed);
         };
         let writes_markdown = statement_writes_markdown(stmt);
+
+        if writes_markdown && has_row_clauses(stmt) {
+            return Err(MqdbError::SqlExec(
+                "unsupported: conflict clauses and RETURNING on blocks".into(),
+            ));
+        }
 
         match stmt.as_ref() {
             Statement::Update(_) | Statement::Delete(_) if !writes_markdown => {

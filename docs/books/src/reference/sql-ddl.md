@@ -25,6 +25,27 @@
 
 Cells are stored as text. In arithmetic a cell holding a number counts as that number (`SET age = age + 1`), and the result is stored back as text.
 
+## Conflicts and `RETURNING`
+
+These apply to custom tables. A conflict is a repeated `UNIQUE` or `PRIMARY KEY`; a `NOT NULL` violation is always an error.
+
+| Statement | A conflicting row |
+| --- | --- |
+| `INSERT OR IGNORE INTO …`, `INSERT … ON CONFLICT DO NOTHING` | is skipped |
+| `INSERT … ON CONFLICT (key) DO NOTHING` | is skipped if it conflicts on `key`, otherwise an error |
+| `INSERT OR REPLACE INTO …`, `REPLACE INTO …` | replaces the rows it conflicts with |
+| `INSERT … ON CONFLICT (key) DO UPDATE SET … [WHERE …]` | updates the stored row; `excluded.column` is the value being inserted |
+
+```sql
+INSERT INTO counters VALUES ('builds', 1)
+ON CONFLICT (name) DO UPDATE SET n = counters.n + excluded.n
+RETURNING name, n
+```
+
+`INSERT`, `UPDATE` and `DELETE` take `RETURNING`, which returns the rows as written (as they were, for `DELETE`). `RETURNING` and `DO UPDATE` cannot contain subqueries or aggregates.
+
+Cells are stored as text, so comparing two columns compares them as text: use `CAST(excluded.n AS INTEGER) > CAST(counters.n AS INTEGER)` for numbers.
+
 ## Transactions
 
 `BEGIN`, `COMMIT` and `ROLLBACK` group statements in one session (the REPL, or one `execute_sql_mut` caller). Nothing a transaction changes is written to the store file until `COMMIT`, which publishes all of it at once. If the process exits or crashes before `COMMIT`, the store is left as it was at `BEGIN`; `ROLLBACK` does the same deliberately. A statement outside a transaction is committed on its own as soon as it finishes.

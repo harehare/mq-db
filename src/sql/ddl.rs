@@ -1,13 +1,16 @@
 //! DDL, custom-table `INSERT` and metadata statements.
 
 use super::analysis::ident_value;
+use super::dml::{check_constraints, surviving_segments};
 use super::engine::SqlEngine;
 use super::limits;
 use super::output::ok_result;
 use super::output::{QueryOutput, text_cells};
 use super::rows::{Cell, cell_is_missing, cell_text};
+use super::upsert::{self, Fate, Merged, OnClash};
 use super::value::Value;
 use crate::MqdbError;
+use crate::storage::RowSegment;
 use crate::store::CustomTableState;
 use sqlparser::ast::{
     ColumnDef, ColumnOption, CreateTable, CreateView, Expr, IndexColumn, Insert, ObjectName,
@@ -565,6 +568,19 @@ impl<'a> SqlEngine<'a> {
             Some(indices?)
         };
 
+        let (clash, columns, unique) = {
+            let guard = self.store.custom_tables.read().unwrap();
+            let state = guard
+                .get(&table_name)
+                .ok_or_else(|| MqdbError::SqlExec(format!("unknown table: {table_name}")))?;
+            let clash = OnClash::of(ins, &table_name, &state.columns, &state.unique)?;
+            (clash, state.columns.clone(), state.unique.clone())
+        };
+        // Checked before anything is written.
+        if let Some(items) = &ins.returning {
+            upsert::returning(items, &table_name, &columns, &[])?;
+        }
+
         let (new_rows, first_new_row) = {
             let mut guard = self.store.custom_tables.write().unwrap();
             let state = guard
@@ -619,6 +635,22 @@ impl<'a> SqlEngine<'a> {
                 }
             }
 
+            if !matches!(clash, OnClash::Fail) {
+                let old_rows = state.rows.clone();
+                let segments = state.segments.clone();
+                drop(guard);
+                let merged =
+                    upsert::merge(&table_name, &columns, &unique, &old_rows, new_rows, &clash)?;
+                let output = match &ins.returning {
+                    Some(items) => {
+                        upsert::returning(items, &table_name, &columns, &merged.written)?
+                    }
+                    None => upsert::affected(merged.written.len()),
+                };
+                self.store_merged(&table_name, merged, old_rows.len(), &segments)?;
+                return Ok(output);
+            }
+
             for group in &state.unique {
                 // NULLs are distinct from each other, so a key holding one never clashes.
                 let key = |row: &[Cell]| -> Option<Vec<Cell>> {
@@ -661,32 +693,69 @@ impl<'a> SqlEngine<'a> {
             state.rows.extend(new_rows.iter().cloned());
             (new_rows, first_new_row)
         }; // write lock released before flush
-        let inserted = new_rows.len();
+        let output = match &ins.returning {
+            Some(items) => upsert::returning(items, &table_name, &columns, &new_rows)?,
+            None => upsert::affected(new_rows.len()),
+        };
+        self.persist_appended(&table_name, first_new_row, &new_rows)?;
 
-        if inserted > 0 {
-            // Appended rows only add to what an index describes.
-            self.store
-                .extend_vector_indexes(&table_name, first_new_row, &new_rows);
+        Ok(output)
+    }
+
+    /// Persists rows just appended to `table_name`, undoing them on failure.
+    fn persist_appended(
+        &self,
+        table_name: &str,
+        first_new_row: usize,
+        new_rows: &[Vec<Cell>],
+    ) -> Result<(), MqdbError> {
+        if new_rows.is_empty() {
+            return Ok(());
         }
 
-        // Append only the new rows.
+        // Appended rows only add to what an index describes.
+        self.store
+            .extend_vector_indexes(table_name, first_new_row, new_rows);
+
         if let Err(err) =
             self.store
-                .append_table_rows_to_storage(&table_name, &new_rows, self.session_id)
+                .append_table_rows_to_storage(table_name, new_rows, self.session_id)
         {
-            self.store.rollback_appended_rows(&table_name, inserted);
+            self.store
+                .rollback_appended_rows(table_name, new_rows.len());
             // The index already includes the rows that were just rolled back.
-            self.store.drop_vector_indexes_for_table(&table_name);
+            self.store.drop_vector_indexes_for_table(table_name);
             return Err(err);
         }
-        if inserted > 0 {
-            self.store.note_catalog_mutation(self.session_id);
+
+        self.store.note_catalog_mutation(self.session_id);
+        Ok(())
+    }
+
+    /// Writes the outcome of a conflict clause; the caller holds `catalog_commit`.
+    fn store_merged(
+        &self,
+        table_name: &str,
+        merged: Merged,
+        old_len: usize,
+        segments: &[RowSegment],
+    ) -> Result<(), MqdbError> {
+        if merged.fates.iter().any(|f| *f != Fate::Same) {
+            let segments = surviving_segments(segments, &merged.fates);
+            return self.replace_rows(table_name, merged.rows, segments);
         }
 
-        Ok(QueryOutput {
-            columns: vec!["rows_affected".to_string()],
-            rows: vec![vec![Value::Int(inserted as i64)]],
-        })
+        let new_rows = &merged.rows[old_len..];
+        {
+            let mut guard = self.store.custom_tables.write().unwrap();
+            let state = guard
+                .get_mut(table_name)
+                .ok_or_else(|| MqdbError::SqlExec(format!("unknown table: {table_name}")))?;
+            check_constraints(table_name, state, &merged.rows)?;
+            limits::commit_point()?;
+            state.rows.extend_from_slice(new_rows);
+        }
+        self.persist_appended(table_name, old_len, new_rows)
     }
 
     pub(super) fn exec_drop_tables(
