@@ -121,3 +121,12 @@ fn bad_calls_are_errors(#[case] sql: &str, #[case] message: &str) {
 
     assert!(error.contains(message), "{sql}: {error}");
 }
+
+#[rstest::rstest]
+#[case("instr('a', 'abc')", "0")]
+#[case("strpos('', 'x')", "0")]
+#[case("instr('abc', '')", "0")]
+#[case("instr('日本語の本', '本')", "2")]
+fn instr_handles_a_needle_longer_than_the_text(#[case] expr: &str, #[case] expected: &str) {
+    assert_eq!(run(&format!("SELECT {expr}")), [expected], "{expr}");
+}

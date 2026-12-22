@@ -191,20 +191,11 @@ pub(super) fn instr(args: &[Value]) -> Value {
 
     match (args[0].as_str(), args[1].as_str()) {
         (Some(haystack), Some(needle)) => {
-            let hay_chars: Vec<char> = haystack.chars().collect();
-            let needle_chars: Vec<char> = needle.chars().collect();
-
-            if needle_chars.is_empty() {
-                return Value::Int(0);
-            }
-
-            for i in 0..=hay_chars.len().saturating_sub(needle_chars.len()) {
-                if hay_chars[i..i + needle_chars.len()] == needle_chars[..] {
-                    return Value::Int(i as i64 + 1);
-                }
-            }
-
-            Value::Int(0)
+            let position = (!needle.is_empty())
+                .then(|| haystack.find(needle))
+                .flatten()
+                .map_or(0, |byte| haystack[..byte].chars().count() + 1);
+            Value::Int(position as i64)
         }
         _ => Value::Null,
     }
