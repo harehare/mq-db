@@ -101,3 +101,28 @@ pub(super) fn check_rows(rows: usize) -> Result<(), MqdbError> {
         _ => Ok(()),
     }
 }
+
+/// The longest string, in bytes, a function or `||` builds; longer is `NULL`, so
+/// that one query cannot exhaust the memory of a server.
+pub(super) const MAX_BUILT_LEN: usize = 10_000_000;
+
+/// `parts` joined by `sep`, or `None` past [`MAX_BUILT_LEN`].
+pub(super) fn join_within_limit(
+    parts: impl IntoIterator<Item = String>,
+    sep: &str,
+) -> Option<String> {
+    let mut out = String::new();
+
+    for (i, part) in parts.into_iter().enumerate() {
+        let sep = if i == 0 { "" } else { sep };
+
+        if out.len() + sep.len() + part.len() > MAX_BUILT_LEN {
+            return None;
+        }
+
+        out.push_str(sep);
+        out.push_str(&part);
+    }
+
+    Some(out)
+}

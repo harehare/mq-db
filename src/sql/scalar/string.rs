@@ -1,7 +1,9 @@
 //! Text functions.
 
+use crate::sql::limits::{MAX_BUILT_LEN, join_within_limit};
 use crate::sql::pattern::compile_regex;
 use crate::sql::value::Value;
+use regex::Regex;
 
 pub(super) fn lower(args: &[Value]) -> Value {
     str_fn(args, |s| s.to_lowercase())
@@ -37,12 +39,7 @@ pub(super) fn rtrim(args: &[Value]) -> Value {
 }
 
 pub(super) fn concat(args: &[Value]) -> Value {
-    Value::str(
-        args.iter()
-            .map(|v| v.display())
-            .collect::<Vec<_>>()
-            .join(""),
-    )
+    join_within_limit(args.iter().map(Value::display), "").map_or(Value::Null, Value::str)
 }
 
 pub(super) fn concat_ws(args: &[Value]) -> Value {
@@ -50,14 +47,12 @@ pub(super) fn concat_ws(args: &[Value]) -> Value {
         Some(s) => s,
         None => return Value::Null,
     };
-    Value::str(
-        args[1..]
-            .iter()
-            .filter(|v| !matches!(v, Value::Null))
-            .map(|v| v.display())
-            .collect::<Vec<_>>()
-            .join(sep),
-    )
+    let parts = args[1..]
+        .iter()
+        .filter(|v| !matches!(v, Value::Null))
+        .map(Value::display);
+
+    join_within_limit(parts, sep).map_or(Value::Null, Value::str)
 }
 
 pub(super) fn replace(args: &[Value]) -> Value {
@@ -66,7 +61,17 @@ pub(super) fn replace(args: &[Value]) -> Value {
     }
 
     match (args[0].as_str(), args[1].as_str(), args[2].as_str()) {
-        (Some(s), Some(from), Some(to)) => Value::str(s.replace(from, to)),
+        (Some(s), Some(from), Some(to)) => {
+            let found = s.matches(from).count();
+            let len = (s.len() - found.saturating_mul(from.len()).min(s.len()))
+                .saturating_add(found.saturating_mul(to.len()));
+
+            if len > MAX_BUILT_LEN {
+                return Value::Null;
+            }
+
+            Value::str(s.replace(from, to))
+        }
         _ => Value::Null,
     }
 }
@@ -90,10 +95,40 @@ pub(super) fn regexp_replace(args: &[Value]) -> Value {
 
     match (args[0].as_str(), args[1].as_str(), args[2].as_str()) {
         (Some(s), Some(pat), Some(rep)) => compile_regex(pat)
-            .map(|re| Value::str(re.replace_all(s, rep).into_owned()))
-            .unwrap_or(Value::Null),
+            .and_then(|re| replace_within_limit(&re, s, rep))
+            .map_or(Value::Null, Value::str),
         _ => Value::Null,
     }
+}
+
+/// `re.replace_all(s, rep)`, or `None` past [`MAX_BUILT_LEN`].
+fn replace_within_limit(re: &Regex, s: &str, rep: &str) -> Option<String> {
+    let references = rep.matches('$').count();
+    let mut out = String::new();
+    let mut end = 0;
+
+    for caps in re.captures_iter(s) {
+        let found = caps.get(0)?;
+        // No group is longer than the whole match.
+        let most = references
+            .saturating_mul(found.len())
+            .saturating_add(rep.len());
+
+        if most > MAX_BUILT_LEN {
+            return None;
+        }
+
+        out.push_str(&s[end..found.start()]);
+        caps.expand(rep, &mut out);
+        end = found.end();
+
+        if out.len() > MAX_BUILT_LEN {
+            return None;
+        }
+    }
+
+    out.push_str(&s[end..]);
+    (out.len() <= MAX_BUILT_LEN).then_some(out)
 }
 
 pub(super) fn regexp_extract(args: &[Value]) -> Value {
@@ -137,9 +172,6 @@ pub(super) fn rpad(args: &[Value]) -> Value {
 pub(super) fn reverse(args: &[Value]) -> Value {
     str_fn(args, |s| s.chars().rev().collect())
 }
-
-/// The longest string `repeat` and the pad functions build.
-const MAX_BUILT_LEN: usize = 10_000_000;
 
 pub(super) fn repeat(args: &[Value]) -> Value {
     if args.len() < 2 {
@@ -351,6 +383,10 @@ pub(super) fn format_value(args: &[Value]) -> Value {
         } else {
             out.extend(std::iter::repeat_n(' ', pad));
             out.push_str(&text);
+        }
+
+        if out.len() > MAX_BUILT_LEN {
+            return Value::Null;
         }
     }
 

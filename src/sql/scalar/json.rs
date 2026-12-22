@@ -1,5 +1,6 @@
 //! JSON functions and the `->` operators.
 
+use crate::sql::limits::MAX_BUILT_LEN;
 use crate::sql::value::Value;
 
 pub(super) fn json_extract(args: &[Value]) -> Value {
@@ -19,13 +20,17 @@ pub(super) fn minify(args: &[Value]) -> Value {
 }
 
 pub(super) fn json_array(args: &[Value]) -> Value {
-    Value::str(
-        serde_json::Value::from(args.iter().map(Value::to_json).collect::<Vec<_>>()).to_string(),
-    )
+    if too_long_to_build(args) {
+        return Value::Null;
+    }
+
+    built(serde_json::Value::from(
+        args.iter().map(Value::to_json).collect::<Vec<_>>(),
+    ))
 }
 
 pub(super) fn json_object(args: &[Value]) -> Value {
-    if !args.len().is_multiple_of(2) {
+    if !args.len().is_multiple_of(2) || too_long_to_build(args) {
         return Value::Null;
     }
 
@@ -35,7 +40,23 @@ pub(super) fn json_object(args: &[Value]) -> Value {
         .iter()
         .map(|pair| (pair[0].display(), pair[1].to_json()))
         .collect();
-    Value::str(serde_json::Value::Object(object).to_string())
+    built(serde_json::Value::Object(object))
+}
+
+/// Whether the arguments of a JSON function already exceed the limit together.
+fn too_long_to_build(args: &[Value]) -> bool {
+    let len: usize = args.iter().filter_map(Value::as_str).map(str::len).sum();
+    len > MAX_BUILT_LEN
+}
+
+fn built(json: serde_json::Value) -> Value {
+    let text = json.to_string();
+
+    if text.len() > MAX_BUILT_LEN {
+        return Value::Null;
+    }
+
+    Value::str(text)
 }
 
 pub(super) fn json_valid(args: &[Value]) -> Value {
@@ -148,7 +169,7 @@ fn set_path(target: &mut serde_json::Value, steps: &[PathStep], value: serde_jso
 
 /// `json_set(json, path, value [, path, value]...)`.
 pub(super) fn json_set(args: &[Value]) -> Value {
-    if args.len() < 3 || args.len().is_multiple_of(2) {
+    if args.len() < 3 || args.len().is_multiple_of(2) || too_long_to_build(args) {
         return Value::Null;
     }
 
@@ -163,7 +184,7 @@ pub(super) fn json_set(args: &[Value]) -> Value {
         set_path(&mut json, &steps, pair[1].to_json());
     }
 
-    Value::str(json.to_string())
+    built(json)
 }
 
 fn parse_json(v: &Value) -> Option<serde_json::Value> {

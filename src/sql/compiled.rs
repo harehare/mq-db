@@ -8,6 +8,7 @@ use super::datetime::extract_value;
 use super::fts::{Bm25CorpusScope, QUERY_TABLE_BM25, QUERY_TABLE_TOKENIZERS, TokenizerScope};
 use super::function::{function_arg_exprs, function_name};
 use super::limits;
+use super::limits::join_within_limit;
 use super::pattern::{compile_regex, like_match_str};
 use super::scalar::{ScalarFn, json_arrow, scalar_function};
 use super::value::eval_sql_value;
@@ -677,7 +678,9 @@ fn binary_values(op: &BinaryOperator, l: Value, r: Value) -> Value {
         BinaryOperator::Arrow | BinaryOperator::LongArrow => {
             json_arrow(&l, &r, matches!(op, BinaryOperator::LongArrow))
         }
-        BinaryOperator::StringConcat => Value::str(format!("{}{}", l.display(), r.display())),
+        BinaryOperator::StringConcat => {
+            join_within_limit([l.display(), r.display()], "").map_or(Value::Null, Value::str)
+        }
         _ => Value::Null,
     }
 }

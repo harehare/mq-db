@@ -87,6 +87,8 @@ FROM blocks WHERE block_type = 'code' AND lang = 'markdown';
 | `random` | Float in `[0, 1)` |
 | `greatest` / `least` | Max / min across arguments (ignoring `NULL`) |
 
+A string built by `concat`, `concat_ws`, `replace`, `regexp_replace`, `repeat`, `format`, `highlight`, `snippet`, the JSON functions or `||` is `NULL` if it would exceed 10,000,000 bytes. In an `UPDATE`, that writes `NULL`.
+
 Integer `+`, `-`, `*` and `/` give a float when the result does not fit in an integer.
 
 ## Date/Time

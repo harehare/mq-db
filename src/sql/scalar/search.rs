@@ -3,6 +3,7 @@
 use crate::indexes::{for_each_token, match_ranges, tokenize};
 use crate::search::window_around;
 use crate::sql::fts::{BM25_CORPUS, query_tokenizer};
+use crate::sql::limits::MAX_BUILT_LEN;
 use crate::sql::value::Value;
 
 pub(super) fn cosine_similarity(args: &[Value]) -> Value {
@@ -181,6 +182,10 @@ fn mark_matches(args: &[Value], markers: usize, window: Option<usize>) -> Value 
         if inside == Some(i + 1) {
             out.push_str(&close);
             inside = None;
+        }
+
+        if out.len() > MAX_BUILT_LEN {
+            return Value::Null;
         }
     }
 

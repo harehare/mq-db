@@ -136,6 +136,26 @@ fn no_scalar_function_panics_with_many_arguments() {
 #[case("length(lpad('a', 9223372036854775807))", "NULL")]
 #[case("length(rpad('a', 10000001))", "NULL")]
 #[case("length(repeat('a', 10000000))", "10000000")]
+#[case("replace(repeat('a', 100000), 'a', repeat('b', 1000))", "NULL")]
+#[case("regexp_replace(repeat('a', 100000), 'a', repeat('b', 1000))", "NULL")]
+#[case(
+    "regexp_replace(repeat('a', 100000), '(a+)', repeat('$1', 1000))",
+    "NULL"
+)]
+#[case("concat(repeat('a', 6000000), repeat('b', 6000000))", "NULL")]
+#[case("concat_ws(repeat(',', 6000000), 'a', 'b', 'c')", "NULL")]
+#[case("repeat('a', 6000000) || repeat('b', 6000000)", "NULL")]
+#[case("format('%s%s', repeat('a', 6000000), repeat('b', 6000000))", "NULL")]
+#[case("highlight(repeat('a ', 1000), 'a', repeat('*', 100000))", "NULL")]
+#[case("json_array(repeat('a', 6000000), repeat('b', 6000000))", "NULL")]
+#[case(
+    "json_object('a', repeat('a', 6000000), 'b', repeat('b', 6000000))",
+    "NULL"
+)]
+#[case("length(repeat('a', 5000000) || repeat('b', 5000000))", "10000000")]
+#[case("replace('a.b.c', '.', '')", "abc")]
+#[case("replace('ab', '', '-')", "-a-b-")]
+#[case("regexp_replace('a1b22', '([0-9]+)', '<$1>')", "a<1>b<22>")]
 fn out_of_range_arguments(#[case] expr: &str, #[case] expected: &str) {
     assert_eq!(run(&format!("SELECT {expr}")), expected, "{expr}");
 }
