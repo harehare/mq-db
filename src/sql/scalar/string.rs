@@ -138,13 +138,24 @@ pub(super) fn reverse(args: &[Value]) -> Value {
     str_fn(args, |s| s.chars().rev().collect())
 }
 
+/// The longest string `repeat` and the pad functions build.
+const MAX_BUILT_LEN: usize = 10_000_000;
+
 pub(super) fn repeat(args: &[Value]) -> Value {
     if args.len() < 2 {
         return Value::Null;
     }
 
     match (args[0].as_str(), args[1].as_i64()) {
-        (Some(s), Some(n)) => Value::str(s.repeat(n.max(0) as usize)),
+        (Some(s), Some(n)) => {
+            let times = n.max(0) as usize;
+
+            if s.len().saturating_mul(times) > MAX_BUILT_LEN {
+                return Value::Null;
+            }
+
+            Value::str(s.repeat(times))
+        }
         _ => Value::Null,
     }
 }
@@ -389,6 +400,11 @@ fn pad_fn(args: &[Value], left: bool) -> Value {
         Some(n) => n.max(0) as usize,
         None => return Value::Null,
     };
+
+    if target_len > MAX_BUILT_LEN {
+        return Value::Null;
+    }
+
     let pad_str = args.get(2).and_then(|v| v.as_str()).unwrap_or(" ");
     let mut chars: Vec<char> = s.chars().collect();
 

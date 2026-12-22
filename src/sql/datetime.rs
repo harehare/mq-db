@@ -64,6 +64,12 @@ fn days_in_month(y: i64, m: u32) -> u32 {
     }
 }
 
+/// Bounds what is read from a date string, so the arithmetic cannot overflow.
+const MAX_FIELD: u64 = 999_999;
+
+/// Bounds the amount `date_add` takes, for the same reason.
+const MAX_ADDEND: u64 = 1_000_000_000_000;
+
 fn parse_datetime(s: &str) -> Option<(i64, i64)> {
     let s = s.trim();
     let (date_part, time_part) = match s.find(['T', ' ']) {
@@ -75,7 +81,7 @@ fn parse_datetime(s: &str) -> Option<(i64, i64)> {
     let m: u32 = parts.next()?.parse().ok()?;
     let d: u32 = parts.next()?.parse().ok()?;
 
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    if y.unsigned_abs() > MAX_FIELD || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
         return None;
     }
 
@@ -93,6 +99,9 @@ fn parse_datetime(s: &str) -> Option<(i64, i64)> {
             let h: i64 = tparts.next()?.parse().ok()?;
             let mi: i64 = tparts.next().unwrap_or("0").parse().ok()?;
             let se: i64 = tparts.next().unwrap_or("0").parse().ok()?;
+            if [h, mi, se].iter().any(|v| v.unsigned_abs() > MAX_FIELD) {
+                return None;
+            }
             h * 3600 + mi * 60 + se
         }
         None => 0,
@@ -307,25 +316,29 @@ pub(super) fn eval_date_diff(unit: &str, date1: &str, date2: &str) -> Value {
 }
 
 pub(super) fn eval_date_add(date: &str, n: i64, unit: &str) -> Value {
-    let Some((days, secs)) = parse_datetime(date) else {
+    let parsed = parse_datetime(date).filter(|_| n.unsigned_abs() <= MAX_ADDEND);
+    let Some((days, secs)) = parsed else {
         return Value::Null;
     };
-    let with_time = secs != 0 || date.contains([' ', 'T']);
-    let render = |days: i64, secs: i64| {
-        if with_time {
-            format_datetime(days, secs)
-        } else {
-            format_date(days)
-        }
+    let unit = unit.to_lowercase();
+    let (days, added_secs) = match unit.as_str() {
+        "day" => (days + n, 0),
+        "month" => (add_months(days, n), 0),
+        "year" => (add_months(days, n * 12), 0),
+        "hour" => (days, n * 3600),
+        "minute" => (days, n * 60),
+        "second" => (days, n),
+        _ => return Value::Null,
     };
-    match unit.to_lowercase().as_str() {
-        "day" => Value::str(render(days + n, secs)),
-        "month" => Value::str(render(add_months(days, n), secs)),
-        "year" => Value::str(render(add_months(days, n * 12), secs)),
-        "hour" => Value::str(render(days, secs + n * 3600)),
-        "minute" => Value::str(render(days, secs + n * 60)),
-        "second" => Value::str(render(days, secs + n)),
-        _ => Value::Null,
+    // Whole days in the time of day carry into the date.
+    let total = secs + added_secs;
+    let (days, secs) = (days + total.div_euclid(86_400), total.rem_euclid(86_400));
+    let timed_unit = matches!(unit.as_str(), "hour" | "minute" | "second");
+
+    if timed_unit || secs != 0 || date.contains([' ', 'T']) {
+        Value::str(format_datetime(days, secs))
+    } else {
+        Value::str(format_date(days))
     }
 }
 

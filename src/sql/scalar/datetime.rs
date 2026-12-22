@@ -57,8 +57,8 @@ pub(super) fn date_sub(args: &[Value]) -> Value {
         args.get(1).and_then(Value::as_i64),
         args.get(2).and_then(Value::as_str),
     ) {
-        (Some(date), Some(n), Some(unit)) => eval_date_add(date, -n, unit),
-        (Some(date), Some(n), None) => eval_date_add(date, -n, "day"),
+        (Some(date), Some(n), Some(unit)) => eval_date_add(date, n.saturating_neg(), unit),
+        (Some(date), Some(n), None) => eval_date_add(date, n.saturating_neg(), "day"),
         _ => Value::Null,
     }
 }

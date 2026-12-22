@@ -57,9 +57,9 @@ FROM blocks WHERE block_type = 'code' AND lang = 'markdown';
 | `substring` / `substr` | Extract a substring (1-based, `FROM`/`FOR` or comma form) |
 | `position` / `instr` / `strpos` | Find the 1-based index of a substring (`0` if absent) |
 | `left` / `right` | First/last `n` characters |
-| `lpad` / `rpad` | Pad to a fixed length |
+| `lpad` / `rpad` | Pad to a fixed length (`NULL` above 10,000,000) |
 | `reverse` | Reverse a string |
-| `repeat` | Repeat a string `n` times |
+| `repeat` | Repeat a string `n` times (`NULL` if the result would exceed 10,000,000 bytes) |
 | `initcap` | Capitalize each word |
 | `ascii` / `chr` | Char ↔ code point |
 | `split_part` | Extract the nth delimiter-separated field |
@@ -86,6 +86,8 @@ FROM blocks WHERE block_type = 'code' AND lang = 'markdown';
 | `degrees` / `radians` | Angle conversion |
 | `random` | Float in `[0, 1)` |
 | `greatest` / `least` | Max / min across arguments (ignoring `NULL`) |
+
+Integer `+`, `-`, `*` and `/` give a float when the result does not fit in an integer.
 
 ## Date/Time
 

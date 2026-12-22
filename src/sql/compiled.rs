@@ -651,9 +651,9 @@ fn binary_values(op: &BinaryOperator, l: Value, r: Value) -> Value {
         BinaryOperator::LtEq => cmp(std::cmp::Ordering::is_le),
         BinaryOperator::Gt => cmp(std::cmp::Ordering::is_gt),
         BinaryOperator::GtEq => cmp(std::cmp::Ordering::is_ge),
-        BinaryOperator::Plus => arith_op(l, r, |a, b| a + b, |a, b| a + b),
-        BinaryOperator::Minus => arith_op(l, r, |a, b| a - b, |a, b| a - b),
-        BinaryOperator::Multiply => arith_op(l, r, |a, b| a * b, |a, b| a * b),
+        BinaryOperator::Plus => arith_op(l, r, i64::checked_add, |a, b| a + b),
+        BinaryOperator::Minus => arith_op(l, r, i64::checked_sub, |a, b| a - b),
+        BinaryOperator::Multiply => arith_op(l, r, i64::checked_mul, |a, b| a * b),
         BinaryOperator::Modulo => match (numeric(l), numeric(r)) {
             (Value::Int(a), Value::Int(b)) if b != 0 => Value::Int(a.wrapping_rem(b)),
             (l, r) => match (l.as_f64(), r.as_f64()) {
@@ -665,7 +665,9 @@ fn binary_values(op: &BinaryOperator, l: Value, r: Value) -> Value {
             let (l, r) = (numeric(l), numeric(r));
 
             match (&l, &r) {
-                (Value::Int(a), Value::Int(b)) if *b != 0 => Value::Int(a / b),
+                (Value::Int(a), Value::Int(b)) if *b != 0 => a
+                    .checked_div(*b)
+                    .map_or_else(|| Value::Float(*a as f64 / *b as f64), Value::Int),
                 _ => match (l.as_f64(), r.as_f64()) {
                     (Some(a), Some(b)) if b != 0.0 => Value::Float(a / b),
                     _ => Value::Null,
@@ -762,13 +764,16 @@ fn is_integer_text(s: &str) -> bool {
 fn arith_op(
     lv: Value,
     rv: Value,
-    int_f: impl Fn(i64, i64) -> i64,
+    int_f: impl Fn(i64, i64) -> Option<i64>,
     flt_f: impl Fn(f64, f64) -> f64,
 ) -> Value {
     let (lv, rv) = (numeric(lv), numeric(rv));
 
     match (&lv, &rv) {
-        (Value::Int(a), Value::Int(b)) => Value::Int(int_f(*a, *b)),
+        // A result too big for an integer becomes a float, as in SQLite.
+        (Value::Int(a), Value::Int(b)) => {
+            int_f(*a, *b).map_or_else(|| Value::Float(flt_f(*a as f64, *b as f64)), Value::Int)
+        }
         _ => match (lv.as_f64(), rv.as_f64()) {
             (Some(a), Some(b)) => Value::Float(flt_f(a, b)),
             _ => Value::Null,

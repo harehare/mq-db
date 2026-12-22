@@ -20,6 +20,7 @@ mod null_semantics;
 mod planner;
 mod pruning;
 mod pushdown;
+mod scalar_robustness;
 mod select;
 mod subquery;
 mod syntax;

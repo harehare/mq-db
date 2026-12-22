@@ -3,7 +3,11 @@
 use crate::sql::value::Value;
 
 pub(super) fn abs(args: &[Value]) -> Value {
-    num_fn(args, |n| n.abs(), |n| n.abs())
+    match args.first() {
+        // The smallest integer has no positive counterpart.
+        Some(Value::Int(n)) => n.checked_abs().map_or(Value::Null, Value::Int),
+        _ => num_fn(args, |n| n, f64::abs),
+    }
 }
 
 pub(super) fn round(args: &[Value]) -> Value {
@@ -52,7 +56,7 @@ pub(super) fn modulo(args: &[Value]) -> Value {
     }
 
     match (&args[0], &args[1]) {
-        (Value::Int(a), Value::Int(b)) if *b != 0 => Value::Int(a % b),
+        (Value::Int(a), Value::Int(b)) if *b != 0 => Value::Int(a.wrapping_rem(*b)),
         _ => match (args[0].as_f64(), args[1].as_f64()) {
             (Some(a), Some(b)) if b != 0.0 => Value::Float(a % b),
             _ => Value::Null,
