@@ -387,13 +387,14 @@ pub(super) fn scalar_function(name: &str) -> Option<ScalarFn> {
         "log10" => |args| float_fn(args, |n| n.log10()),
         "log2" => |args| float_fn(args, |n| n.log2()),
         "log" => |args| {
-            let n = match args.first().and_then(|v| v.as_f64()) {
-                Some(n) => n,
-                None => return Value::Null,
-            };
-            match args.get(1).and_then(|v| v.as_f64()) {
-                Some(base) => Value::Float(n.log(base)),
-                None => Value::Float(n.log10()),
+            let number = |i: usize| args.get(i).and_then(Value::as_f64);
+            // `log(x)` is base 10; `log(base, x)` as in PostgreSQL and SQLite.
+            match args.len() {
+                1 => number(0).map_or(Value::Null, |x| Value::Float(x.log10())),
+                _ => match (number(0), number(1)) {
+                    (Some(base), Some(x)) => Value::Float(x.log(base)),
+                    _ => Value::Null,
+                },
             }
         },
         "pi" => |_| Value::Float(std::f64::consts::PI),

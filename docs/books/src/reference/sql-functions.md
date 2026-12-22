@@ -73,7 +73,7 @@ FROM blocks WHERE block_type = 'code' AND lang = 'markdown';
 | `mod` | Remainder |
 | `power` / `pow` / `sqrt` | Exponentiation / square root |
 | `exp` / `ln` | `e^x` / natural log |
-| `log` / `log10` / `log2` | Logarithm (1-arg = base 10, 2-arg = custom base) |
+| `log(x)` / `log(base, x)` / `log10` / `log2` | Logarithm; `log(x)` is base 10 |
 | `sign` | `-1` / `0` / `1` |
 | `pi` | π |
 | `cbrt` | Cube root |
