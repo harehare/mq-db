@@ -252,6 +252,10 @@ impl<'a> SqlEngine<'a> {
                 return self.vector_search_rows(func_args, &prefix);
             }
 
+            if table_name == "hybrid_search" {
+                return self.hybrid_search_rows(func_args, &prefix);
+            }
+
             if table_name == "export_markdown" {
                 return self.export_markdown_rows(func_args, &prefix);
             }

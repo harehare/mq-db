@@ -9,6 +9,7 @@ mod explain;
 mod fts;
 mod functions;
 mod group_by_expressions;
+mod hybrid;
 mod join;
 mod join_kinds;
 mod links;

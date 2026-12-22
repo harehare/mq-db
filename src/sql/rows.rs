@@ -95,7 +95,7 @@ thread_local! {
 }
 
 /// SHA-256 over `block_type`, a NUL and `content`, as 64 hex digits.
-fn content_hash(block: &Block) -> String {
+pub(super) fn content_hash(block: &Block) -> String {
     let mut hasher = Sha256::new();
     hasher.update(block.block_type.as_str().as_bytes());
     hasher.update([0]);

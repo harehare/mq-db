@@ -26,10 +26,12 @@ pub fn find_hits(
          ORDER BY score DESC, path ASC \
          LIMIT {limit}"
     );
-    let out = SqlEngine::new(store)?.execute(&sql)?;
-    Ok(out
-        .text_rows()
-        .into_iter()
+    Ok(hits_from(SqlEngine::new(store)?.execute(&sql)?.text_rows()))
+}
+
+/// Reads `path, block_type, content, score` rows.
+pub(crate) fn hits_from(rows: Vec<Vec<String>>) -> Vec<FindHit> {
+    rows.into_iter()
         .filter_map(|row| {
             let [path, block_type, content, score] = <[String; 4]>::try_from(row).ok()?;
             Some(FindHit {
@@ -39,7 +41,7 @@ pub fn find_hits(
                 score: score.parse().unwrap_or(0.0),
             })
         })
-        .collect())
+        .collect()
 }
 
 /// A `window`-char snippet of `content` centred on the first match of a
