@@ -321,3 +321,32 @@ fn correlated_subqueries_in_the_select_list_read_their_row(
 
     assert_eq!(rows(&mut store, sql), expected, "{sql}");
 }
+
+#[rstest::rstest]
+#[case("SELECT k FROM r o ORDER BY (SELECT -o.n)", &["b", "a"])]
+#[case("SELECT k FROM r o ORDER BY (SELECT -o.n) LIMIT 1", &["b"])]
+#[case("SELECT k FROM r o ORDER BY (SELECT max(n) FROM r i WHERE i.k = o.k) DESC", &["b", "a"])]
+#[case("SELECT * FROM r o ORDER BY (SELECT -o.n)", &["b,9", "a,1"])]
+#[case("SELECT k FROM r ORDER BY n * (SELECT -1)", &["b", "a"])]
+#[case("SELECT k FROM r ORDER BY (SELECT 2), k DESC", &["b", "a"])]
+#[case("SELECT n FROM r UNION ALL SELECT n FROM r ORDER BY n * (SELECT -1)", &["9", "9", "1", "1"])]
+fn subqueries_in_order_by_sort_the_rows(#[case] sql: &str, #[case] expected: &[&str]) {
+    let mut store = store();
+    for setup in [
+        "CREATE TABLE r (k TEXT, n INTEGER)",
+        "INSERT INTO r VALUES ('a', 1), ('b', 9)",
+    ] {
+        store.execute_sql_mut(setup).unwrap();
+    }
+
+    assert_eq!(rows(&mut store, sql), expected, "{sql}");
+}
+
+#[rstest::rstest]
+#[case("SELECT x, count(*) FROM a GROUP BY x ORDER BY (SELECT -a.x)")]
+#[case("SELECT x FROM a UNION SELECT y FROM b ORDER BY (SELECT -x)")]
+fn unsupported_correlated_sort_keys_are_errors(#[case] sql: &str) {
+    let error = store().execute_sql_mut(sql).unwrap_err().to_string();
+
+    assert!(error.contains("correlated subquery"), "{sql}: {error}");
+}

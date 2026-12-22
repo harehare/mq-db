@@ -104,7 +104,7 @@ ORDER BY t.total DESC
 (4 rows)
 ```
 
-A subquery in the `SELECT` list must return one row and one column. It can read the outer row, except in a query that aggregates or groups:
+A subquery in the `SELECT` list must return one row and one column. It can read the outer row, as can a subquery in `ORDER BY`, except in a query that aggregates or groups:
 
 ```sql
 SELECT path, block_count,

@@ -221,6 +221,11 @@ fn order_set_output(
     };
     // One unique name per output position, which keys are rewritten to use.
     let slots: Arc<[String]> = (0..out.columns.len()).map(|i| format!("\0{i}")).collect();
+    if exprs.iter().any(|oe| expr_has_subquery(&oe.expr)) {
+        return Err(MqdbError::SqlExec(
+            "unsupported: a correlated subquery in the ORDER BY of a set operation".into(),
+        ));
+    }
     let bound = exprs
         .iter()
         .map(|oe| bind_to_slots(&oe.expr, names, &out.columns, &slots))
@@ -524,6 +529,8 @@ impl<'a> SqlEngine<'a> {
             rows: result_rows,
         };
         if let Some(order_by) = &query.order_by {
+            let resolved = self.resolve_order_subqueries(&query.order_by, &[])?;
+            let order_by = resolved.as_ref().unwrap_or(order_by);
             out = order_set_output(out, &anchor_names, order_by, keep)?;
         }
 
@@ -560,6 +567,8 @@ impl<'a> SqlEngine<'a> {
             Some(order_by) => {
                 let (skip, take) = limit_offset_counts(limit_expr.as_ref(), offset_expr.as_ref());
                 let names = out.columns.clone();
+                let resolved = self.resolve_order_subqueries(&query.order_by, &[])?;
+                let order_by = resolved.as_ref().unwrap_or(order_by);
                 order_set_output(out, &names, order_by, take.map(|t| t.saturating_add(skip)))?
             }
             None => out,
@@ -652,6 +661,25 @@ impl<'a> SqlEngine<'a> {
             return self.exec_select_inner(&resolved, order_by, limit, offset);
         }
 
+        let outer = select_own_aliases(select);
+        if let Some(resolved) = self.resolve_order_subqueries(order_by, &outer)? {
+            return self.exec_select_inner(select, &Some(resolved), limit, offset);
+        }
+        // Only correlated subqueries are left in either clause by now.
+        let sorts_by_subquery = matches!(
+            order_by.as_ref().map(|ob| &ob.kind),
+            Some(OrderByKind::Expressions(keys)) if keys.iter().any(|k| expr_has_subquery(&k.expr))
+        );
+        if sorts_by_subquery
+            && (has_aggregate(&select.projection)
+                || select.having.is_some()
+                || !group_by_of(select).is_empty())
+        {
+            return Err(MqdbError::SqlExec(
+                "unsupported: a correlated subquery in an aggregate query".into(),
+            ));
+        }
+
         let _using_scope = UsingScope::enter();
 
         // FROM's tokenizer is the default; aliases of other tables override it.
@@ -688,12 +716,12 @@ impl<'a> SqlEngine<'a> {
         };
         let pushdown = self.plan_pushdown(&select.from, where_expr);
         let windowed = window::has_window_or_qualify(select, order_by);
-        // Only correlated subqueries are left in the SELECT list by now.
-        let correlated = select
-            .projection
-            .iter()
-            .filter_map(projected_expr)
-            .any(expr_has_subquery);
+        let correlated = sorts_by_subquery
+            || select
+                .projection
+                .iter()
+                .filter_map(projected_expr)
+                .any(expr_has_subquery);
         // `DISTINCT ON` needs every row sorted before it picks any.
         let streaming =
             !windowed && !correlated && !matches!(select.distinct, Some(Distinct::On(_)));
@@ -817,9 +845,12 @@ impl<'a> SqlEngine<'a> {
 
         let mut known_columns = known_columns;
         let bound = correlated
-            .then(|| self.bind_projection_subqueries(select, &mut rows, &mut known_columns))
+            .then(|| self.bind_row_subqueries(select, order_by, &mut rows, &mut known_columns))
             .transpose()?;
-        let select = bound.as_ref().unwrap_or(select);
+        let (select, order_by) = match &bound {
+            Some((select, order_by)) => (select, order_by),
+            None => (select, order_by),
+        };
 
         // 3. WINDOW / QUALIFY, then PROJECT / GROUP / ORDER / LIMIT
         if windowed {
@@ -858,7 +889,7 @@ impl<'a> SqlEngine<'a> {
 
     /// `select` with each uncorrelated subquery in its SELECT list and `HAVING`
     /// replaced by its value, or `None` when there are none. Correlated ones are
-    /// left for [`bind_projection_subqueries`](Self::bind_projection_subqueries).
+    /// left for [`bind_row_subqueries`](Self::bind_row_subqueries).
     fn resolve_projection_subqueries(&self, select: &Select) -> Result<Option<Select>, MqdbError> {
         let in_projection = select.projection.iter().any(|item| match item {
             SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
@@ -922,15 +953,43 @@ impl<'a> SqlEngine<'a> {
         Ok(changed.then_some(resolved))
     }
 
-    /// Evaluates each correlated subquery item once per row into a hidden column,
-    /// and returns `select` reading those columns.
-    fn bind_projection_subqueries(
+    /// `order_by` with each uncorrelated subquery replaced by its value, or
+    /// `None` when there are none. `outer` holds the sorted rows' `FROM` aliases.
+    fn resolve_order_subqueries(
+        &self,
+        order_by: &Option<sqlparser::ast::OrderBy>,
+        outer: &[String],
+    ) -> Result<Option<sqlparser::ast::OrderBy>, MqdbError> {
+        let mut resolved = order_by.clone();
+        let mut changed = false;
+
+        if let Some(ob) = &mut resolved
+            && let OrderByKind::Expressions(exprs) = &mut ob.kind
+        {
+            for oe in exprs {
+                if expr_has_subquery(&oe.expr) && !has_correlated_subquery(&oe.expr, outer) {
+                    // Nested, so that a resolved number is not read as a position.
+                    let value = self.resolve_subqueries(&oe.expr, None)?;
+                    oe.expr = Expr::Nested(Box::new(value));
+                    changed = true;
+                }
+            }
+        }
+
+        Ok(resolved.filter(|_| changed))
+    }
+
+    /// Evaluates each correlated subquery in the SELECT list and `ORDER BY` once
+    /// per row into a hidden column, and returns both reading those columns.
+    fn bind_row_subqueries(
         &self,
         select: &Select,
+        order_by: &Option<sqlparser::ast::OrderBy>,
         rows: &mut [Row],
         known_columns: &mut Vec<String>,
-    ) -> Result<Select, MqdbError> {
+    ) -> Result<(Select, Option<sqlparser::ast::OrderBy>), MqdbError> {
         let mut bound = select.clone();
+        let mut bound_order = order_by.clone();
         let mut names = Vec::new();
         let mut exprs = Vec::new();
 
@@ -952,6 +1011,19 @@ impl<'a> SqlEngine<'a> {
             };
             names.push(name);
             exprs.push(expr);
+        }
+
+        if let Some(ob) = &mut bound_order
+            && let OrderByKind::Expressions(keys) = &mut ob.kind
+        {
+            for (i, oe) in keys.iter_mut().enumerate() {
+                if expr_has_subquery(&oe.expr) {
+                    let name = format!("{HIDDEN_PREFIX}ord{i}");
+                    let key = Expr::Identifier(Ident::new(name.clone()));
+                    exprs.push(std::mem::replace(&mut oe.expr, key));
+                    names.push(name);
+                }
+            }
         }
 
         if rows.is_empty() {
@@ -986,7 +1058,7 @@ impl<'a> SqlEngine<'a> {
             );
         }
 
-        Ok(bound)
+        Ok((bound, bound_order))
     }
 
     /// Qualified columns of a `CREATE TABLE` table that is the whole FROM
