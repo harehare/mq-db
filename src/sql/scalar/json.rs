@@ -1,0 +1,248 @@
+//! JSON functions and the `->` operators.
+
+use crate::sql::value::Value;
+
+pub(super) fn json_extract(args: &[Value]) -> Value {
+    if args.len() < 2 {
+        return Value::Null;
+    }
+
+    let json = args[0].as_str().unwrap_or("");
+    let path = args[1].as_str().unwrap_or("");
+    extract_json_path(json, path)
+}
+
+pub(super) fn minify(args: &[Value]) -> Value {
+    args.first()
+        .and_then(parse_json)
+        .map_or(Value::Null, |v| Value::str(v.to_string()))
+}
+
+pub(super) fn json_array(args: &[Value]) -> Value {
+    Value::str(
+        serde_json::Value::from(args.iter().map(Value::to_json).collect::<Vec<_>>()).to_string(),
+    )
+}
+
+pub(super) fn json_object(args: &[Value]) -> Value {
+    if !args.len().is_multiple_of(2) {
+        return Value::Null;
+    }
+
+    let object: serde_json::Map<_, _> = args
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| (pair[0].display(), pair[1].to_json()))
+        .collect();
+    Value::str(serde_json::Value::Object(object).to_string())
+}
+
+pub(super) fn json_valid(args: &[Value]) -> Value {
+    match args.first() {
+        None | Some(Value::Null) => Value::Null,
+        Some(v) => Value::Bool(parse_json(v).is_some()),
+    }
+}
+
+pub(super) fn json_type(args: &[Value]) -> Value {
+    args.first().and_then(parse_json).map_or(Value::Null, |v| {
+        Value::str(match v {
+            serde_json::Value::Null => "null",
+            serde_json::Value::Bool(_) => "boolean",
+            serde_json::Value::Number(_) => "number",
+            serde_json::Value::String(_) => "string",
+            serde_json::Value::Array(_) => "array",
+            serde_json::Value::Object(_) => "object",
+        })
+    })
+}
+
+pub(super) fn json_array_length(args: &[Value]) -> Value {
+    args.first()
+        .and_then(parse_json)
+        .and_then(|v| v.as_array().map(|a| Value::Int(a.len() as i64)))
+        .unwrap_or(Value::Null)
+}
+
+pub(super) fn json_keys(args: &[Value]) -> Value {
+    args.first()
+        .and_then(parse_json)
+        .and_then(|v| {
+            let keys: Vec<&String> = v.as_object()?.keys().collect();
+            Some(Value::str(serde_json::json!(keys).to_string()))
+        })
+        .unwrap_or(Value::Null)
+}
+
+enum PathStep {
+    Key(String),
+    Index(usize),
+}
+
+/// The steps of a path such as `$.a.b[0]`; `None` if malformed.
+fn parse_path(path: &str) -> Option<Vec<PathStep>> {
+    let path = path.trim().trim_start_matches('$').trim_start_matches('.');
+    let mut steps = Vec::new();
+
+    for part in path.split('.').filter(|p| !p.is_empty()) {
+        let (key, mut rest) = part.split_at(part.find('[').unwrap_or(part.len()));
+        let key = key.trim_matches('"');
+
+        if !key.is_empty() {
+            steps.push(PathStep::Key(key.to_string()));
+        }
+
+        while let Some(inner) = rest.strip_prefix('[') {
+            let (index, tail) = inner.split_once(']')?;
+            steps.push(PathStep::Index(index.trim().parse().ok()?));
+            rest = tail;
+        }
+
+        if !rest.is_empty() {
+            return None;
+        }
+    }
+
+    Some(steps)
+}
+
+/// Writes `value` at `steps`, creating missing members. A step that does not fit
+/// the value there, or an index past the end of an array, changes nothing.
+fn set_path(target: &mut serde_json::Value, steps: &[PathStep], value: serde_json::Value) {
+    use serde_json::Value as Json;
+
+    let Some((step, rest)) = steps.split_first() else {
+        *target = value;
+        return;
+    };
+    let empty = || match rest.first() {
+        None => Some(Json::Null),
+        Some(PathStep::Key(_)) => Some(Json::Object(Default::default())),
+        Some(PathStep::Index(0)) => Some(Json::Array(Vec::new())),
+        Some(PathStep::Index(_)) => None,
+    };
+
+    match (step, target) {
+        (PathStep::Key(key), Json::Object(map)) => {
+            if let Some(child) = map.get_mut(key) {
+                set_path(child, rest, value);
+            } else if let Some(mut child) = empty() {
+                set_path(&mut child, rest, value);
+                map.insert(key.clone(), child);
+            }
+        }
+        (PathStep::Index(i), Json::Array(items)) => {
+            if let Some(child) = items.get_mut(*i) {
+                set_path(child, rest, value);
+            } else if *i == items.len()
+                && let Some(mut child) = empty()
+            {
+                set_path(&mut child, rest, value);
+                items.push(child);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `json_set(json, path, value [, path, value]...)`.
+pub(super) fn json_set(args: &[Value]) -> Value {
+    if args.len() < 3 || args.len().is_multiple_of(2) {
+        return Value::Null;
+    }
+
+    let Some(mut json) = args.first().and_then(parse_json) else {
+        return Value::Null;
+    };
+
+    for pair in args[1..].as_chunks::<2>().0 {
+        let Some(steps) = pair[0].as_str().and_then(parse_path) else {
+            return Value::Null;
+        };
+        set_path(&mut json, &steps, pair[1].to_json());
+    }
+
+    Value::str(json.to_string())
+}
+
+fn parse_json(v: &Value) -> Option<serde_json::Value> {
+    serde_json::from_str(v.as_str()?).ok()
+}
+
+/// Looks up `path` (`key`, `$.a.b`, `a[0].b`) in `json`.
+///
+/// Scalars map to the matching SQL value; objects and arrays come back as
+/// compact JSON text. Invalid JSON or a missing path gives `NULL`.
+fn extract_json_path(json: &str, path: &str) -> Value {
+    let Ok(mut cur) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Value::Null;
+    };
+    let path = path.trim().trim_start_matches('$').trim_start_matches('.');
+
+    for part in path.split('.').filter(|p| !p.is_empty()) {
+        let (key, mut rest) = match part.find('[') {
+            Some(i) => (&part[..i], &part[i..]),
+            None => (part, ""),
+        };
+        let key = key.trim_matches('"');
+
+        if !key.is_empty() {
+            let Some(next) = cur.get(key) else {
+                return Value::Null;
+            };
+            cur = next.clone();
+        }
+
+        while let Some(inner) = rest.strip_prefix('[') {
+            let Some((idx, tail)) = inner.split_once(']') else {
+                return Value::Null;
+            };
+            let Some(next) = idx.trim().parse::<usize>().ok().and_then(|i| cur.get(i)) else {
+                return Value::Null;
+            };
+            cur = next.clone();
+            rest = tail;
+        }
+
+        if !rest.is_empty() {
+            return Value::Null;
+        }
+    }
+
+    json_to_value(cur)
+}
+
+fn json_to_value(v: serde_json::Value) -> Value {
+    match v {
+        serde_json::Value::Null => Value::Null,
+        serde_json::Value::Bool(b) => Value::Bool(b),
+        serde_json::Value::Number(n) => match n.as_i64() {
+            Some(i) => Value::Int(i),
+            None => n.as_f64().map_or(Value::Null, Value::Float),
+        },
+        serde_json::Value::String(s) => Value::str(s),
+        other => Value::str(other.to_string()),
+    }
+}
+
+/// `json -> key` (`as_text = false`, JSON text out) and `json ->> key`
+/// (`as_text = true`, typed SQL value out). `key` is an object key or array index.
+pub(in crate::sql) fn json_arrow(json: &Value, key: &Value, as_text: bool) -> Value {
+    let Some(parsed) = json
+        .as_str()
+        .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+    else {
+        return Value::Null;
+    };
+    let found = match key {
+        Value::Str(k) => parsed.get(&**k),
+        Value::Int(i) => usize::try_from(*i).ok().and_then(|i| parsed.get(i)),
+        _ => None,
+    };
+    match found {
+        None => Value::Null,
+        Some(v) if as_text => json_to_value(v.clone()),
+        Some(v) => Value::str(v.to_string()),
+    }
+}

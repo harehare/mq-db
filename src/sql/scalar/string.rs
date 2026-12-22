@@ -1,0 +1,423 @@
+//! Text functions.
+
+use crate::sql::pattern::compile_regex;
+use crate::sql::value::Value;
+
+pub(super) fn lower(args: &[Value]) -> Value {
+    str_fn(args, |s| s.to_lowercase())
+}
+
+pub(super) fn upper(args: &[Value]) -> Value {
+    str_fn(args, |s| s.to_uppercase())
+}
+
+pub(super) fn length(args: &[Value]) -> Value {
+    args.first()
+        .and_then(|v| v.as_str())
+        .map(|s| Value::Int(s.chars().count() as i64))
+        .unwrap_or(Value::Null)
+}
+
+pub(super) fn trim(args: &[Value]) -> Value {
+    str_fn(args, |s| s.trim().to_string())
+}
+
+pub(super) fn ltrim(args: &[Value]) -> Value {
+    let chars = trim_char_set(args, 1);
+    str_fn(args, |s| {
+        s.trim_start_matches(|c| chars.contains(&c)).to_string()
+    })
+}
+
+pub(super) fn rtrim(args: &[Value]) -> Value {
+    let chars = trim_char_set(args, 1);
+    str_fn(args, |s| {
+        s.trim_end_matches(|c| chars.contains(&c)).to_string()
+    })
+}
+
+pub(super) fn concat(args: &[Value]) -> Value {
+    Value::str(
+        args.iter()
+            .map(|v| v.display())
+            .collect::<Vec<_>>()
+            .join(""),
+    )
+}
+
+pub(super) fn concat_ws(args: &[Value]) -> Value {
+    let sep = match args.first().and_then(|v| v.as_str()) {
+        Some(s) => s,
+        None => return Value::Null,
+    };
+    Value::str(
+        args[1..]
+            .iter()
+            .filter(|v| !matches!(v, Value::Null))
+            .map(|v| v.display())
+            .collect::<Vec<_>>()
+            .join(sep),
+    )
+}
+
+pub(super) fn replace(args: &[Value]) -> Value {
+    if args.len() < 3 {
+        return Value::Null;
+    }
+
+    match (args[0].as_str(), args[1].as_str(), args[2].as_str()) {
+        (Some(s), Some(from), Some(to)) => Value::str(s.replace(from, to)),
+        _ => Value::Null,
+    }
+}
+
+pub(super) fn regexp_like(args: &[Value]) -> Value {
+    let (Some(s), Some(pat)) = (
+        args.first().and_then(Value::as_str),
+        args.get(1).and_then(Value::as_str),
+    ) else {
+        return Value::Bool(false);
+    };
+    compile_regex(pat)
+        .map(|re| Value::Bool(re.is_match(s)))
+        .unwrap_or(Value::Bool(false))
+}
+
+pub(super) fn regexp_replace(args: &[Value]) -> Value {
+    if args.len() < 3 {
+        return Value::Null;
+    }
+
+    match (args[0].as_str(), args[1].as_str(), args[2].as_str()) {
+        (Some(s), Some(pat), Some(rep)) => compile_regex(pat)
+            .map(|re| Value::str(re.replace_all(s, rep).into_owned()))
+            .unwrap_or(Value::Null),
+        _ => Value::Null,
+    }
+}
+
+pub(super) fn regexp_extract(args: &[Value]) -> Value {
+    let (Some(s), Some(pat)) = (
+        args.first().and_then(Value::as_str),
+        args.get(1).and_then(Value::as_str),
+    ) else {
+        return Value::Null;
+    };
+    let group = args.get(2).and_then(Value::as_i64).unwrap_or(0).max(0) as usize;
+    compile_regex(pat)
+        .and_then(|re| re.captures(s))
+        .and_then(|caps| caps.get(group))
+        .map(|m| Value::str(m.as_str().to_string()))
+        .unwrap_or(Value::Null)
+}
+
+pub(super) fn left(args: &[Value]) -> Value {
+    str_int_fn(args, |chars, n| {
+        chars[..(n.max(0) as usize).min(chars.len())]
+            .iter()
+            .collect()
+    })
+}
+
+pub(super) fn right(args: &[Value]) -> Value {
+    str_int_fn(args, |chars, n| {
+        let n = (n.max(0) as usize).min(chars.len());
+        chars[chars.len() - n..].iter().collect()
+    })
+}
+
+pub(super) fn lpad(args: &[Value]) -> Value {
+    pad_fn(args, true)
+}
+
+pub(super) fn rpad(args: &[Value]) -> Value {
+    pad_fn(args, false)
+}
+
+pub(super) fn reverse(args: &[Value]) -> Value {
+    str_fn(args, |s| s.chars().rev().collect())
+}
+
+pub(super) fn repeat(args: &[Value]) -> Value {
+    if args.len() < 2 {
+        return Value::Null;
+    }
+
+    match (args[0].as_str(), args[1].as_i64()) {
+        (Some(s), Some(n)) => Value::str(s.repeat(n.max(0) as usize)),
+        _ => Value::Null,
+    }
+}
+
+pub(super) fn initcap(args: &[Value]) -> Value {
+    str_fn(args, |s| {
+        s.split(' ')
+            .map(|word| {
+                let mut c = word.chars();
+
+                match c.next() {
+                    Some(first) => {
+                        first.to_uppercase().collect::<String>() + &c.as_str().to_lowercase()
+                    }
+                    None => String::new(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    })
+}
+
+pub(super) fn ascii(args: &[Value]) -> Value {
+    args.first()
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.chars().next())
+        .map(|c| Value::Int(c as i64))
+        .unwrap_or(Value::Null)
+}
+
+pub(super) fn chr(args: &[Value]) -> Value {
+    args.first()
+        .and_then(|v| v.as_i64())
+        .and_then(|n| u32::try_from(n).ok())
+        .and_then(char::from_u32)
+        .map(|c| Value::str(c.to_string()))
+        .unwrap_or(Value::Null)
+}
+
+pub(super) fn instr(args: &[Value]) -> Value {
+    if args.len() < 2 {
+        return Value::Null;
+    }
+
+    match (args[0].as_str(), args[1].as_str()) {
+        (Some(haystack), Some(needle)) => {
+            let hay_chars: Vec<char> = haystack.chars().collect();
+            let needle_chars: Vec<char> = needle.chars().collect();
+
+            if needle_chars.is_empty() {
+                return Value::Int(0);
+            }
+
+            for i in 0..=hay_chars.len().saturating_sub(needle_chars.len()) {
+                if hay_chars[i..i + needle_chars.len()] == needle_chars[..] {
+                    return Value::Int(i as i64 + 1);
+                }
+            }
+
+            Value::Int(0)
+        }
+        _ => Value::Null,
+    }
+}
+
+pub(super) fn split_part(args: &[Value]) -> Value {
+    if args.len() < 3 {
+        return Value::Null;
+    }
+
+    match (args[0].as_str(), args[1].as_str(), args[2].as_i64()) {
+        (Some(s), Some(delim), Some(n)) if n > 0 => s
+            .split(delim)
+            .nth((n - 1) as usize)
+            .map(|p| Value::str(p.to_string()))
+            .unwrap_or(Value::Null),
+        _ => Value::Null,
+    }
+}
+
+pub(super) fn translate(args: &[Value]) -> Value {
+    match args {
+        [Value::Str(s), Value::Str(from), Value::Str(to)] => {
+            let to: Vec<char> = to.chars().collect();
+            let replaced = s
+                .chars()
+                .filter_map(|c| match from.chars().position(|f| f == c) {
+                    Some(i) => to.get(i).copied(),
+                    None => Some(c),
+                });
+            Value::str(replaced.collect::<String>())
+        }
+        _ => Value::Null,
+    }
+}
+
+pub(super) fn octet_length(args: &[Value]) -> Value {
+    args.first()
+        .and_then(Value::as_str)
+        .map_or(Value::Null, |s| Value::Int(s.len() as i64))
+}
+
+pub(super) fn starts_with(args: &[Value]) -> Value {
+    affix_fn(args, |s, a| s.starts_with(a))
+}
+
+pub(super) fn ends_with(args: &[Value]) -> Value {
+    affix_fn(args, |s, a| s.ends_with(a))
+}
+
+fn affix_fn(args: &[Value], f: fn(&str, &str) -> bool) -> Value {
+    match (
+        args.first().and_then(Value::as_str),
+        args.get(1).and_then(Value::as_str),
+    ) {
+        (Some(s), Some(affix)) => Value::Bool(f(s, affix)),
+        _ => Value::Null,
+    }
+}
+
+/// Bounds the padding a `format` specifier can ask for.
+const MAX_FORMAT_WIDTH: usize = 10_000;
+
+/// `%s`, `%d`, `%f`, `%.Nf` and `%%`, with a width and the `-` and `0` flags.
+/// Any other specifier, or a missing argument, gives `NULL`.
+pub(super) fn format_value(args: &[Value]) -> Value {
+    let Some(format) = args.first().and_then(Value::as_str) else {
+        return Value::Null;
+    };
+    let mut rest = args[1..].iter();
+    let mut chars = format.chars().peekable();
+    let mut out = String::new();
+
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+
+        if chars.next_if_eq(&'%').is_some() {
+            out.push('%');
+            continue;
+        }
+
+        let (mut left, mut zero) = (false, false);
+
+        while let Some(flag) = chars.next_if(|c| matches!(c, '-' | '0')) {
+            left |= flag == '-';
+            zero |= flag == '0';
+        }
+
+        let mut number = || {
+            let mut n = 0usize;
+
+            while let Some(d) = chars.peek().and_then(|c| c.to_digit(10)) {
+                n = (n * 10 + d as usize).min(MAX_FORMAT_WIDTH);
+                chars.next();
+            }
+
+            n
+        };
+        let width = number();
+        let precision = chars.next_if_eq(&'.').map(|_| {
+            let mut n = 0usize;
+
+            while let Some(d) = chars.peek().and_then(|c| c.to_digit(10)) {
+                n = (n * 10 + d as usize).min(MAX_FORMAT_WIDTH);
+                chars.next();
+            }
+
+            n
+        });
+        let (Some(kind), Some(value)) = (chars.next(), rest.next()) else {
+            return Value::Null;
+        };
+        let text = match kind {
+            _ if value.is_null() => String::new(),
+            's' => {
+                let text = value.display();
+                precision.map_or_else(|| text.clone(), |p| text.chars().take(p).collect())
+            }
+            'd' | 'i' => match value.as_i64().or_else(|| value.as_f64().map(|f| f as i64)) {
+                Some(n) => n.to_string(),
+                None => return Value::Null,
+            },
+            'f' => match value.as_f64() {
+                Some(f) => format!("{f:.*}", precision.unwrap_or(6)),
+                None => return Value::Null,
+            },
+            _ => return Value::Null,
+        };
+        let pad = width.saturating_sub(text.chars().count());
+
+        if left {
+            out.push_str(&text);
+            out.extend(std::iter::repeat_n(' ', pad));
+        } else if zero && kind != 's' {
+            let (sign, digits) = text.split_at(usize::from(text.starts_with('-')));
+            out.push_str(sign);
+            out.extend(std::iter::repeat_n('0', pad));
+            out.push_str(digits);
+        } else {
+            out.extend(std::iter::repeat_n(' ', pad));
+            out.push_str(&text);
+        }
+    }
+
+    Value::str(out)
+}
+
+fn str_fn(args: &[Value], f: impl Fn(&str) -> String) -> Value {
+    args.first()
+        .and_then(|v| v.as_str())
+        .map(|s| Value::str(f(s)))
+        .unwrap_or(Value::Null)
+}
+
+fn str_int_fn(args: &[Value], f: impl Fn(&[char], i64) -> String) -> Value {
+    if args.len() < 2 {
+        return Value::Null;
+    }
+
+    match (args[0].as_str(), args[1].as_i64()) {
+        (Some(s), Some(n)) => {
+            let chars: Vec<char> = s.chars().collect();
+            Value::str(f(&chars, n))
+        }
+        _ => Value::Null,
+    }
+}
+
+/// Builds the set of characters TRIM/LTRIM/RTRIM should strip, defaulting to
+/// whitespace when no explicit character argument is given.
+fn trim_char_set(args: &[Value], chars_idx: usize) -> Vec<char> {
+    args.get(chars_idx)
+        .and_then(|v| v.as_str())
+        .map(|s| s.chars().collect())
+        .unwrap_or_else(|| vec![' ', '\t', '\n', '\r'])
+}
+
+fn pad_fn(args: &[Value], left: bool) -> Value {
+    if args.len() < 2 {
+        return Value::Null;
+    }
+
+    let s = match args[0].as_str() {
+        Some(s) => s,
+        None => return Value::Null,
+    };
+    let target_len = match args[1].as_i64() {
+        Some(n) => n.max(0) as usize,
+        None => return Value::Null,
+    };
+    let pad_str = args.get(2).and_then(|v| v.as_str()).unwrap_or(" ");
+    let mut chars: Vec<char> = s.chars().collect();
+
+    if chars.len() >= target_len {
+        chars.truncate(target_len);
+        return Value::str(chars.into_iter().collect::<String>());
+    }
+
+    if pad_str.is_empty() {
+        return Value::str(s.to_string());
+    }
+
+    let pad_chars: Vec<char> = pad_str.chars().collect();
+    let needed = target_len - chars.len();
+    let padding: Vec<char> = pad_chars.iter().cycle().take(needed).copied().collect();
+
+    if left {
+        Value::str(padding.into_iter().chain(chars).collect::<String>())
+    } else {
+        chars.extend(padding);
+        Value::str(chars.into_iter().collect::<String>())
+    }
+}

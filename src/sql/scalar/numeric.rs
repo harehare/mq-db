@@ -1,0 +1,207 @@
+//! Math functions.
+
+use crate::sql::value::Value;
+
+pub(super) fn abs(args: &[Value]) -> Value {
+    num_fn(args, |n| n.abs(), |n| n.abs())
+}
+
+pub(super) fn round(args: &[Value]) -> Value {
+    let n = match args.first().and_then(|v| v.as_f64()) {
+        Some(n) => n,
+        None => return Value::Null,
+    };
+    let scale = args.get(1).and_then(|v| v.as_i64()).unwrap_or(0);
+    let factor = 10f64.powi(scale as i32);
+    let result = (n * factor).round() / factor;
+
+    if scale <= 0 {
+        Value::Int(result as i64)
+    } else {
+        Value::Float(result)
+    }
+}
+
+pub(super) fn ceil(args: &[Value]) -> Value {
+    float_fn(args, |n| n.ceil())
+}
+
+pub(super) fn floor(args: &[Value]) -> Value {
+    float_fn(args, |n| n.floor())
+}
+
+pub(super) fn trunc(args: &[Value]) -> Value {
+    let n = match args.first().and_then(|v| v.as_f64()) {
+        Some(n) => n,
+        None => return Value::Null,
+    };
+    let scale = args.get(1).and_then(|v| v.as_i64()).unwrap_or(0);
+    let factor = 10f64.powi(scale as i32);
+    let result = (n * factor).trunc() / factor;
+
+    if scale <= 0 {
+        Value::Int(result as i64)
+    } else {
+        Value::Float(result)
+    }
+}
+
+pub(super) fn modulo(args: &[Value]) -> Value {
+    if args.len() < 2 {
+        return Value::Null;
+    }
+
+    match (&args[0], &args[1]) {
+        (Value::Int(a), Value::Int(b)) if *b != 0 => Value::Int(a % b),
+        _ => match (args[0].as_f64(), args[1].as_f64()) {
+            (Some(a), Some(b)) if b != 0.0 => Value::Float(a % b),
+            _ => Value::Null,
+        },
+    }
+}
+
+pub(super) fn power(args: &[Value]) -> Value {
+    if args.len() < 2 {
+        return Value::Null;
+    }
+
+    match (args[0].as_f64(), args[1].as_f64()) {
+        (Some(a), Some(b)) => Value::Float(a.powf(b)),
+        _ => Value::Null,
+    }
+}
+
+pub(super) fn sqrt(args: &[Value]) -> Value {
+    float_fn(args, |n| n.sqrt())
+}
+
+pub(super) fn sign(args: &[Value]) -> Value {
+    float_fn(args, |n| {
+        if n > 0.0 {
+            1.0
+        } else if n < 0.0 {
+            -1.0
+        } else {
+            0.0
+        }
+    })
+}
+
+pub(super) fn exp(args: &[Value]) -> Value {
+    float_fn(args, |n| n.exp())
+}
+
+pub(super) fn ln(args: &[Value]) -> Value {
+    float_fn(args, |n| n.ln())
+}
+
+pub(super) fn log10(args: &[Value]) -> Value {
+    float_fn(args, |n| n.log10())
+}
+
+pub(super) fn log2(args: &[Value]) -> Value {
+    float_fn(args, |n| n.log2())
+}
+
+pub(super) fn log(args: &[Value]) -> Value {
+    let number = |i: usize| args.get(i).and_then(Value::as_f64);
+    // `log(x)` is base 10; `log(base, x)` as in PostgreSQL and SQLite.
+    match args.len() {
+        1 => number(0).map_or(Value::Null, |x| Value::Float(x.log10())),
+        _ => match (number(0), number(1)) {
+            (Some(base), Some(x)) => Value::Float(x.log(base)),
+            _ => Value::Null,
+        },
+    }
+}
+
+pub(super) fn pi(_: &[Value]) -> Value {
+    Value::Float(std::f64::consts::PI)
+}
+
+pub(super) fn greatest(args: &[Value]) -> Value {
+    args.iter()
+        .filter(|v| !matches!(v, Value::Null))
+        .cloned()
+        .max_by(|a, b| a.cmp_val(b).unwrap_or(std::cmp::Ordering::Equal))
+        .unwrap_or(Value::Null)
+}
+
+pub(super) fn least(args: &[Value]) -> Value {
+    args.iter()
+        .filter(|v| !matches!(v, Value::Null))
+        .cloned()
+        .min_by(|a, b| a.cmp_val(b).unwrap_or(std::cmp::Ordering::Equal))
+        .unwrap_or(Value::Null)
+}
+
+pub(super) fn random(_: &[Value]) -> Value {
+    getrandom::u64().map_or(Value::Null, |n| {
+        // The top 53 bits give a uniform float in [0, 1).
+        Value::Float((n >> 11) as f64 / (1u64 << 53) as f64)
+    })
+}
+
+pub(super) fn cbrt(args: &[Value]) -> Value {
+    float_fn(args, f64::cbrt)
+}
+
+pub(super) fn sin(args: &[Value]) -> Value {
+    float_fn(args, f64::sin)
+}
+
+pub(super) fn cos(args: &[Value]) -> Value {
+    float_fn(args, f64::cos)
+}
+
+pub(super) fn tan(args: &[Value]) -> Value {
+    float_fn(args, f64::tan)
+}
+
+pub(super) fn asin(args: &[Value]) -> Value {
+    float_fn(args, f64::asin)
+}
+
+pub(super) fn acos(args: &[Value]) -> Value {
+    float_fn(args, f64::acos)
+}
+
+pub(super) fn atan(args: &[Value]) -> Value {
+    float_fn(args, f64::atan)
+}
+
+pub(super) fn atan2(args: &[Value]) -> Value {
+    match (
+        args.first().and_then(Value::as_f64),
+        args.get(1).and_then(Value::as_f64),
+    ) {
+        (Some(y), Some(x)) => Value::Float(y.atan2(x)),
+        _ => Value::Null,
+    }
+}
+
+pub(super) fn degrees(args: &[Value]) -> Value {
+    float_fn(args, f64::to_degrees)
+}
+
+pub(super) fn radians(args: &[Value]) -> Value {
+    float_fn(args, f64::to_radians)
+}
+
+fn num_fn(args: &[Value], int_f: impl Fn(i64) -> i64, flt_f: impl Fn(f64) -> f64) -> Value {
+    match args.first() {
+        Some(Value::Int(n)) => Value::Int(int_f(*n)),
+        Some(v) => v
+            .as_f64()
+            .map(|n| Value::Float(flt_f(n)))
+            .unwrap_or(Value::Null),
+        None => Value::Null,
+    }
+}
+
+fn float_fn(args: &[Value], f: impl Fn(f64) -> f64) -> Value {
+    args.first()
+        .and_then(|v| v.as_f64())
+        .map(|n| Value::Float(f(n)))
+        .unwrap_or(Value::Null)
+}
