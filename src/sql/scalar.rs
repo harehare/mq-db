@@ -81,6 +81,26 @@ pub(super) fn is_scalar_name(name: &str) -> bool {
             | "date_add"
             | "date_sub"
             | "strftime"
+            | "json"
+            | "json_array"
+            | "json_object"
+            | "json_valid"
+            | "json_type"
+            | "json_array_length"
+            | "random"
+            | "octet_length"
+            | "starts_with"
+            | "ends_with"
+            | "cbrt"
+            | "sin"
+            | "cos"
+            | "tan"
+            | "asin"
+            | "acos"
+            | "atan"
+            | "atan2"
+            | "degrees"
+            | "radians"
     )
 }
 
@@ -567,8 +587,87 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
             (Some(fmt), Some(date)) => eval_strftime(fmt, date),
             _ => Value::Null,
         },
+        "json" => args
+            .first()
+            .and_then(parse_json)
+            .map_or(Value::Null, |v| Value::str(v.to_string())),
+        "json_array" => Value::str(
+            serde_json::Value::from(args.iter().map(Value::to_json).collect::<Vec<_>>())
+                .to_string(),
+        ),
+        "json_object" => {
+            if !args.len().is_multiple_of(2) {
+                return Value::Null;
+            }
+
+            let object: serde_json::Map<_, _> = args
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| (pair[0].display(), pair[1].to_json()))
+                .collect();
+            Value::str(serde_json::Value::Object(object).to_string())
+        }
+        "json_valid" => match args.first() {
+            None | Some(Value::Null) => Value::Null,
+            Some(v) => Value::Bool(parse_json(v).is_some()),
+        },
+        "json_type" => args.first().and_then(parse_json).map_or(Value::Null, |v| {
+            Value::str(match v {
+                serde_json::Value::Null => "null",
+                serde_json::Value::Bool(_) => "boolean",
+                serde_json::Value::Number(_) => "number",
+                serde_json::Value::String(_) => "string",
+                serde_json::Value::Array(_) => "array",
+                serde_json::Value::Object(_) => "object",
+            })
+        }),
+        "json_array_length" => args
+            .first()
+            .and_then(parse_json)
+            .and_then(|v| v.as_array().map(|a| Value::Int(a.len() as i64)))
+            .unwrap_or(Value::Null),
+        "random" => getrandom::u64().map_or(Value::Null, |n| {
+            // The top 53 bits give a uniform float in [0, 1).
+            Value::Float((n >> 11) as f64 / (1u64 << 53) as f64)
+        }),
+        "octet_length" => args
+            .first()
+            .and_then(Value::as_str)
+            .map_or(Value::Null, |s| Value::Int(s.len() as i64)),
+        "starts_with" | "ends_with" => match (
+            args.first().and_then(Value::as_str),
+            args.get(1).and_then(Value::as_str),
+        ) {
+            (Some(s), Some(affix)) => Value::Bool(if name.eq_ignore_ascii_case("starts_with") {
+                s.starts_with(affix)
+            } else {
+                s.ends_with(affix)
+            }),
+            _ => Value::Null,
+        },
+        "cbrt" => float_fn(args, f64::cbrt),
+        "sin" => float_fn(args, f64::sin),
+        "cos" => float_fn(args, f64::cos),
+        "tan" => float_fn(args, f64::tan),
+        "asin" => float_fn(args, f64::asin),
+        "acos" => float_fn(args, f64::acos),
+        "atan" => float_fn(args, f64::atan),
+        "atan2" => match (
+            args.first().and_then(Value::as_f64),
+            args.get(1).and_then(Value::as_f64),
+        ) {
+            (Some(y), Some(x)) => Value::Float(y.atan2(x)),
+            _ => Value::Null,
+        },
+        "degrees" => float_fn(args, f64::to_degrees),
+        "radians" => float_fn(args, f64::to_radians),
         _ => Value::Null,
     }
+}
+
+fn parse_json(v: &Value) -> Option<serde_json::Value> {
+    serde_json::from_str(v.as_str()?).ok()
 }
 
 fn str_fn(args: &[Value], f: impl Fn(&str) -> String) -> Value {

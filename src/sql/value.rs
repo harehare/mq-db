@@ -16,6 +16,16 @@ impl Value {
     pub fn str(s: impl Into<std::sync::Arc<str>>) -> Value {
         Value::Str(s.into())
     }
+    pub(super) fn to_json(&self) -> serde_json::Value {
+        match self {
+            Value::Str(s) => serde_json::Value::from(&**s),
+            Value::Int(i) => serde_json::Value::from(*i),
+            Value::Float(f) => serde_json::Value::from(*f),
+            Value::Bool(b) => serde_json::Value::from(*b),
+            Value::Null => serde_json::Value::Null,
+        }
+    }
+
     pub fn as_str(&self) -> Option<&str> {
         if let Value::Str(s) = self {
             Some(s)

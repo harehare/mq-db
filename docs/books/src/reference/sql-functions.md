@@ -30,6 +30,16 @@ SELECT mq('.h1 | to_text', content) AS title
 FROM blocks WHERE block_type = 'code' AND lang = 'markdown';
 ```
 
+## JSON
+
+| Function | Description |
+| --- | --- |
+| `json` | Validate and minify JSON text; `NULL` if invalid |
+| `json_array(a, …)` / `json_object(key, value, …)` | Build JSON text. A string argument stays a string, even if it looks like JSON |
+| `json_valid` | Whether the text is JSON |
+| `json_type` | `object`, `array`, `string`, `number`, `boolean` or `null` |
+| `json_array_length` | Number of elements of a JSON array |
+
 ## String
 
 | Function | Description |
@@ -48,6 +58,8 @@ FROM blocks WHERE block_type = 'code' AND lang = 'markdown';
 | `initcap` | Capitalize each word |
 | `ascii` / `chr` | Char ↔ code point |
 | `split_part` | Extract the nth delimiter-separated field |
+| `starts_with` / `ends_with` | Whether a string begins / ends with another |
+| `octet_length` | Length in bytes |
 
 ## Numeric
 
@@ -62,6 +74,10 @@ FROM blocks WHERE block_type = 'code' AND lang = 'markdown';
 | `log` / `log10` / `log2` | Logarithm (1-arg = base 10, 2-arg = custom base) |
 | `sign` | `-1` / `0` / `1` |
 | `pi` | π |
+| `cbrt` | Cube root |
+| `sin` / `cos` / `tan` / `asin` / `acos` / `atan` / `atan2` | Trigonometry, in radians |
+| `degrees` / `radians` | Angle conversion |
+| `random` | Float in `[0, 1)` |
 | `greatest` / `least` | Max / min across arguments (ignoring `NULL`) |
 
 ## Date/Time
@@ -90,3 +106,16 @@ Usable with `GROUP BY`:
 | `count(*)` / `count(DISTINCT col)` | Row / distinct-value count |
 | `min` / `max` / `sum` / `avg` | Standard aggregates |
 | `group_concat` / `string_agg(expr[, sep])` | Concatenate group values (default separator `,`) |
+| `array_agg` | Group values as a JSON array, `NULL`s included; expand it with `UNNEST` |
+| `median` | Median of the numeric values |
+| `stddev` / `stddev_samp` / `stddev_pop` | Standard deviation (sample, sample, population) |
+| `variance` / `var_samp` / `var_pop` | Variance (sample, sample, population) |
+| `bool_and` / `every` / `bool_or` | Whether all / any values are true |
+
+Every aggregate accepts `DISTINCT` and `FILTER (WHERE …)`:
+
+```sql
+SELECT count(*) FILTER (WHERE block_type = 'code') AS code_blocks,
+       array_agg(DISTINCT lang) FILTER (WHERE lang <> '') AS languages
+FROM blocks
+```

@@ -2,12 +2,12 @@ use super::*;
 
 #[rstest::rstest]
 #[case("SELECT no_such_function(1)", "no_such_function()")]
-#[case("SELECT median(x) FROM (VALUES (1)) t(x)", "median()")]
-#[case("SELECT random()", "random()")]
+#[case("SELECT mode(x) FROM (VALUES (1)) t(x)", "mode()")]
 #[case("SELECT row_number()", "without OVER")]
 #[case("SELECT median(x) OVER () FROM (VALUES (1)) t(x)", "median()")]
-#[case("SELECT count(*) FILTER (WHERE false)", "FILTER")]
-#[case("SELECT sum(DISTINCT x) FROM (VALUES (1)) t(x)", "DISTINCT")]
+#[case("SELECT upper('a') FILTER (WHERE true)", "FILTER")]
+#[case("SELECT count(*) FILTER (WHERE true) OVER ()", "FILTER")]
+#[case("SELECT upper(DISTINCT 'a')", "DISTINCT")]
 #[case(
     "SELECT string_agg(x, ',' ORDER BY x) FROM (VALUES ('a')) t(x)",
     "ORDER BY"

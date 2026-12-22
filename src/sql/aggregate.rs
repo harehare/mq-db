@@ -210,7 +210,24 @@ fn is_agg_expr(expr: &Expr) -> bool {
 pub(super) fn is_aggregate_name(name: &str) -> bool {
     matches!(
         name,
-        "count" | "sum" | "min" | "max" | "avg" | "group_concat" | "string_agg"
+        "count"
+            | "sum"
+            | "min"
+            | "max"
+            | "avg"
+            | "group_concat"
+            | "string_agg"
+            | "array_agg"
+            | "median"
+            | "stddev"
+            | "stddev_samp"
+            | "stddev_pop"
+            | "variance"
+            | "var_samp"
+            | "var_pop"
+            | "bool_and"
+            | "bool_or"
+            | "every"
     )
 }
 
@@ -285,6 +302,18 @@ impl<'e> AggArg<'e> {
     }
 }
 
+fn median(values: &[f64]) -> Value {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let mid = sorted.len() / 2;
+
+    match sorted.len() {
+        0 => Value::Null,
+        n if n % 2 == 1 => Value::Float(sorted[mid]),
+        _ => Value::Float((sorted[mid - 1] + sorted[mid]) / 2.0),
+    }
+}
+
 fn empty_f64_sum() -> f64 {
     std::iter::empty::<f64>().sum()
 }
@@ -296,7 +325,22 @@ fn cmp_or_equal(a: &Value, b: &Value) -> std::cmp::Ordering {
 #[derive(Clone)]
 enum Acc {
     Count(i64),
-    CountDistinct(Vec<Value>),
+    // Passes each value to the inner accumulator once.
+    Distinct(Vec<Value>, Box<Acc>),
+    Array(Vec<serde_json::Value>),
+    Median(Vec<f64>),
+    // Welford's running count, mean and sum of squared deviations.
+    Spread {
+        n: usize,
+        mean: f64,
+        m2: f64,
+        sample: bool,
+        sqrt: bool,
+    },
+    Bool {
+        all: bool,
+        value: Option<bool>,
+    },
     Concat(String, String, bool),
     // Float total, plus the exact integer total while every input is an integer.
     Sum(f64, Option<i64>, bool),
@@ -308,15 +352,42 @@ enum Acc {
 
 impl Acc {
     fn new(f: &Function) -> Self {
-        match function_name(f).to_ascii_lowercase().as_str() {
-            "count" if is_distinct(f) => Acc::CountDistinct(Vec::new()),
+        let name = function_name(f).to_ascii_lowercase();
+        let spread = |sample, sqrt| Acc::Spread {
+            n: 0,
+            mean: 0.0,
+            m2: 0.0,
+            sample,
+            sqrt,
+        };
+        let acc = match name.as_str() {
             "count" => Acc::Count(0),
+            "array_agg" => Acc::Array(Vec::new()),
+            "median" => Acc::Median(Vec::new()),
+            "stddev" | "stddev_samp" => spread(true, true),
+            "stddev_pop" => spread(false, true),
+            "variance" | "var_samp" => spread(true, false),
+            "var_pop" => spread(false, false),
+            "bool_and" | "every" => Acc::Bool {
+                all: true,
+                value: None,
+            },
+            "bool_or" => Acc::Bool {
+                all: false,
+                value: None,
+            },
             "group_concat" | "string_agg" => Acc::Concat(String::new(), agg_separator(f), false),
             "sum" => Acc::Sum(empty_f64_sum(), Some(0), false),
             "min" => Acc::Min(None),
             "max" => Acc::Max(None),
             "avg" => Acc::Avg(empty_f64_sum(), 0),
             _ => Acc::Null,
+        };
+
+        if is_distinct(f) {
+            Acc::Distinct(Vec::new(), Box::new(acc))
+        } else {
+            acc
         }
     }
 
@@ -327,9 +398,30 @@ impl Acc {
     fn push(&mut self, v: Value) {
         match self {
             Acc::Count(n) => *n += i64::from(!v.is_null()),
-            Acc::CountDistinct(seen) => {
-                if !matches!(v, Value::Null) && !seen.contains(&v) {
-                    seen.push(v);
+            Acc::Distinct(seen, inner) => {
+                if !seen.contains(&v) {
+                    seen.push(v.clone());
+                    inner.push(v);
+                }
+            }
+            Acc::Array(items) => items.push(v.to_json()),
+            Acc::Median(values) => values.extend(numeric(v).as_f64()),
+            Acc::Spread { n, mean, m2, .. } => {
+                if let Some(x) = numeric(v).as_f64() {
+                    *n += 1;
+                    let delta = x - *mean;
+                    *mean += delta / *n as f64;
+                    *m2 += delta * (x - *mean);
+                }
+            }
+            Acc::Bool { all, value } => {
+                if !v.is_null() {
+                    let truthy = v.is_truthy();
+                    *value = Some(match *value {
+                        Some(seen) if *all => seen && truthy,
+                        Some(seen) => seen || truthy,
+                        None => truthy,
+                    });
                 }
             }
             Acc::Concat(out, sep, any) => {
@@ -382,7 +474,24 @@ impl Acc {
     fn value(&self) -> Value {
         match self {
             Acc::Count(n) => Value::Int(*n),
-            Acc::CountDistinct(seen) => Value::Int(seen.len() as i64),
+            Acc::Distinct(_, inner) => inner.value(),
+            Acc::Array(items) if items.is_empty() => Value::Null,
+            Acc::Array(items) => Value::str(serde_json::Value::from(items.clone()).to_string()),
+            Acc::Median(values) => median(values),
+            Acc::Spread {
+                n,
+                m2,
+                sample,
+                sqrt,
+                ..
+            } => match n.checked_sub(usize::from(*sample)) {
+                Some(dof) if dof > 0 => {
+                    let variance = *m2 / dof as f64;
+                    Value::Float(if *sqrt { variance.sqrt() } else { variance })
+                }
+                _ => Value::Null,
+            },
+            Acc::Bool { value, .. } => value.map_or(Value::Null, Value::Bool),
             Acc::Concat(out, _, _) => Value::str(out.as_str()),
             Acc::Sum(_, _, false) => Value::Null,
             Acc::Sum(_, Some(i), true) => Value::Int(*i),
@@ -616,6 +725,7 @@ struct Group {
 struct Compiled<'p> {
     keys: Vec<CompiledExpr<'p>>,
     args: Vec<AggArg<'p>>,
+    filters: Vec<Option<CompiledExpr<'p>>>,
 }
 
 /// Folds rows into per-group accumulators without keeping the rows.
@@ -648,6 +758,15 @@ impl<'p> Aggregator<'p> {
                 .iter()
                 .map(|f| AggArg::new(f, &row.columns))
                 .collect(),
+            filters: plan
+                .specs
+                .iter()
+                .map(|f| {
+                    f.filter
+                        .as_deref()
+                        .map(|e| CompiledExpr::new(e, &row.columns))
+                })
+                .collect(),
         });
         let idx = if plan.group_by.is_empty() {
             0
@@ -671,7 +790,16 @@ impl<'p> Aggregator<'p> {
         let compiled = self.compiled.as_ref().expect("compiled above");
         let group = &mut self.groups[idx];
 
-        for (acc, arg) in group.accs.iter_mut().zip(&compiled.args) {
+        for ((acc, arg), filter) in group
+            .accs
+            .iter_mut()
+            .zip(&compiled.args)
+            .zip(&compiled.filters)
+        {
+            if filter.as_ref().is_some_and(|f| !f.is_truthy(row)) {
+                continue;
+            }
+
             let v = if acc.needs_arg() {
                 arg.eval(row)
             } else {

@@ -151,6 +151,9 @@ pub(super) fn collect_column_names(expr: &Expr, out: &mut Vec<String>) {
                     }
                 }
             }
+            if let Some(filter) = &f.filter {
+                collect_column_names(filter, out);
+            }
         }
         // Subqueries carry their own, independently-checked scope.
         _ => {}

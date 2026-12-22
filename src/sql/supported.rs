@@ -1,6 +1,7 @@
 //! Rejects SQL the engine would otherwise accept and silently ignore.
 
 use super::aggregate::is_aggregate_name;
+use super::analysis::expr_has_subquery;
 use super::function::function_name;
 use super::scalar::is_scalar_name;
 use super::window::{is_window_aggregate_name, is_window_only_name};
@@ -236,7 +237,13 @@ fn function(f: &Function) -> Check {
         )?;
     }
 
-    reject(f.filter.is_some(), &what("FILTER"))?;
+    if let Some(filter) = &f.filter {
+        reject(
+            f.over.is_some() || !is_aggregate_name(&name),
+            &what("FILTER"),
+        )?;
+        reject(expr_has_subquery(filter), &what("a subquery in FILTER"))?;
+    }
     reject(!f.within_group.is_empty(), &what("WITHIN GROUP"))?;
     reject(f.null_treatment.is_some(), &what("IGNORE / RESPECT NULLS"))?;
     reject(
@@ -251,7 +258,7 @@ fn function(f: &Function) -> Check {
     reject(!list.clauses.is_empty(), &what("ORDER BY / LIMIT"))?;
     reject(
         list.duplicate_treatment == Some(DuplicateTreatment::Distinct)
-            && !(name == "count" && f.over.is_none()),
+            && !(f.over.is_none() && is_aggregate_name(&name)),
         &what("DISTINCT"),
     )?;
     reject(

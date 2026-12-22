@@ -168,6 +168,10 @@ fn substitute_outer_refs(expr: &Expr, outer_row: &Row, own_aliases: &[String]) -
             };
             Expr::Function(Function {
                 args: new_args,
+                filter: f
+                    .filter
+                    .as_ref()
+                    .map(|e| Box::new(substitute_outer_refs(e, outer_row, own_aliases))),
                 ..f.clone()
             })
         }
