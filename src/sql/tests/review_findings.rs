@@ -268,8 +268,9 @@ fn using_keys_stay_in_their_comma_item(
 #[case("SELECT array_agg(x ORDER BY (SELECT -x)) FROM a")]
 #[case("SELECT array_agg((SELECT -a.x)) FROM a")]
 #[case("SELECT sum((SELECT max(y) FROM b WHERE y > a.x)) FROM a")]
+#[case("SELECT x, count(*), (SELECT a.x) FROM a GROUP BY x")]
 #[case("SELECT count(*) FROM a HAVING max((SELECT a.x)) > 0")]
-fn correlated_subqueries_inside_aggregates_are_errors(#[case] sql: &str) {
+fn correlated_subqueries_in_aggregate_queries_are_errors(#[case] sql: &str) {
     let error = store().execute_sql_mut(sql).unwrap_err().to_string();
 
     assert!(error.contains("correlated subquery"), "{sql}: {error}");
@@ -281,4 +282,42 @@ fn correlated_subqueries_inside_aggregates_are_errors(#[case] sql: &str) {
 #[case("SELECT array_agg(x ORDER BY (SELECT max(y) FROM b)) FROM a", "[2.0]")]
 fn uncorrelated_subqueries_in_the_select_list_still_run(#[case] sql: &str, #[case] expected: &str) {
     assert_eq!(rows(&mut store(), sql), [expected], "{sql}");
+}
+
+#[rstest::rstest]
+#[case("SELECT o.k, (SELECT max(n) FROM r WHERE r.k = o.k) FROM r o", &["a,1", "b,9"])]
+#[case("SELECT k, (SELECT max(n) FROM r AS i WHERE i.k = r.k) FROM r LIMIT 1", &["a,1"])]
+#[case("SELECT o.k, (SELECT -o.n) AS neg FROM r o ORDER BY neg", &["b,-9", "a,-1"])]
+#[case("SELECT k, (SELECT -n) FROM r ORDER BY 2", &["b,-9", "a,-1"])]
+#[case("SELECT o.n + (SELECT max(n) FROM r i WHERE i.k = o.k) FROM r o", &["2", "18"])]
+#[case("SELECT o.k, (SELECT (SELECT max(n) FROM r i WHERE i.k = o.k)) FROM r o", &["a,1", "b,9"])]
+#[case(
+    "SELECT o.k, EXISTS (SELECT 1 FROM r i WHERE i.n > o.n) FROM r o",
+    &["a,true", "b,false"]
+)]
+#[case(
+    "WITH c AS (SELECT * FROM r) SELECT o.k, (SELECT n FROM c WHERE c.k = o.k) FROM r o",
+    &["a,1", "b,9"]
+)]
+#[case(
+    "SELECT o.k, (SELECT -o.n), row_number() OVER (ORDER BY o.n DESC) FROM r o ORDER BY o.k",
+    &["a,-1,2", "b,-9,1"]
+)]
+#[case(
+    "SELECT * FROM (SELECT *, (SELECT -o.n) AS neg FROM r o) t",
+    &["a,1,-1", "b,9,-9"]
+)]
+fn correlated_subqueries_in_the_select_list_read_their_row(
+    #[case] sql: &str,
+    #[case] expected: &[&str],
+) {
+    let mut store = store();
+    for setup in [
+        "CREATE TABLE r (k TEXT, n INTEGER)",
+        "INSERT INTO r VALUES ('a', 1), ('b', 9)",
+    ] {
+        store.execute_sql_mut(setup).unwrap();
+    }
+
+    assert_eq!(rows(&mut store, sql), expected, "{sql}");
 }

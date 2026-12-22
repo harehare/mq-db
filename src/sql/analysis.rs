@@ -265,68 +265,86 @@ pub(super) fn expr_has_subquery(expr: &Expr) -> bool {
     expr.visit(&mut FindQuery).is_break()
 }
 
-/// Whether a subquery in `expr` reads a column of the surrounding row: one
-/// qualified by an `outer` alias, or any column if no enclosing subquery has a `FROM`.
+/// The `FROM` clauses of the subqueries around an expression.
+#[derive(Default)]
+pub(super) struct Scopes(Vec<(bool, Vec<String>)>);
+
+impl Scopes {
+    pub(super) fn enter(&mut self, query: &Query) {
+        fn collect(body: &SetExpr, has_from: &mut bool, aliases: &mut Vec<String>) {
+            match body {
+                SetExpr::Select(select) => {
+                    *has_from |= !select.from.is_empty();
+                    aliases.extend(select_own_aliases(select));
+                }
+                SetExpr::SetOperation { left, right, .. } => {
+                    collect(left, has_from, aliases);
+                    collect(right, has_from, aliases);
+                }
+                _ => {}
+            }
+        }
+
+        let (mut has_from, mut aliases) = (false, Vec::new());
+        collect(&query.body, &mut has_from, &mut aliases);
+        self.0.push((has_from, aliases));
+    }
+
+    pub(super) fn leave(&mut self) {
+        self.0.pop();
+    }
+
+    /// The qualifier of `expr` if it names a column that no enclosing subquery
+    /// provides, or an empty one for a bare name with no `FROM` around it.
+    pub(super) fn outer_ref(&self, expr: &Expr) -> Option<String> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let no_from = !self.0.iter().any(|(has_from, _)| *has_from);
+        match expr {
+            Expr::Identifier(_) if no_from => Some(String::new()),
+            Expr::CompoundIdentifier(parts) => {
+                let qualifier = parts[parts.len().saturating_sub(2)].value.to_lowercase();
+                let inner = self.0.iter().any(|(_, a)| a.contains(&qualifier));
+                (!inner).then_some(qualifier)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Whether a subquery in `expr` reads a column of the surrounding row, whose
+/// `FROM` aliases are `outer`.
 pub(super) fn has_correlated_subquery(expr: &Expr, outer: &[String]) -> bool {
     struct Correlated<'o> {
         outer: &'o [String],
-        // The `FROM` aliases of each enclosing subquery.
-        scopes: Vec<Vec<String>>,
-    }
-
-    fn aliases(body: &SetExpr, out: &mut Vec<String>) {
-        match body {
-            SetExpr::Select(select) => out.extend(select_own_aliases(select)),
-            SetExpr::SetOperation { left, right, .. } => {
-                aliases(left, out);
-                aliases(right, out);
-            }
-            _ => {}
-        }
+        scopes: Scopes,
     }
 
     impl Visitor for Correlated<'_> {
         type Break = ();
 
         fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
-            let mut own = Vec::new();
-            aliases(&query.body, &mut own);
-            self.scopes.push(own);
+            self.scopes.enter(query);
             ControlFlow::Continue(())
         }
 
         fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
-            self.scopes.pop();
+            self.scopes.leave();
             ControlFlow::Continue(())
         }
 
         fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
-            if self.scopes.is_empty() {
-                return ControlFlow::Continue(());
-            }
-            let no_from = self.scopes.iter().all(Vec::is_empty);
-            let correlated = match expr {
-                Expr::Identifier(_) => no_from,
-                Expr::CompoundIdentifier(parts) => {
-                    let qualifier = parts[parts.len().saturating_sub(2)].value.to_lowercase();
-                    no_from
-                        || (self.outer.contains(&qualifier)
-                            && !self.scopes.iter().any(|s| s.contains(&qualifier)))
-                }
-                _ => false,
-            };
-
-            if correlated {
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
+            match self.scopes.outer_ref(expr) {
+                Some(q) if q.is_empty() || self.outer.contains(&q) => ControlFlow::Break(()),
+                _ => ControlFlow::Continue(()),
             }
         }
     }
 
     expr.visit(&mut Correlated {
         outer,
-        scopes: Vec::new(),
+        scopes: Scopes::default(),
     })
     .is_break()
 }

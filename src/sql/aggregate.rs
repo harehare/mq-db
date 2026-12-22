@@ -675,7 +675,7 @@ impl Visitor for Collect<'_> {
 }
 
 /// Adds the aggregate calls in `expr`, outside any subquery, to `out`.
-pub(super) fn collect_aggregates(expr: &Expr, out: &mut Vec<Function>) {
+fn collect_aggregates(expr: &Expr, out: &mut Vec<Function>) {
     let _ = expr.visit(&mut Collect(out, 0));
 }
 

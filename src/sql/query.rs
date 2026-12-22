@@ -1,8 +1,7 @@
 //! `SELECT` execution: CTEs, set expressions and subqueries.
 
 use super::aggregate::{
-    AggPlan, Projector, collect_aggregates, group_by_of, has_aggregate, projection_columns,
-    resolve_order_expr_alias,
+    AggPlan, Projector, group_by_of, has_aggregate, projection_columns, resolve_order_expr_alias,
 };
 use super::analysis::ident_value;
 use super::analysis::{
@@ -32,6 +31,7 @@ use super::rewrite::{fold_constants, substitute_outer_refs_query};
 use super::rows::qualified_block_columns;
 use super::value::{Row, Value, ValueKey, resolve_column, row_key};
 use super::window;
+use super::window::HIDDEN_PREFIX;
 use crate::MqdbError;
 use crate::indexes::IndexHint;
 use rustc_hash::FxHashMap;
@@ -339,6 +339,13 @@ fn capped_derived_from(
     };
     **subquery = with_limit(subquery, cap)?;
     Some(twj)
+}
+
+fn projected_expr(item: &SelectItem) -> Option<&Expr> {
+    match item {
+        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e),
+        _ => None,
+    }
 }
 
 struct UsingScope(Vec<String>);
@@ -681,8 +688,15 @@ impl<'a> SqlEngine<'a> {
         };
         let pushdown = self.plan_pushdown(&select.from, where_expr);
         let windowed = window::has_window_or_qualify(select, order_by);
+        // Only correlated subqueries are left in the SELECT list by now.
+        let correlated = select
+            .projection
+            .iter()
+            .filter_map(projected_expr)
+            .any(expr_has_subquery);
         // `DISTINCT ON` needs every row sorted before it picks any.
-        let streaming = !windowed && !matches!(select.distinct, Some(Distinct::On(_)));
+        let streaming =
+            !windowed && !correlated && !matches!(select.distinct, Some(Distinct::On(_)));
         if streaming
             && let Some(prefix) = self.streamable_blocks_prefix(select)
             && let Some(out) = self.select_blocks_streaming(
@@ -801,6 +815,12 @@ impl<'a> SqlEngine<'a> {
             });
         }
 
+        let mut known_columns = known_columns;
+        let bound = correlated
+            .then(|| self.bind_projection_subqueries(select, &mut rows, &mut known_columns))
+            .transpose()?;
+        let select = bound.as_ref().unwrap_or(select);
+
         // 3. WINDOW / QUALIFY, then PROJECT / GROUP / ORDER / LIMIT
         if windowed {
             if has_aggregate(&select.projection) || !group_by_of(select).is_empty() {
@@ -837,7 +857,8 @@ impl<'a> SqlEngine<'a> {
     }
 
     /// `select` with each uncorrelated subquery in its SELECT list and `HAVING`
-    /// replaced by its value, or `None` when there are none.
+    /// replaced by its value, or `None` when there are none. Correlated ones are
+    /// left for [`bind_projection_subqueries`](Self::bind_projection_subqueries).
     fn resolve_projection_subqueries(&self, select: &Select) -> Result<Option<Select>, MqdbError> {
         let in_projection = select.projection.iter().any(|item| match item {
             SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
@@ -851,49 +872,121 @@ impl<'a> SqlEngine<'a> {
             return Ok(None);
         }
 
-        // These are resolved once, before there is a row to aggregate.
         let outer = select_own_aliases(select);
-        let items = select.projection.iter().filter_map(|item| match item {
-            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e),
-            _ => None,
-        });
-        let mut calls = Vec::new();
-        for e in items.chain(&select.having) {
-            collect_aggregates(e, &mut calls);
-        }
-        if calls
-            .into_iter()
-            .any(|f| has_correlated_subquery(&Expr::Function(f), &outer))
+        let correlated = |e: &Expr| has_correlated_subquery(e, &outer);
+        let aggregated = has_aggregate(&select.projection)
+            || select.having.is_some()
+            || !group_by_of(select).is_empty();
+        if aggregated
+            && select
+                .projection
+                .iter()
+                .filter_map(projected_expr)
+                .chain(&select.having)
+                .any(correlated)
         {
             return Err(MqdbError::SqlExec(
-                "unsupported: a correlated subquery inside an aggregate".into(),
+                "unsupported: a correlated subquery in an aggregate query".into(),
             ));
         }
 
+        let mut changed = false;
         let mut resolved = select.clone();
         if let Some(having) = &mut resolved.having
             && in_having
         {
             *having = self.resolve_subqueries(having, None)?;
+            changed = true;
         }
         for item in &mut resolved.projection {
             match item {
-                SelectItem::UnnamedExpr(e) if expr_has_subquery(e) => {
+                SelectItem::UnnamedExpr(e) if expr_has_subquery(e) && !correlated(e) => {
                     // Keep the subquery text as the column name, as before resolving.
                     let alias = Ident::new(e.to_string());
                     *item = SelectItem::ExprWithAlias {
                         expr: self.resolve_subqueries(e, None)?,
                         alias,
                     };
+                    changed = true;
                 }
-                SelectItem::ExprWithAlias { expr, .. } if expr_has_subquery(expr) => {
+                SelectItem::ExprWithAlias { expr, .. }
+                    if expr_has_subquery(expr) && !correlated(expr) =>
+                {
                     *expr = self.resolve_subqueries(expr, None)?;
+                    changed = true;
                 }
                 _ => {}
             }
         }
 
-        Ok(Some(resolved))
+        Ok(changed.then_some(resolved))
+    }
+
+    /// Evaluates each correlated subquery item once per row into a hidden column,
+    /// and returns `select` reading those columns.
+    fn bind_projection_subqueries(
+        &self,
+        select: &Select,
+        rows: &mut [Row],
+        known_columns: &mut Vec<String>,
+    ) -> Result<Select, MqdbError> {
+        let mut bound = select.clone();
+        let mut names = Vec::new();
+        let mut exprs = Vec::new();
+
+        for (i, item) in bound.projection.iter_mut().enumerate() {
+            let Some(expr) = projected_expr(item)
+                .filter(|e| expr_has_subquery(e))
+                .cloned()
+            else {
+                continue;
+            };
+            let alias = match &*item {
+                SelectItem::ExprWithAlias { alias, .. } => alias.clone(),
+                _ => Ident::new(expr.to_string()),
+            };
+            let name = format!("{HIDDEN_PREFIX}sub{i}");
+            *item = SelectItem::ExprWithAlias {
+                expr: Expr::Identifier(Ident::new(name.clone())),
+                alias,
+            };
+            names.push(name);
+            exprs.push(expr);
+        }
+
+        if rows.is_empty() {
+            // No row will run them, so an unknown table would go unreported.
+            let mut subqueries = Vec::new();
+            for e in &exprs {
+                collect_subqueries(e, &mut subqueries);
+            }
+            let mut ctes = Vec::new();
+
+            for q in subqueries {
+                self.check_query_relations(q, &mut ctes)?;
+            }
+        }
+        if !known_columns.is_empty() {
+            known_columns.extend(names.iter().cloned());
+        }
+
+        let mut columns: Option<Arc<[String]>> = None;
+        for row in rows {
+            limits::check()?;
+            let values = exprs
+                .iter()
+                .map(|e| {
+                    let resolved = self.resolve_subqueries(e, Some(row))?;
+                    Ok(eval_once(&fold_constants(&resolved), row))
+                })
+                .collect::<Result<Vec<_>, MqdbError>>()?;
+            row.values.extend(values);
+            row.columns = Arc::clone(
+                columns.get_or_insert_with(|| row.columns.iter().chain(&names).cloned().collect()),
+            );
+        }
+
+        Ok(bound)
     }
 
     /// Qualified columns of a `CREATE TABLE` table that is the whole FROM

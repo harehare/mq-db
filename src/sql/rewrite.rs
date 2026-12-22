@@ -1,248 +1,61 @@
 //! Expression rewriting: outer-reference substitution and constant folding.
 
-use super::analysis::{select_own_aliases, value_to_expr};
+use super::analysis::{Scopes, value_to_expr};
 use super::compiled::eval_const;
 use super::value::Row;
-use sqlparser::ast::{
-    CaseWhen, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, InTarget, Query,
-    SelectItem, SetExpr, TableFactor,
-};
+use sqlparser::ast::{Expr, InTarget, Query, VisitMut, VisitorMut};
+use std::ops::ControlFlow;
 
 /// Replaces `<alias>.<column>` with values from `outer_row` for aliases not
 /// bound locally. Unqualified names are left alone.
-fn substitute_outer_refs(expr: &Expr, outer_row: &Row, own_aliases: &[String]) -> Expr {
-    if let Some(r) = super::analysis::map_null_safe_operands(expr, &mut |e| {
-        Ok::<_, std::convert::Infallible>(substitute_outer_refs(e, outer_row, own_aliases))
-    }) {
-        return r.unwrap_or_else(|e| match e {});
-    }
-    match expr {
-        Expr::CompoundIdentifier(parts) => {
-            let alias = parts
-                .first()
-                .map(|i| i.value.to_lowercase())
-                .unwrap_or_default();
-            if own_aliases.contains(&alias) {
-                return expr.clone();
-            }
-
-            let full = parts
-                .iter()
-                .map(|i| i.value.as_str())
-                .collect::<Vec<_>>()
-                .join(".");
-            match outer_row.get(&full) {
-                Some(v) => value_to_expr(v),
-                None => expr.clone(),
-            }
-        }
-        Expr::BinaryOp { left, op, right } => Expr::BinaryOp {
-            left: Box::new(substitute_outer_refs(left, outer_row, own_aliases)),
-            op: op.clone(),
-            right: Box::new(substitute_outer_refs(right, outer_row, own_aliases)),
-        },
-        Expr::UnaryOp { op, expr } => Expr::UnaryOp {
-            op: *op,
-            expr: Box::new(substitute_outer_refs(expr, outer_row, own_aliases)),
-        },
-        Expr::Nested(inner) => Expr::Nested(Box::new(substitute_outer_refs(
-            inner,
-            outer_row,
-            own_aliases,
-        ))),
-        Expr::IsNull(inner) => Expr::IsNull(Box::new(substitute_outer_refs(
-            inner,
-            outer_row,
-            own_aliases,
-        ))),
-        Expr::IsNotNull(inner) => Expr::IsNotNull(Box::new(substitute_outer_refs(
-            inner,
-            outer_row,
-            own_aliases,
-        ))),
-        Expr::In {
-            expr,
-            target: InTarget::List(list),
-            negated,
-            global,
-        } => Expr::In {
-            expr: Box::new(substitute_outer_refs(expr, outer_row, own_aliases)),
-            target: InTarget::List(
-                list.iter()
-                    .map(|e| substitute_outer_refs(e, outer_row, own_aliases))
-                    .collect(),
-            ),
-            negated: *negated,
-            global: *global,
-        },
-        Expr::Between {
-            expr,
-            negated,
-            low,
-            high,
-        } => Expr::Between {
-            expr: Box::new(substitute_outer_refs(expr, outer_row, own_aliases)),
-            negated: *negated,
-            low: Box::new(substitute_outer_refs(low, outer_row, own_aliases)),
-            high: Box::new(substitute_outer_refs(high, outer_row, own_aliases)),
-        },
-        Expr::Like {
-            negated,
-            any,
-            expr,
-            pattern,
-            escape_char,
-        } => Expr::Like {
-            negated: *negated,
-            any: *any,
-            expr: Box::new(substitute_outer_refs(expr, outer_row, own_aliases)),
-            pattern: Box::new(substitute_outer_refs(pattern, outer_row, own_aliases)),
-            escape_char: escape_char.clone(),
-        },
-        Expr::RLike {
-            negated,
-            expr,
-            pattern,
-            regexp,
-        } => Expr::RLike {
-            negated: *negated,
-            expr: Box::new(substitute_outer_refs(expr, outer_row, own_aliases)),
-            pattern: Box::new(substitute_outer_refs(pattern, outer_row, own_aliases)),
-            regexp: *regexp,
-        },
-        Expr::Cast {
-            kind,
-            expr,
-            data_type,
-            format,
-        } => Expr::Cast {
-            kind: kind.clone(),
-            expr: Box::new(substitute_outer_refs(expr, outer_row, own_aliases)),
-            data_type: data_type.clone(),
-            format: format.clone(),
-        },
-        Expr::Case {
-            case_token,
-            end_token,
-            operand,
-            conditions,
-            else_result,
-        } => Expr::Case {
-            case_token: case_token.clone(),
-            end_token: end_token.clone(),
-            operand: operand
-                .as_ref()
-                .map(|e| Box::new(substitute_outer_refs(e, outer_row, own_aliases))),
-            conditions: conditions
-                .iter()
-                .map(|w| CaseWhen {
-                    condition: substitute_outer_refs(&w.condition, outer_row, own_aliases),
-                    result: substitute_outer_refs(&w.result, outer_row, own_aliases),
-                })
-                .collect(),
-            else_result: else_result
-                .as_ref()
-                .map(|e| Box::new(substitute_outer_refs(e, outer_row, own_aliases))),
-        },
-        Expr::Function(f) => {
-            let new_args = match &f.args {
-                FunctionArguments::List(al) => {
-                    let args =
-                        al.args
-                            .iter()
-                            .map(|a| match a {
-                                FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => {
-                                    FunctionArg::Unnamed(FunctionArgExpr::Expr(
-                                        substitute_outer_refs(e, outer_row, own_aliases),
-                                    ))
-                                }
-                                other => other.clone(),
-                            })
-                            .collect();
-                    FunctionArguments::List(sqlparser::ast::FunctionArgumentList {
-                        args,
-                        ..al.clone()
-                    })
-                }
-                other => other.clone(),
-            };
-            Expr::Function(Function {
-                args: new_args,
-                filter: f
-                    .filter
-                    .as_ref()
-                    .map(|e| Box::new(substitute_outer_refs(e, outer_row, own_aliases))),
-                ..f.clone()
-            })
-        }
-        other => other.clone(),
-    }
-}
-
-/// Binds outer references in a correlated subquery. Only plain `SELECT` bodies
-/// are rewritten.
+/// Binds outer references in a correlated subquery to `outer_row`.
 pub(super) fn substitute_outer_refs_query(query: &Query, outer_row: &Row) -> Query {
-    let SetExpr::Select(select) = query.body.as_ref() else {
-        return query.clone();
-    };
-    let own_aliases = select_own_aliases(select);
-    let mut new_select = select.clone();
-
-    if let Some(sel) = &select.selection {
-        new_select.selection = Some(substitute_outer_refs(sel, outer_row, &own_aliases));
+    struct Bind<'r> {
+        outer_row: &'r Row,
+        scopes: Scopes,
     }
 
-    if let Some(h) = &select.having {
-        new_select.having = Some(substitute_outer_refs(h, outer_row, &own_aliases));
-    }
+    impl VisitorMut for Bind<'_> {
+        type Break = ();
 
-    new_select.projection = select
-        .projection
-        .iter()
-        .map(|item| match item {
-            SelectItem::UnnamedExpr(e) => {
-                SelectItem::UnnamedExpr(substitute_outer_refs(e, outer_row, &own_aliases))
+        fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+            self.scopes.enter(query);
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+            self.scopes.leave();
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            if self.scopes.outer_ref(expr).is_some() {
+                let name = match expr {
+                    Expr::Identifier(i) => i.value.clone(),
+                    Expr::CompoundIdentifier(parts) => parts
+                        .iter()
+                        .map(|i| i.value.as_str())
+                        .collect::<Vec<_>>()
+                        .join("."),
+                    _ => return ControlFlow::Continue(()),
+                };
+                if let Some(v) = self.outer_row.get(&name) {
+                    *expr = value_to_expr(v);
+                }
             }
-            SelectItem::ExprWithAlias { expr, alias } => SelectItem::ExprWithAlias {
-                expr: substitute_outer_refs(expr, outer_row, &own_aliases),
-                alias: alias.clone(),
-            },
-            other => other.clone(),
-        })
-        .collect();
-    // A lateral `UNNEST(outer.col)` in FROM is correlated too.
-    for twj in &mut new_select.from {
-        substitute_in_unnest(&mut twj.relation, outer_row, &own_aliases);
-
-        for join in &mut twj.joins {
-            substitute_in_unnest(&mut join.relation, outer_row, &own_aliases);
+            ControlFlow::Continue(())
         }
     }
 
-    let mut new_query = query.clone();
-    new_query.body = Box::new(SetExpr::Select(new_select));
-    new_query
-}
-
-fn substitute_in_unnest(factor: &mut TableFactor, outer_row: &Row, own_aliases: &[String]) {
-    let exprs: Vec<&mut Expr> = match factor {
-        TableFactor::UNNEST { array_exprs, .. } => array_exprs.iter_mut().collect(),
-        TableFactor::Table {
-            args: Some(args), ..
-        } => args
-            .args
-            .iter_mut()
-            .filter_map(|a| match a {
-                FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
-    };
-
-    for e in exprs {
-        *e = substitute_outer_refs(e, outer_row, own_aliases);
-    }
+    let mut bound = query.clone();
+    let _ = VisitMut::visit(
+        &mut bound,
+        &mut Bind {
+            outer_row,
+            scopes: Scopes::default(),
+        },
+    );
+    bound
 }
 
 fn is_constant_expr(expr: &Expr) -> bool {
