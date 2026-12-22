@@ -47,6 +47,14 @@ impl DocumentStore {
         path: &Path,
         write_lock_held: bool,
     ) -> Result<Replacement, MqdbError> {
+        // `add_str` accepts documents too large to encode.
+        for doc in &self.documents {
+            super::ingest::check_document_encodable(doc).map_err(|e| match &doc.path {
+                Some(p) => MqdbError::Storage(format!("{}: {e}", p.display())),
+                None => e,
+            })?;
+        }
+
         // Lock the sidecar for build and publish, unless this store already holds it.
         let save_lock = {
             let guard = self.storage.lock().unwrap();
