@@ -34,10 +34,10 @@ use crate::MqdbError;
 use crate::indexes::IndexHint;
 use rustc_hash::FxHashMap;
 use sqlparser::ast::{
-    CaseWhen, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, InTarget,
-    JoinConstraint, JoinOperator, LimitClause, OrderByExpr, OrderByKind, Query, Select, SelectItem,
-    SetExpr, SetOperator, SetQuantifier, TableFactor, TableWithJoins, Value as SqlValue, Values,
-    visit_expressions_mut,
+    CaseWhen, Distinct, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident,
+    InTarget, JoinConstraint, JoinOperator, LimitClause, OrderByExpr, OrderByKind, Query, Select,
+    SelectItem, SetExpr, SetOperator, SetQuantifier, TableFactor, TableWithJoins,
+    Value as SqlValue, Values, visit_expressions_mut,
 };
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -679,7 +679,9 @@ impl<'a> SqlEngine<'a> {
         };
         let pushdown = self.plan_pushdown(&select.from, where_expr);
         let windowed = window::has_window_or_qualify(select, order_by);
-        if !windowed
+        // `DISTINCT ON` needs every row sorted before it picks any.
+        let streaming = !windowed && !matches!(select.distinct, Some(Distinct::On(_)));
+        if streaming
             && let Some(prefix) = self.streamable_blocks_prefix(select)
             && let Some(out) = self.select_blocks_streaming(
                 select,
@@ -693,7 +695,7 @@ impl<'a> SqlEngine<'a> {
         {
             return Ok(out);
         }
-        if !windowed
+        if streaming
             && let Some(out) =
                 self.select_limited_streaming(select, pushdown.as_ref(), order_by, limit, offset)?
         {

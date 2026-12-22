@@ -4,6 +4,20 @@
 
 mq-db runs standard `SELECT` statements: `WHERE`, `JOIN` (inner, left, right, full, cross, with `ON`, `USING` or `NATURAL`), `GROUP BY` / `HAVING`, `ORDER BY`, `LIMIT` / `OFFSET`, `DISTINCT`, `UNION` / `INTERSECT` / `EXCEPT`, subqueries and [CTEs](cte.md). This page covers the parts that go beyond that, plus how values are typed. The examples run against the [sample handbook](../cookbook/index.md#the-sample-handbook).
 
+## `DISTINCT ON`
+
+`SELECT DISTINCT ON (expr, …)` keeps the first row of each value of the expressions, in `ORDER BY` order. Start the `ORDER BY` with the same expressions, then add what decides which row wins:
+
+```sql
+-- The first heading of each document
+SELECT DISTINCT ON (document_id) document_id, content
+FROM blocks
+WHERE block_type = 'heading'
+ORDER BY document_id, pre
+```
+
+It cannot be combined with `GROUP BY` or aggregates.
+
 ## Unsupported SQL
 
 A clause, operator or function that mq-db does not implement is an error (`unsupported: ...`), not ignored.

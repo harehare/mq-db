@@ -8,11 +8,6 @@ use super::*;
 #[case("SELECT upper('a') FILTER (WHERE true)", "FILTER")]
 #[case("SELECT count(*) FILTER (WHERE true) OVER ()", "FILTER")]
 #[case("SELECT upper(DISTINCT 'a')", "DISTINCT")]
-#[case(
-    "SELECT string_agg(x, ',' ORDER BY x) FROM (VALUES ('a')) t(x)",
-    "ORDER BY"
-)]
-#[case("SELECT DISTINCT ON (id) id FROM documents", "DISTINCT ON")]
 #[case("SELECT TOP 1 id FROM documents", "TOP")]
 #[case("SELECT id FROM documents FETCH FIRST 1 ROWS ONLY", "FETCH")]
 #[case("SELECT id FROM documents FOR UPDATE", "FOR UPDATE")]

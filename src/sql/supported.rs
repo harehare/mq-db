@@ -1,5 +1,6 @@
 //! Rejects SQL the engine would otherwise accept and silently ignore.
 
+use super::aggregate::has_aggregate;
 use super::aggregate::is_aggregate_name;
 use super::analysis::expr_has_subquery;
 use super::expand::is_expansion;
@@ -10,10 +11,10 @@ use crate::MqdbError;
 use sqlparser::ast::helpers::stmt_create_table::CreateTableBuilder;
 use sqlparser::ast::{
     BinaryOperator, ColumnOption, CreateTable, CreateView, Delete, Distinct, DuplicateTreatment,
-    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, InTarget, Insert,
-    JoinOperator, LimitClause, OrderByKind, Query, Select, SelectFlavor, SelectItem, SetExpr,
-    SetQuantifier, Statement, TableConstraint, TableFactor, UnaryOperator, Update, Visit, Visitor,
-    WildcardAdditionalOptions,
+    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments,
+    GroupByExpr, InTarget, Insert, JoinOperator, LimitClause, OrderByKind, Query, Select,
+    SelectFlavor, SelectItem, SetExpr, SetQuantifier, Statement, TableConstraint, TableFactor,
+    UnaryOperator, Update, Visit, Visitor, WildcardAdditionalOptions,
 };
 use std::ops::ControlFlow;
 
@@ -260,7 +261,22 @@ fn function(f: &Function) -> Check {
         return ControlFlow::Continue(());
     };
 
-    reject(!list.clauses.is_empty(), &what("ORDER BY / LIMIT"))?;
+    let ordered = matches!(
+        name.as_str(),
+        "string_agg"
+            | "group_concat"
+            | "array_agg"
+            | "json_agg"
+            | "json_group_array"
+            | "json_object_agg"
+            | "json_group_object"
+    );
+    reject(
+        !list.clauses.iter().all(|c| {
+            ordered && f.over.is_none() && matches!(c, FunctionArgumentClause::OrderBy(_))
+        }),
+        &what("ORDER BY / LIMIT"),
+    )?;
     reject(
         list.duplicate_treatment == Some(DuplicateTreatment::Distinct)
             && !(f.over.is_none() && is_aggregate_name(&name)),
@@ -302,10 +318,13 @@ fn set_expr(body: &SetExpr) -> Check {
 }
 
 fn select(s: &Select) -> Check {
-    reject(
-        matches!(s.distinct, Some(Distinct::On(_))),
-        "SELECT DISTINCT ON",
-    )?;
+    if matches!(s.distinct, Some(Distinct::On(_))) {
+        let grouped = !matches!(&s.group_by, GroupByExpr::Expressions(e, _) if e.is_empty());
+        reject(
+            grouped || has_aggregate(&s.projection),
+            "DISTINCT ON with aggregates",
+        )?;
+    }
     reject(s.select_modifiers.is_some(), "SELECT modifiers")?;
     reject(s.top.is_some(), "TOP (use LIMIT)")?;
     reject(s.exclude.is_some(), "EXCLUDE")?;

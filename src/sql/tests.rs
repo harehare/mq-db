@@ -20,6 +20,7 @@ mod pruning;
 mod pushdown;
 mod select;
 mod subquery;
+mod syntax;
 mod table_functions;
 mod table_nulls;
 mod transaction;

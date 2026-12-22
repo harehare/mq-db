@@ -10,6 +10,7 @@ use super::limits;
 use super::output::QueryOutput;
 use super::result_ops::{
     SortDir, apply_limit_offset, apply_order_by_exprs, expr_structurally_eq, limit_offset_counts,
+    sorted_order,
 };
 use super::value::eval_sql_value;
 use super::value::numeric;
@@ -18,9 +19,9 @@ use super::window::HIDDEN_PREFIX;
 use crate::MqdbError;
 use rustc_hash::FxHashMap;
 use sqlparser::ast::{
-    DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
-    GroupByExpr, OrderByExpr, OrderByKind, Query, Select, SelectItem,
-    SelectItemQualifiedWildcardKind, Visit, VisitMut, Visitor, VisitorMut,
+    Distinct, DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr,
+    FunctionArgumentClause, FunctionArguments, GroupByExpr, OrderByExpr, OrderByKind, Query,
+    Select, SelectItem, SelectItemQualifiedWildcardKind, Visit, VisitMut, Visitor, VisitorMut,
 };
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -368,6 +369,27 @@ enum Acc {
     Max(Option<Value>),
     Avg(f64, usize),
     Null,
+    // Holds back `(ORDER BY keys, argument, second argument)` until all are in.
+    Ordered {
+        dirs: Vec<SortDir>,
+        keys: Vec<Value>,
+        args: Vec<(Value, Option<Value>)>,
+        inner: Box<Acc>,
+    },
+}
+
+/// The `ORDER BY` written inside an aggregate's parentheses.
+fn agg_order_by(f: &Function) -> &[OrderByExpr] {
+    let FunctionArguments::List(list) = &f.args else {
+        return &[];
+    };
+    list.clauses
+        .iter()
+        .find_map(|c| match c {
+            FunctionArgumentClause::OrderBy(exprs) => Some(exprs.as_slice()),
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 impl Acc {
@@ -405,10 +427,22 @@ impl Acc {
             _ => Acc::Null,
         };
 
-        if is_distinct(f) {
+        let acc = if is_distinct(f) {
             Acc::Distinct(Vec::new(), Box::new(acc))
         } else {
             acc
+        };
+        let order_by = agg_order_by(f);
+
+        if order_by.is_empty() {
+            acc
+        } else {
+            Acc::Ordered {
+                dirs: order_by.iter().map(SortDir::new).collect(),
+                keys: Vec::new(),
+                args: Vec::new(),
+                inner: Box::new(acc),
+            }
         }
     }
 
@@ -491,6 +525,8 @@ impl Acc {
                 }
             }
             Acc::Null => {}
+            // Fed through `push_ordered`.
+            Acc::Ordered { .. } => {}
         }
     }
 
@@ -502,6 +538,13 @@ impl Acc {
             }
             Acc::Distinct(_, inner) => inner.push_pair(key, value),
             _ => {}
+        }
+    }
+
+    fn push_ordered(&mut self, sort_keys: Vec<Value>, arg: Value, second: Option<Value>) {
+        if let Acc::Ordered { keys, args, .. } = self {
+            keys.extend(sort_keys);
+            args.push((arg, second));
         }
     }
 
@@ -536,6 +579,23 @@ impl Acc {
             Acc::Avg(_, 0) => Value::Null,
             Acc::Avg(sum, n) => Value::Float(*sum / *n as f64),
             Acc::Null => Value::Null,
+            Acc::Ordered {
+                dirs,
+                keys,
+                args,
+                inner,
+            } => {
+                let mut acc = inner.clone();
+
+                for i in sorted_order(keys, dirs, args.len(), None) {
+                    match &args[i] {
+                        (key, Some(value)) => acc.push_pair(key.clone(), value.clone()),
+                        (arg, None) => acc.push(arg.clone()),
+                    }
+                }
+
+                acc.value()
+            }
         }
     }
 }
@@ -761,6 +821,7 @@ struct Group {
 struct Compiled<'p> {
     keys: Vec<CompiledExpr<'p>>,
     args: Vec<AggArg<'p>>,
+    orders: Vec<Vec<CompiledExpr<'p>>>,
     filters: Vec<Option<CompiledExpr<'p>>>,
 }
 
@@ -794,6 +855,16 @@ impl<'p> Aggregator<'p> {
                 .iter()
                 .map(|f| AggArg::new(f, &row.columns))
                 .collect(),
+            orders: plan
+                .specs
+                .iter()
+                .map(|f| {
+                    agg_order_by(f)
+                        .iter()
+                        .map(|o| CompiledExpr::new(&o.expr, &row.columns))
+                        .collect()
+                })
+                .collect(),
             filters: plan
                 .specs
                 .iter()
@@ -826,13 +897,25 @@ impl<'p> Aggregator<'p> {
         let compiled = self.compiled.as_ref().expect("compiled above");
         let group = &mut self.groups[idx];
 
-        for ((acc, arg), filter) in group
+        for (((acc, arg), order), filter) in group
             .accs
             .iter_mut()
             .zip(&compiled.args)
+            .zip(&compiled.orders)
             .zip(&compiled.filters)
         {
             if filter.as_ref().is_some_and(|f| !f.is_truthy(row)) {
+                continue;
+            }
+
+            if !order.is_empty() {
+                let keys = order.iter().map(|e| e.eval(row)).collect();
+                match arg {
+                    AggArg::Pair(key, value) => {
+                        acc.push_ordered(keys, key.eval(row), Some(value.eval(row)));
+                    }
+                    _ => acc.push_ordered(keys, arg.eval(row), None),
+                }
                 continue;
             }
 
@@ -938,6 +1021,23 @@ pub(super) fn resolve_order_expr_alias(expr: &Expr, projection: &[SelectItem]) -
     expr.clone()
 }
 
+/// `DISTINCT ON`: the first row, in the current order, of each value of `exprs`.
+fn keep_first_per_key(rows: &mut Vec<Row>, exprs: &[Expr]) {
+    let Some(first) = rows.first() else {
+        return;
+    };
+    let columns = Arc::clone(&first.columns);
+    let compiled: Vec<CompiledExpr> = exprs
+        .iter()
+        .map(|e| CompiledExpr::new(e, &columns))
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    rows.retain(|row| {
+        let key: Vec<Value> = compiled.iter().map(|c| c.eval(row)).collect();
+        seen.insert(row_key(&key))
+    });
+}
+
 fn is_distinct(f: &Function) -> bool {
     matches!(
         &f.args,
@@ -981,7 +1081,11 @@ impl<'a> SqlEngine<'a> {
 
         let columns = projection_columns(&select.projection, rows.first(), known_columns);
         let mut rows = rows;
-        let distinct = select.distinct.is_some();
+        let distinct_on = match &select.distinct {
+            Some(Distinct::On(exprs)) => exprs.as_slice(),
+            _ => &[],
+        };
+        let distinct = select.distinct.is_some() && distinct_on.is_empty();
         let (skip, take) = limit_offset_counts(limit, offset);
 
         // A plain identifier may name a SELECT alias.
@@ -1001,8 +1105,25 @@ impl<'a> SqlEngine<'a> {
                 }
             }
 
-            let keep = take.filter(|_| !distinct).map(|t| t.saturating_add(skip));
+            // Rows that `DISTINCT` will drop must not count towards the limit.
+            let keep = take
+                .filter(|_| select.distinct.is_none())
+                .map(|t| t.saturating_add(skip));
             apply_order_by_exprs(&mut rows, &resolved, keep);
+        }
+
+        if !distinct_on.is_empty() {
+            let resolved: Vec<Expr> = distinct_on
+                .iter()
+                .map(|e| resolve_order_expr_alias(e, &select.projection))
+                .collect();
+            if !known_columns.is_empty() {
+                for e in &resolved {
+                    validate_expr_columns(e, known_columns)?;
+                }
+            }
+
+            keep_first_per_key(&mut rows, &resolved);
         }
 
         let project = |rows: Vec<Row>| -> Vec<Vec<Value>> {

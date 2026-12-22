@@ -123,6 +123,8 @@ Usable with `GROUP BY`:
 | `variance` / `var_samp` / `var_pop` | Variance (sample, sample, population) |
 | `bool_and` / `every` / `bool_or` | Whether all / any values are true |
 
+`group_concat`, `string_agg`, `array_agg` and the JSON aggregates take an `ORDER BY` inside the parentheses, which fixes the order of their input: `string_agg(content, ' > ' ORDER BY pre)`.
+
 Every aggregate accepts `DISTINCT` and `FILTER (WHERE …)`:
 
 ```sql
