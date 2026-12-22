@@ -158,7 +158,7 @@ pub(super) fn group_by_of(select: &Select) -> Vec<Expr> {
                 .iter()
                 .filter_map(|item| match item {
                     SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }
-                        if !is_agg_expr(e) && !matches!(e, Expr::Value(_)) =>
+                        if !contains_aggregate(e) && !matches!(e, Expr::Value(_)) =>
                     {
                         Some(e.clone())
                     }
@@ -187,9 +187,17 @@ fn projection_ordinal(expr: &Expr, projection: &[SelectItem]) -> Option<Expr> {
 
 pub(super) fn has_aggregate(projection: &[SelectItem]) -> bool {
     projection.iter().any(|item| match item {
-        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => is_agg_expr(e),
+        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+            contains_aggregate(e)
+        }
         _ => false,
     })
+}
+
+fn contains_aggregate(expr: &Expr) -> bool {
+    let mut calls = Vec::new();
+    collect_aggregates(expr, &mut calls);
+    !calls.is_empty()
 }
 
 fn is_agg_expr(expr: &Expr) -> bool {

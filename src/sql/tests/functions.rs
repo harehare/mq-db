@@ -263,3 +263,16 @@ fn group_by_a_scalar_function_projects_its_value(#[case] sql: &str) {
         vec![vec!["BASH", "1"], vec!["RUST", "2"]]
     );
 }
+
+#[rstest::rstest]
+#[case("count(*) + 1", "4")]
+#[case("round(avg(x), 2)", "1.67")]
+#[case("coalesce(max(x), 9)", "2")]
+#[case("CASE WHEN sum(x) > 4 THEN 'big' ELSE 'small' END", "big")]
+#[case("CAST(min(x) AS TEXT)", "1")]
+fn aggregate_inside_an_expression_returns_one_row(#[case] expr: &str, #[case] expected: &str) {
+    let store = DocumentStore::new();
+    let sql = format!("SELECT {expr} FROM (VALUES (1), (2), (2)) t(x)");
+    let out = SqlEngine::new(&store).unwrap().execute(&sql).unwrap();
+    assert_eq!(out.text_rows(), vec![vec![expected.to_string()]], "{sql}");
+}
