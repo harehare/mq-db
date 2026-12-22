@@ -3,7 +3,7 @@
 use super::analysis::ident_value;
 use super::engine::SqlEngine;
 use super::expand::{expand_lateral, is_expansion};
-use super::external::resolve_table_function;
+use super::external::{resolve_file_function, unknown_table_function};
 use super::join::{
     EMPTY_SCHEMA, Keep, combined_columns, cross_join, into_rows, merge_using, natural_keys,
     output_to_rows, predicate_join, using_predicate,
@@ -20,6 +20,7 @@ use super::rows::{
     BlockRowBuilder, LINK_COLUMNS, QUERY_COLUMNS, QUERY_NEEDS, block_anchors, block_links,
     cell_value, doc_to_row, qualified_block_columns, qualify_row,
 };
+use super::table_function::TableFunction;
 use super::value::{Row, Value};
 use crate::MqdbError;
 use crate::indexes::IndexHint;
@@ -248,20 +249,24 @@ impl<'a> SqlEngine<'a> {
         if let Some(func_args) = &func_args {
             let prefix = alias.as_deref().unwrap_or(&table_name).to_string();
 
-            if table_name == "vector_search" {
-                return self.vector_search_rows(func_args, &prefix);
+            let Some(function) = TableFunction::from_name(&table_name) else {
+                return Err(unknown_table_function(&table_name));
+            };
+
+            if function.reads_files() {
+                self.check_files_allowed(&table_name)?;
             }
 
-            if table_name == "hybrid_search" {
-                return self.hybrid_search_rows(func_args, &prefix);
-            }
-
-            if table_name == "export_markdown" {
-                return self.export_markdown_rows(func_args, &prefix);
-            }
-
-            self.check_files_allowed(&table_name)?;
-            return resolve_table_function(&table_name, func_args, &prefix);
+            return match function {
+                TableFunction::VectorSearch => self.vector_search_rows(func_args, &prefix),
+                TableFunction::HybridSearch => self.hybrid_search_rows(func_args, &prefix),
+                TableFunction::ExportMarkdown => self.export_markdown_rows(func_args, &prefix),
+                TableFunction::ReadCsv | TableFunction::ReadJson | TableFunction::ReadMarkdown => {
+                    resolve_file_function(function, &table_name, func_args, &prefix)
+                }
+                // Expanded per row before getting here unless schema-qualified.
+                TableFunction::JsonEach => Err(unknown_table_function(&table_name)),
+            };
         }
 
         // `<alias>.<table>` reads an ATTACHed store, without CTE shadowing.

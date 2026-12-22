@@ -7,6 +7,7 @@ use super::join::parse_display_value;
 use super::plan::expr_str_val;
 use super::rows::BLOCK_COLUMNS;
 use super::rows::qualify_row;
+use super::table_function::TableFunction;
 use super::value::{Row, Value};
 use crate::store::read_files_parallel;
 use crate::{DocumentStore, MqdbError};
@@ -26,7 +27,7 @@ pub(super) fn read_markdown_pattern(factor: &TableFactor) -> Option<String> {
     else {
         return None;
     };
-    if name.0.last().map(ident_value)?.to_lowercase() != "read_markdown" {
+    if TableFunction::of(name) != Some(TableFunction::ReadMarkdown) {
         return None;
     }
 
@@ -42,21 +43,24 @@ pub(super) fn table_factor_ident(factor: &TableFactor) -> Option<String> {
     }
 }
 
-pub(super) fn resolve_table_function(
+pub(super) fn resolve_file_function(
+    function: TableFunction,
     name: &str,
     args: &TableFunctionArgs,
     prefix: &str,
 ) -> Result<Vec<Row>, MqdbError> {
     let path = table_function_path_arg(name, args)?;
 
-    match name {
-        "read_csv" => read_csv_rows(&path, prefix),
-        "read_json" => read_json_rows(&path, prefix),
-        "read_markdown" => read_markdown_rows(&path, prefix),
-        _ => Err(MqdbError::SqlExec(format!(
-            "unknown table function: {name}"
-        ))),
+    match function {
+        TableFunction::ReadCsv => read_csv_rows(&path, prefix),
+        TableFunction::ReadJson => read_json_rows(&path, prefix),
+        TableFunction::ReadMarkdown => read_markdown_rows(&path, prefix),
+        _ => Err(unknown_table_function(name)),
     }
+}
+
+pub(super) fn unknown_table_function(name: &str) -> MqdbError {
+    MqdbError::SqlExec(format!("unknown table function: {name}"))
 }
 
 /// Each matched file with the SHA-256 of its contents.

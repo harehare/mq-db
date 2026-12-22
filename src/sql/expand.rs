@@ -1,9 +1,9 @@
 //! `UNNEST` and `json_each`: table factors whose rows come from each row on their left.
 
-use super::analysis::ident_value;
 use super::compiled::CompiledExpr;
 use super::join::{combine_rows, combined_columns};
 use super::limits;
+use super::table_function::TableFunction;
 use super::value::{Row, Value};
 use crate::MqdbError;
 use sqlparser::ast::{Expr, FunctionArg, FunctionArgExpr, TableAlias, TableFactor};
@@ -31,9 +31,7 @@ pub(super) fn is_expansion(factor: &TableFactor) -> bool {
             name,
             args: Some(_),
             ..
-        } => {
-            matches!(name.0.as_slice(), [n] if ident_value(n).eq_ignore_ascii_case("json_each"))
-        }
+        } => name.0.len() == 1 && TableFunction::of(name) == Some(TableFunction::JsonEach),
         _ => false,
     }
 }
