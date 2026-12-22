@@ -322,3 +322,33 @@ fn aggregate_inside_an_expression_returns_one_row(#[case] expr: &str, #[case] ex
     let out = SqlEngine::new(&store).unwrap().execute(&sql).unwrap();
     assert_eq!(out.text_rows(), vec![vec![expected.to_string()]], "{sql}");
 }
+
+#[test]
+fn mq_reused_engine_keeps_no_state_between_calls() {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    let run = |program: &str, content: &str| {
+        engine
+            .execute(&format!("SELECT mq('{program}', '{content}')"))
+            .unwrap()
+            .text_rows()[0][0]
+            .clone()
+    };
+
+    for _ in 0..2 {
+        assert_eq!(run("let x = to_text() | x", "a"), "a");
+        assert_eq!(run("def f(): \"d\"; | f()", "b"), "d");
+        assert_eq!(run("x", "c"), "NULL");
+        assert_eq!(run("f()", "c"), "NULL");
+        assert_eq!(run("to_text(", "c"), "NULL");
+        assert_eq!(run("", "c"), "NULL");
+    }
+
+    // Past the program cap the engine is replaced.
+    for i in 0..100 {
+        assert_eq!(
+            run(&format!("to_text() | add(\"{i}\")"), "n"),
+            format!("n{i}")
+        );
+    }
+}
