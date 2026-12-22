@@ -3,7 +3,7 @@
 use super::aggregate::is_aggregate_name;
 use super::analysis::expr_has_subquery;
 use super::function::function_name;
-use super::scalar::is_scalar_name;
+use super::scalar::scalar_function;
 use super::window::{is_window_aggregate_name, is_window_only_name};
 use crate::MqdbError;
 use sqlparser::ast::helpers::stmt_create_table::CreateTableBuilder;
@@ -232,7 +232,7 @@ fn function(f: &Function) -> Check {
             &format!("{name}() without OVER"),
         )?;
         reject(
-            !is_aggregate_name(&name) && !is_scalar_name(&name),
+            !is_aggregate_name(&name) && scalar_function(&name).is_none(),
             &format!("function {name}()"),
         )?;
     }

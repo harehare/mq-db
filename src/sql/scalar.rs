@@ -10,106 +10,14 @@ use crate::indexes::{for_each_token, match_ranges, tokenize};
 use crate::search::window_around;
 use mq_lang::{DefaultEngine, parse_markdown_input};
 
-/// Whether `name` (lowercase) is handled by [`eval_scalar_function`].
-pub(super) fn is_scalar_name(name: &str) -> bool {
-    matches!(
-        name,
-        "under"
-            | "json_extract"
-            | "cosine_similarity"
-            | "dot_product"
-            | "l2_distance"
-            | "mq"
-            | "match"
-            | "score"
-            | "bm25"
-            | "highlight"
-            | "snippet"
-            | "lower"
-            | "upper"
-            | "length"
-            | "len"
-            | "char_length"
-            | "character_length"
-            | "trim"
-            | "ltrim"
-            | "rtrim"
-            | "concat"
-            | "concat_ws"
-            | "replace"
-            | "regexp_like"
-            | "regexp_replace"
-            | "regexp_extract"
-            | "left"
-            | "right"
-            | "lpad"
-            | "rpad"
-            | "reverse"
-            | "repeat"
-            | "initcap"
-            | "ascii"
-            | "chr"
-            | "instr"
-            | "split_part"
-            | "abs"
-            | "round"
-            | "ceil"
-            | "ceiling"
-            | "floor"
-            | "trunc"
-            | "truncate"
-            | "mod"
-            | "power"
-            | "pow"
-            | "sqrt"
-            | "sign"
-            | "exp"
-            | "ln"
-            | "log10"
-            | "log2"
-            | "log"
-            | "pi"
-            | "greatest"
-            | "least"
-            | "coalesce"
-            | "ifnull"
-            | "nullif"
-            | "typeof"
-            | "now"
-            | "current_timestamp"
-            | "current_date"
-            | "current_time"
-            | "date_trunc"
-            | "date_diff"
-            | "date_add"
-            | "date_sub"
-            | "strftime"
-            | "json"
-            | "json_array"
-            | "json_object"
-            | "json_valid"
-            | "json_type"
-            | "json_array_length"
-            | "random"
-            | "octet_length"
-            | "starts_with"
-            | "ends_with"
-            | "cbrt"
-            | "sin"
-            | "cos"
-            | "tan"
-            | "asin"
-            | "acos"
-            | "atan"
-            | "atan2"
-            | "degrees"
-            | "radians"
-    )
-}
+/// A scalar function over its evaluated arguments.
+pub(super) type ScalarFn = fn(&[Value]) -> Value;
 
-pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
-    match name.to_lowercase().as_str() {
-        "under" => {
+/// The implementation of the function `name` (lowercase). This is the only list
+/// of scalar functions: a name is supported exactly when it has an arm here.
+pub(super) fn scalar_function(name: &str) -> Option<ScalarFn> {
+    let function: ScalarFn = match name {
+        "under" => |args| {
             if args.len() < 4 {
                 return Value::Bool(false);
             }
@@ -117,8 +25,8 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
             let (pre, post) = (args[0].as_i64().unwrap_or(0), args[1].as_i64().unwrap_or(0));
             let (ap, aq) = (args[2].as_i64().unwrap_or(0), args[3].as_i64().unwrap_or(0));
             Value::Bool(pre > ap && post < aq)
-        }
-        "json_extract" => {
+        },
+        "json_extract" => |args| {
             if args.len() < 2 {
                 return Value::Null;
             }
@@ -126,43 +34,11 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
             let json = args[0].as_str().unwrap_or("");
             let path = args[1].as_str().unwrap_or("");
             extract_json_path(json, path)
-        }
-        "cosine_similarity" | "dot_product" | "l2_distance" => {
-            if args.len() < 2 {
-                return Value::Null;
-            }
-
-            let (Some(a), Some(b)) = (parse_vector(&args[0]), parse_vector(&args[1])) else {
-                return Value::Null;
-            };
-            if a.len() != b.len() {
-                return Value::Null;
-            }
-
-            let dot: f64 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
-
-            match name.to_lowercase().as_str() {
-                "dot_product" => Value::Float(dot),
-                "l2_distance" => Value::Float(
-                    a.iter()
-                        .zip(b.iter())
-                        .map(|(x, y)| (x - y).powi(2))
-                        .sum::<f64>()
-                        .sqrt(),
-                ),
-                _ => {
-                    let norm = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
-                    let denom = norm(&a) * norm(&b);
-
-                    if denom == 0.0 {
-                        Value::Null
-                    } else {
-                        Value::Float(dot / denom)
-                    }
-                }
-            }
-        }
-        "mq" => {
+        },
+        "cosine_similarity" => |args| vector_metric(args, cosine),
+        "dot_product" => |args| vector_metric(args, |a, b| Value::Float(dot(a, b))),
+        "l2_distance" => |args| vector_metric(args, l2_distance),
+        "mq" => |args| {
             if args.len() < 2 {
                 return Value::Null;
             }
@@ -176,8 +52,8 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
                 None => return Value::Null,
             };
             eval_mq_scalar(&program, &content)
-        }
-        "match" => {
+        },
+        "match" => |args| {
             let (Some(content), Some(query)) = (
                 args.first().and_then(Value::as_str),
                 args.get(1).and_then(Value::as_str),
@@ -199,8 +75,8 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
                 }
             });
             Value::Bool(found.iter().all(|&h| h))
-        }
-        "score" => {
+        },
+        "score" => |args| {
             let (Some(content), Some(query)) = (
                 args.first().and_then(Value::as_str),
                 args.get(1).and_then(Value::as_str),
@@ -231,8 +107,8 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
 
             let hits: f64 = counts.iter().map(|&c| f64::from(c)).sum();
             Value::Float(hits / f64::from(total))
-        }
-        "bm25" => {
+        },
+        "bm25" => |args| {
             let (Some(content), Some(query)) = (
                 args.first().and_then(Value::as_str),
                 args.get(1).and_then(Value::as_str),
@@ -245,44 +121,45 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
                     .map(|corpus| corpus.score(content, query))
             });
             Value::Float(score.unwrap_or(0.0))
-        }
-
-        "highlight" => mark_matches(args, 2, None),
-        "snippet" => {
+        },
+        "highlight" => |args| mark_matches(args, 2, None),
+        "snippet" => |args| {
             let window = match args.get(2) {
                 None => Some(DEFAULT_SNIPPET_CHARS),
                 Some(v) => v.as_i64().and_then(|n| usize::try_from(n).ok()),
             };
             window.map_or(Value::Null, |w| mark_matches(args, 3, Some(w)))
-        }
-
-        "lower" => str_fn(args, |s| s.to_lowercase()),
-        "upper" => str_fn(args, |s| s.to_uppercase()),
-        "length" | "len" | "char_length" | "character_length" => args
-            .first()
-            .and_then(|v| v.as_str())
-            .map(|s| Value::Int(s.chars().count() as i64))
-            .unwrap_or(Value::Null),
-        "trim" => str_fn(args, |s| s.trim().to_string()),
-        "ltrim" => {
+        },
+        "lower" => |args| str_fn(args, |s| s.to_lowercase()),
+        "upper" => |args| str_fn(args, |s| s.to_uppercase()),
+        "length" | "len" | "char_length" | "character_length" => |args| {
+            args.first()
+                .and_then(|v| v.as_str())
+                .map(|s| Value::Int(s.chars().count() as i64))
+                .unwrap_or(Value::Null)
+        },
+        "trim" => |args| str_fn(args, |s| s.trim().to_string()),
+        "ltrim" => |args| {
             let chars = trim_char_set(args, 1);
             str_fn(args, |s| {
                 s.trim_start_matches(|c| chars.contains(&c)).to_string()
             })
-        }
-        "rtrim" => {
+        },
+        "rtrim" => |args| {
             let chars = trim_char_set(args, 1);
             str_fn(args, |s| {
                 s.trim_end_matches(|c| chars.contains(&c)).to_string()
             })
-        }
-        "concat" => Value::str(
-            args.iter()
-                .map(|v| v.display())
-                .collect::<Vec<_>>()
-                .join(""),
-        ),
-        "concat_ws" => {
+        },
+        "concat" => |args| {
+            Value::str(
+                args.iter()
+                    .map(|v| v.display())
+                    .collect::<Vec<_>>()
+                    .join(""),
+            )
+        },
+        "concat_ws" => |args| {
             let sep = match args.first().and_then(|v| v.as_str()) {
                 Some(s) => s,
                 None => return Value::Null,
@@ -295,8 +172,8 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
                     .collect::<Vec<_>>()
                     .join(sep),
             )
-        }
-        "replace" => {
+        },
+        "replace" => |args| {
             if args.len() < 3 {
                 return Value::Null;
             }
@@ -305,8 +182,8 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
                 (Some(s), Some(from), Some(to)) => Value::str(s.replace(from, to)),
                 _ => Value::Null,
             }
-        }
-        "regexp_like" => {
+        },
+        "regexp_like" => |args| {
             let (Some(s), Some(pat)) = (
                 args.first().and_then(Value::as_str),
                 args.get(1).and_then(Value::as_str),
@@ -316,8 +193,8 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
             compile_regex(pat)
                 .map(|re| Value::Bool(re.is_match(s)))
                 .unwrap_or(Value::Bool(false))
-        }
-        "regexp_replace" => {
+        },
+        "regexp_replace" => |args| {
             if args.len() < 3 {
                 return Value::Null;
             }
@@ -328,8 +205,8 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
                     .unwrap_or(Value::Null),
                 _ => Value::Null,
             }
-        }
-        "regexp_extract" => {
+        },
+        "regexp_extract" => |args| {
             let (Some(s), Some(pat)) = (
                 args.first().and_then(Value::as_str),
                 args.get(1).and_then(Value::as_str),
@@ -342,20 +219,24 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
                 .and_then(|caps| caps.get(group))
                 .map(|m| Value::str(m.as_str().to_string()))
                 .unwrap_or(Value::Null)
-        }
-        "left" => str_int_fn(args, |chars, n| {
-            chars[..(n.max(0) as usize).min(chars.len())]
-                .iter()
-                .collect()
-        }),
-        "right" => str_int_fn(args, |chars, n| {
-            let n = (n.max(0) as usize).min(chars.len());
-            chars[chars.len() - n..].iter().collect()
-        }),
-        "lpad" => pad_fn(args, true),
-        "rpad" => pad_fn(args, false),
-        "reverse" => str_fn(args, |s| s.chars().rev().collect()),
-        "repeat" => {
+        },
+        "left" => |args| {
+            str_int_fn(args, |chars, n| {
+                chars[..(n.max(0) as usize).min(chars.len())]
+                    .iter()
+                    .collect()
+            })
+        },
+        "right" => |args| {
+            str_int_fn(args, |chars, n| {
+                let n = (n.max(0) as usize).min(chars.len());
+                chars[chars.len() - n..].iter().collect()
+            })
+        },
+        "lpad" => |args| pad_fn(args, true),
+        "rpad" => |args| pad_fn(args, false),
+        "reverse" => |args| str_fn(args, |s| s.chars().rev().collect()),
+        "repeat" => |args| {
             if args.len() < 2 {
                 return Value::Null;
             }
@@ -364,36 +245,41 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
                 (Some(s), Some(n)) => Value::str(s.repeat(n.max(0) as usize)),
                 _ => Value::Null,
             }
-        }
-        "initcap" => str_fn(args, |s| {
-            s.split(' ')
-                .map(|word| {
-                    let mut c = word.chars();
+        },
+        "initcap" => |args| {
+            str_fn(args, |s| {
+                s.split(' ')
+                    .map(|word| {
+                        let mut c = word.chars();
 
-                    match c.next() {
-                        Some(first) => {
-                            first.to_uppercase().collect::<String>() + &c.as_str().to_lowercase()
+                        match c.next() {
+                            Some(first) => {
+                                first.to_uppercase().collect::<String>()
+                                    + &c.as_str().to_lowercase()
+                            }
+                            None => String::new(),
                         }
-                        None => String::new(),
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(" ")
-        }),
-        "ascii" => args
-            .first()
-            .and_then(|v| v.as_str())
-            .and_then(|s| s.chars().next())
-            .map(|c| Value::Int(c as i64))
-            .unwrap_or(Value::Null),
-        "chr" => args
-            .first()
-            .and_then(|v| v.as_i64())
-            .and_then(|n| u32::try_from(n).ok())
-            .and_then(char::from_u32)
-            .map(|c| Value::str(c.to_string()))
-            .unwrap_or(Value::Null),
-        "instr" => {
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+        },
+        "ascii" => |args| {
+            args.first()
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.chars().next())
+                .map(|c| Value::Int(c as i64))
+                .unwrap_or(Value::Null)
+        },
+        "chr" => |args| {
+            args.first()
+                .and_then(|v| v.as_i64())
+                .and_then(|n| u32::try_from(n).ok())
+                .and_then(char::from_u32)
+                .map(|c| Value::str(c.to_string()))
+                .unwrap_or(Value::Null)
+        },
+        "instr" => |args| {
             if args.len() < 2 {
                 return Value::Null;
             }
@@ -417,8 +303,8 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
                 }
                 _ => Value::Null,
             }
-        }
-        "split_part" => {
+        },
+        "split_part" => |args| {
             if args.len() < 3 {
                 return Value::Null;
             }
@@ -431,10 +317,9 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
                     .unwrap_or(Value::Null),
                 _ => Value::Null,
             }
-        }
-
-        "abs" => num_fn(args, |n| n.abs(), |n| n.abs()),
-        "round" => {
+        },
+        "abs" => |args| num_fn(args, |n| n.abs(), |n| n.abs()),
+        "round" => |args| {
             let n = match args.first().and_then(|v| v.as_f64()) {
                 Some(n) => n,
                 None => return Value::Null,
@@ -448,10 +333,10 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
             } else {
                 Value::Float(result)
             }
-        }
-        "ceil" | "ceiling" => float_fn(args, |n| n.ceil()),
-        "floor" => float_fn(args, |n| n.floor()),
-        "trunc" | "truncate" => {
+        },
+        "ceil" | "ceiling" => |args| float_fn(args, |n| n.ceil()),
+        "floor" => |args| float_fn(args, |n| n.floor()),
+        "trunc" | "truncate" => |args| {
             let n = match args.first().and_then(|v| v.as_f64()) {
                 Some(n) => n,
                 None => return Value::Null,
@@ -465,8 +350,8 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
             } else {
                 Value::Float(result)
             }
-        }
-        "mod" => {
+        },
+        "mod" => |args| {
             if args.len() < 2 {
                 return Value::Null;
             }
@@ -478,8 +363,8 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
                     _ => Value::Null,
                 },
             }
-        }
-        "power" | "pow" => {
+        },
+        "power" | "pow" => |args| {
             if args.len() < 2 {
                 return Value::Null;
             }
@@ -488,22 +373,24 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
                 (Some(a), Some(b)) => Value::Float(a.powf(b)),
                 _ => Value::Null,
             }
-        }
-        "sqrt" => float_fn(args, |n| n.sqrt()),
-        "sign" => float_fn(args, |n| {
-            if n > 0.0 {
-                1.0
-            } else if n < 0.0 {
-                -1.0
-            } else {
-                0.0
-            }
-        }),
-        "exp" => float_fn(args, |n| n.exp()),
-        "ln" => float_fn(args, |n| n.ln()),
-        "log10" => float_fn(args, |n| n.log10()),
-        "log2" => float_fn(args, |n| n.log2()),
-        "log" => {
+        },
+        "sqrt" => |args| float_fn(args, |n| n.sqrt()),
+        "sign" => |args| {
+            float_fn(args, |n| {
+                if n > 0.0 {
+                    1.0
+                } else if n < 0.0 {
+                    -1.0
+                } else {
+                    0.0
+                }
+            })
+        },
+        "exp" => |args| float_fn(args, |n| n.exp()),
+        "ln" => |args| float_fn(args, |n| n.ln()),
+        "log10" => |args| float_fn(args, |n| n.log10()),
+        "log2" => |args| float_fn(args, |n| n.log2()),
+        "log" => |args| {
             let n = match args.first().and_then(|v| v.as_f64()) {
                 Some(n) => n,
                 None => return Value::Null,
@@ -512,27 +399,29 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
                 Some(base) => Value::Float(n.log(base)),
                 None => Value::Float(n.log10()),
             }
-        }
-        "pi" => Value::Float(std::f64::consts::PI),
-        "greatest" => args
-            .iter()
-            .filter(|v| !matches!(v, Value::Null))
-            .cloned()
-            .max_by(|a, b| a.cmp_val(b).unwrap_or(std::cmp::Ordering::Equal))
-            .unwrap_or(Value::Null),
-        "least" => args
-            .iter()
-            .filter(|v| !matches!(v, Value::Null))
-            .cloned()
-            .min_by(|a, b| a.cmp_val(b).unwrap_or(std::cmp::Ordering::Equal))
-            .unwrap_or(Value::Null),
-
-        "coalesce" | "ifnull" => args
-            .iter()
-            .find(|v| !matches!(v, Value::Null))
-            .cloned()
-            .unwrap_or(Value::Null),
-        "nullif" => {
+        },
+        "pi" => |_| Value::Float(std::f64::consts::PI),
+        "greatest" => |args| {
+            args.iter()
+                .filter(|v| !matches!(v, Value::Null))
+                .cloned()
+                .max_by(|a, b| a.cmp_val(b).unwrap_or(std::cmp::Ordering::Equal))
+                .unwrap_or(Value::Null)
+        },
+        "least" => |args| {
+            args.iter()
+                .filter(|v| !matches!(v, Value::Null))
+                .cloned()
+                .min_by(|a, b| a.cmp_val(b).unwrap_or(std::cmp::Ordering::Equal))
+                .unwrap_or(Value::Null)
+        },
+        "coalesce" | "ifnull" => |args| {
+            args.iter()
+                .find(|v| !matches!(v, Value::Null))
+                .cloned()
+                .unwrap_or(Value::Null)
+        },
+        "nullif" => |args| {
             if args.len() < 2 {
                 return Value::Null;
             }
@@ -542,39 +431,38 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
             } else {
                 args[0].clone()
             }
-        }
-
-        "typeof" => Value::str(
-            match args.first() {
-                Some(Value::Str(_)) => "text",
-                Some(Value::Int(_)) => "integer",
-                Some(Value::Float(_)) => "float",
-                Some(Value::Bool(_)) => "boolean",
-                Some(Value::Null) | None => "null",
-            }
-            .to_string(),
-        ),
-        "now" | "current_timestamp" => Value::str(current_datetime_utc(true, true)),
-        "current_date" => Value::str(current_datetime_utc(true, false)),
-        "current_time" => Value::str(current_datetime_utc(false, true)),
-        "date_trunc" => match (
+        },
+        "typeof" => |args| {
+            Value::str(
+                match args.first() {
+                    Some(Value::Str(_)) => "text",
+                    Some(Value::Int(_)) => "integer",
+                    Some(Value::Float(_)) => "float",
+                    Some(Value::Bool(_)) => "boolean",
+                    Some(Value::Null) | None => "null",
+                }
+                .to_string(),
+            )
+        },
+        "now" | "current_timestamp" => |_| Value::str(current_datetime_utc(true, true)),
+        "current_date" => |_| Value::str(current_datetime_utc(true, false)),
+        "current_time" => |_| Value::str(current_datetime_utc(false, true)),
+        "date_trunc" => |args| match (
             args.first().and_then(Value::as_str),
             args.get(1).and_then(Value::as_str),
         ) {
             (Some(unit), Some(date)) => eval_date_trunc(unit, date),
             _ => Value::Null,
         },
-        "date_diff" => {
-            match (
-                args.first().and_then(Value::as_str),
-                args.get(1).and_then(Value::as_str),
-                args.get(2).and_then(Value::as_str),
-            ) {
-                (Some(unit), Some(d1), Some(d2)) => eval_date_diff(unit, d1, d2),
-                _ => Value::Null,
-            }
-        }
-        "date_add" => match (
+        "date_diff" => |args| match (
+            args.first().and_then(Value::as_str),
+            args.get(1).and_then(Value::as_str),
+            args.get(2).and_then(Value::as_str),
+        ) {
+            (Some(unit), Some(d1), Some(d2)) => eval_date_diff(unit, d1, d2),
+            _ => Value::Null,
+        },
+        "date_add" => |args| match (
             args.first().and_then(Value::as_str),
             args.get(1).and_then(Value::as_i64),
             args.get(2).and_then(Value::as_str),
@@ -583,7 +471,7 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
             (Some(date), Some(n), None) => eval_date_add(date, n, "day"),
             _ => Value::Null,
         },
-        "date_sub" => match (
+        "date_sub" => |args| match (
             args.first().and_then(Value::as_str),
             args.get(1).and_then(Value::as_i64),
             args.get(2).and_then(Value::as_str),
@@ -592,22 +480,25 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
             (Some(date), Some(n), None) => eval_date_add(date, -n, "day"),
             _ => Value::Null,
         },
-        "strftime" => match (
+        "strftime" => |args| match (
             args.first().and_then(Value::as_str),
             args.get(1).and_then(Value::as_str),
         ) {
             (Some(fmt), Some(date)) => eval_strftime(fmt, date),
             _ => Value::Null,
         },
-        "json" => args
-            .first()
-            .and_then(parse_json)
-            .map_or(Value::Null, |v| Value::str(v.to_string())),
-        "json_array" => Value::str(
-            serde_json::Value::from(args.iter().map(Value::to_json).collect::<Vec<_>>())
-                .to_string(),
-        ),
-        "json_object" => {
+        "json" => |args| {
+            args.first()
+                .and_then(parse_json)
+                .map_or(Value::Null, |v| Value::str(v.to_string()))
+        },
+        "json_array" => |args| {
+            Value::str(
+                serde_json::Value::from(args.iter().map(Value::to_json).collect::<Vec<_>>())
+                    .to_string(),
+            )
+        },
+        "json_object" => |args| {
             if !args.len().is_multiple_of(2) {
                 return Value::Null;
             }
@@ -619,61 +510,111 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
                 .map(|pair| (pair[0].display(), pair[1].to_json()))
                 .collect();
             Value::str(serde_json::Value::Object(object).to_string())
-        }
-        "json_valid" => match args.first() {
+        },
+        "json_valid" => |args| match args.first() {
             None | Some(Value::Null) => Value::Null,
             Some(v) => Value::Bool(parse_json(v).is_some()),
         },
-        "json_type" => args.first().and_then(parse_json).map_or(Value::Null, |v| {
-            Value::str(match v {
-                serde_json::Value::Null => "null",
-                serde_json::Value::Bool(_) => "boolean",
-                serde_json::Value::Number(_) => "number",
-                serde_json::Value::String(_) => "string",
-                serde_json::Value::Array(_) => "array",
-                serde_json::Value::Object(_) => "object",
+        "json_type" => |args| {
+            args.first().and_then(parse_json).map_or(Value::Null, |v| {
+                Value::str(match v {
+                    serde_json::Value::Null => "null",
+                    serde_json::Value::Bool(_) => "boolean",
+                    serde_json::Value::Number(_) => "number",
+                    serde_json::Value::String(_) => "string",
+                    serde_json::Value::Array(_) => "array",
+                    serde_json::Value::Object(_) => "object",
+                })
             })
-        }),
-        "json_array_length" => args
-            .first()
-            .and_then(parse_json)
-            .and_then(|v| v.as_array().map(|a| Value::Int(a.len() as i64)))
-            .unwrap_or(Value::Null),
-        "random" => getrandom::u64().map_or(Value::Null, |n| {
-            // The top 53 bits give a uniform float in [0, 1).
-            Value::Float((n >> 11) as f64 / (1u64 << 53) as f64)
-        }),
-        "octet_length" => args
-            .first()
-            .and_then(Value::as_str)
-            .map_or(Value::Null, |s| Value::Int(s.len() as i64)),
-        "starts_with" | "ends_with" => match (
-            args.first().and_then(Value::as_str),
-            args.get(1).and_then(Value::as_str),
-        ) {
-            (Some(s), Some(affix)) => Value::Bool(if name.eq_ignore_ascii_case("starts_with") {
-                s.starts_with(affix)
-            } else {
-                s.ends_with(affix)
-            }),
-            _ => Value::Null,
         },
-        "cbrt" => float_fn(args, f64::cbrt),
-        "sin" => float_fn(args, f64::sin),
-        "cos" => float_fn(args, f64::cos),
-        "tan" => float_fn(args, f64::tan),
-        "asin" => float_fn(args, f64::asin),
-        "acos" => float_fn(args, f64::acos),
-        "atan" => float_fn(args, f64::atan),
-        "atan2" => match (
+        "json_array_length" => |args| {
+            args.first()
+                .and_then(parse_json)
+                .and_then(|v| v.as_array().map(|a| Value::Int(a.len() as i64)))
+                .unwrap_or(Value::Null)
+        },
+        "random" => |_| {
+            getrandom::u64().map_or(Value::Null, |n| {
+                // The top 53 bits give a uniform float in [0, 1).
+                Value::Float((n >> 11) as f64 / (1u64 << 53) as f64)
+            })
+        },
+        "octet_length" => |args| {
+            args.first()
+                .and_then(Value::as_str)
+                .map_or(Value::Null, |s| Value::Int(s.len() as i64))
+        },
+        "starts_with" => |args| affix_fn(args, |s, a| s.starts_with(a)),
+        "ends_with" => |args| affix_fn(args, |s, a| s.ends_with(a)),
+        "cbrt" => |args| float_fn(args, f64::cbrt),
+        "sin" => |args| float_fn(args, f64::sin),
+        "cos" => |args| float_fn(args, f64::cos),
+        "tan" => |args| float_fn(args, f64::tan),
+        "asin" => |args| float_fn(args, f64::asin),
+        "acos" => |args| float_fn(args, f64::acos),
+        "atan" => |args| float_fn(args, f64::atan),
+        "atan2" => |args| match (
             args.first().and_then(Value::as_f64),
             args.get(1).and_then(Value::as_f64),
         ) {
             (Some(y), Some(x)) => Value::Float(y.atan2(x)),
             _ => Value::Null,
         },
-        "degrees" => float_fn(args, f64::to_degrees),
-        "radians" => float_fn(args, f64::to_radians),
+        "degrees" => |args| float_fn(args, f64::to_degrees),
+        "radians" => |args| float_fn(args, f64::to_radians),
+        _ => return None,
+    };
+
+    Some(function)
+}
+
+fn vector_metric(args: &[Value], f: fn(&[f64], &[f64]) -> Value) -> Value {
+    if args.len() < 2 {
+        return Value::Null;
+    }
+
+    let (Some(a), Some(b)) = (parse_vector(&args[0]), parse_vector(&args[1])) else {
+        return Value::Null;
+    };
+
+    if a.len() != b.len() {
+        return Value::Null;
+    }
+
+    f(&a, &b)
+}
+
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+fn cosine(a: &[f64], b: &[f64]) -> Value {
+    let norm = |v: &[f64]| dot(v, v).sqrt();
+    let denom = norm(a) * norm(b);
+
+    if denom == 0.0 {
+        Value::Null
+    } else {
+        Value::Float(dot(a, b) / denom)
+    }
+}
+
+fn l2_distance(a: &[f64], b: &[f64]) -> Value {
+    Value::Float(
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).powi(2))
+            .sum::<f64>()
+            .sqrt(),
+    )
+}
+
+fn affix_fn(args: &[Value], f: fn(&str, &str) -> bool) -> Value {
+    match (
+        args.first().and_then(Value::as_str),
+        args.get(1).and_then(Value::as_str),
+    ) {
+        (Some(s), Some(affix)) => Value::Bool(f(s, affix)),
         _ => Value::Null,
     }
 }

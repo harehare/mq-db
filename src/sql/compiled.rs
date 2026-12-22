@@ -8,7 +8,7 @@ use super::fts::{Bm25CorpusScope, QUERY_TABLE_BM25, QUERY_TABLE_TOKENIZERS, Toke
 use super::function::{function_arg_exprs, function_name};
 use super::limits;
 use super::pattern::{compile_regex, like_match_str};
-use super::scalar::{eval_scalar_function, json_arrow};
+use super::scalar::{ScalarFn, json_arrow, scalar_function};
 use super::value::eval_sql_value;
 use super::value::{Row, Value, canonical_int, numeric, resolve_column};
 use rustc_hash::FxHashSet;
@@ -86,6 +86,12 @@ fn set_key(v: &Value) -> Option<SetKey> {
     })
 }
 
+enum FuncScope {
+    None,
+    Tokenizer(String),
+    Bm25(String),
+}
+
 enum Node<'e> {
     Col(usize),
     Lit(Value),
@@ -100,7 +106,7 @@ enum Node<'e> {
     Between(Box<Node<'e>>, Box<Node<'e>>, Box<Node<'e>>, bool),
     Like(Box<Node<'e>>, Box<Node<'e>>, bool, Option<char>),
     RLike(Box<Node<'e>>, Box<Node<'e>>, bool),
-    Func(&'e Function, Option<String>, Vec<Node<'e>>),
+    Func(ScalarFn, FuncScope, Vec<Node<'e>>),
     Cast(Box<Node<'e>>, &'e DataType),
     Case(
         Option<Box<Node<'e>>>,
@@ -249,14 +255,19 @@ fn compile<'e>(expr: &'e Expr, columns: &[String]) -> Node<'e> {
                 return Node::Lit(Value::Int(1));
             }
 
-            let alias = matches!(
-                name.as_str(),
-                "match" | "score" | "bm25" | "highlight" | "snippet"
-            )
-            .then(|| first_arg_alias(f))
-            .flatten();
+            // Only a view saved by an older version can name an unknown function.
+            let Some(function) = scalar_function(&name) else {
+                return Node::Lit(Value::Null);
+            };
+            let scope = match name.as_str() {
+                "match" | "score" | "highlight" | "snippet" => {
+                    first_arg_alias(f).map_or(FuncScope::None, FuncScope::Tokenizer)
+                }
+                "bm25" => first_arg_alias(f).map_or(FuncScope::None, FuncScope::Bm25),
+                _ => FuncScope::None,
+            };
             let args = function_arg_exprs(f).map(|e| compile(e, columns)).collect();
-            Node::Func(f, alias, args)
+            Node::Func(function, scope, args)
         }
         Expr::Cast {
             expr, data_type, ..
@@ -313,9 +324,9 @@ impl Node<'_> {
                 like_values(&e.eval(row), &p.eval(row), *negated, *esc)
             }
             Node::RLike(e, p, negated) => rlike_values(&e.eval(row), &p.eval(row), *negated),
-            Node::Func(f, alias, args) => {
+            Node::Func(function, scope, args) => {
                 let args: Vec<Value> = args.iter().map(|a| a.eval(row)).collect();
-                call_function_aliased(f, alias.as_deref(), &args)
+                call_scoped(*function, scope, &args)
             }
             Node::Cast(e, ty) => eval_cast(e.eval(row), ty),
             Node::Case(operand, whens, else_result) => {
@@ -746,26 +757,22 @@ fn first_arg_alias(f: &Function) -> Option<String> {
         .then_some(first)
 }
 
-/// [`call_function`] with `first_arg_alias(f)` already computed (it is only
-/// read for `match`, `score` and `bm25`).
-fn call_function_aliased(f: &Function, alias: Option<&str>, args: &[Value]) -> Value {
-    let name = function_name(f);
-
-    if ["match", "score", "highlight", "snippet"]
-        .iter()
-        .any(|n| name.eq_ignore_ascii_case(n))
-    {
-        let _scope = alias
-            .and_then(|alias| QUERY_TABLE_TOKENIZERS.with(|m| m.borrow().get(alias).copied()))
-            .map(TokenizerScope::set);
-        eval_scalar_function(name, args)
-    } else if name.eq_ignore_ascii_case("bm25") {
-        let _scope = alias
-            .and_then(|alias| QUERY_TABLE_BM25.with(|m| m.borrow().get(alias).cloned()))
-            .map(|corpus| Bm25CorpusScope::set(Some(corpus)));
-        eval_scalar_function(name, args)
-    } else {
-        eval_scalar_function(name, args)
+/// Calls `function` with the tokenizer or BM25 corpus of the table `scope` names.
+fn call_scoped(function: ScalarFn, scope: &FuncScope, args: &[Value]) -> Value {
+    match scope {
+        FuncScope::None => function(args),
+        FuncScope::Tokenizer(alias) => {
+            let _scope = QUERY_TABLE_TOKENIZERS
+                .with(|m| m.borrow().get(alias).copied())
+                .map(TokenizerScope::set);
+            function(args)
+        }
+        FuncScope::Bm25(alias) => {
+            let _scope = QUERY_TABLE_BM25
+                .with(|m| m.borrow().get(alias).cloned())
+                .map(|corpus| Bm25CorpusScope::set(Some(corpus)));
+            function(args)
+        }
     }
 }
 
