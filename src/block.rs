@@ -95,6 +95,9 @@ pub enum BlockType {
 }
 
 impl BlockType {
+    /// Number of variants; `Footnote` is the last.
+    pub(crate) const COUNT: usize = BlockType::Footnote as usize + 1;
+
     pub fn as_str(&self) -> &'static str {
         match self {
             BlockType::Heading => "heading",

@@ -424,6 +424,8 @@ impl FactsVisitor {
             "content_hash" => self.needs.content_hash = true,
             "properties" => self.needs.properties = true,
             "anchor" => self.needs.anchor = true,
+            "depth" => self.needs.depth = true,
+            "lang" => self.needs.lang = true,
             _ => {}
         }
     }

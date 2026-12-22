@@ -883,6 +883,24 @@ impl<'p> Aggregator<'p> {
         }
     }
 
+    /// Counts `rows` at once if every aggregate is a plain `count(*)` with no
+    /// `GROUP BY`; `false`, counting nothing, otherwise.
+    pub(super) fn count_rows(&mut self, rows: usize) -> bool {
+        let countable = self.plan.group_by.is_empty()
+            && !self.plan.specs.is_empty()
+            && self.plan.specs.iter().all(is_count_star);
+
+        if countable {
+            for acc in &mut self.groups[0].accs {
+                if let Acc::Count(n) = acc {
+                    *n += rows as i64;
+                }
+            }
+        }
+
+        countable
+    }
+
     pub(super) fn finish(
         self,
         limit: Option<&Expr>,
@@ -986,6 +1004,19 @@ fn keep_first_per_key(rows: &mut Vec<Row>, exprs: &[Expr]) {
         let key: Vec<Value> = compiled.iter().map(|c| c.eval(row)).collect();
         seen.insert(row_key(&key))
     });
+}
+
+/// `count(*)`, with no `DISTINCT`, `FILTER` or ordering.
+fn is_count_star(f: &Function) -> bool {
+    agg_kind(f) == Some(AggKind::Count)
+        && f.filter.is_none()
+        && !is_distinct(f)
+        && agg_order_by(f).is_empty()
+        && matches!(
+            &f.args,
+            FunctionArguments::List(al) if al.clauses.is_empty()
+                && matches!(al.args.as_slice(), [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)])
+        )
 }
 
 fn agg_kind(f: &Function) -> Option<AggKind> {

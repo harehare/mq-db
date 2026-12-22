@@ -18,6 +18,7 @@ use sqlparser::ast::{
     BinaryOperator, CeilFloorKind, DataType, DateTimeField, Expr, Function, FunctionArg,
     FunctionArgExpr, FunctionArguments, InTarget, TrimWhereField, UnaryOperator, Value as SqlValue,
 };
+use std::borrow::Cow;
 use std::sync::Arc;
 
 /// An [`Expr`] bound to one schema; rows of another schema are compiled on the fly.
@@ -88,6 +89,7 @@ enum Node<'e> {
     And(Box<Node<'e>>, Box<Node<'e>>),
     Or(Box<Node<'e>>, Box<Node<'e>>),
     Binary(&'e BinaryOperator, Box<Node<'e>>, Box<Node<'e>>),
+    Compare(Cmp, Box<Node<'e>>, Box<Node<'e>>),
     IsNull(Box<Node<'e>>, bool),
     InList(Box<Node<'e>>, Vec<Node<'e>>, bool),
     InSet(Box<Node<'e>>, FxHashSet<Option<JoinKey>>, bool),
@@ -115,6 +117,46 @@ enum Node<'e> {
     Position(Box<Node<'e>>, Box<Node<'e>>),
     CeilFloor(Box<Node<'e>>, &'e CeilFloorKind, bool),
     Extract(&'e DateTimeField, Box<Node<'e>>),
+}
+
+#[derive(Clone, Copy)]
+enum Cmp {
+    Eq,
+    NotEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+}
+
+impl Cmp {
+    fn of(op: &BinaryOperator) -> Option<Cmp> {
+        Some(match op {
+            BinaryOperator::Eq => Cmp::Eq,
+            BinaryOperator::NotEq => Cmp::NotEq,
+            BinaryOperator::Lt => Cmp::Lt,
+            BinaryOperator::LtEq => Cmp::LtEq,
+            BinaryOperator::Gt => Cmp::Gt,
+            BinaryOperator::GtEq => Cmp::GtEq,
+            _ => return None,
+        })
+    }
+
+    fn apply(self, l: &Value, r: &Value) -> Value {
+        if l.is_null() || r.is_null() {
+            return Value::Null;
+        }
+
+        let ordered = |f: fn(std::cmp::Ordering) -> bool| l.cmp_val(r).is_some_and(f);
+        Value::Bool(match self {
+            Cmp::Eq => l.sql_eq(r),
+            Cmp::NotEq => !l.sql_eq(r),
+            Cmp::Lt => ordered(std::cmp::Ordering::is_lt),
+            Cmp::LtEq => ordered(std::cmp::Ordering::is_le),
+            Cmp::Gt => ordered(std::cmp::Ordering::is_gt),
+            Cmp::GtEq => ordered(std::cmp::Ordering::is_ge),
+        })
+    }
 }
 
 const MIN_SET_SIZE: usize = 32;
@@ -176,7 +218,10 @@ fn compile<'e>(expr: &'e Expr, columns: &[String]) -> Node<'e> {
         Expr::BinaryOp { left, op, right } => match op {
             BinaryOperator::And => Node::And(sub(left), sub(right)),
             BinaryOperator::Or => Node::Or(sub(left), sub(right)),
-            _ => Node::Binary(op, sub(left), sub(right)),
+            _ => match Cmp::of(op) {
+                Some(cmp) => Node::Compare(cmp, sub(left), sub(right)),
+                None => Node::Binary(op, sub(left), sub(right)),
+            },
         },
         Expr::UnaryOp {
             op: UnaryOperator::Not,
@@ -317,16 +362,29 @@ fn compile<'e>(expr: &'e Expr, columns: &[String]) -> Node<'e> {
 }
 
 impl Node<'_> {
+    /// [`eval`](Self::eval) without cloning a column or literal.
+    fn eval_ref<'a>(&'a self, row: &'a Row) -> Cow<'a, Value> {
+        match self {
+            Node::Col(i) => row
+                .values
+                .get(*i)
+                .map_or(Cow::Owned(Value::Null), Cow::Borrowed),
+            Node::Lit(v) => Cow::Borrowed(v),
+            _ => Cow::Owned(self.eval(row)),
+        }
+    }
+
     fn eval(&self, row: &Row) -> Value {
         match self {
             Node::Col(i) => row.values.get(*i).cloned().unwrap_or(Value::Null),
             Node::Lit(v) => v.clone(),
-            Node::Not(e) => not_value(&e.eval(row)),
+            Node::Not(e) => not_value(&e.eval_ref(row)),
             Node::Neg(e) => negate(e.eval(row)),
-            Node::And(l, r) => and_values(&l.eval(row), || r.eval(row)),
-            Node::Or(l, r) => or_values(&l.eval(row), || r.eval(row)),
+            Node::And(l, r) => and_values(&l.eval_ref(row), || r.eval(row)),
+            Node::Or(l, r) => or_values(&l.eval_ref(row), || r.eval(row)),
+            Node::Compare(cmp, l, r) => cmp.apply(&l.eval_ref(row), &r.eval_ref(row)),
             Node::Binary(op, l, r) => binary_values(op, l.eval(row), r.eval(row)),
-            Node::IsNull(e, negated) => Value::Bool(matches!(e.eval(row), Value::Null) != *negated),
+            Node::IsNull(e, negated) => Value::Bool(e.eval_ref(row).is_null() != *negated),
             Node::InList(e, list, negated) => {
                 let val = e.eval(row);
                 in_values(&val, list.iter().map(|item| item.eval(row)), *negated)
@@ -616,28 +674,7 @@ fn ceil_floor_value(v: &Value, field: &CeilFloorKind, is_ceil: bool) -> Value {
 
 /// A non-short-circuiting binary operator applied to evaluated operands.
 fn binary_values(op: &BinaryOperator, l: Value, r: Value) -> Value {
-    if (l.is_null() || r.is_null())
-        && matches!(
-            op,
-            BinaryOperator::Eq
-                | BinaryOperator::NotEq
-                | BinaryOperator::Lt
-                | BinaryOperator::LtEq
-                | BinaryOperator::Gt
-                | BinaryOperator::GtEq
-        )
-    {
-        return Value::Null;
-    }
-    let cmp = |f: fn(std::cmp::Ordering) -> bool| Value::Bool(l.cmp_val(&r).is_some_and(f));
-
     match op {
-        BinaryOperator::Eq => Value::Bool(l.sql_eq(&r)),
-        BinaryOperator::NotEq => Value::Bool(!l.sql_eq(&r)),
-        BinaryOperator::Lt => cmp(std::cmp::Ordering::is_lt),
-        BinaryOperator::LtEq => cmp(std::cmp::Ordering::is_le),
-        BinaryOperator::Gt => cmp(std::cmp::Ordering::is_gt),
-        BinaryOperator::GtEq => cmp(std::cmp::Ordering::is_ge),
         BinaryOperator::Plus => arith_op(l, r, i64::checked_add, |a, b| a + b),
         BinaryOperator::Minus => arith_op(l, r, i64::checked_sub, |a, b| a - b),
         BinaryOperator::Multiply => arith_op(l, r, i64::checked_mul, |a, b| a * b),

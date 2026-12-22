@@ -17,6 +17,8 @@ pub struct QueryLimits {
 
 /// How many `stop()` calls share one clock read.
 const CLOCK_INTERVAL: u32 = 256;
+/// How many `stop()` calls share one look at the cancel flag.
+const CANCEL_INTERVAL: u32 = 64;
 
 thread_local! {
     static LIMITS: Cell<QueryLimits> = Cell::new(QueryLimits::default());
@@ -50,14 +52,15 @@ fn expired_now() -> bool {
 
 /// For row loops: whether to give up. The caller must then reach [`check`].
 pub(crate) fn stop() -> bool {
+    let ticks = TICKS.get().wrapping_add(1);
+    TICKS.set(ticks);
+
     if committed() {
         return false;
     }
 
-    let ticks = TICKS.get().wrapping_add(1);
-    TICKS.set(ticks);
-
-    if cancelled() {
+    // The first call looks too, so a loop started after a cancel does no work.
+    if (ticks == 1 || ticks.is_multiple_of(CANCEL_INTERVAL)) && cancelled() {
         return true;
     }
 

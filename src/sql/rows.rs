@@ -2,7 +2,7 @@
 
 use super::output::json_string;
 use super::value::{Row, Value, canonical_float, canonical_int};
-use crate::block::{Block, DocumentId, Properties, PropertyValue};
+use crate::block::{Block, BlockType, DocumentId, Properties, PropertyValue};
 use crate::document::Document;
 use crate::storage::catalog::ColumnType;
 pub(super) use crate::storage::codec::Cell;
@@ -46,6 +46,8 @@ pub(super) struct ColumnNeeds {
     pub(super) content_hash: bool,
     pub(super) properties: bool,
     pub(super) anchor: bool,
+    pub(super) depth: bool,
+    pub(super) lang: bool,
 }
 
 impl ColumnNeeds {
@@ -54,12 +56,16 @@ impl ColumnNeeds {
         content_hash: false,
         properties: false,
         anchor: false,
+        depth: false,
+        lang: false,
     };
     pub(super) const ALL: ColumnNeeds = ColumnNeeds {
         content: true,
         content_hash: true,
         properties: true,
         anchor: true,
+        depth: true,
+        lang: true,
     };
 
     pub(super) fn merge(self, other: ColumnNeeds) -> ColumnNeeds {
@@ -68,6 +74,8 @@ impl ColumnNeeds {
             content_hash: self.content_hash || other.content_hash,
             properties: self.properties || other.properties,
             anchor: self.anchor || other.anchor,
+            depth: self.depth || other.depth,
+            lang: self.lang || other.lang,
         }
     }
 }
@@ -192,7 +200,8 @@ pub(super) fn qualified_block_columns(prefix: &str) -> Arc<[String]> {
 pub(super) struct BlockRowBuilder {
     columns: Arc<[String]>,
     needs: ColumnNeeds,
-    interned: FxHashMap<&'static str, Arc<str>>,
+    /// `block_type` text, indexed by the variant.
+    types: [Option<Arc<str>>; BlockType::COUNT],
     last_lang: Arc<str>,
 }
 
@@ -201,7 +210,7 @@ impl BlockRowBuilder {
         Self {
             columns,
             needs: QUERY_NEEDS.with(std::cell::Cell::get),
-            interned: FxHashMap::default(),
+            types: Default::default(),
             last_lang: Arc::from(""),
         }
     }
@@ -228,17 +237,20 @@ impl BlockRowBuilder {
         anchor: &str,
     ) {
         let needs = self.needs;
-        let ty = block.block_type.as_str();
-        let block_type = self
-            .interned
-            .entry(ty)
-            .or_insert_with(|| Arc::from(ty))
+        let block_type = self.types[block.block_type.clone() as usize]
+            .get_or_insert_with(|| Arc::from(block.block_type.as_str()))
             .clone();
-        let lang = block.code_lang().unwrap_or("");
+        let lang = if needs.lang {
+            let lang = block.code_lang().unwrap_or("");
 
-        if *self.last_lang != *lang {
-            self.last_lang = Arc::from(lang);
-        }
+            if *self.last_lang != *lang {
+                self.last_lang = Arc::from(lang);
+            }
+
+            Value::Str(self.last_lang.clone())
+        } else {
+            Value::Null
+        };
 
         let opt = |need: bool, f: &dyn Fn() -> String| {
             if need { Value::str(f()) } else { Value::Null }
@@ -256,8 +268,12 @@ impl BlockRowBuilder {
             },
             Value::Int(block.pre as i64),
             Value::Int(block.post as i64),
-            Value::Int(block.heading_depth().unwrap_or(0) as i64),
-            Value::Str(self.last_lang.clone()),
+            if needs.depth {
+                Value::Int(block.heading_depth().unwrap_or(0) as i64)
+            } else {
+                Value::Null
+            },
+            lang,
             opt(needs.properties, &|| properties_to_json(&block.properties)),
             opt(needs.content_hash, &|| content_hash(block)),
             opt(needs.anchor, &|| anchor.to_string()),

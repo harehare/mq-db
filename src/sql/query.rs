@@ -1194,6 +1194,19 @@ impl<'a> SqlEngine<'a> {
 
             let plan = AggPlan::new(select, &group_by_exprs, order_by)?;
             let mut agg = plan.aggregator();
+
+            // Without WHERE the block counts answer `count(*)` unread.
+            if where_expr.is_none() {
+                let timer = profile::Timer::start();
+                let docs = 0..self.store.documents().len();
+                let rows = docs.map(|i| self.store.doc_block_len(i)).sum();
+
+                if agg.count_rows(rows) {
+                    timer.finish("scan", rows as u64, || "block counts only".to_string());
+                    return agg.finish(limit, offset).map(Some);
+                }
+            }
+
             self.scan_blocks(&columns, hint, zone_filter, &mut |row| {
                 if passes(row) {
                     agg.push(row);

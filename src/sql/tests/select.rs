@@ -656,3 +656,41 @@ fn numeric_looking_cells_of_a_table_act_as_numbers() {
     );
     assert_eq!(one("SELECT sum(v) FROM n WHERE id > 3"), "NULL");
 }
+
+#[rstest::rstest]
+#[case::named(
+    "SELECT depth, lang FROM blocks WHERE block_type IN ('heading', 'code') ORDER BY pre"
+)]
+#[case::wildcard("SELECT * FROM blocks WHERE block_type IN ('heading', 'code') ORDER BY pre")]
+#[case::view("SELECT * FROM v ORDER BY pre")]
+fn test_sql_depth_and_lang_are_filled_when_read(#[case] sql: &str) {
+    let mut store = DocumentStore::new();
+    store.add_str("## A\n\n```rust\nfn a() {}\n```\n").unwrap();
+    let engine = SqlEngine::new(&store).unwrap();
+    engine
+        .execute("CREATE VIEW v AS SELECT depth, lang, pre FROM blocks")
+        .unwrap();
+    let out = engine.execute(sql).unwrap();
+    let column = |name: &str| out.columns.iter().position(|c| c == name).unwrap();
+    assert_eq!(out.rows[0][column("depth")], Value::Int(2));
+    assert_eq!(out.rows[1][column("lang")], Value::str("rust"));
+}
+
+#[rstest::rstest]
+#[case("SELECT count(*) FROM blocks", &[6])]
+#[case("SELECT count(*), count(*) + 1 FROM blocks", &[6, 7])]
+#[case("SELECT count(*) FROM blocks HAVING count(*) > 100", &[])]
+#[case("SELECT count(*) FROM blocks LIMIT 1 OFFSET 1", &[])]
+#[case("SELECT count(*), count(lang), count(DISTINCT document_id) FROM blocks", &[6, 6, 2])]
+#[case("SELECT count(*) FILTER (WHERE block_type = 'code') FROM blocks", &[1])]
+fn test_sql_count_star_without_where(#[case] sql: &str, #[case] expected: &[i64]) {
+    let mut store = DocumentStore::new();
+    store
+        .add_str("# A\n\none\n\n```rust\nfn a() {}\n```\n")
+        .unwrap();
+    store.add_str("# B\n\ntwo\n\nthree\n").unwrap();
+    let engine = SqlEngine::new(&store).unwrap();
+    let out = engine.execute(sql).unwrap();
+    let got: Vec<i64> = out.rows.concat().iter().filter_map(Value::as_i64).collect();
+    assert_eq!(got, expected);
+}
