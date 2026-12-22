@@ -2,6 +2,7 @@
 
 use super::copy::writes_files;
 use super::rows::{ColumnNeeds, ReferencedColumns};
+use super::table_function::TableFunction;
 use super::write_back::statement_writes_markdown;
 use crate::MqdbError;
 use sqlparser::ast::{
@@ -479,10 +480,7 @@ impl Visitor for FactsVisitor {
             args: Some(_),
             ..
         } = factor
-            && matches!(
-                name.to_string().to_ascii_lowercase().as_str(),
-                "read_csv" | "read_json" | "read_markdown"
-            )
+            && TableFunction::of(name).is_some_and(TableFunction::reads_files)
         {
             self.calls_file_reader = true;
         }
@@ -576,6 +574,17 @@ mod tests {
         assert_eq!(
             ParsedStatement::parse(sql).unwrap().needs_blocks(),
             expected
+        );
+    }
+
+    #[rstest::rstest]
+    #[case("SELECT * FROM \"read_csv\"('x')")]
+    #[case("SELECT * FROM a.read_json('x')")]
+    #[case("SELECT * FROM a.\"READ_MARKDOWN\"('x')")]
+    fn touches_files_sees_quoted_and_qualified_readers(#[case] sql: &str) {
+        assert!(
+            ParsedStatement::parse(sql).unwrap().touches_files(),
+            "{sql}"
         );
     }
 
