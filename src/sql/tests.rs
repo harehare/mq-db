@@ -1,5 +1,6 @@
 mod attach;
 mod cancel;
+mod column_types;
 mod columns;
 mod compiled_exprs;
 mod cte;

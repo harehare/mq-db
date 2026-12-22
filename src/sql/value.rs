@@ -75,6 +75,12 @@ impl Value {
             (Value::Int(i), Value::Str(s)) | (Value::Str(s), Value::Int(i)) => {
                 canonical_int(s) == Some(*i)
             }
+            (Value::Float(f), Value::Str(s)) | (Value::Str(s), Value::Float(f)) => {
+                canonical_float(s) == Some(*f)
+            }
+            (Value::Int(i), Value::Float(f)) | (Value::Float(f), Value::Int(i)) => {
+                exact_int(*f) == Some(*i)
+            }
             _ => self == other,
         }
     }
@@ -102,8 +108,16 @@ impl Value {
 
     pub(super) fn cmp_val(&self, other: &Value) -> Option<std::cmp::Ordering> {
         match (self, other) {
-            (Value::Int(a), Value::Str(s)) => canonical_int(s).map(|b| a.cmp(&b)),
-            (Value::Str(s), Value::Int(b)) => canonical_int(s).map(|a| a.cmp(b)),
+            (Value::Int(a), Value::Str(s)) => canonical_int(s).map_or_else(
+                || (*a as f64).partial_cmp(&canonical_float(s)?),
+                |b| Some(a.cmp(&b)),
+            ),
+            (Value::Str(s), Value::Int(b)) => canonical_int(s).map_or_else(
+                || canonical_float(s)?.partial_cmp(&(*b as f64)),
+                |a| Some(a.cmp(b)),
+            ),
+            (Value::Float(a), Value::Str(s)) => a.partial_cmp(&canonical_float(s)?),
+            (Value::Str(s), Value::Float(b)) => canonical_float(s)?.partial_cmp(b),
             (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
             (Value::Float(a), Value::Float(b)) => a.partial_cmp(b),
             (Value::Int(a), Value::Float(b)) => (*a as f64).partial_cmp(b),
@@ -206,6 +220,19 @@ pub(super) fn canonical_int(s: &str) -> Option<i64> {
     s.parse::<i64>().ok().filter(|n| n.to_string() == s)
 }
 
+/// `s` as a finite float, if it is written the way one is displayed.
+pub(super) fn canonical_float(s: &str) -> Option<f64> {
+    s.parse::<f64>()
+        .ok()
+        .filter(|f| f.is_finite() && f.to_string() == s)
+}
+
+/// `f` as an integer, if it is one exactly.
+fn exact_int(f: f64) -> Option<i64> {
+    // `i64::MAX as f64` rounds up to 2^63, which is out of range.
+    (f.fract() == 0.0 && f >= i64::MIN as f64 && f < i64::MAX as f64).then_some(f as i64)
+}
+
 /// Hash key matching [`Value::sql_eq`]; `NULL` has none, as it equals nothing.
 #[derive(PartialEq, Eq, Hash)]
 pub(super) enum JoinKey {
@@ -219,16 +246,24 @@ pub(super) fn value_join_key(v: &Value) -> Option<JoinKey> {
     match v {
         Value::Str(s) => Some(match canonical_int(s) {
             Some(i) => JoinKey::Int(i),
-            None => JoinKey::Str(s.to_string()),
+            None => match canonical_float(s) {
+                Some(f) => float_join_key(f),
+                None => JoinKey::Str(s.to_string()),
+            },
         }),
         Value::Int(i) => Some(JoinKey::Int(*i)),
         Value::Bool(b) => Some(JoinKey::Bool(*b)),
         Value::Null => None,                   // NULL matches nothing
         Value::Float(f) if f.is_nan() => None, // NaN matches nothing
-        Value::Float(f) => {
-            let normalized = if *f == 0.0 { 0.0 } else { *f };
-            Some(JoinKey::FloatBits(normalized.to_bits()))
-        }
+        Value::Float(f) => Some(float_join_key(*f)),
+    }
+}
+
+/// A float equal to an integer shares its key.
+fn float_join_key(f: f64) -> JoinKey {
+    match exact_int(f) {
+        Some(i) => JoinKey::Int(i),
+        None => JoinKey::FloatBits(f.to_bits()),
     }
 }
 
