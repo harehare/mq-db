@@ -158,6 +158,19 @@ ORDER BY d.path, t.tag
 (3 rows)
 ```
 
+## `json_each`
+
+`json_each(json)` returns `key`, `value` and `type` for each member of an object (or element of an array, keyed from 0). Like `UNNEST`, it can read a column of the tables before it, such as the front matter in `documents.properties`:
+
+```sql
+SELECT p.key, count(*) AS documents
+FROM documents d, json_each(d.properties) AS p
+GROUP BY p.key
+ORDER BY documents DESC
+```
+
+Nested objects and arrays come back as JSON text, `NULL` gives no rows, and any other value is an error.
+
 ## `SUMMARIZE`
 
 `SUMMARIZE <table>` or `SUMMARIZE <SELECT ...>` profiles every column: type, minimum, maximum, distinct count, average (numeric columns), most common value, count, and `NULL` count and percentage.

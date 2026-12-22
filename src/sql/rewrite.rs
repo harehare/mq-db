@@ -225,10 +225,23 @@ pub(super) fn substitute_outer_refs_query(query: &Query, outer_row: &Row) -> Que
 }
 
 fn substitute_in_unnest(factor: &mut TableFactor, outer_row: &Row, own_aliases: &[String]) {
-    if let TableFactor::UNNEST { array_exprs, .. } = factor {
-        for e in array_exprs.iter_mut() {
-            *e = substitute_outer_refs(e, outer_row, own_aliases);
-        }
+    let exprs: Vec<&mut Expr> = match factor {
+        TableFactor::UNNEST { array_exprs, .. } => array_exprs.iter_mut().collect(),
+        TableFactor::Table {
+            args: Some(args), ..
+        } => args
+            .args
+            .iter_mut()
+            .filter_map(|a| match a {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+
+    for e in exprs {
+        *e = substitute_outer_refs(e, outer_row, own_aliases);
     }
 }
 

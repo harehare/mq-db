@@ -218,6 +218,10 @@ pub(super) fn is_aggregate_name(name: &str) -> bool {
             | "group_concat"
             | "string_agg"
             | "array_agg"
+            | "json_agg"
+            | "json_group_array"
+            | "json_object_agg"
+            | "json_group_object"
             | "median"
             | "stddev"
             | "stddev_samp"
@@ -272,6 +276,7 @@ fn eval_agg_row(
 
 enum AggArg<'e> {
     Expr(CompiledExpr<'e>),
+    Pair(CompiledExpr<'e>, CompiledExpr<'e>),
     Star,
     Missing,
 }
@@ -281,6 +286,20 @@ impl<'e> AggArg<'e> {
         let FunctionArguments::List(al) = &f.args else {
             return AggArg::Missing;
         };
+        let name = function_name(f).to_ascii_lowercase();
+
+        if matches!(name.as_str(), "json_object_agg" | "json_group_object")
+            && let [
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(key)),
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(value)),
+            ] = al.args.as_slice()
+        {
+            return AggArg::Pair(
+                CompiledExpr::new(key, columns),
+                CompiledExpr::new(value, columns),
+            );
+        }
+
         al.args
             .iter()
             .find_map(|a| match a {
@@ -297,7 +316,7 @@ impl<'e> AggArg<'e> {
         match self {
             AggArg::Expr(e) => e.eval(row),
             AggArg::Star => Value::Int(1),
-            AggArg::Missing => Value::Null,
+            AggArg::Pair(..) | AggArg::Missing => Value::Null,
         }
     }
 }
@@ -328,6 +347,7 @@ enum Acc {
     // Passes each value to the inner accumulator once.
     Distinct(Vec<Value>, Box<Acc>),
     Array(Vec<serde_json::Value>),
+    Object(serde_json::Map<String, serde_json::Value>),
     Median(Vec<f64>),
     // Welford's running count, mean and sum of squared deviations.
     Spread {
@@ -362,7 +382,8 @@ impl Acc {
         };
         let acc = match name.as_str() {
             "count" => Acc::Count(0),
-            "array_agg" => Acc::Array(Vec::new()),
+            "array_agg" | "json_agg" | "json_group_array" => Acc::Array(Vec::new()),
+            "json_object_agg" | "json_group_object" => Acc::Object(serde_json::Map::new()),
             "median" => Acc::Median(Vec::new()),
             "stddev" | "stddev_samp" => spread(true, true),
             "stddev_pop" => spread(false, true),
@@ -405,6 +426,8 @@ impl Acc {
                 }
             }
             Acc::Array(items) => items.push(v.to_json()),
+            // Takes two arguments, through `push_pair`.
+            Acc::Object(_) => {}
             Acc::Median(values) => values.extend(numeric(v).as_f64()),
             Acc::Spread { n, mean, m2, .. } => {
                 if let Some(x) = numeric(v).as_f64() {
@@ -471,12 +494,25 @@ impl Acc {
         }
     }
 
+    /// A later value replaces an earlier one of the same key; `NULL` keys are skipped.
+    fn push_pair(&mut self, key: Value, value: Value) {
+        match self {
+            Acc::Object(map) if !key.is_null() => {
+                map.insert(key.display(), value.to_json());
+            }
+            Acc::Distinct(_, inner) => inner.push_pair(key, value),
+            _ => {}
+        }
+    }
+
     fn value(&self) -> Value {
         match self {
             Acc::Count(n) => Value::Int(*n),
             Acc::Distinct(_, inner) => inner.value(),
             Acc::Array(items) if items.is_empty() => Value::Null,
             Acc::Array(items) => Value::str(serde_json::Value::from(items.clone()).to_string()),
+            Acc::Object(map) if map.is_empty() => Value::Null,
+            Acc::Object(map) => Value::str(serde_json::Value::from(map.clone()).to_string()),
             Acc::Median(values) => median(values),
             Acc::Spread {
                 n,
@@ -797,6 +833,11 @@ impl<'p> Aggregator<'p> {
             .zip(&compiled.filters)
         {
             if filter.as_ref().is_some_and(|f| !f.is_truthy(row)) {
+                continue;
+            }
+
+            if let AggArg::Pair(key, value) = arg {
+                acc.push_pair(key.eval(row), value.eval(row));
                 continue;
             }
 

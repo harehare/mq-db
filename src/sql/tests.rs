@@ -13,6 +13,7 @@ mod hybrid;
 mod join;
 mod join_kinds;
 mod links;
+mod more_functions;
 mod null_semantics;
 mod planner;
 mod pruning;

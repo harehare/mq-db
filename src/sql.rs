@@ -62,6 +62,7 @@ mod datetime;
 mod ddl;
 mod dml;
 mod engine;
+mod expand;
 mod explain;
 mod external;
 mod fts;

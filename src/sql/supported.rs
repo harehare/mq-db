@@ -2,6 +2,7 @@
 
 use super::aggregate::is_aggregate_name;
 use super::analysis::expr_has_subquery;
+use super::expand::is_expansion;
 use super::function::function_name;
 use super::scalar::scalar_function;
 use super::window::{is_window_aggregate_name, is_window_only_name};
@@ -244,6 +245,10 @@ fn function(f: &Function) -> Check {
         )?;
         reject(expr_has_subquery(filter), &what("a subquery in FILTER"))?;
     }
+    if matches!(name.as_str(), "json_object_agg" | "json_group_object") {
+        let two = matches!(&f.args, FunctionArguments::List(l) if l.args.len() == 2);
+        reject(!two, &format!("{name}() without a key and a value"))?;
+    }
     reject(!f.within_group.is_empty(), &what("WITHIN GROUP"))?;
     reject(f.null_treatment.is_some(), &what("IGNORE / RESPECT NULLS"))?;
     reject(
@@ -336,7 +341,7 @@ fn select(s: &Select) -> Check {
     for twj in &s.from {
         for join in &twj.joins {
             reject(join.global, "GLOBAL JOIN")?;
-            let unnest = matches!(join.relation, TableFactor::UNNEST { .. });
+            let unnest = is_expansion(&join.relation);
             match &join.join_operator {
                 JoinOperator::Join(_)
                 | JoinOperator::Inner(_)
@@ -345,7 +350,9 @@ fn select(s: &Select) -> Check {
                 | JoinOperator::CrossJoin(_) => {}
                 JoinOperator::Right(_)
                 | JoinOperator::RightOuter(_)
-                | JoinOperator::FullOuter(_) => reject(unnest, "RIGHT / FULL JOIN UNNEST")?,
+                | JoinOperator::FullOuter(_) => {
+                    reject(unnest, "RIGHT / FULL JOIN with UNNEST or json_each")?
+                }
                 JoinOperator::CrossApply | JoinOperator::OuterApply => reject(!unnest, "APPLY")?,
                 _ => reject(true, "this join type")?,
             }

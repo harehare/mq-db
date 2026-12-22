@@ -1,7 +1,8 @@
 //! Built-in scalar function dispatch.
 
 use super::datetime::{
-    current_datetime_utc, eval_date_add, eval_date_diff, eval_date_trunc, eval_strftime,
+    current_datetime_utc, eval_date, eval_date_add, eval_date_diff, eval_date_trunc, eval_strftime,
+    eval_unixepoch,
 };
 use super::fts::{BM25_CORPUS, query_tokenizer};
 use super::pattern::compile_regex;
@@ -275,7 +276,7 @@ pub(super) fn scalar_function(name: &str) -> Option<ScalarFn> {
                 .map(|c| Value::str(c.to_string()))
                 .unwrap_or(Value::Null)
         },
-        "instr" => |args| {
+        "instr" | "strpos" => |args| {
             if args.len() < 2 {
                 return Value::Null;
             }
@@ -530,6 +531,44 @@ pub(super) fn scalar_function(name: &str) -> Option<ScalarFn> {
                 .and_then(|v| v.as_array().map(|a| Value::Int(a.len() as i64)))
                 .unwrap_or(Value::Null)
         },
+        "iif" => |args| match args {
+            [condition, then, _] if condition.is_truthy() => then.clone(),
+            [_, _, other] => other.clone(),
+            _ => Value::Null,
+        },
+        "format" | "printf" => format_value,
+        "translate" => |args| match args {
+            [Value::Str(s), Value::Str(from), Value::Str(to)] => {
+                let to: Vec<char> = to.chars().collect();
+                let replaced = s
+                    .chars()
+                    .filter_map(|c| match from.chars().position(|f| f == c) {
+                        Some(i) => to.get(i).copied(),
+                        None => Some(c),
+                    });
+                Value::str(replaced.collect::<String>())
+            }
+            _ => Value::Null,
+        },
+        "date" => |args| match args {
+            [Value::Str(s)] => eval_date(s),
+            _ => Value::Null,
+        },
+        "unixepoch" => |args| match args {
+            [] => eval_unixepoch("now"),
+            [Value::Str(s)] => eval_unixepoch(s),
+            _ => Value::Null,
+        },
+        "json_keys" => |args| {
+            args.first()
+                .and_then(parse_json)
+                .and_then(|v| {
+                    let keys: Vec<&String> = v.as_object()?.keys().collect();
+                    Some(Value::str(serde_json::json!(keys).to_string()))
+                })
+                .unwrap_or(Value::Null)
+        },
+        "json_set" => json_set,
         "random" => |_| {
             getrandom::u64().map_or(Value::Null, |n| {
                 // The top 53 bits give a uniform float in [0, 1).
@@ -617,6 +656,186 @@ fn affix_fn(args: &[Value], f: fn(&str, &str) -> bool) -> Value {
 }
 
 const DEFAULT_SNIPPET_CHARS: usize = 100;
+/// Bounds the padding a `format` specifier can ask for.
+const MAX_FORMAT_WIDTH: usize = 10_000;
+
+/// `%s`, `%d`, `%f`, `%.Nf` and `%%`, with a width and the `-` and `0` flags.
+/// Any other specifier, or a missing argument, gives `NULL`.
+fn format_value(args: &[Value]) -> Value {
+    let Some(format) = args.first().and_then(Value::as_str) else {
+        return Value::Null;
+    };
+    let mut rest = args[1..].iter();
+    let mut chars = format.chars().peekable();
+    let mut out = String::new();
+
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+
+        if chars.next_if_eq(&'%').is_some() {
+            out.push('%');
+            continue;
+        }
+
+        let (mut left, mut zero) = (false, false);
+
+        while let Some(flag) = chars.next_if(|c| matches!(c, '-' | '0')) {
+            left |= flag == '-';
+            zero |= flag == '0';
+        }
+
+        let mut number = || {
+            let mut n = 0usize;
+
+            while let Some(d) = chars.peek().and_then(|c| c.to_digit(10)) {
+                n = (n * 10 + d as usize).min(MAX_FORMAT_WIDTH);
+                chars.next();
+            }
+
+            n
+        };
+        let width = number();
+        let precision = chars.next_if_eq(&'.').map(|_| {
+            let mut n = 0usize;
+
+            while let Some(d) = chars.peek().and_then(|c| c.to_digit(10)) {
+                n = (n * 10 + d as usize).min(MAX_FORMAT_WIDTH);
+                chars.next();
+            }
+
+            n
+        });
+        let (Some(kind), Some(value)) = (chars.next(), rest.next()) else {
+            return Value::Null;
+        };
+        let text = match kind {
+            _ if value.is_null() => String::new(),
+            's' => {
+                let text = value.display();
+                precision.map_or_else(|| text.clone(), |p| text.chars().take(p).collect())
+            }
+            'd' | 'i' => match value.as_i64().or_else(|| value.as_f64().map(|f| f as i64)) {
+                Some(n) => n.to_string(),
+                None => return Value::Null,
+            },
+            'f' => match value.as_f64() {
+                Some(f) => format!("{f:.*}", precision.unwrap_or(6)),
+                None => return Value::Null,
+            },
+            _ => return Value::Null,
+        };
+        let pad = width.saturating_sub(text.chars().count());
+
+        if left {
+            out.push_str(&text);
+            out.extend(std::iter::repeat_n(' ', pad));
+        } else if zero && kind != 's' {
+            let (sign, digits) = text.split_at(usize::from(text.starts_with('-')));
+            out.push_str(sign);
+            out.extend(std::iter::repeat_n('0', pad));
+            out.push_str(digits);
+        } else {
+            out.extend(std::iter::repeat_n(' ', pad));
+            out.push_str(&text);
+        }
+    }
+
+    Value::str(out)
+}
+
+enum PathStep {
+    Key(String),
+    Index(usize),
+}
+
+/// The steps of a path such as `$.a.b[0]`; `None` if malformed.
+fn parse_path(path: &str) -> Option<Vec<PathStep>> {
+    let path = path.trim().trim_start_matches('$').trim_start_matches('.');
+    let mut steps = Vec::new();
+
+    for part in path.split('.').filter(|p| !p.is_empty()) {
+        let (key, mut rest) = part.split_at(part.find('[').unwrap_or(part.len()));
+        let key = key.trim_matches('"');
+
+        if !key.is_empty() {
+            steps.push(PathStep::Key(key.to_string()));
+        }
+
+        while let Some(inner) = rest.strip_prefix('[') {
+            let (index, tail) = inner.split_once(']')?;
+            steps.push(PathStep::Index(index.trim().parse().ok()?));
+            rest = tail;
+        }
+
+        if !rest.is_empty() {
+            return None;
+        }
+    }
+
+    Some(steps)
+}
+
+/// Writes `value` at `steps`, creating missing members. A step that does not fit
+/// the value there, or an index past the end of an array, changes nothing.
+fn set_path(target: &mut serde_json::Value, steps: &[PathStep], value: serde_json::Value) {
+    use serde_json::Value as Json;
+
+    let Some((step, rest)) = steps.split_first() else {
+        *target = value;
+        return;
+    };
+    let empty = || match rest.first() {
+        None => Some(Json::Null),
+        Some(PathStep::Key(_)) => Some(Json::Object(Default::default())),
+        Some(PathStep::Index(0)) => Some(Json::Array(Vec::new())),
+        Some(PathStep::Index(_)) => None,
+    };
+
+    match (step, target) {
+        (PathStep::Key(key), Json::Object(map)) => {
+            if let Some(child) = map.get_mut(key) {
+                set_path(child, rest, value);
+            } else if let Some(mut child) = empty() {
+                set_path(&mut child, rest, value);
+                map.insert(key.clone(), child);
+            }
+        }
+        (PathStep::Index(i), Json::Array(items)) => {
+            if let Some(child) = items.get_mut(*i) {
+                set_path(child, rest, value);
+            } else if *i == items.len()
+                && let Some(mut child) = empty()
+            {
+                set_path(&mut child, rest, value);
+                items.push(child);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `json_set(json, path, value [, path, value]...)`.
+fn json_set(args: &[Value]) -> Value {
+    if args.len() < 3 || args.len().is_multiple_of(2) {
+        return Value::Null;
+    }
+
+    let Some(mut json) = args.first().and_then(parse_json) else {
+        return Value::Null;
+    };
+
+    for pair in args[1..].as_chunks::<2>().0 {
+        let Some(steps) = pair[0].as_str().and_then(parse_path) else {
+            return Value::Null;
+        };
+        set_path(&mut json, &steps, pair[1].to_json());
+    }
+
+    Value::str(json.to_string())
+}
 
 /// `content` with the tokens of the query wrapped in the markers at `args[markers..]`.
 fn mark_matches(args: &[Value], markers: usize, window: Option<usize>) -> Value {

@@ -41,6 +41,9 @@ FROM blocks WHERE block_type = 'code' AND lang = 'markdown';
 | `json_valid` | Whether the text is JSON |
 | `json_type` | `object`, `array`, `string`, `number`, `boolean` or `null` |
 | `json_array_length` | Number of elements of a JSON array |
+| `json_keys(json)` | The keys of an object as a JSON array; `NULL` for anything else |
+| `json_set(json, path, value, …)` | A copy with `value` at `path` (`$.a.b[0]`), creating missing members. A path that does not fit, or an index past the end of an array, changes nothing |
+| `json_each(json)` | Table function: one `key`, `value`, `type` row per member of an object or array, see [`json_each`](select.md#json_each) |
 
 ## String
 
@@ -52,7 +55,7 @@ FROM blocks WHERE block_type = 'code' AND lang = 'markdown';
 | `concat` / `concat_ws` | Join strings (with optional separator) |
 | `replace` | Replace all occurrences of a substring |
 | `substring` / `substr` | Extract a substring (1-based, `FROM`/`FOR` or comma form) |
-| `position` / `instr` | Find the 1-based index of a substring (`0` if absent) |
+| `position` / `instr` / `strpos` | Find the 1-based index of a substring (`0` if absent) |
 | `left` / `right` | First/last `n` characters |
 | `lpad` / `rpad` | Pad to a fixed length |
 | `reverse` | Reverse a string |
@@ -62,6 +65,8 @@ FROM blocks WHERE block_type = 'code' AND lang = 'markdown';
 | `split_part` | Extract the nth delimiter-separated field |
 | `starts_with` / `ends_with` | Whether a string begins / ends with another |
 | `octet_length` | Length in bytes |
+| `translate(s, from, to)` | Replace each character of `from` with the one at its place in `to`; characters with none are removed |
+| `format` / `printf` | `%s`, `%d`, `%f`, `%.2f` and `%%`, with a width and the `-` / `0` flags; other specifiers give `NULL` |
 
 ## Numeric
 
@@ -89,6 +94,8 @@ FROM blocks WHERE block_type = 'code' AND lang = 'markdown';
 | `now` / `current_timestamp` | Current UTC date and time |
 | `current_date` | Current UTC date |
 | `current_time` | Current UTC time |
+| `date(s)` | The date of a date or date-time string; `date('now')` is today |
+| `unixepoch()` / `unixepoch(s)` | Seconds since 1970-01-01; the string is read as UTC, ignoring any offset |
 
 ## Null handling & control flow
 
@@ -98,6 +105,7 @@ FROM blocks WHERE block_type = 'code' AND lang = 'markdown';
 | `nullif` | `NULL` if the two arguments are equal |
 | `CASE WHEN … THEN … ELSE … END` | Conditional expressions |
 | `typeof` | Runtime type of a value |
+| `iif(condition, a, b)` | `a` if the condition is true, else `b` |
 
 ## Aggregates
 
@@ -108,7 +116,8 @@ Usable with `GROUP BY`:
 | `count(*)` / `count(DISTINCT col)` | Row / distinct-value count |
 | `min` / `max` / `sum` / `avg` | Standard aggregates |
 | `group_concat` / `string_agg(expr[, sep])` | Concatenate group values (default separator `,`) |
-| `array_agg` | Group values as a JSON array, `NULL`s included; expand it with `UNNEST` |
+| `array_agg` / `json_agg` / `json_group_array` | Group values as a JSON array, `NULL`s included; expand it with `UNNEST` |
+| `json_object_agg(key, value)` / `json_group_object` | Group pairs as a JSON object. A repeated key keeps the last value and `NULL` keys are skipped |
 | `median` | Median of the numeric values |
 | `stddev` / `stddev_samp` / `stddev_pop` | Standard deviation (sample, sample, population) |
 | `variance` / `var_samp` / `var_pop` | Variance (sample, sample, population) |

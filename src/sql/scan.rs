@@ -1,12 +1,12 @@
 //! Table and view row materialisation with index hints.
 
 use super::analysis::ident_value;
-use super::compiled::CompiledExpr;
 use super::engine::SqlEngine;
+use super::expand::{expand_lateral, is_expansion};
 use super::external::resolve_table_function;
 use super::join::{
-    EMPTY_SCHEMA, Keep, combine_rows, combined_columns, cross_join, into_rows, merge_using,
-    natural_keys, output_to_rows, predicate_join, using_predicate,
+    EMPTY_SCHEMA, Keep, combined_columns, cross_join, into_rows, merge_using, natural_keys,
+    output_to_rows, predicate_join, using_predicate,
 };
 use super::limits;
 use super::links::{LinkResolver, definitions};
@@ -61,12 +61,12 @@ impl<'a> SqlEngine<'a> {
             Ok::<_, MqdbError>(rows)
         };
         let mut factor_index = 0;
-        let mut rows = if matches!(from[0].relation, TableFactor::UNNEST { .. }) {
+        let mut rows = if is_expansion(&from[0].relation) {
             let unit = Row {
                 columns: Vec::<String>::new().into(),
                 values: vec![],
             };
-            unnest_lateral(vec![unit], &from[0].relation, false, None)?
+            expand_lateral(vec![unit], &from[0].relation, false, None)?
         } else {
             table_rows(0, &from[0].relation, hint, zone_filter)?
         };
@@ -74,7 +74,7 @@ impl<'a> SqlEngine<'a> {
         for join in &from[0].joins {
             factor_index += 1;
 
-            if matches!(join.relation, TableFactor::UNNEST { .. }) {
+            if is_expansion(&join.relation) {
                 let (outer, constraint) = match &join.join_operator {
                     JoinOperator::Join(c) | JoinOperator::Inner(c) | JoinOperator::CrossJoin(c) => {
                         (false, c)
@@ -84,7 +84,7 @@ impl<'a> SqlEngine<'a> {
                     JoinOperator::OuterApply => (true, &JoinConstraint::None),
                     other => {
                         return Err(MqdbError::SqlExec(format!(
-                            "unsupported join type with UNNEST: {other:?}"
+                            "unsupported join type with UNNEST or json_each: {other:?}"
                         )));
                     }
                 };
@@ -95,11 +95,11 @@ impl<'a> SqlEngine<'a> {
                     JoinConstraint::None => None,
                     _ => {
                         return Err(MqdbError::SqlExec(
-                            "a join with UNNEST supports only ON".into(),
+                            "a join with UNNEST or json_each supports only ON".into(),
                         ));
                     }
                 };
-                rows = unnest_lateral(rows, &join.relation, outer, on.as_ref())?;
+                rows = expand_lateral(rows, &join.relation, outer, on.as_ref())?;
                 columns = schema_of(&rows).unwrap_or(columns);
                 continue;
             }
@@ -166,8 +166,8 @@ impl<'a> SqlEngine<'a> {
                 std::iter::once(&twj.relation).chain(twj.joins.iter().map(|j| &j.relation))
             {
                 factor_index += 1;
-                rows = if matches!(factor, TableFactor::UNNEST { .. }) {
-                    unnest_lateral(rows, factor, false, None)?
+                rows = if is_expansion(factor) {
+                    expand_lateral(rows, factor, false, None)?
                 } else {
                     let right = table_rows(factor_index, factor, &IndexHint::FullScan, None)?;
                     cross_join(rows, right)?
@@ -623,145 +623,6 @@ impl<'a> SqlEngine<'a> {
     ) -> Result<Vec<Row>, MqdbError> {
         Ok(into_rows(self.exec_view_query(name, sql_text)?, prefix))
     }
-}
-
-/// `UNNEST`: one row per array element, shorter arrays padded with NULL.
-/// `outer` keeps a row whose arrays are all empty.
-fn unnest_lateral(
-    rows: Vec<Row>,
-    factor: &TableFactor,
-    outer: bool,
-    on: Option<&Expr>,
-) -> Result<Vec<Row>, MqdbError> {
-    let TableFactor::UNNEST {
-        alias,
-        array_exprs,
-        with_offset,
-        with_ordinality,
-        with_offset_alias,
-    } = factor
-    else {
-        unreachable!("caller checked UNNEST");
-    };
-    let prefix = alias.as_ref().map_or("unnest", |a| a.name.value.as_str());
-    let mut names: Vec<String> = match alias {
-        Some(a) if !a.columns.is_empty() => {
-            a.columns.iter().map(|c| c.name.value.clone()).collect()
-        }
-        _ if array_exprs.len() == 1 => vec!["unnest".to_string()],
-        _ => (1..=array_exprs.len())
-            .map(|i| format!("unnest{i}"))
-            .collect(),
-    };
-    let numbered = *with_ordinality || *with_offset;
-
-    if numbered && names.len() == array_exprs.len() {
-        names.push(match with_offset_alias {
-            Some(a) => a.value.clone(),
-            None if *with_offset => "offset".to_string(),
-            None => "ordinality".to_string(),
-        });
-    }
-
-    let expected = array_exprs.len() + usize::from(numbered);
-
-    if names.len() != expected {
-        return Err(MqdbError::SqlExec(format!(
-            "UNNEST alias names {} columns but produces {expected}",
-            names.len()
-        )));
-    }
-
-    let element_columns: Arc<[String]> = names.iter().map(|n| format!("{prefix}.{n}")).collect();
-    let Some(first) = rows.first() else {
-        return Ok(rows);
-    };
-    let left_columns = Arc::clone(&first.columns);
-    let compiled: Vec<CompiledExpr> = array_exprs
-        .iter()
-        .map(|e| CompiledExpr::new(e, &left_columns))
-        .collect();
-
-    let predicate =
-        on.map(|e| CompiledExpr::new(e, &combined_columns(&left_columns, &element_columns)));
-    let mut out = Vec::new();
-
-    for row in &rows {
-        limits::check()?;
-        let before = out.len();
-        let arrays = compiled
-            .iter()
-            .map(|e| json_array_elements(&e.eval(row)))
-            .collect::<Result<Vec<_>, _>>()?;
-        let len = arrays.iter().map(Vec::len).max().unwrap_or(0);
-
-        for i in 0..len {
-            let mut values: Vec<Value> = arrays
-                .iter()
-                .map(|a| a.get(i).cloned().unwrap_or(Value::Null))
-                .collect();
-            if numbered {
-                values.push(Value::Int(i as i64 + i64::from(!*with_offset)));
-            }
-
-            let combined = combine_rows(
-                row,
-                &Row {
-                    columns: Arc::clone(&element_columns),
-                    values,
-                },
-            );
-            if predicate.as_ref().is_none_or(|p| p.is_truthy(&combined)) {
-                out.push(combined);
-                limits::check_rows(out.len())?;
-            }
-        }
-
-        if outer && out.len() == before {
-            out.push(combine_rows(
-                row,
-                &Row {
-                    columns: Arc::clone(&element_columns),
-                    values: vec![Value::Null; element_columns.len()],
-                },
-            ));
-        }
-    }
-
-    Ok(out)
-}
-
-fn json_array_elements(v: &Value) -> Result<Vec<Value>, MqdbError> {
-    let text = match v {
-        Value::Null => return Ok(Vec::new()),
-        Value::Str(s) => s,
-        other => {
-            return Err(MqdbError::SqlExec(format!(
-                "UNNEST expects a JSON array, got {}",
-                other.display()
-            )));
-        }
-    };
-    let parsed: serde_json::Value = serde_json::from_str(text)
-        .map_err(|_| MqdbError::SqlExec(format!("UNNEST expects a JSON array, got '{text}'")))?;
-    let serde_json::Value::Array(items) = parsed else {
-        return Err(MqdbError::SqlExec(format!(
-            "UNNEST expects a JSON array, got '{text}'"
-        )));
-    };
-    Ok(items
-        .into_iter()
-        .map(|item| match item {
-            serde_json::Value::Null => Value::Null,
-            serde_json::Value::Bool(b) => Value::Bool(b),
-            serde_json::Value::Number(n) => n
-                .as_i64()
-                .map(Value::Int)
-                .unwrap_or_else(|| Value::Float(n.as_f64().unwrap_or(f64::NAN))),
-            serde_json::Value::String(s) => Value::str(s),
-            nested => Value::str(nested.to_string()),
-        })
-        .collect())
 }
 
 /// Drops the columns the statement never mentions, so a join copies fewer values.

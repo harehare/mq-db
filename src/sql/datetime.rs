@@ -156,6 +156,23 @@ fn add_months(days: i64, n: i64) -> i64 {
     days_from_civil(ny, nm, nd)
 }
 
+/// `s`, or the current time for `'now'`, as `(days, seconds)`.
+fn parse_or_now(s: &str) -> Option<(i64, i64)> {
+    if s.eq_ignore_ascii_case("now") {
+        parse_datetime(&current_datetime_utc(true, true))
+    } else {
+        parse_datetime(s)
+    }
+}
+
+pub(super) fn eval_date(s: &str) -> Value {
+    parse_or_now(s).map_or(Value::Null, |(days, _)| Value::str(format_date(days)))
+}
+
+pub(super) fn eval_unixepoch(s: &str) -> Value {
+    parse_or_now(s).map_or(Value::Null, |(days, secs)| Value::Int(days * 86_400 + secs))
+}
+
 pub(super) fn eval_date_trunc(unit: &str, date: &str) -> Value {
     let Some((days, secs)) = parse_datetime(date) else {
         return Value::Null;
