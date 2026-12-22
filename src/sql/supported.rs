@@ -1,0 +1,444 @@
+//! Rejects SQL the engine would otherwise accept and silently ignore.
+
+use super::aggregate::is_aggregate_name;
+use super::function::function_name;
+use super::scalar::is_scalar_name;
+use super::window::{is_window_aggregate_name, is_window_only_name};
+use crate::MqdbError;
+use sqlparser::ast::helpers::stmt_create_table::CreateTableBuilder;
+use sqlparser::ast::{
+    BinaryOperator, ColumnOption, CreateTable, CreateView, Delete, Distinct, DuplicateTreatment,
+    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, InTarget, Insert,
+    JoinConstraint, JoinOperator, LimitClause, OrderByKind, Query, Select, SelectFlavor,
+    SelectItem, SetExpr, SetQuantifier, Statement, TableConstraint, TableFactor, UnaryOperator,
+    Update, Visit, Visitor, WildcardAdditionalOptions,
+};
+use std::ops::ControlFlow;
+
+/// Fails on any clause, operator or function of `stmt` that execution does not implement.
+pub(super) fn check(stmt: &Statement) -> Result<(), MqdbError> {
+    match stmt.visit(&mut Checker) {
+        ControlFlow::Continue(()) => Ok(()),
+        ControlFlow::Break(what) => Err(MqdbError::SqlExec(format!("unsupported: {what}"))),
+    }
+}
+
+struct Checker;
+
+type Check = ControlFlow<String>;
+
+fn reject(present: bool, what: &str) -> Check {
+    if present {
+        ControlFlow::Break(what.to_string())
+    } else {
+        ControlFlow::Continue(())
+    }
+}
+
+impl Visitor for Checker {
+    type Break = String;
+
+    fn pre_visit_statement(&mut self, stmt: &Statement) -> Check {
+        match stmt {
+            Statement::CreateTable(c) => create_table(c),
+            Statement::CreateView(c) => create_view(c),
+            Statement::Insert(i) => insert(i),
+            Statement::Update(u) => update(u),
+            Statement::Delete(d) => delete(d),
+            Statement::Drop {
+                cascade,
+                restrict,
+                purge,
+                temporary,
+                ..
+            } => {
+                reject(*cascade, "DROP ... CASCADE")?;
+                reject(*restrict, "DROP ... RESTRICT")?;
+                reject(*purge, "DROP ... PURGE")?;
+                reject(*temporary, "DROP TEMPORARY")
+            }
+            Statement::StartTransaction {
+                modes, statements, ..
+            } => {
+                reject(!modes.is_empty(), "transaction modes")?;
+                reject(!statements.is_empty(), "BEGIN ... END blocks")
+            }
+            Statement::Commit { chain, .. } => reject(*chain, "COMMIT AND CHAIN"),
+            Statement::Rollback { chain, savepoint } => {
+                reject(*chain, "ROLLBACK AND CHAIN")?;
+                reject(savepoint.is_some(), "ROLLBACK TO SAVEPOINT")
+            }
+            Statement::Explain {
+                verbose,
+                query_plan,
+                estimate,
+                format,
+                options,
+                ..
+            } => reject(
+                *verbose || *query_plan || *estimate || format.is_some() || options.is_some(),
+                "EXPLAIN options",
+            ),
+            _ => ControlFlow::Continue(()),
+        }
+    }
+
+    fn pre_visit_query(&mut self, query: &Query) -> Check {
+        reject(query.fetch.is_some(), "FETCH (use LIMIT)")?;
+        reject(!query.locks.is_empty(), "FOR UPDATE / FOR SHARE")?;
+        reject(query.for_clause.is_some(), "FOR XML / FOR JSON")?;
+        reject(query.settings.is_some(), "SETTINGS")?;
+        reject(query.format_clause.is_some(), "FORMAT")?;
+        reject(!query.pipe_operators.is_empty(), "pipe operators")?;
+
+        if let Some(with) = &query.with {
+            reject(with.cte_tables.iter().any(|c| c.from.is_some()), "CTE FROM")?;
+        }
+
+        if let Some(LimitClause::LimitOffset { limit_by, .. }) = &query.limit_clause {
+            reject(!limit_by.is_empty(), "LIMIT ... BY")?;
+        }
+
+        if let Some(order_by) = &query.order_by {
+            reject(order_by.interpolate.is_some(), "INTERPOLATE")?;
+            match &order_by.kind {
+                OrderByKind::All(_) => reject(true, "ORDER BY ALL")?,
+                OrderByKind::Expressions(exprs) => {
+                    reject(exprs.iter().any(|e| e.with_fill.is_some()), "WITH FILL")?;
+                }
+            }
+        }
+
+        set_expr(&query.body)
+    }
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> Check {
+        match factor {
+            TableFactor::Table {
+                with_hints,
+                version,
+                partitions,
+                json_path,
+                sample,
+                index_directives,
+                inheritance,
+                with_ordinality,
+                ..
+            } => {
+                reject(!with_hints.is_empty(), "table hints")?;
+                reject(version.is_some(), "table versions (AS OF)")?;
+                reject(!partitions.is_empty(), "PARTITION")?;
+                reject(json_path.is_some(), "table JSON paths")?;
+                reject(sample.is_some(), "TABLESAMPLE")?;
+                reject(!index_directives.is_empty(), "index hints")?;
+                reject(inheritance.is_some(), "ONLY / inheritance")?;
+                reject(*with_ordinality, "WITH ORDINALITY on a table")
+            }
+            TableFactor::Derived {
+                lateral, sample, ..
+            } => {
+                reject(*lateral, "LATERAL")?;
+                reject(sample.is_some(), "TABLESAMPLE")
+            }
+            _ => ControlFlow::Continue(()),
+        }
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> Check {
+        match expr {
+            Expr::Value(_)
+            | Expr::Identifier(_)
+            | Expr::CompoundIdentifier(_)
+            | Expr::Nested(_)
+            | Expr::IsTrue(_)
+            | Expr::IsNotTrue(_)
+            | Expr::IsFalse(_)
+            | Expr::IsNotFalse(_)
+            | Expr::IsUnknown(_)
+            | Expr::IsNotUnknown(_)
+            | Expr::IsNull(_)
+            | Expr::IsNotNull(_)
+            | Expr::IsDistinctFrom(..)
+            | Expr::IsNotDistinctFrom(..)
+            | Expr::Trim { .. }
+            | Expr::Substring { .. }
+            | Expr::Position { .. }
+            | Expr::Ceil { .. }
+            | Expr::Floor { .. }
+            | Expr::Extract { .. }
+            | Expr::In {
+                target: InTarget::List(_) | InTarget::Subquery(_),
+                ..
+            }
+            | Expr::Between { .. }
+            | Expr::Case { .. }
+            | Expr::Subquery(_)
+            | Expr::Exists { .. } => ControlFlow::Continue(()),
+            Expr::Like { any, .. } | Expr::ILike { any, .. } => reject(*any, "LIKE ANY"),
+            Expr::RLike { .. } => ControlFlow::Continue(()),
+            Expr::Cast { format, .. } => reject(format.is_some(), "CAST ... FORMAT"),
+            Expr::UnaryOp { op, .. } => reject(
+                !matches!(
+                    op,
+                    UnaryOperator::Not | UnaryOperator::Minus | UnaryOperator::Plus
+                ),
+                &format!("operator {op}"),
+            ),
+            Expr::BinaryOp { op, .. } => reject(!supported_binary(op), &format!("operator {op}")),
+            Expr::Function(f) => function(f),
+            other => reject(true, &format!("expression {other}")),
+        }
+    }
+}
+
+fn supported_binary(op: &BinaryOperator) -> bool {
+    use BinaryOperator as Op;
+
+    matches!(
+        op,
+        Op::And
+            | Op::Or
+            | Op::Eq
+            | Op::NotEq
+            | Op::Lt
+            | Op::LtEq
+            | Op::Gt
+            | Op::GtEq
+            | Op::Plus
+            | Op::Minus
+            | Op::Multiply
+            | Op::Divide
+            | Op::Modulo
+            | Op::Arrow
+            | Op::LongArrow
+            | Op::StringConcat
+    )
+}
+
+fn function(f: &Function) -> Check {
+    let name = function_name(f).to_ascii_lowercase();
+    let what = |clause: &str| format!("{clause} in {name}()");
+
+    reject(f.name.0.len() > 1, &format!("function {}", f.name))?;
+    if f.over.is_some() {
+        reject(
+            !is_window_only_name(&name) && !is_window_aggregate_name(&name),
+            &format!("window function {name}()"),
+        )?;
+    } else {
+        reject(
+            is_window_only_name(&name),
+            &format!("{name}() without OVER"),
+        )?;
+        reject(
+            !is_aggregate_name(&name) && !is_scalar_name(&name),
+            &format!("function {name}()"),
+        )?;
+    }
+
+    reject(f.filter.is_some(), &what("FILTER"))?;
+    reject(!f.within_group.is_empty(), &what("WITHIN GROUP"))?;
+    reject(f.null_treatment.is_some(), &what("IGNORE / RESPECT NULLS"))?;
+    reject(
+        !matches!(f.parameters, FunctionArguments::None),
+        &what("parameters"),
+    )?;
+
+    let FunctionArguments::List(list) = &f.args else {
+        return ControlFlow::Continue(());
+    };
+
+    reject(!list.clauses.is_empty(), &what("ORDER BY / LIMIT"))?;
+    reject(
+        list.duplicate_treatment == Some(DuplicateTreatment::Distinct)
+            && !(name == "count" && f.over.is_none()),
+        &what("DISTINCT"),
+    )?;
+    reject(
+        list.args.iter().any(|a| match a {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(_)) => false,
+            FunctionArg::Unnamed(FunctionArgExpr::Wildcard) => name != "count",
+            _ => true,
+        }),
+        &what("this argument form"),
+    )
+}
+
+fn set_expr(body: &SetExpr) -> Check {
+    match body {
+        SetExpr::Select(s) => select(s),
+        SetExpr::SetOperation {
+            left,
+            set_quantifier,
+            right,
+            ..
+        } => {
+            reject(
+                matches!(
+                    set_quantifier,
+                    SetQuantifier::ByName
+                        | SetQuantifier::AllByName
+                        | SetQuantifier::DistinctByName
+                ),
+                "BY NAME",
+            )?;
+            set_expr(left)?;
+            set_expr(right)
+        }
+        _ => ControlFlow::Continue(()),
+    }
+}
+
+fn select(s: &Select) -> Check {
+    reject(
+        matches!(s.distinct, Some(Distinct::On(_))),
+        "SELECT DISTINCT ON",
+    )?;
+    reject(s.select_modifiers.is_some(), "SELECT modifiers")?;
+    reject(s.top.is_some(), "TOP (use LIMIT)")?;
+    reject(s.exclude.is_some(), "EXCLUDE")?;
+    reject(s.into.is_some(), "SELECT INTO")?;
+    reject(!s.lateral_views.is_empty(), "LATERAL VIEW")?;
+    reject(s.prewhere.is_some(), "PREWHERE")?;
+    reject(!s.connect_by.is_empty(), "CONNECT BY")?;
+    reject(!s.cluster_by.is_empty(), "CLUSTER BY")?;
+    reject(!s.distribute_by.is_empty(), "DISTRIBUTE BY")?;
+    reject(!s.sort_by.is_empty(), "SORT BY")?;
+    reject(s.value_table_mode.is_some(), "SELECT AS VALUE / STRUCT")?;
+    reject(
+        s.flavor == SelectFlavor::FromFirstNoSelect,
+        "FROM without SELECT",
+    )?;
+
+    match &s.group_by {
+        GroupByExpr::All(modifiers) | GroupByExpr::Expressions(_, modifiers) => {
+            reject(!modifiers.is_empty(), "GROUP BY modifiers")?;
+        }
+    }
+
+    for item in &s.projection {
+        match item {
+            SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options) => {
+                wildcard(options)?;
+            }
+            SelectItem::ExprWithAliases { .. } => reject(true, "multiple column aliases")?,
+            SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. } => {}
+        }
+    }
+
+    for twj in &s.from {
+        for join in &twj.joins {
+            reject(join.global, "GLOBAL JOIN")?;
+            match &join.join_operator {
+                JoinOperator::Join(c)
+                | JoinOperator::Inner(c)
+                | JoinOperator::Left(c)
+                | JoinOperator::LeftOuter(c)
+                | JoinOperator::CrossJoin(c) => {
+                    reject(
+                        matches!(c, JoinConstraint::Using(_) | JoinConstraint::Natural)
+                            && !matches!(join.relation, TableFactor::UNNEST { .. }),
+                        "JOIN ... USING / NATURAL JOIN (use ON)",
+                    )?;
+                }
+                JoinOperator::CrossApply | JoinOperator::OuterApply => {
+                    reject(
+                        !matches!(join.relation, TableFactor::UNNEST { .. }),
+                        "APPLY",
+                    )?;
+                }
+                _ => reject(true, "this join type (use JOIN, LEFT JOIN or CROSS JOIN)")?,
+            }
+        }
+    }
+
+    ControlFlow::Continue(())
+}
+
+fn wildcard(o: &WildcardAdditionalOptions) -> Check {
+    reject(
+        o.opt_ilike.is_some()
+            || o.opt_exclude.is_some()
+            || o.opt_except.is_some()
+            || o.opt_replace.is_some()
+            || o.opt_rename.is_some(),
+        "options after *",
+    )
+}
+
+fn create_table(c: &CreateTable) -> Check {
+    let supported = CreateTableBuilder::new(c.name.clone())
+        .or_replace(c.or_replace)
+        .if_not_exists(c.if_not_exists)
+        .columns(c.columns.clone())
+        .constraints(c.constraints.clone())
+        .query(c.query.clone())
+        .build();
+    reject(*c != supported, "CREATE TABLE option")?;
+
+    for column in &c.columns {
+        for option in &column.options {
+            reject(
+                !matches!(
+                    option.option,
+                    ColumnOption::Null
+                        | ColumnOption::NotNull
+                        | ColumnOption::Unique(_)
+                        | ColumnOption::PrimaryKey(_)
+                ),
+                &format!("column option {}", option.option),
+            )?;
+        }
+    }
+
+    for constraint in &c.constraints {
+        reject(
+            !matches!(
+                constraint,
+                TableConstraint::Unique(_) | TableConstraint::PrimaryKey(_)
+            ),
+            &format!("constraint {constraint}"),
+        )?;
+    }
+
+    ControlFlow::Continue(())
+}
+
+fn create_view(c: &CreateView) -> Check {
+    reject(c.materialized, "MATERIALIZED VIEW")?;
+    reject(c.temporary, "TEMPORARY VIEW")?;
+    reject(c.secure || c.or_alter, "CREATE VIEW option")?;
+    reject(c.to.is_some() || c.params.is_some(), "CREATE VIEW option")?;
+    reject(!c.cluster_by.is_empty(), "CLUSTER BY")
+}
+
+fn insert(i: &Insert) -> Check {
+    reject(i.or.is_some() || i.replace_into, "INSERT OR ... / REPLACE")?;
+    reject(i.ignore, "INSERT IGNORE")?;
+    reject(i.on.is_some(), "ON CONFLICT / ON DUPLICATE KEY")?;
+    reject(i.returning.is_some(), "RETURNING")?;
+    reject(i.output.is_some(), "OUTPUT")?;
+    reject(i.overwrite, "INSERT OVERWRITE")?;
+    reject(i.by_name, "BY NAME")?;
+    reject(i.partitioned.is_some(), "PARTITION")?;
+    reject(i.overriding.is_some(), "OVERRIDING")?;
+    reject(!i.assignments.is_empty(), "INSERT ... SET")?;
+    reject(i.insert_alias.is_some(), "INSERT aliases")
+}
+
+fn update(u: &Update) -> Check {
+    reject(u.or.is_some(), "UPDATE OR ...")?;
+    reject(u.from.is_some(), "UPDATE ... FROM")?;
+    reject(u.returning.is_some(), "RETURNING")?;
+    reject(u.output.is_some(), "OUTPUT")?;
+    reject(!u.order_by.is_empty(), "UPDATE ... ORDER BY")?;
+    reject(u.limit.is_some(), "UPDATE ... LIMIT")
+}
+
+fn delete(d: &Delete) -> Check {
+    reject(d.using.is_some(), "DELETE ... USING")?;
+    reject(d.returning.is_some(), "RETURNING")?;
+    reject(d.output.is_some(), "OUTPUT")?;
+    reject(!d.order_by.is_empty(), "DELETE ... ORDER BY")?;
+    reject(d.limit.is_some(), "DELETE ... LIMIT")
+}

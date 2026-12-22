@@ -19,6 +19,7 @@ mod subquery;
 mod table_functions;
 mod table_nulls;
 mod transaction;
+mod unsupported;
 mod window;
 mod write_back;
 

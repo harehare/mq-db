@@ -154,6 +154,10 @@ fn compile<'e>(expr: &'e Expr, columns: &[String]) -> Node<'e> {
             op: UnaryOperator::Minus,
             expr,
         } => Node::Neg(sub(expr)),
+        Expr::UnaryOp {
+            op: UnaryOperator::Plus,
+            expr,
+        } => compile(expr, columns),
         Expr::UnaryOp { .. } => Node::Lit(Value::Null),
         Expr::IsTrue(e) => Node::IsTruth(sub(e), Some(true), false),
         Expr::IsNotTrue(e) => Node::IsTruth(sub(e), Some(true), true),

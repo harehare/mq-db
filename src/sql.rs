@@ -85,6 +85,7 @@ mod scalar;
 mod scan;
 mod source_file;
 mod summarize;
+mod supported;
 #[cfg(test)]
 mod tests;
 mod text_edit;

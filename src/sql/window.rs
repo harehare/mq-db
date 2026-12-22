@@ -17,6 +17,29 @@ use sqlparser::ast::{
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
+/// Functions that only exist with `OVER`.
+pub(super) fn is_window_only_name(name: &str) -> bool {
+    matches!(
+        name,
+        "row_number"
+            | "rank"
+            | "dense_rank"
+            | "percent_rank"
+            | "cume_dist"
+            | "ntile"
+            | "lag"
+            | "lead"
+            | "first_value"
+            | "last_value"
+            | "nth_value"
+    )
+}
+
+/// Aggregates that also accept `OVER`.
+pub(super) fn is_window_aggregate_name(name: &str) -> bool {
+    matches!(name, "count" | "sum" | "avg" | "min" | "max")
+}
+
 pub(super) const HIDDEN_PREFIX: &str = "__window_";
 
 pub(super) fn has_window_or_qualify(select: &Select, order_by: &Option<OrderBy>) -> bool {

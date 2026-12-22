@@ -70,7 +70,7 @@ SQL predicate pushdown picks an `IndexHint` based on the shape of the `WHERE` pr
 
 In a `JOIN` (or comma join), each `WHERE` conjunct that names only one table is applied to that table before joining, using the indexes and zone maps above for `blocks`. The whole `WHERE` and `ON` still run after the join. This applies when:
 
-- every table is `blocks`, `documents`, `links` or a custom table (not a CTE, view or subquery), and the joins are `INNER`, `LEFT` or `CROSS` (not `RIGHT`, `FULL`, `USING` or `NATURAL`)
+- every table is `blocks`, `documents`, `links` or a custom table (not a CTE, view or subquery), and the joins are `INNER`, `LEFT` or `CROSS`
 - the table is not on the right side of a `LEFT JOIN`
 - the conjunct uses only comparisons, `AND`/`OR`/`NOT`, `IN (...)`, `BETWEEN`, `LIKE`, `IS NULL`, `+ - *`, `||` and `lower`/`upper`/`length`/`abs`/`trim` (no subqueries, `/`, or other functions)
 

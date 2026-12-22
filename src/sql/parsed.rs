@@ -113,6 +113,7 @@ impl ParsedStatement {
             .into_iter()
             .next()
             .ok_or_else(|| MqdbError::SqlParse("empty query".into()))?;
+        super::supported::check(&stmt)?;
         let facts = StatementFacts::of(&stmt);
         Ok(Self {
             kind: Kind::Sql(Box::new(stmt), facts),
@@ -545,8 +546,7 @@ mod tests {
     #[case("SELECT * FROM blocks")]
     #[case("SELECT b.* FROM blocks b")]
     #[case("SELECT id FROM (SELECT * FROM blocks) s")]
-    #[case("SELECT a.id FROM blocks a JOIN blocks b USING (content)")]
-    fn wildcards_and_using_joins_need_every_column(#[case] sql: &str) {
+    fn wildcards_need_every_column(#[case] sql: &str) {
         assert_eq!(facts(sql).needs, ColumnNeeds::ALL);
     }
 

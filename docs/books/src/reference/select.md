@@ -2,7 +2,11 @@
 
 <!-- verify: handbook -->
 
-mq-db runs standard `SELECT` statements: `WHERE`, `JOIN` (inner, left, right, full, cross), `GROUP BY` / `HAVING`, `ORDER BY`, `LIMIT` / `OFFSET`, `DISTINCT`, `UNION` / `INTERSECT` / `EXCEPT`, subqueries and [CTEs](cte.md). This page covers the parts that go beyond that, plus how values are typed. The examples run against the [sample handbook](../cookbook/index.md#the-sample-handbook).
+mq-db runs standard `SELECT` statements: `WHERE`, `JOIN` (inner, left, cross), `GROUP BY` / `HAVING`, `ORDER BY`, `LIMIT` / `OFFSET`, `DISTINCT`, `UNION` / `INTERSECT` / `EXCEPT`, subqueries and [CTEs](cte.md). This page covers the parts that go beyond that, plus how values are typed. The examples run against the [sample handbook](../cookbook/index.md#the-sample-handbook).
+
+## Unsupported SQL
+
+A clause, operator or function that mq-db does not implement is an error (`unsupported: ...`), not ignored. This includes `RIGHT` / `FULL JOIN`, `JOIN ... USING` and `NATURAL JOIN`.
 
 ## Typed results
 
