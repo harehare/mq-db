@@ -546,7 +546,8 @@ mod tests {
     #[case("SELECT * FROM blocks")]
     #[case("SELECT b.* FROM blocks b")]
     #[case("SELECT id FROM (SELECT * FROM blocks) s")]
-    fn wildcards_need_every_column(#[case] sql: &str) {
+    #[case("SELECT a.id FROM blocks a JOIN blocks b USING (content)")]
+    fn wildcards_and_using_joins_need_every_column(#[case] sql: &str) {
         assert_eq!(facts(sql).needs, ColumnNeeds::ALL);
     }
 

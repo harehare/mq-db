@@ -85,6 +85,8 @@ fn sorted(out: &QueryOutput) -> Vec<String> {
 #[case("SELECT a.* FROM l a JOIN r b ON a.k = b.k")]
 #[case("SELECT a.v, b.* FROM l a JOIN r b ON a.k = b.k")]
 #[case("SELECT * FROM (SELECT a.v FROM l a JOIN r b ON a.k = b.k) x")]
+#[case("SELECT * FROM l a JOIN r b USING (k)")]
+#[case("SELECT * FROM l a NATURAL JOIN r b")]
 // Views are not pruned by the caller's columns
 #[case("SELECT a.v, b.w FROM lv a JOIN r b ON a.k = b.k")]
 #[case("SELECT a.v FROM lv a JOIN r b ON a.k = b.k")]
@@ -219,6 +221,8 @@ fn referenced(sql: &str) -> Option<Vec<String>> {
 #[case("SELECT count(*) FROM l", Some(&[][..]))]
 #[case("SELECT * FROM l", None)]
 #[case("SELECT a.* FROM l a", None)]
+#[case("SELECT a.v FROM l a JOIN r USING (k)", None)]
+#[case("SELECT a.v FROM l a NATURAL JOIN r", None)]
 #[case("SELECT bm25(content, 'x') FROM blocks", None)]
 #[case("UPDATE l SET v = 'x' WHERE id = 1", None)]
 #[case("DELETE FROM l WHERE id = 1", None)]

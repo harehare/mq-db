@@ -208,6 +208,12 @@ fn left_join_matches_unpushed(#[case] sql: &str) {
 
 #[rstest]
 // Join kinds the planner leaves alone
+#[case("SELECT * FROM {l} a RIGHT JOIN {r} b ON a.k = b.k WHERE a.v = 'b'")]
+#[case("SELECT * FROM {l} a RIGHT JOIN {r} b ON a.k = b.k WHERE b.w = 'z'")]
+#[case("SELECT * FROM {l} a FULL JOIN {r} b ON a.k = b.k WHERE a.v = 'b'")]
+#[case("SELECT * FROM {l} a FULL JOIN {r} b ON a.k = b.k WHERE a.v IS NULL")]
+#[case("SELECT * FROM {l} a JOIN {r} b USING (k) WHERE a.v = 'b'")]
+#[case("SELECT * FROM {l} a NATURAL JOIN {s} WHERE a.v = 'b'")]
 // Cross and comma joins
 #[case("SELECT * FROM {l} a CROSS JOIN {s} c WHERE a.v = 'b' AND c.z = 'q'")]
 #[case("SELECT * FROM {l} a, {r} b WHERE a.k = b.k AND a.v = 'b' AND b.w = 'z'")]
@@ -615,6 +621,9 @@ fn views_and_ctes_are_not_prefiltered(#[case] sql: &str, #[case] reference: &str
 #[case("SELECT * FROM l a JOIN r b ON a.k = b.k WHERE a.nope = 1", &[])]
 #[case("SELECT * FROM l a JOIN r b ON a.k = b.k", &[])]
 #[case("SELECT * FROM l a WHERE a.v = 'b'", &[])]
+#[case("SELECT * FROM l a RIGHT JOIN r b ON a.k = b.k WHERE a.v = 'b'", &[])]
+#[case("SELECT * FROM l a FULL JOIN r b ON a.k = b.k WHERE a.v = 'b'", &[])]
+#[case("SELECT * FROM l a JOIN r b USING (k) WHERE a.v = 'b'", &[])]
 #[case("SELECT * FROM l a, r a WHERE a.v = 'b'", &[])]
 #[case("SELECT * FROM (SELECT * FROM l) a JOIN r b ON a.k = b.k WHERE a.v = 'b'", &[])]
 // Comma joins and chains.

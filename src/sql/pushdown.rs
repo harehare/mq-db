@@ -431,7 +431,7 @@ impl SqlEngine<'_> {
     }
 
     /// Qualified columns of a real table; `None` for CTEs, views and unknown names.
-    fn static_columns(&self, name: &str, alias: &str) -> Option<Arc<[String]>> {
+    pub(super) fn static_columns(&self, name: &str, alias: &str) -> Option<Arc<[String]>> {
         if self
             .cte_scopes
             .borrow()

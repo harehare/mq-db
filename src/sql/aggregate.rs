@@ -5,6 +5,7 @@ use super::analysis::{validate_expr_columns, value_to_expr};
 use super::compiled::{CompiledExpr, eval_const};
 use super::engine::SqlEngine;
 use super::function::function_name;
+use super::join::in_wildcard;
 use super::limits;
 use super::output::QueryOutput;
 use super::result_ops::{
@@ -18,8 +19,8 @@ use crate::MqdbError;
 use rustc_hash::FxHashMap;
 use sqlparser::ast::{
     DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
-    GroupByExpr, OrderByExpr, OrderByKind, Query, Select, SelectItem, Visit, VisitMut, Visitor,
-    VisitorMut,
+    GroupByExpr, OrderByExpr, OrderByKind, Query, Select, SelectItem,
+    SelectItemQualifiedWildcardKind, Visit, VisitMut, Visitor, VisitorMut,
 };
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -30,20 +31,56 @@ pub(super) fn projection_columns(
     first_row: Option<&Row>,
     known_columns: &[String],
 ) -> Vec<String> {
+    let columns: &[String] = first_row.map_or(known_columns, |r| &r.columns);
+    let short = |i: usize| {
+        columns[i]
+            .rsplit('.')
+            .next()
+            .unwrap_or(&columns[i])
+            .to_string()
+    };
+
     if projection.len() == 1 && matches!(projection[0], SelectItem::Wildcard(_)) {
-        let cols: &[String] = first_row.map_or(known_columns, |r| &r.columns);
-        return cols
-            .iter()
-            .filter(|c| !c.starts_with(HIDDEN_PREFIX))
-            .map(|c| c.split('.').next_back().unwrap_or(c).to_string())
+        return wildcard_columns(&projection[0], columns)
+            .map(short)
             .collect();
     }
 
-    projection
-        .iter()
-        .enumerate()
-        .map(|(i, item)| projection_col_name(item, i))
-        .collect()
+    let mut names = Vec::new();
+
+    for (i, item) in projection.iter().enumerate() {
+        match item {
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) if !columns.is_empty() => {
+                names.extend(wildcard_columns(item, columns).map(short));
+            }
+            _ => names.push(projection_col_name(item, i)),
+        }
+    }
+
+    names
+}
+
+fn wildcard_columns<'c>(
+    item: &'c SelectItem,
+    columns: &'c [String],
+) -> impl Iterator<Item = usize> + 'c {
+    let prefix = match item {
+        SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(name), _) => {
+            Some(format!(
+                "{}.",
+                name.0.last().map(ident_value).unwrap_or("").to_lowercase()
+            ))
+        }
+        _ => None,
+    };
+
+    columns.iter().enumerate().filter_map(move |(i, c)| {
+        let shown = match &prefix {
+            Some(p) => c.to_lowercase().starts_with(p),
+            None => !c.starts_with(HIDDEN_PREFIX) && in_wildcard(c),
+        };
+        shown.then_some(i)
+    })
 }
 
 fn projection_col_name(item: &SelectItem, idx: usize) -> String {
@@ -65,73 +102,39 @@ fn projection_col_name(item: &SelectItem, idx: usize) -> String {
 
 enum ProjItem<'e> {
     Expr(CompiledExpr<'e>),
-    Other(&'e SelectItem),
+    Column(usize),
 }
 
 pub(super) struct Projector<'e> {
-    wildcard_only: bool,
-    // Window results computed for this SELECT live in trailing hidden columns.
-    visible: usize,
     items: Vec<ProjItem<'e>>,
 }
 
 impl<'e> Projector<'e> {
     pub(super) fn new(projection: &'e [SelectItem], columns: &Arc<[String]>) -> Self {
-        Self {
-            visible: columns
-                .iter()
-                .position(|c| c.starts_with(HIDDEN_PREFIX))
-                .unwrap_or(columns.len()),
-            wildcard_only: projection.len() == 1
-                && matches!(projection[0], SelectItem::Wildcard(_)),
-            items: projection
-                .iter()
-                .map(|item| match item {
-                    SelectItem::UnnamedExpr(e)
-                    | SelectItem::ExprWithAlias { expr: e, .. }
-                    | SelectItem::ExprWithAliases { expr: e, .. } => {
-                        ProjItem::Expr(CompiledExpr::new(e, columns))
-                    }
-                    other => ProjItem::Other(other),
-                })
-                .collect(),
+        let mut items = Vec::with_capacity(projection.len());
+
+        for item in projection {
+            match item {
+                SelectItem::UnnamedExpr(e)
+                | SelectItem::ExprWithAlias { expr: e, .. }
+                | SelectItem::ExprWithAliases { expr: e, .. } => {
+                    items.push(ProjItem::Expr(CompiledExpr::new(e, columns)));
+                }
+                SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => {
+                    items.extend(wildcard_columns(item, columns).map(ProjItem::Column));
+                }
+            }
         }
+
+        Self { items }
     }
 
     pub(super) fn project(&self, row: &Row) -> Vec<Value> {
-        if self.wildcard_only {
-            return row.values[..self.visible.min(row.values.len())].to_vec();
-        }
-
         self.items
             .iter()
             .map(|item| match item {
                 ProjItem::Expr(e) => e.eval(row),
-                ProjItem::Other(SelectItem::QualifiedWildcard(kind, _)) => {
-                    let prefix = match kind {
-                        sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(name) => {
-                            name.0.last().map(ident_value).unwrap_or("").to_string()
-                        }
-                        _ => String::new(),
-                    };
-                    let prefix = format!("{prefix}.");
-                    Value::str(
-                        row.columns
-                            .iter()
-                            .zip(row.values.iter())
-                            .filter(|(c, _)| c.starts_with(&prefix))
-                            .map(|(_, v)| v.display())
-                            .collect::<Vec<_>>()
-                            .join(","),
-                    )
-                }
-                ProjItem::Other(_) => Value::str(
-                    row.values
-                        .iter()
-                        .map(Value::display)
-                        .collect::<Vec<_>>()
-                        .join(","),
-                ),
+                ProjItem::Column(i) => row.values.get(*i).cloned().unwrap_or(Value::Null),
             })
             .collect()
     }

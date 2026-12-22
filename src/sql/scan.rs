@@ -5,13 +5,13 @@ use super::compiled::CompiledExpr;
 use super::engine::SqlEngine;
 use super::external::resolve_table_function;
 use super::join::{
-    combine_into, combine_rows, combined_columns, cross_join, hash_equi_join, into_rows,
-    null_extend_row, null_extended_columns, output_to_rows,
+    EMPTY_SCHEMA, Keep, combine_rows, combined_columns, cross_join, into_rows, merge_using,
+    natural_keys, output_to_rows, predicate_join, using_predicate,
 };
 use super::limits;
 use super::output::QueryOutput;
 use super::parsed::StatementFacts;
-use super::plan::{find_equi_join_exprs, zone_map_skip};
+use super::plan::zone_map_skip;
 use super::profile;
 use super::pushdown::Pushdown;
 use super::rewrite::fold_constants;
@@ -69,6 +69,7 @@ impl<'a> SqlEngine<'a> {
         } else {
             table_rows(0, &from[0].relation, hint, zone_filter)?
         };
+        let mut columns = schema_of(&rows).unwrap_or_else(|| self.schema(&from[0].relation));
         for join in &from[0].joins {
             factor_index += 1;
 
@@ -98,83 +99,65 @@ impl<'a> SqlEngine<'a> {
                     }
                 };
                 rows = unnest_lateral(rows, &join.relation, outer, on.as_ref())?;
+                columns = schema_of(&rows).unwrap_or(columns);
                 continue;
             }
 
+            EMPTY_SCHEMA.with(|s| s.borrow_mut().take());
             let right = table_rows(factor_index, &join.relation, &IndexHint::FullScan, None)?;
-            let outer = matches!(
-                &join.join_operator,
-                JoinOperator::Left(_) | JoinOperator::LeftOuter(_)
-            );
-            match &join.join_operator {
-                JoinOperator::Inner(JoinConstraint::On(on))
-                | JoinOperator::Join(JoinConstraint::On(on))
-                | JoinOperator::Left(JoinConstraint::On(on))
-                | JoinOperator::LeftOuter(JoinConstraint::On(on)) => {
-                    let resolved = fold_constants(&self.resolve_subqueries(on, None)?);
-                    let left_cols = rows.first().map(|r| r.columns.clone()).unwrap_or_default();
-                    // A pre-filtered table may be empty but still has columns to NULL-extend.
-                    let right_cols = right
-                        .first()
-                        .map(|r| r.columns.clone())
-                        .or_else(|| {
-                            pushdown
-                                .and_then(|p| p.tables.get(factor_index))
-                                .map(|t| t.columns.clone())
-                        })
-                        .unwrap_or_default();
-                    rows = match find_equi_join_exprs(&resolved, &left_cols, &right_cols) {
-                        Some((left_key, right_key)) => hash_equi_join(
-                            rows,
-                            right,
-                            left_key,
-                            right_key,
-                            &resolved,
-                            outer,
-                            &right_cols,
-                        )?,
-                        None => {
-                            let mut combined = Vec::new();
-                            let predicate = CompiledExpr::new(
-                                &resolved,
-                                &combined_columns(&left_cols, &right_cols),
-                            );
-                            let ext = rows.first().map(|l| null_extended_columns(l, &right_cols));
-                            let mut scratch = Row {
-                                columns: combined_columns(&left_cols, &right_cols),
-                                values: Vec::new(),
-                            };
-                            for l in &rows {
-                                let mut matched = false;
-
-                                for r in &right {
-                                    if limits::stop() {
-                                        limits::check()?;
-                                    }
-
-                                    combine_into(&mut scratch, l, r);
-
-                                    if predicate.is_truthy(&scratch) {
-                                        matched = true;
-                                        combined.push(scratch.clone());
-                                        limits::check_rows(combined.len())?;
-                                    }
-                                }
-
-                                if let Some(ext) = ext.as_ref().filter(|_| outer && !matched) {
-                                    combined.push(null_extend_row(l, ext));
-                                    limits::check_rows(combined.len())?;
-                                }
-                            }
-
-                            combined
-                        }
-                    };
+            // A pre-filtered table may be empty but still has columns to NULL-extend.
+            let right_cols = schema_of(&right)
+                .or_else(|| {
+                    pushdown
+                        .and_then(|p| p.tables.get(factor_index))
+                        .map(|t| Arc::from(t.columns.to_vec()))
+                })
+                .unwrap_or_else(|| self.schema(&join.relation));
+            let (keep, constraint) = match &join.join_operator {
+                JoinOperator::Inner(c) | JoinOperator::Join(c) => ((false, false), c),
+                JoinOperator::Left(c) | JoinOperator::LeftOuter(c) => ((true, false), c),
+                JoinOperator::Right(c) | JoinOperator::RightOuter(c) => ((false, true), c),
+                JoinOperator::FullOuter(c) => ((true, true), c),
+                JoinOperator::CrossJoin(c) => ((false, false), c),
+                _ => return Err(MqdbError::SqlExec("unsupported join type".into())),
+            };
+            let keep = Keep {
+                left: keep.0,
+                right: keep.1,
+            };
+            let using = match constraint {
+                JoinConstraint::Using(names) => Some(
+                    names
+                        .iter()
+                        .map(|n| n.0.last().map(ident_value).unwrap_or("").to_string())
+                        .collect(),
+                ),
+                JoinConstraint::Natural => Some(natural_keys(&columns, &right_cols)),
+                JoinConstraint::On(_) | JoinConstraint::None => None,
+                JoinConstraint::UsingAlias(..) => {
+                    return Err(MqdbError::SqlExec("unsupported: USING ... AS".into()));
                 }
-                _ => {
-                    rows = cross_join(rows, right)?;
-                }
+            };
+
+            if let Some(keys) = using {
+                let keys: Vec<String> = keys;
+                let (predicate, pairs) = using_predicate(&keys, &columns, &right_cols)?;
+                let joined = predicate_join(rows, &columns, right, &right_cols, &predicate, keep)?;
+                (rows, columns) = merge_using(joined, &keys, &pairs, &columns, &right_cols);
+            } else if let JoinConstraint::On(on) = constraint {
+                let on = fold_constants(&self.resolve_subqueries(on, None)?);
+                rows = predicate_join(rows, &columns, right, &right_cols, &on, keep)?;
+                columns = combined_columns(&columns, &right_cols);
+            } else if keep.left || keep.right {
+                return Err(MqdbError::SqlExec("an outer join needs ON or USING".into()));
+            } else {
+                rows = cross_join(rows, right)?;
+                columns = combined_columns(&columns, &right_cols);
             }
+        }
+
+        if rows.is_empty() && !from[0].joins.is_empty() {
+            EMPTY_SCHEMA.with(|s| *s.borrow_mut() = Some(columns));
         }
 
         for twj in from.iter().skip(1) {
@@ -192,6 +175,28 @@ impl<'a> SqlEngine<'a> {
         }
 
         Ok(rows)
+    }
+
+    fn schema(&self, factor: &TableFactor) -> Arc<[String]> {
+        if let TableFactor::Table {
+            name,
+            alias,
+            args: None,
+            ..
+        } = factor
+            && let [ident] = name.0.as_slice()
+        {
+            let table = ident_value(ident).to_lowercase();
+            let prefix = alias.as_ref().map_or(table.as_str(), |a| &a.name.value);
+
+            if let Some(columns) = self.static_columns(&table, prefix) {
+                return columns;
+            }
+        }
+
+        EMPTY_SCHEMA
+            .with(|s| s.borrow_mut().take())
+            .unwrap_or_else(|| Vec::new().into())
     }
 
     fn table_rows_with_hint(
@@ -777,4 +782,8 @@ pub(super) fn prune_to_referenced(rows: &mut [Row]) {
         });
         row.columns = Arc::clone(&columns);
     }
+}
+
+fn schema_of(rows: &[Row]) -> Option<Arc<[String]>> {
+    rows.first().map(|r| Arc::clone(&r.columns))
 }

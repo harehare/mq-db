@@ -16,7 +16,7 @@ use super::external::table_factor_ident;
 use super::fts::{
     Bm25CorpusScope, QUERY_HAS_BM25, TableBm25Scope, TableTokenizersScope, TokenizerScope,
 };
-use super::join::HashProbe;
+use super::join::{EMPTY_SCHEMA, HashProbe, USING_HIDDEN};
 use super::limits;
 use super::output::QueryOutput;
 use super::plan::{candidate_hints_for_where, find_equi_join_exprs, from_names_unshadowed_blocks};
@@ -339,6 +339,20 @@ fn capped_derived_from(
     Some(twj)
 }
 
+struct UsingScope(Vec<String>);
+
+impl UsingScope {
+    fn enter() -> Self {
+        Self(USING_HIDDEN.with(|h| std::mem::take(&mut *h.borrow_mut())))
+    }
+}
+
+impl Drop for UsingScope {
+    fn drop(&mut self) {
+        USING_HIDDEN.with(|h| *h.borrow_mut() = std::mem::take(&mut self.0));
+    }
+}
+
 impl<'a> SqlEngine<'a> {
     /// Materialises `WITH` CTEs into a new scope, then runs the body.
     pub(super) fn exec_query(&self, query: &Query) -> Result<QueryOutput, MqdbError> {
@@ -629,6 +643,8 @@ impl<'a> SqlEngine<'a> {
             return self.exec_select_inner(&resolved, order_by, limit, offset);
         }
 
+        let _using_scope = UsingScope::enter();
+
         // FROM's tokenizer is the default; aliases of other tables override it.
         let _tokenizer_scope = TokenizerScope::set(self.tokenizer_for_from(&select.from));
         let _table_tokenizers_scope =
@@ -688,17 +704,22 @@ impl<'a> SqlEngine<'a> {
             .as_ref()
             .map_or(&select.from[..], std::slice::from_ref);
         let timer = profile::Timer::start();
+        EMPTY_SCHEMA.with(|s| s.borrow_mut().take());
         let mut rows =
             self.materialise_from_with_hint(from, &hint, zone_filter, pushdown.as_ref())?;
         timer.finish("materialise", rows.len() as u64, String::new);
         limits::check()?;
+        let joined_schema = EMPTY_SCHEMA
+            .with(|s| s.borrow_mut().take())
+            .filter(|_| rows.is_empty() && !select.from.iter().all(|t| t.joins.is_empty()));
 
         // Skipped when empty (no FROM, or no rows and no declared schema).
         let known_columns: Vec<String> = match rows.first() {
             Some(r) => r.columns.to_vec(),
-            None => match &pushdown {
-                Some(p) => p.columns.clone(),
-                None => self.declared_columns(&select.from),
+            None => match (joined_schema, &pushdown) {
+                (Some(columns), _) => columns.to_vec(),
+                (None, Some(p)) => p.columns.clone(),
+                (None, None) => self.declared_columns(&select.from),
             },
         };
         if !known_columns.is_empty() {

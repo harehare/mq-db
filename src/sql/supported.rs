@@ -9,9 +9,9 @@ use sqlparser::ast::helpers::stmt_create_table::CreateTableBuilder;
 use sqlparser::ast::{
     BinaryOperator, ColumnOption, CreateTable, CreateView, Delete, Distinct, DuplicateTreatment,
     Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, InTarget, Insert,
-    JoinConstraint, JoinOperator, LimitClause, OrderByKind, Query, Select, SelectFlavor,
-    SelectItem, SetExpr, SetQuantifier, Statement, TableConstraint, TableFactor, UnaryOperator,
-    Update, Visit, Visitor, WildcardAdditionalOptions,
+    JoinOperator, LimitClause, OrderByKind, Query, Select, SelectFlavor, SelectItem, SetExpr,
+    SetQuantifier, Statement, TableConstraint, TableFactor, UnaryOperator, Update, Visit, Visitor,
+    WildcardAdditionalOptions,
 };
 use std::ops::ControlFlow;
 
@@ -329,25 +329,18 @@ fn select(s: &Select) -> Check {
     for twj in &s.from {
         for join in &twj.joins {
             reject(join.global, "GLOBAL JOIN")?;
+            let unnest = matches!(join.relation, TableFactor::UNNEST { .. });
             match &join.join_operator {
-                JoinOperator::Join(c)
-                | JoinOperator::Inner(c)
-                | JoinOperator::Left(c)
-                | JoinOperator::LeftOuter(c)
-                | JoinOperator::CrossJoin(c) => {
-                    reject(
-                        matches!(c, JoinConstraint::Using(_) | JoinConstraint::Natural)
-                            && !matches!(join.relation, TableFactor::UNNEST { .. }),
-                        "JOIN ... USING / NATURAL JOIN (use ON)",
-                    )?;
-                }
-                JoinOperator::CrossApply | JoinOperator::OuterApply => {
-                    reject(
-                        !matches!(join.relation, TableFactor::UNNEST { .. }),
-                        "APPLY",
-                    )?;
-                }
-                _ => reject(true, "this join type (use JOIN, LEFT JOIN or CROSS JOIN)")?,
+                JoinOperator::Join(_)
+                | JoinOperator::Inner(_)
+                | JoinOperator::Left(_)
+                | JoinOperator::LeftOuter(_)
+                | JoinOperator::CrossJoin(_) => {}
+                JoinOperator::Right(_)
+                | JoinOperator::RightOuter(_)
+                | JoinOperator::FullOuter(_) => reject(unnest, "RIGHT / FULL JOIN UNNEST")?,
+                JoinOperator::CrossApply | JoinOperator::OuterApply => reject(!unnest, "APPLY")?,
+                _ => reject(true, "this join type")?,
             }
         }
     }
