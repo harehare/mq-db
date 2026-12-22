@@ -74,6 +74,7 @@ fn rollback_appended_rows_truncates_the_tail() {
             segments: vec![],
             not_null: vec![],
             unique: vec![],
+            types: vec![],
         },
     );
 

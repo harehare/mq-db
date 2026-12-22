@@ -404,7 +404,7 @@ impl Node<'_> {
             } => {
                 let value = expr.eval(row);
 
-                if value.as_str().is_none() {
+                if value.as_text().is_none() {
                     return Value::Null;
                 }
 
@@ -421,7 +421,7 @@ impl Node<'_> {
             Node::Substring(e, from, take) => {
                 let value = e.eval(row);
 
-                if value.as_str().is_none() {
+                if value.as_text().is_none() {
                     return Value::Null;
                 }
 
@@ -498,8 +498,8 @@ fn like_values(val: &Value, pat: &Value, negated: bool, escape: Option<char>) ->
         return Value::Null;
     }
 
-    match (val, pat) {
-        (Value::Str(s), Value::Str(p)) => Value::Bool(like_match_str(s, p, escape) != negated),
+    match (val.as_text(), pat.as_text()) {
+        (Some(s), Some(p)) => Value::Bool(like_match_str(&s, &p, escape) != negated),
         _ => Value::Bool(false),
     }
 }
@@ -509,9 +509,9 @@ fn rlike_values(val: &Value, pat: &Value, negated: bool) -> Value {
         return Value::Null;
     }
 
-    match (val, pat) {
-        (Value::Str(s), Value::Str(p)) => {
-            Value::Bool(compile_regex(p).is_some_and(|re| re.is_match(s)) != negated)
+    match (val.as_text(), pat.as_text()) {
+        (Some(s), Some(p)) => {
+            Value::Bool(compile_regex(&p).is_some_and(|re| re.is_match(&s)) != negated)
         }
         _ => Value::Bool(false),
     }
@@ -534,15 +534,15 @@ fn trim_value(
     what: Option<Value>,
     characters: Option<Vec<Value>>,
 ) -> Value {
-    let Some(s) = v.as_str() else {
+    let Some(s) = v.as_text() else {
         return Value::Null;
     };
     let chars: Vec<char> = if let Some(w) = what {
-        w.as_str().map(|s| s.chars().collect()).unwrap_or_default()
+        w.as_text().map(|s| s.chars().collect()).unwrap_or_default()
     } else if let Some(cs) = characters {
         cs.iter()
-            .filter_map(Value::as_str)
-            .flat_map(str::chars)
+            .filter_map(Value::as_text)
+            .flat_map(|s| s.chars().collect::<Vec<_>>())
             .collect()
     } else {
         vec![' ', '\t', '\n', '\r']
@@ -557,7 +557,7 @@ fn trim_value(
 }
 
 fn substring_value(v: &Value, from: Option<Value>, take: Option<Value>) -> Value {
-    let Some(s) = v.as_str() else {
+    let Some(s) = v.as_text() else {
         return Value::Null;
     };
     let chars: Vec<char> = s.chars().collect();
@@ -581,7 +581,7 @@ fn substring_value(v: &Value, from: Option<Value>, take: Option<Value>) -> Value
 }
 
 fn position_value(needle: &Value, haystack: &Value) -> Value {
-    match (needle.as_str(), haystack.as_str()) {
+    match (needle.as_text(), haystack.as_text()) {
         (Some(needle), Some(haystack)) => {
             let hay_chars: Vec<char> = haystack.chars().collect();
             let needle_chars: Vec<char> = needle.chars().collect();

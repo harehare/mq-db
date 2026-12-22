@@ -1,9 +1,10 @@
 //! Conversion of documents and blocks to rows, plus shared row/AST helpers.
 
 use super::output::json_string;
-use super::value::{Row, Value};
+use super::value::{Row, Value, canonical_float, canonical_int};
 use crate::block::{Block, DocumentId, Properties, PropertyValue};
 use crate::document::Document;
+use crate::storage::catalog::ColumnType;
 pub(super) use crate::storage::codec::Cell;
 use rustc_hash::FxHashMap;
 use sha2::{Digest, Sha256};
@@ -360,12 +361,62 @@ pub(super) fn cell_is_missing(cell: Option<&Cell>) -> bool {
     }
 }
 
-/// The value of a stored table cell.
-pub(super) fn cell_value(cell: &Cell) -> Value {
-    match cell {
-        None => Value::Null,
-        Some(text) => Value::str(text.as_str()),
+/// The value of a cell in a column of type `ty`. A numeric column gives a number
+/// only for text written the way that number displays, so no digits are lost.
+pub(super) fn typed_value(cell: &Cell, ty: ColumnType) -> Value {
+    let Some(text) = cell else {
+        return Value::Null;
+    };
+    let number = match ty {
+        ColumnType::Text => None,
+        ColumnType::Integer => canonical_int(text)
+            .map(Value::Int)
+            .or_else(|| canonical_float(text).map(Value::Float)),
+        ColumnType::Real => canonical_float(text).map(Value::Float),
+    };
+
+    number.unwrap_or_else(|| Value::str(text.as_str()))
+}
+
+/// The values of a stored row of a table with these column types.
+pub(super) fn row_values(cells: &[Cell], types: &[ColumnType]) -> Vec<Value> {
+    cells
+        .iter()
+        .enumerate()
+        .map(|(i, cell)| typed_value(cell, types.get(i).copied().unwrap_or_default()))
+        .collect()
+}
+
+/// The cell a column of type `ty` stores for `value`. A numeric column rewrites
+/// a number to one spelling (`01` to `1`), so that `UNIQUE` sees equal numbers.
+pub(super) fn typed_cell(value: &Value, ty: ColumnType) -> Cell {
+    let text = cell_text(value)?;
+
+    Some(match ty {
+        ColumnType::Text => text,
+        ColumnType::Integer | ColumnType::Real => normalize_number(&text).unwrap_or(text),
+    })
+}
+
+/// `text` as a number is displayed, or `None` if it is not one or rewriting it
+/// could lose digits.
+fn normalize_number(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+
+    if let Ok(int) = trimmed.parse::<i64>() {
+        return Some(int.to_string());
     }
+
+    // A float holds 15 significant digits exactly.
+    let mantissa = trimmed.split(['e', 'E']).next()?;
+    let digits = mantissa
+        .chars()
+        .filter(char::is_ascii_digit)
+        .skip_while(|c| *c == '0')
+        .count();
+    let float: f64 = trimmed.parse().ok()?;
+
+    (float.is_finite() && digits <= 15).then(|| float.to_string())
 }
 
 /// Prefixes each column name with `prefix.`; consecutive rows of one table share the result.

@@ -33,6 +33,14 @@ impl Value {
             None
         }
     }
+    /// The text of a string or number, as the text functions and `LIKE` read it.
+    pub(super) fn as_text(&self) -> Option<std::borrow::Cow<'_, str>> {
+        match self {
+            Value::Str(s) => Some(std::borrow::Cow::Borrowed(s)),
+            Value::Int(_) | Value::Float(_) => Some(std::borrow::Cow::Owned(self.display())),
+            _ => None,
+        }
+    }
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             Value::Int(n) => Some(*n),

@@ -4,9 +4,10 @@ use super::aggregate::Projector;
 use super::compiled::CompiledExpr;
 use super::limits;
 use super::output::QueryOutput;
-use super::rows::{Cell, cell_text, cell_value, qualify_row};
+use super::rows::{Cell, qualify_row, row_values, typed_cell};
 use super::value::{Row, Value};
 use crate::MqdbError;
+use crate::storage::catalog::ColumnType;
 use sqlparser::ast::{
     ConflictTarget, Expr, Insert, OnConflictAction, OnInsert, SelectItem, SqliteOnConflict,
 };
@@ -158,6 +159,7 @@ impl Keys<'_> {
 pub(super) fn merge(
     table: &str,
     columns: &[String],
+    types: &[ColumnType],
     unique: &[Vec<usize>],
     old_rows: &[Vec<Cell>],
     new_rows: Vec<Vec<Cell>>,
@@ -239,7 +241,10 @@ pub(super) fn merge(
                 {
                     let row = Row {
                         columns: Arc::clone(&scope),
-                        values: existing.iter().chain(&new).map(cell_value).collect(),
+                        values: [&existing, &new]
+                            .into_iter()
+                            .flat_map(|cells| row_values(cells, types))
+                            .collect(),
                     };
 
                     if selection.as_ref().is_some_and(|s| !s.is_truthy(&row)) {
@@ -249,7 +254,8 @@ pub(super) fn merge(
                     let mut updated = existing.clone();
 
                     for (index, expr) in assignments {
-                        updated[*index] = cell_text(&expr.eval(&row));
+                        let ty = types.get(*index).copied().unwrap_or_default();
+                        updated[*index] = typed_cell(&expr.eval(&row), ty);
                     }
 
                     keys.remove(&existing);
@@ -285,6 +291,7 @@ pub(super) fn returning(
     items: &[SelectItem],
     prefix: &str,
     columns: &[String],
+    types: &[ColumnType],
     rows: &[Vec<Cell>],
 ) -> Result<QueryOutput, MqdbError> {
     let names: Arc<[String]> = columns.into();
@@ -292,7 +299,7 @@ pub(super) fn returning(
         qualify_row(
             Row {
                 columns: Arc::clone(&names),
-                values: cells.iter().map(cell_value).collect(),
+                values: row_values(cells, types),
             },
             prefix,
         )

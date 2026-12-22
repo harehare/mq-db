@@ -23,7 +23,17 @@
 
 `UPDATE` and `DELETE` accept an alias and subqueries in `WHERE`, enforce `NOT NULL` and `UNIQUE`, and take effect atomically: a failing statement leaves the table unchanged. They roll back with `ROLLBACK`. `UPDATE ... FROM`, `JOIN`, `RETURNING`, `ORDER BY` and `LIMIT` are not supported. The same statements on `blocks` are [write-back](write-back.md) and need `--write-back`.
 
-Cells are stored as text. In arithmetic a cell holding a number counts as that number (`SET age = age + 1`), and the result is stored back as text.
+### Column types
+
+A column declared as an integer (`INTEGER`, `BIGINT`, …) or a real number (`REAL`, `DOUBLE`, `DECIMAL`, …) gives numbers, so comparisons and `ORDER BY` are numeric. Every other column is text. Cells are stored as text either way.
+
+- A value that is not a number is kept as text, as in SQLite.
+- A number is stored in one spelling (`007` becomes `7`), so `UNIQUE` sees equal numbers as equal. More than 15 significant digits that don't fit an integer are kept as written and read as text.
+- `REAL` and `DECIMAL` values are floating point, not exact decimals.
+- `CREATE TABLE … AS SELECT` makes a column numeric when all of its values are numbers.
+- Tables created by earlier versions have no types; all their columns are text. Writing to a store with an earlier version drops the types.
+
+In arithmetic a text cell holding a number counts as that number.
 
 ## Conflicts and `RETURNING`
 
@@ -44,7 +54,7 @@ RETURNING name, n
 
 `INSERT`, `UPDATE` and `DELETE` take `RETURNING`, which returns the rows as written (as they were, for `DELETE`). `RETURNING` and `DO UPDATE` cannot contain subqueries or aggregates.
 
-Cells are stored as text, so comparing two columns compares them as text: use `CAST(excluded.n AS INTEGER) > CAST(counters.n AS INTEGER)` for numbers.
+Comparing two text columns compares them as text; declare numbers as `INTEGER` or `REAL` (see [Column types](#column-types)).
 
 ## Transactions
 

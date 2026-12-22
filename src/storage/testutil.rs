@@ -14,7 +14,9 @@ use crate::{
     indexes::TokenizerKind,
     storage::{
         Superblock,
-        catalog::{CatalogData, CatalogEntry, CustomTableEntry, VectorIndexEntry, ViewEntry},
+        catalog::{
+            CatalogData, CatalogEntry, ColumnType, CustomTableEntry, VectorIndexEntry, ViewEntry,
+        },
         page::{Generation, PageId},
     },
 };
@@ -111,8 +113,19 @@ fn arb_custom_table(name: String) -> impl Strategy<Value = CustomTableEntry> {
             (
                 prop::collection::vec(0..width, 0..=width),
                 prop::collection::vec(prop::collection::vec(0..width, 1..=width), 0..3),
+                prop_oneof![
+                    Just(vec![]),
+                    prop::collection::vec(
+                        prop_oneof![
+                            Just(ColumnType::Text),
+                            Just(ColumnType::Integer),
+                            Just(ColumnType::Real)
+                        ],
+                        width
+                    ),
+                ],
             )
-                .prop_map(move |(not_null, unique)| CustomTableEntry {
+                .prop_map(move |(not_null, unique, types)| CustomTableEntry {
                     name: name.clone(),
                     columns: columns.clone(),
                     first_row_page,
@@ -120,6 +133,7 @@ fn arb_custom_table(name: String) -> impl Strategy<Value = CustomTableEntry> {
                     num_rows,
                     not_null,
                     unique,
+                    types,
                 })
         })
 }

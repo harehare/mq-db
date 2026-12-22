@@ -6,11 +6,12 @@ use super::ddl::require_unqualified;
 use super::engine::SqlEngine;
 use super::limits;
 use super::output::QueryOutput;
-use super::rows::{Cell, cell_is_missing, cell_text, cell_value, qualify_row};
+use super::rows::{Cell, cell_is_missing, qualify_row, row_values, typed_cell};
 use super::upsert::{self, Fate};
 use super::value::{Row, Value};
 use crate::MqdbError;
 use crate::storage::RowSegment;
+use crate::storage::catalog::ColumnType;
 use crate::store::CustomTableState;
 use sqlparser::ast::{
     Assignment, AssignmentTarget, Delete, Expr, FromTable, TableFactor, TableWithJoins, Update,
@@ -46,11 +47,11 @@ fn target(twj: &TableWithJoins) -> Result<(String, String), MqdbError> {
     Ok((table, prefix))
 }
 
-fn row_of(columns: &[String], cells: &[Cell], prefix: &str) -> Row {
+fn row_of(columns: &[String], types: &[ColumnType], cells: &[Cell], prefix: &str) -> Row {
     qualify_row(
         Row {
             columns: columns.to_vec().into(),
-            values: cells.iter().map(cell_value).collect(),
+            values: row_values(cells, types),
         },
         prefix,
     )
@@ -64,27 +65,28 @@ impl SqlEngine<'_> {
             ));
         }
         let (table, prefix) = target(&update.table)?;
-        let columns = self.table_columns(&table)?;
+        let (columns, types) = self.table_schema(&table)?;
         let assignments = resolve_assignments(&table, &columns, &update.assignments)?;
-        let row_columns = row_of(&columns, &[], &prefix).columns;
+        let row_columns = row_of(&columns, &types, &[], &prefix).columns;
         let assignments: Vec<(usize, CompiledExpr)> = assignments
             .iter()
             .map(|(idx, expr)| (*idx, CompiledExpr::new(expr, &row_columns)))
             .collect();
         if let Some(items) = &update.returning {
-            upsert::returning(items, &prefix, &columns, &[])?;
+            upsert::returning(items, &prefix, &columns, &types, &[])?;
         }
 
         let hits =
             self.rewrite_rows(&table, &prefix, update.selection.as_ref(), |row, cells| {
                 for (idx, expr) in &assignments {
-                    cells[*idx] = cell_text(&expr.eval(row));
+                    let ty = types.get(*idx).copied().unwrap_or_default();
+                    cells[*idx] = typed_cell(&expr.eval(row), ty);
                 }
 
                 true
             })?;
         match &update.returning {
-            Some(items) => upsert::returning(items, &prefix, &columns, &hits),
+            Some(items) => upsert::returning(items, &prefix, &columns, &types, &hits),
             None => Ok(count_result("updated", hits.len())),
         }
     }
@@ -106,26 +108,26 @@ impl SqlEngine<'_> {
             ));
         };
         let (table, prefix) = target(twj)?;
-        let columns = self.table_columns(&table)?;
+        let (columns, types) = self.table_schema(&table)?;
 
         if let Some(items) = &delete.returning {
-            upsert::returning(items, &prefix, &columns, &[])?;
+            upsert::returning(items, &prefix, &columns, &types, &[])?;
         }
 
         let hits = self.rewrite_rows(&table, &prefix, delete.selection.as_ref(), |_, _| false)?;
         match &delete.returning {
-            Some(items) => upsert::returning(items, &prefix, &columns, &hits),
+            Some(items) => upsert::returning(items, &prefix, &columns, &types, &hits),
             None => Ok(count_result("deleted", hits.len())),
         }
     }
 
-    fn table_columns(&self, table: &str) -> Result<Vec<String>, MqdbError> {
+    fn table_schema(&self, table: &str) -> Result<(Vec<String>, Vec<ColumnType>), MqdbError> {
         self.store
             .custom_tables
             .read()
             .unwrap()
             .get(table)
-            .map(|s| s.columns.clone())
+            .map(|s| (s.columns.clone(), s.types.clone()))
             .ok_or_else(|| MqdbError::SqlExec(format!("unknown table: {table}")))
     }
 
@@ -142,13 +144,14 @@ impl SqlEngine<'_> {
         // Serialize mutate+flush+rollback against other catalog writers.
         let _catalog_guard = self.store.catalog_commit.lock().unwrap();
 
-        let (columns, old_rows, old_segments) = {
+        let (columns, types, old_rows, old_segments) = {
             let guard = self.store.custom_tables.read().unwrap();
             let state = guard
                 .get(table)
                 .ok_or_else(|| MqdbError::SqlExec(format!("unknown table: {table}")))?;
             (
                 state.columns.clone(),
+                state.types.clone(),
                 state.rows.clone(),
                 state.segments.clone(),
             )
@@ -163,7 +166,7 @@ impl SqlEngine<'_> {
                 limits::check()?;
             }
 
-            let row = row_of(&columns, cells, prefix);
+            let row = row_of(&columns, &types, cells, prefix);
             let hit = match selection {
                 None => true,
                 Some(expr) => {

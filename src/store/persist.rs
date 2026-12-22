@@ -149,6 +149,7 @@ impl DocumentStore {
                     num_rows: state.rows.len() as u32,
                     not_null: state.not_null.clone(),
                     unique: state.unique.clone(),
+                    types: state.types.clone(),
                 });
             }
 
@@ -487,6 +488,7 @@ impl DocumentStore {
                     segments,
                     not_null: ct.not_null,
                     unique: ct.unique,
+                    types: ct.types,
                 },
             );
         }
@@ -596,6 +598,7 @@ impl DocumentStore {
                     segments,
                     not_null: ct.not_null,
                     unique: ct.unique,
+                    types: ct.types,
                 },
             );
         }

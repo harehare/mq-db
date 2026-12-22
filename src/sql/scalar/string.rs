@@ -15,7 +15,7 @@ pub(super) fn upper(args: &[Value]) -> Value {
 
 pub(super) fn length(args: &[Value]) -> Value {
     args.first()
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_text)
         .map(|s| Value::Int(s.chars().count() as i64))
         .unwrap_or(Value::Null)
 }
@@ -43,7 +43,7 @@ pub(super) fn concat(args: &[Value]) -> Value {
 }
 
 pub(super) fn concat_ws(args: &[Value]) -> Value {
-    let sep = match args.first().and_then(|v| v.as_str()) {
+    let sep = match args.first().and_then(Value::as_text) {
         Some(s) => s,
         None => return Value::Null,
     };
@@ -52,7 +52,7 @@ pub(super) fn concat_ws(args: &[Value]) -> Value {
         .filter(|v| !matches!(v, Value::Null))
         .map(Value::display);
 
-    join_within_limit(parts, sep).map_or(Value::Null, Value::str)
+    join_within_limit(parts, &sep).map_or(Value::Null, Value::str)
 }
 
 pub(super) fn replace(args: &[Value]) -> Value {
@@ -60,9 +60,9 @@ pub(super) fn replace(args: &[Value]) -> Value {
         return Value::Null;
     }
 
-    match (args[0].as_str(), args[1].as_str(), args[2].as_str()) {
+    match (args[0].as_text(), args[1].as_text(), args[2].as_text()) {
         (Some(s), Some(from), Some(to)) => {
-            let found = s.matches(from).count();
+            let found = s.matches(&*from).count();
             let len = (s.len() - found.saturating_mul(from.len()).min(s.len()))
                 .saturating_add(found.saturating_mul(to.len()));
 
@@ -70,7 +70,7 @@ pub(super) fn replace(args: &[Value]) -> Value {
                 return Value::Null;
             }
 
-            Value::str(s.replace(from, to))
+            Value::str(s.replace(&*from, &to))
         }
         _ => Value::Null,
     }
@@ -78,13 +78,13 @@ pub(super) fn replace(args: &[Value]) -> Value {
 
 pub(super) fn regexp_like(args: &[Value]) -> Value {
     let (Some(s), Some(pat)) = (
-        args.first().and_then(Value::as_str),
-        args.get(1).and_then(Value::as_str),
+        args.first().and_then(Value::as_text),
+        args.get(1).and_then(Value::as_text),
     ) else {
         return Value::Bool(false);
     };
-    compile_regex(pat)
-        .map(|re| Value::Bool(re.is_match(s)))
+    compile_regex(&pat)
+        .map(|re| Value::Bool(re.is_match(&s)))
         .unwrap_or(Value::Bool(false))
 }
 
@@ -93,9 +93,9 @@ pub(super) fn regexp_replace(args: &[Value]) -> Value {
         return Value::Null;
     }
 
-    match (args[0].as_str(), args[1].as_str(), args[2].as_str()) {
-        (Some(s), Some(pat), Some(rep)) => compile_regex(pat)
-            .and_then(|re| replace_within_limit(&re, s, rep))
+    match (args[0].as_text(), args[1].as_text(), args[2].as_text()) {
+        (Some(s), Some(pat), Some(rep)) => compile_regex(&pat)
+            .and_then(|re| replace_within_limit(&re, &s, &rep))
             .map_or(Value::Null, Value::str),
         _ => Value::Null,
     }
@@ -133,14 +133,14 @@ fn replace_within_limit(re: &Regex, s: &str, rep: &str) -> Option<String> {
 
 pub(super) fn regexp_extract(args: &[Value]) -> Value {
     let (Some(s), Some(pat)) = (
-        args.first().and_then(Value::as_str),
-        args.get(1).and_then(Value::as_str),
+        args.first().and_then(Value::as_text),
+        args.get(1).and_then(Value::as_text),
     ) else {
         return Value::Null;
     };
     let group = args.get(2).and_then(Value::as_i64).unwrap_or(0).max(0) as usize;
-    compile_regex(pat)
-        .and_then(|re| re.captures(s))
+    compile_regex(&pat)
+        .and_then(|re| re.captures(&s))
         .and_then(|caps| caps.get(group))
         .map(|m| Value::str(m.as_str().to_string()))
         .unwrap_or(Value::Null)
@@ -178,7 +178,7 @@ pub(super) fn repeat(args: &[Value]) -> Value {
         return Value::Null;
     }
 
-    match (args[0].as_str(), args[1].as_i64()) {
+    match (args[0].as_text(), args[1].as_i64()) {
         (Some(s), Some(n)) => {
             let times = n.max(0) as usize;
 
@@ -212,7 +212,7 @@ pub(super) fn initcap(args: &[Value]) -> Value {
 
 pub(super) fn ascii(args: &[Value]) -> Value {
     args.first()
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_text)
         .and_then(|s| s.chars().next())
         .map(|c| Value::Int(c as i64))
         .unwrap_or(Value::Null)
@@ -232,10 +232,10 @@ pub(super) fn instr(args: &[Value]) -> Value {
         return Value::Null;
     }
 
-    match (args[0].as_str(), args[1].as_str()) {
+    match (args[0].as_text(), args[1].as_text()) {
         (Some(haystack), Some(needle)) => {
             let position = (!needle.is_empty())
-                .then(|| haystack.find(needle))
+                .then(|| haystack.find(&*needle))
                 .flatten()
                 .map_or(0, |byte| haystack[..byte].chars().count() + 1);
             Value::Int(position as i64)
@@ -249,9 +249,9 @@ pub(super) fn split_part(args: &[Value]) -> Value {
         return Value::Null;
     }
 
-    match (args[0].as_str(), args[1].as_str(), args[2].as_i64()) {
+    match (args[0].as_text(), args[1].as_text(), args[2].as_i64()) {
         (Some(s), Some(delim), Some(n)) if n > 0 => s
-            .split(delim)
+            .split(&*delim)
             .nth((n - 1) as usize)
             .map(|p| Value::str(p.to_string()))
             .unwrap_or(Value::Null),
@@ -260,24 +260,26 @@ pub(super) fn split_part(args: &[Value]) -> Value {
 }
 
 pub(super) fn translate(args: &[Value]) -> Value {
-    match args {
-        [Value::Str(s), Value::Str(from), Value::Str(to)] => {
-            let to: Vec<char> = to.chars().collect();
-            let replaced = s
-                .chars()
-                .filter_map(|c| match from.chars().position(|f| f == c) {
-                    Some(i) => to.get(i).copied(),
-                    None => Some(c),
-                });
-            Value::str(replaced.collect::<String>())
-        }
-        _ => Value::Null,
-    }
+    let [s, from, to] = args else {
+        return Value::Null;
+    };
+    let (Some(s), Some(from), Some(to)) = (s.as_text(), from.as_text(), to.as_text()) else {
+        return Value::Null;
+    };
+    let to: Vec<char> = to.chars().collect();
+    let replaced = s
+        .chars()
+        .filter_map(|c| match from.chars().position(|f| f == c) {
+            Some(i) => to.get(i).copied(),
+            None => Some(c),
+        });
+
+    Value::str(replaced.collect::<String>())
 }
 
 pub(super) fn octet_length(args: &[Value]) -> Value {
     args.first()
-        .and_then(Value::as_str)
+        .and_then(Value::as_text)
         .map_or(Value::Null, |s| Value::Int(s.len() as i64))
 }
 
@@ -291,10 +293,10 @@ pub(super) fn ends_with(args: &[Value]) -> Value {
 
 fn affix_fn(args: &[Value], f: fn(&str, &str) -> bool) -> Value {
     match (
-        args.first().and_then(Value::as_str),
-        args.get(1).and_then(Value::as_str),
+        args.first().and_then(Value::as_text),
+        args.get(1).and_then(Value::as_text),
     ) {
-        (Some(s), Some(affix)) => Value::Bool(f(s, affix)),
+        (Some(s), Some(affix)) => Value::Bool(f(&s, &affix)),
         _ => Value::Null,
     }
 }
@@ -305,7 +307,7 @@ const MAX_FORMAT_WIDTH: usize = 10_000;
 /// `%s`, `%d`, `%f`, `%.Nf` and `%%`, with a width and the `-` and `0` flags.
 /// Any other specifier, or a missing argument, gives `NULL`.
 pub(super) fn format_value(args: &[Value]) -> Value {
-    let Some(format) = args.first().and_then(Value::as_str) else {
+    let Some(format) = args.first().and_then(Value::as_text) else {
         return Value::Null;
     };
     let mut rest = args[1..].iter();
@@ -395,8 +397,8 @@ pub(super) fn format_value(args: &[Value]) -> Value {
 
 fn str_fn(args: &[Value], f: impl Fn(&str) -> String) -> Value {
     args.first()
-        .and_then(|v| v.as_str())
-        .map(|s| Value::str(f(s)))
+        .and_then(Value::as_text)
+        .map(|s| Value::str(f(&s)))
         .unwrap_or(Value::Null)
 }
 
@@ -405,7 +407,7 @@ fn str_int_fn(args: &[Value], f: impl Fn(&[char], i64) -> String) -> Value {
         return Value::Null;
     }
 
-    match (args[0].as_str(), args[1].as_i64()) {
+    match (args[0].as_text(), args[1].as_i64()) {
         (Some(s), Some(n)) => {
             let chars: Vec<char> = s.chars().collect();
             Value::str(f(&chars, n))
@@ -418,7 +420,7 @@ fn str_int_fn(args: &[Value], f: impl Fn(&[char], i64) -> String) -> Value {
 /// whitespace when no explicit character argument is given.
 fn trim_char_set(args: &[Value], chars_idx: usize) -> Vec<char> {
     args.get(chars_idx)
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_text)
         .map(|s| s.chars().collect())
         .unwrap_or_else(|| vec![' ', '\t', '\n', '\r'])
 }
@@ -428,7 +430,7 @@ fn pad_fn(args: &[Value], left: bool) -> Value {
         return Value::Null;
     }
 
-    let s = match args[0].as_str() {
+    let s = match args[0].as_text() {
         Some(s) => s,
         None => return Value::Null,
     };
@@ -441,7 +443,8 @@ fn pad_fn(args: &[Value], left: bool) -> Value {
         return Value::Null;
     }
 
-    let pad_str = args.get(2).and_then(|v| v.as_str()).unwrap_or(" ");
+    let pad_str = args.get(2).and_then(Value::as_text);
+    let pad_str = pad_str.as_deref().unwrap_or(" ");
     let mut chars: Vec<char> = s.chars().collect();
 
     if chars.len() >= target_len {

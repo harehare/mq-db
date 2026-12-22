@@ -18,7 +18,7 @@ use super::pushdown::Pushdown;
 use super::rewrite::fold_constants;
 use super::rows::{
     BlockRowBuilder, LINK_COLUMNS, QUERY_COLUMNS, QUERY_NEEDS, block_anchors, block_links,
-    cell_value, doc_to_row, qualified_block_columns, qualify_row,
+    doc_to_row, qualified_block_columns, qualify_row, row_values,
 };
 use super::table_function::TableFunction;
 use super::value::{Row, Value};
@@ -569,7 +569,7 @@ impl<'a> SqlEngine<'a> {
                     let row = qualify_row(
                         Row {
                             columns: state.columns.clone().into(),
-                            values: row_vals.iter().map(cell_value).collect(),
+                            values: row_values(row_vals, &state.types),
                         },
                         prefix,
                     );

@@ -6,11 +6,12 @@ use super::engine::SqlEngine;
 use super::limits;
 use super::output::ok_result;
 use super::output::{QueryOutput, text_cells};
-use super::rows::{Cell, cell_is_missing, cell_text};
+use super::rows::{Cell, cell_is_missing, typed_cell};
 use super::upsert::{self, Fate, Merged, OnClash};
 use super::value::Value;
 use crate::MqdbError;
 use crate::storage::RowSegment;
+use crate::storage::catalog::ColumnType;
 use crate::store::CustomTableState;
 use sqlparser::ast::{
     ColumnDef, ColumnOption, CreateTable, CreateView, Expr, IndexColumn, Insert, ObjectName,
@@ -88,6 +89,55 @@ fn table_constraints(
     not_null.sort_unstable();
     not_null.dedup();
     (not_null, unique)
+}
+
+/// The column types `CREATE TABLE` declares; empty when all are text.
+fn declared_types(columns: &[ColumnDef]) -> Vec<ColumnType> {
+    let types = columns.iter().map(|column| {
+        let name = column.data_type.to_string().to_ascii_uppercase();
+
+        match name.split([' ', '(']).next().unwrap_or("") {
+            "INT" | "INTEGER" | "BIGINT" | "SMALLINT" | "TINYINT" | "MEDIUMINT" | "INT2"
+            | "INT4" | "INT8" => ColumnType::Integer,
+            "REAL" | "FLOAT" | "FLOAT4" | "FLOAT8" | "DOUBLE" | "DECIMAL" | "DEC" | "NUMERIC" => {
+                ColumnType::Real
+            }
+            _ => ColumnType::Text,
+        }
+    });
+
+    typed_or_empty(types.collect())
+}
+
+/// The types of `CREATE TABLE AS`: a column holding only numbers is numeric.
+fn inferred_types(width: usize, rows: &[Vec<Value>]) -> Vec<ColumnType> {
+    let types = (0..width).map(|i| {
+        let values = || {
+            rows.iter()
+                .filter_map(|row| row.get(i))
+                .filter(|v| !v.is_null())
+        };
+
+        if values().next().is_none() {
+            ColumnType::Text
+        } else if values().all(|v| matches!(v, Value::Int(_))) {
+            ColumnType::Integer
+        } else if values().all(|v| matches!(v, Value::Int(_) | Value::Float(_))) {
+            ColumnType::Real
+        } else {
+            ColumnType::Text
+        }
+    });
+
+    typed_or_empty(types.collect())
+}
+
+fn typed_or_empty(types: Vec<ColumnType>) -> Vec<ColumnType> {
+    if types.iter().all(|t| *t == ColumnType::Text) {
+        Vec::new()
+    } else {
+        types
+    }
 }
 
 impl<'a> SqlEngine<'a> {
@@ -175,7 +225,15 @@ impl<'a> SqlEngine<'a> {
             let rows = state
                 .columns
                 .iter()
-                .map(|c| vec![Value::str(c.as_str()), Value::str("text")])
+                .enumerate()
+                .map(|(i, c)| {
+                    let ty = match state.types.get(i).copied().unwrap_or_default() {
+                        ColumnType::Text => "text",
+                        ColumnType::Integer => "integer",
+                        ColumnType::Real => "real",
+                    };
+                    vec![Value::str(c.as_str()), Value::str(ty)]
+                })
                 .collect();
             return Ok(QueryOutput {
                 columns: vec!["column".to_string(), "type".to_string()],
@@ -265,10 +323,16 @@ impl<'a> SqlEngine<'a> {
 
             let result = self.exec_query(query)?;
             let n = result.rows.len();
+            let types = inferred_types(result.columns.len(), &result.rows);
             let rows: Vec<Vec<Cell>> = result
                 .rows
                 .iter()
-                .map(|r| r.iter().map(cell_text).collect())
+                .map(|r| {
+                    r.iter()
+                        .enumerate()
+                        .map(|(i, v)| typed_cell(v, types.get(i).copied().unwrap_or_default()))
+                        .collect()
+                })
                 .collect();
             limits::commit_point()?;
             self.store.drop_vector_indexes_for_table(&table_name);
@@ -282,6 +346,7 @@ impl<'a> SqlEngine<'a> {
                     segments: vec![],
                     not_null: vec![],
                     unique: vec![],
+                    types,
                 },
             );
             if let Err(err) = self.store.flush_catalog_for(self.session_id) {
@@ -333,6 +398,7 @@ impl<'a> SqlEngine<'a> {
             )));
         }
 
+        let types = declared_types(&ct.columns);
         let (not_null, unique) = table_constraints(&columns, &ct.columns, &ct.constraints);
         limits::commit_point()?;
         self.store.custom_tables.write().unwrap().insert(
@@ -345,6 +411,7 @@ impl<'a> SqlEngine<'a> {
                 segments: vec![],
                 not_null,
                 unique,
+                types,
             },
         );
         if let Err(err) = self.store.flush_catalog_for(self.session_id) {
@@ -568,17 +635,22 @@ impl<'a> SqlEngine<'a> {
             Some(indices?)
         };
 
-        let (clash, columns, unique) = {
+        let (clash, columns, unique, types) = {
             let guard = self.store.custom_tables.read().unwrap();
             let state = guard
                 .get(&table_name)
                 .ok_or_else(|| MqdbError::SqlExec(format!("unknown table: {table_name}")))?;
             let clash = OnClash::of(ins, &table_name, &state.columns, &state.unique)?;
-            (clash, state.columns.clone(), state.unique.clone())
+            (
+                clash,
+                state.columns.clone(),
+                state.unique.clone(),
+                state.types.clone(),
+            )
         };
         // Checked before anything is written.
         if let Some(items) = &ins.returning {
-            upsert::returning(items, &table_name, &columns, &[])?;
+            upsert::returning(items, &table_name, &columns, &types, &[])?;
         }
 
         let (new_rows, first_new_row) = {
@@ -606,12 +678,17 @@ impl<'a> SqlEngine<'a> {
                             )));
                         }
 
-                        row = src_row.iter().map(cell_text).collect();
+                        row = src_row
+                            .iter()
+                            .enumerate()
+                            .map(|(i, v)| typed_cell(v, types.get(i).copied().unwrap_or_default()))
+                            .collect();
                     }
                     Some(idx_map) => {
                         for (dst_idx, &src_idx) in idx_map.iter().enumerate() {
                             if let Some(v) = src_row.get(dst_idx) {
-                                row[src_idx] = cell_text(v);
+                                let ty = types.get(src_idx).copied().unwrap_or_default();
+                                row[src_idx] = typed_cell(v, ty);
                             }
                         }
                     }
@@ -639,11 +716,18 @@ impl<'a> SqlEngine<'a> {
                 let old_rows = state.rows.clone();
                 let segments = state.segments.clone();
                 drop(guard);
-                let merged =
-                    upsert::merge(&table_name, &columns, &unique, &old_rows, new_rows, &clash)?;
+                let merged = upsert::merge(
+                    &table_name,
+                    &columns,
+                    &types,
+                    &unique,
+                    &old_rows,
+                    new_rows,
+                    &clash,
+                )?;
                 let output = match &ins.returning {
                     Some(items) => {
-                        upsert::returning(items, &table_name, &columns, &merged.written)?
+                        upsert::returning(items, &table_name, &columns, &types, &merged.written)?
                     }
                     None => upsert::affected(merged.written.len()),
                 };
@@ -694,7 +778,7 @@ impl<'a> SqlEngine<'a> {
             (new_rows, first_new_row)
         }; // write lock released before flush
         let output = match &ins.returning {
-            Some(items) => upsert::returning(items, &table_name, &columns, &new_rows)?,
+            Some(items) => upsert::returning(items, &table_name, &columns, &types, &new_rows)?,
             None => upsert::affected(new_rows.len()),
         };
         self.persist_appended(&table_name, first_new_row, &new_rows)?;

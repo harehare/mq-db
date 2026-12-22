@@ -6,7 +6,7 @@ use super::engine::SqlEngine;
 use super::limits;
 use super::output::QueryOutput;
 use super::plan::{expr_int_val, expr_str_val};
-use super::rows::{Cell, cell_value, qualify_row};
+use super::rows::{Cell, qualify_row, row_values};
 use super::value::{Row, Value};
 use crate::MqdbError;
 use crate::vector::{HnswParams, normalized, parse_vector_text};
@@ -304,7 +304,7 @@ impl SqlEngine<'_> {
         Ok(hits
             .into_iter()
             .map(|(row, score)| {
-                let mut values: Vec<Value> = state.rows[row].iter().map(cell_value).collect();
+                let mut values = row_values(&state.rows[row], &state.types);
                 values.push(Value::Float(f64::from(score)));
                 qualify_row(
                     Row {
