@@ -158,6 +158,10 @@ fn out_of_range_arguments(#[case] expr: &str, #[case] expected: &str) {
 #[case(
     "SELECT sum(x) OVER (ROWS BETWEEN 9223372036854775807 PRECEDING AND 9223372036854775807 FOLLOWING) FROM (VALUES (1)) AS t(x)"
 )]
+#[case(
+    "SELECT lag(x, -9223372036854775807) OVER (), lag(x, -9223372036854775807 - 1) OVER () FROM (VALUES (1), (2)) AS t(x)"
+)]
+#[case("SELECT lead(x, 9223372036854775807) OVER () FROM (VALUES (1), (2)) AS t(x)")]
 fn extreme_expressions_do_not_panic(#[case] sql: &str) {
     let store = DocumentStore::new();
 

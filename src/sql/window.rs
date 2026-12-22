@@ -456,9 +456,9 @@ fn compute(
 
                 for (pos, &i) in part.order.iter().enumerate() {
                     let target = if name == "lag" {
-                        pos as i64 - offset
+                        (pos as i64).saturating_sub(offset)
                     } else {
-                        pos as i64 + offset
+                        (pos as i64).saturating_add(offset)
                     };
                     out[i] = match usize::try_from(target).ok().filter(|&t| t < n) {
                         Some(t) => eval0(part.order[t]),
