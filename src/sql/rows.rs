@@ -264,37 +264,32 @@ impl BlockRowBuilder {
     }
 }
 
-pub(super) const LINK_COLUMNS: [&str; 6] =
-    ["document_id", "block_id", "kind", "url", "text", "title"];
+pub(super) const LINK_COLUMNS: [&str; 8] = [
+    "document_id",
+    "block_id",
+    "kind",
+    "url",
+    "text",
+    "title",
+    "target_document_id",
+    "target_anchor",
+];
 
-/// One row per link or image recorded on `block` at index time.
-pub(super) fn link_rows(doc_id: DocumentId, block: &Block, block_idx: u32) -> Vec<Row> {
-    let Some(PropertyValue::Array(links)) = block.properties.get("links") else {
-        return Vec::new();
+/// The `[kind, url, text, title]` of each link or image recorded on `block` at index time.
+pub(super) fn block_links(block: &Block) -> impl Iterator<Item = [&str; 4]> {
+    let links = match block.properties.get("links") {
+        Some(PropertyValue::Array(links)) => links.as_slice(),
+        _ => &[],
     };
-    links
-        .iter()
-        .filter_map(|link| {
-            let PropertyValue::Array(fields) = link else {
-                return None;
-            };
-            let field = |i: usize| match fields.get(i) {
-                Some(PropertyValue::String(s)) => Value::str(s.clone()),
-                _ => Value::str(String::new()),
-            };
-            Some(Row {
-                columns: LINK_COLUMNS.iter().map(|c| c.to_string()).collect(),
-                values: vec![
-                    Value::Int(i64::from(doc_id.get())),
-                    Value::Int(block_idx as i64),
-                    field(0),
-                    field(1),
-                    field(2),
-                    field(3),
-                ],
-            })
-        })
-        .collect()
+    links.iter().filter_map(|link| {
+        let PropertyValue::Array(fields) = link else {
+            return None;
+        };
+        Some(std::array::from_fn(|i| match fields.get(i) {
+            Some(PropertyValue::String(s)) => s.as_str(),
+            _ => "",
+        }))
+    })
 }
 
 fn json_string_array<'a>(items: impl Iterator<Item = &'a String>) -> String {

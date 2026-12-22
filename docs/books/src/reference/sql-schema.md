@@ -44,6 +44,27 @@ One row per link or image, including those inside lists, tables and block quotes
 | `url` | text | Destination URL, or the reference label for `ref`/`image_ref` |
 | `text` | text | Link text, or image alt text |
 | `title` | text | Link title, or empty |
+| `target_document_id` | integer | `documents.id` the URL points at, or `NULL` |
+| `target_anchor` | text | `blocks.anchor` of the heading the `#fragment` points at, or `NULL` |
+
+A relative URL resolves against the folder of the linking document, and a bare `#fragment` against the document itself. Reference links resolve through their `[label]: url` definition. External URLs, URLs starting with `/` and files that are not indexed give `NULL`. A fragment matches a heading's GitHub-style slug.
+
+```sql
+-- Broken relative links: a missing document, or a missing heading
+SELECT d.path, l.url
+FROM links l JOIN documents d ON d.id = l.document_id
+WHERE l.url NOT LIKE '%://%' AND l.url NOT LIKE 'mailto:%' AND l.url <> ''
+  AND (l.target_document_id IS NULL OR (l.url LIKE '%#_%' AND l.target_anchor IS NULL))
+```
+
+```sql
+-- Backlinks of each document
+SELECT t.path, s.path AS linked_from
+FROM links l
+JOIN documents t ON t.id = l.target_document_id
+JOIN documents s ON s.id = l.document_id
+WHERE l.target_document_id <> l.document_id
+```
 
 ```sql
 -- Most linked-to URLs

@@ -19,7 +19,7 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 
 /// Integer columns of the built-in tables, which compare without coercion.
-const INT_COLUMNS: [(&str, &str); 10] = [
+const INT_COLUMNS: [(&str, &str); 11] = [
     ("blocks", "id"),
     ("blocks", "document_id"),
     ("blocks", "pre"),
@@ -30,6 +30,7 @@ const INT_COLUMNS: [(&str, &str); 10] = [
     ("documents", "max_heading_depth"),
     ("links", "document_id"),
     ("links", "block_id"),
+    ("links", "target_document_id"),
 ];
 
 /// Per table, in `FROM` then `JOIN` order.

@@ -11,6 +11,7 @@ mod functions;
 mod group_by_expressions;
 mod join;
 mod join_kinds;
+mod links;
 mod null_semantics;
 mod planner;
 mod pruning;

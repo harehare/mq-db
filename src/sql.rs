@@ -69,6 +69,7 @@ mod function;
 mod inline_edit;
 mod join;
 pub(crate) mod limits;
+mod links;
 mod nesting;
 mod output;
 mod parsed;

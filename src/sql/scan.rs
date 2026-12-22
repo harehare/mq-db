@@ -9,6 +9,7 @@ use super::join::{
     natural_keys, output_to_rows, predicate_join, using_predicate,
 };
 use super::limits;
+use super::links::{LinkResolver, definitions};
 use super::output::QueryOutput;
 use super::parsed::StatementFacts;
 use super::plan::zone_map_skip;
@@ -16,8 +17,8 @@ use super::profile;
 use super::pushdown::Pushdown;
 use super::rewrite::fold_constants;
 use super::rows::{
-    BlockRowBuilder, QUERY_COLUMNS, QUERY_NEEDS, block_anchors, cell_value, doc_to_row, link_rows,
-    qualified_block_columns, qualify_row,
+    BlockRowBuilder, LINK_COLUMNS, QUERY_COLUMNS, QUERY_NEEDS, block_anchors, block_links,
+    cell_value, doc_to_row, qualified_block_columns, qualify_row,
 };
 use super::value::{Row, Value};
 use crate::MqdbError;
@@ -490,19 +491,46 @@ impl<'a> SqlEngine<'a> {
                 self.scan_blocks_counted(&columns, hint, zone_filter, count, sink)?;
             }
             "links" => {
+                let columns: Arc<[String]> = LINK_COLUMNS
+                    .iter()
+                    .map(|c| format!("{prefix}.{c}"))
+                    .collect();
+                let mut resolver = LinkResolver::new(self);
                 let mut global_idx: u32 = 0;
 
                 for di in 0..self.store.documents().len() {
                     let view = self.doc_view(di)?;
                     let blocks = view.blocks();
+                    let definitions = definitions(blocks);
 
                     for (i, block) in blocks.iter().enumerate() {
                         if limits::stop() {
                             return Ok(true);
                         }
 
-                        for row in link_rows(view.doc().id, block, global_idx + i as u32) {
-                            if sink(&qualify_row(row, prefix)).is_break() {
+                        for [kind, url, text, title] in block_links(block) {
+                            // A reference link names a definition instead of a URL.
+                            let target = if kind.ends_with("ref") {
+                                definitions.get(&url.to_lowercase()).map_or("", |u| u)
+                            } else {
+                                url
+                            };
+                            let (target_id, target_anchor) = resolver.resolve(self, di, target)?;
+                            let row = Row {
+                                columns: Arc::clone(&columns),
+                                values: vec![
+                                    Value::Int(i64::from(view.doc().id.get())),
+                                    Value::Int(i64::from(global_idx) + i as i64),
+                                    Value::str(kind),
+                                    Value::str(url),
+                                    Value::str(text),
+                                    Value::str(title),
+                                    target_id,
+                                    target_anchor,
+                                ],
+                            };
+
+                            if sink(&row).is_break() {
                                 return Ok(true);
                             }
                         }

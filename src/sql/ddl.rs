@@ -140,6 +140,8 @@ impl<'a> SqlEngine<'a> {
                 ("url", "text"),
                 ("text", "text"),
                 ("title", "text"),
+                ("target_document_id", "integer"),
+                ("target_anchor", "text"),
             ]),
             "documents" => Some(vec![
                 ("id", "integer"),
