@@ -249,9 +249,12 @@ fn compile<'e>(expr: &'e Expr, columns: &[String]) -> Node<'e> {
                 return Node::Lit(Value::Int(1));
             }
 
-            let alias = matches!(name.as_str(), "match" | "score" | "bm25")
-                .then(|| first_arg_alias(f))
-                .flatten();
+            let alias = matches!(
+                name.as_str(),
+                "match" | "score" | "bm25" | "highlight" | "snippet"
+            )
+            .then(|| first_arg_alias(f))
+            .flatten();
             let args = function_arg_exprs(f).map(|e| compile(e, columns)).collect();
             Node::Func(f, alias, args)
         }
@@ -748,7 +751,10 @@ fn first_arg_alias(f: &Function) -> Option<String> {
 fn call_function_aliased(f: &Function, alias: Option<&str>, args: &[Value]) -> Value {
     let name = function_name(f);
 
-    if name.eq_ignore_ascii_case("match") || name.eq_ignore_ascii_case("score") {
+    if ["match", "score", "highlight", "snippet"]
+        .iter()
+        .any(|n| name.eq_ignore_ascii_case(n))
+    {
         let _scope = alias
             .and_then(|alias| QUERY_TABLE_TOKENIZERS.with(|m| m.borrow().get(alias).copied()))
             .map(TokenizerScope::set);

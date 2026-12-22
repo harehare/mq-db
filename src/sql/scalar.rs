@@ -6,7 +6,8 @@ use super::datetime::{
 use super::fts::{BM25_CORPUS, query_tokenizer};
 use super::pattern::compile_regex;
 use super::value::Value;
-use crate::indexes::{for_each_token, tokenize};
+use crate::indexes::{for_each_token, match_ranges, tokenize};
+use crate::search::window_around;
 use mq_lang::{DefaultEngine, parse_markdown_input};
 
 /// Whether `name` (lowercase) is handled by [`eval_scalar_function`].
@@ -22,6 +23,8 @@ pub(super) fn is_scalar_name(name: &str) -> bool {
             | "match"
             | "score"
             | "bm25"
+            | "highlight"
+            | "snippet"
             | "lower"
             | "upper"
             | "length"
@@ -242,6 +245,15 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
                     .map(|corpus| corpus.score(content, query))
             });
             Value::Float(score.unwrap_or(0.0))
+        }
+
+        "highlight" => mark_matches(args, 2, None),
+        "snippet" => {
+            let window = match args.get(2) {
+                None => Some(DEFAULT_SNIPPET_CHARS),
+                Some(v) => v.as_i64().and_then(|n| usize::try_from(n).ok()),
+            };
+            window.map_or(Value::Null, |w| mark_matches(args, 3, Some(w)))
         }
 
         "lower" => str_fn(args, |s| s.to_lowercase()),
@@ -664,6 +676,51 @@ pub(super) fn eval_scalar_function(name: &str, args: &[Value]) -> Value {
         "radians" => float_fn(args, f64::to_radians),
         _ => Value::Null,
     }
+}
+
+const DEFAULT_SNIPPET_CHARS: usize = 100;
+
+/// `content` with the tokens of the query wrapped in the markers at `args[markers..]`.
+fn mark_matches(args: &[Value], markers: usize, window: Option<usize>) -> Value {
+    let (Some(content), Some(query)) = (
+        args.first().and_then(Value::as_str),
+        args.get(1).and_then(Value::as_str),
+    ) else {
+        return Value::Null;
+    };
+    let open = args
+        .get(markers)
+        .map_or_else(|| "**".to_string(), Value::display);
+    let close = args
+        .get(markers + 1)
+        .map_or_else(|| open.clone(), Value::display);
+    let terms = tokenize(query, query_tokenizer());
+    let ranges = match_ranges(content, &terms, query_tokenizer());
+    let chars: Vec<char> = content.chars().collect();
+    let (text, ranges) = match window {
+        Some(window) => window_around(&chars, ranges, window),
+        None => (content.to_string(), ranges),
+    };
+
+    let mut out = String::with_capacity(text.len());
+    let mut ranges = ranges.into_iter().peekable();
+    let mut inside = None;
+
+    for (i, c) in text.chars().enumerate() {
+        if ranges.peek().is_some_and(|&(start, _)| start == i) {
+            inside = ranges.next().map(|(_, end)| end);
+            out.push_str(&open);
+        }
+
+        out.push(c);
+
+        if inside == Some(i + 1) {
+            out.push_str(&close);
+            inside = None;
+        }
+    }
+
+    Value::str(out)
 }
 
 fn parse_json(v: &Value) -> Option<serde_json::Value> {

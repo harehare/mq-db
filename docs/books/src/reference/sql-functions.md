@@ -13,6 +13,8 @@
 | `dot_product(a, b)` | Dot product, same input rules |
 | `l2_distance(a, b)` | Euclidean distance, same input rules |
 | `match(content, query)` | Full-text search: true iff every tokenized term in `query` appears in `content`; index-accelerated when `content` is a bare column reference and `query` is a string literal. See [Full-Text Search](full-text-search.md) |
+| `highlight(content, query[, open[, close]])` | `content` with the query's terms wrapped in `open` / `close` (default `**`) |
+| `snippet(content, query[, max_chars[, open[, close]]])` | Like `highlight`, cut to about `max_chars` (default 100) around the first match |
 | `score(content, query)` | Simple term-frequency relevance score for `query` against `content` (no IDF, see [Storage Format](storage-format.md)) |
 | `bm25(content, query)` | Okapi BM25 relevance score, IDF-weighted across the whole store (`k1=1.2`, `b=0.75`) |
 

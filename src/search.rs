@@ -83,6 +83,16 @@ pub fn snippet(content: &str, query: &str, window: usize) -> (String, Vec<(usize
     ranges.sort_unstable();
     merge_overlapping(&mut ranges);
 
+    window_around(&chars, ranges, window)
+}
+
+/// Cuts `window` chars of `chars` around the first of `ranges`, adding `…` where
+/// text was dropped, and returns the ranges shifted into the result.
+pub(crate) fn window_around(
+    chars: &[char],
+    ranges: Vec<(usize, usize)>,
+    window: usize,
+) -> (String, Vec<(usize, usize)>) {
     let center = ranges.first().map_or(0, |&(s, _)| s);
     let half = window / 2;
     let win_start = center
@@ -128,7 +138,7 @@ fn char_positions(haystack: &[char], needle: &[char]) -> Vec<(usize, usize)> {
 }
 
 /// Merges overlapping or adjacent ranges, sorted by start.
-fn merge_overlapping(ranges: &mut Vec<(usize, usize)>) {
+pub(crate) fn merge_overlapping(ranges: &mut Vec<(usize, usize)>) {
     let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
 
     for &(s, e) in ranges.iter() {
