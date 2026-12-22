@@ -3,6 +3,7 @@
 
 use super::aggregate::is_aggregate_name;
 use super::analysis::collect_column_names;
+use super::datetime::IntervalSpan;
 use super::datetime::extract_value;
 use super::fts::{Bm25CorpusScope, QUERY_TABLE_BM25, QUERY_TABLE_TOKENIZERS, TokenizerScope};
 use super::function::{function_arg_exprs, function_name};
@@ -107,6 +108,7 @@ enum Node<'e> {
     Like(Box<Node<'e>>, Box<Node<'e>>, bool, Option<char>),
     RLike(Box<Node<'e>>, Box<Node<'e>>, bool),
     Func(ScalarFn, FuncScope, Vec<Node<'e>>),
+    Shift(Box<Node<'e>>, IntervalSpan),
     Cast(Box<Node<'e>>, &'e DataType),
     Case(
         Option<Box<Node<'e>>>,
@@ -130,6 +132,37 @@ enum Node<'e> {
 
 const MIN_SET_SIZE: usize = 32;
 
+/// The date and signed span of `date ± INTERVAL` or `INTERVAL + date`.
+fn interval_shift<'e>(
+    left: &'e Expr,
+    op: &BinaryOperator,
+    right: &'e Expr,
+) -> Option<(&'e Expr, Option<IntervalSpan>)> {
+    let interval = |e: &'e Expr| match unnested(e) {
+        Expr::Interval(i) => Some(IntervalSpan::parse(i)),
+        _ => None,
+    };
+
+    match op {
+        BinaryOperator::Plus => match interval(right) {
+            Some(span) => Some((left, span)),
+            None => interval(left).map(|span| (right, span)),
+        },
+        BinaryOperator::Minus => {
+            interval(right).map(|span| (left, span.map(IntervalSpan::negated)))
+        }
+        _ => None,
+    }
+}
+
+fn unnested(mut e: &Expr) -> &Expr {
+    while let Expr::Nested(inner) = e {
+        e = inner;
+    }
+
+    e
+}
+
 fn compile<'e>(expr: &'e Expr, columns: &[String]) -> Node<'e> {
     let sub = |e: &'e Expr| Box::new(compile(e, columns));
     let col = |found: Option<usize>| found.map_or(Node::Lit(Value::Null), Node::Col);
@@ -147,6 +180,12 @@ fn compile<'e>(expr: &'e Expr, columns: &[String]) -> Node<'e> {
             col(resolve_column(columns, &full).or_else(|| resolve_column(columns, short)))
         }
         Expr::Nested(inner) => compile(inner, columns),
+        Expr::BinaryOp { left, op, right } if interval_shift(left, op, right).is_some() => {
+            match interval_shift(left, op, right) {
+                Some((date, Some(span))) => Node::Shift(sub(date), span),
+                _ => Node::Lit(Value::Null),
+            }
+        }
         Expr::BinaryOp { left, op, right } => match op {
             BinaryOperator::And => Node::And(sub(left), sub(right)),
             BinaryOperator::Or => Node::Or(sub(left), sub(right)),
@@ -328,6 +367,7 @@ impl Node<'_> {
                 let args: Vec<Value> = args.iter().map(|a| a.eval(row)).collect();
                 call_scoped(*function, scope, &args)
             }
+            Node::Shift(date, span) => span.shift(&date.eval(row)),
             Node::Cast(e, ty) => eval_cast(e.eval(row), ty),
             Node::Case(operand, whens, else_result) => {
                 let operand = operand.as_ref().map(|o| o.eval(row));

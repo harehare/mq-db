@@ -3,6 +3,7 @@
 use super::aggregate::has_aggregate;
 use super::aggregate::is_aggregate_name;
 use super::analysis::expr_has_subquery;
+use super::datetime::IntervalSpan;
 use super::expand::is_expansion;
 use super::function::function_name;
 use super::scalar::scalar_function;
@@ -21,13 +22,17 @@ use std::ops::ControlFlow;
 
 /// Fails on any clause, operator or function of `stmt` that execution does not implement.
 pub(super) fn check(stmt: &Statement) -> Result<(), MqdbError> {
-    match stmt.visit(&mut Checker) {
+    match stmt.visit(&mut Checker::default()) {
         ControlFlow::Continue(()) => Ok(()),
         ControlFlow::Break(what) => Err(MqdbError::SqlExec(format!("unsupported: {what}"))),
     }
 }
 
-struct Checker;
+#[derive(Default)]
+struct Checker {
+    /// `INTERVAL`s met as an operand of `+` or `-`, the only place they work.
+    operands: Vec<*const Expr>,
+}
 
 type Check = ControlFlow<String>;
 
@@ -188,9 +193,42 @@ impl Visitor for Checker {
                 ),
                 &format!("operator {op}"),
             ),
-            Expr::BinaryOp { op, .. } => reject(!supported_binary(op), &format!("operator {op}")),
+            Expr::BinaryOp { left, op, right } => {
+                self.note_interval_operand(left, op, right);
+                reject(!supported_binary(op), &format!("operator {op}"))
+            }
+            Expr::Interval(i) => {
+                reject(
+                    !self.operands.contains(&std::ptr::from_ref(expr)),
+                    "INTERVAL other than added to or subtracted from a date",
+                )?;
+                reject(
+                    IntervalSpan::parse(i).is_none(),
+                    &format!("{expr} (use years to seconds in whole numbers)"),
+                )
+            }
             Expr::Function(f) => function(f),
             other => reject(true, &format!("expression {other}")),
+        }
+    }
+}
+
+impl Checker {
+    fn note_interval_operand(&mut self, left: &Expr, op: &BinaryOperator, right: &Expr) {
+        let operands = match op {
+            BinaryOperator::Plus => [Some(left), Some(right)],
+            BinaryOperator::Minus => [None, Some(right)],
+            _ => return,
+        };
+
+        for mut e in operands.into_iter().flatten() {
+            while let Expr::Nested(inner) = e {
+                e = inner;
+            }
+
+            if matches!(e, Expr::Interval(_)) {
+                self.operands.push(std::ptr::from_ref(e));
+            }
         }
     }
 }

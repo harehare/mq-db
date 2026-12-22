@@ -14,7 +14,6 @@ use super::*;
 #[case("SELECT * FROM documents TABLESAMPLE BERNOULLI (1)", "TABLESAMPLE")]
 #[case("SELECT * FROM documents d, LATERAL (SELECT 1) x", "LATERAL")]
 #[case("SELECT * EXCLUDE (id) FROM documents", "after *")]
-#[case("SELECT now() - INTERVAL '1 day'", "INTERVAL")]
 #[case("SELECT DATE '2026-01-01'", "expression")]
 #[case("SELECT 1 = ANY(SELECT 1)", "expression")]
 #[case(

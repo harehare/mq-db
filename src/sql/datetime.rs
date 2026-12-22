@@ -2,6 +2,7 @@
 
 use super::value::Value;
 use sqlparser::ast::DateTimeField;
+use sqlparser::ast::{Expr, Interval, Value as SqlValue};
 
 /// Current UTC time for `now()`, `current_date` etc.
 pub(super) fn current_datetime_utc(with_date: bool, with_time: bool) -> String {
@@ -171,6 +172,99 @@ pub(super) fn eval_date(s: &str) -> Value {
 
 pub(super) fn eval_unixepoch(s: &str) -> Value {
     parse_or_now(s).map_or(Value::Null, |(days, secs)| Value::Int(days * 86_400 + secs))
+}
+
+/// The amount of an `INTERVAL`. Months are kept apart: their length varies.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct IntervalSpan {
+    months: i64,
+    days: i64,
+    secs: i64,
+}
+
+/// Bounds each amount so the date arithmetic cannot overflow.
+const MAX_AMOUNT: i64 = 1_000_000;
+
+impl IntervalSpan {
+    /// Reads `INTERVAL '1 day 2 hours'`, `INTERVAL '30' DAY` or `INTERVAL 30 DAY`.
+    pub(super) fn parse(interval: &Interval) -> Option<Self> {
+        if interval.last_field.is_some()
+            || interval.leading_precision.is_some()
+            || interval.fractional_seconds_precision.is_some()
+        {
+            return None;
+        }
+
+        let text = match interval.value.as_ref() {
+            Expr::Value(v) => match &v.value {
+                SqlValue::SingleQuotedString(s) | SqlValue::Number(s, _) => s.clone(),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let mut span = Self::default();
+
+        if let Some(unit) = &interval.leading_field {
+            span.add(text.trim().parse().ok()?, &unit.to_string())?;
+        } else {
+            let mut words = text.split_whitespace().peekable();
+            words.peek()?;
+
+            while let Some(amount) = words.next() {
+                span.add(amount.parse().ok()?, words.next()?)?;
+            }
+        }
+
+        Some(span)
+    }
+
+    fn add(&mut self, amount: i64, unit: &str) -> Option<()> {
+        if amount.abs() > MAX_AMOUNT {
+            return None;
+        }
+
+        let unit = unit.to_ascii_lowercase();
+        let (slot, factor) = match unit.strip_suffix('s').unwrap_or(&unit) {
+            "year" => (&mut self.months, 12),
+            "month" => (&mut self.months, 1),
+            "week" => (&mut self.days, 7),
+            "day" => (&mut self.days, 1),
+            "hour" => (&mut self.secs, 3600),
+            "minute" | "min" => (&mut self.secs, 60),
+            "second" | "sec" => (&mut self.secs, 1),
+            _ => return None,
+        };
+        *slot += amount * factor;
+        (slot.abs() <= MAX_AMOUNT * 3600).then_some(())
+    }
+
+    pub(super) fn negated(self) -> Self {
+        Self {
+            months: -self.months,
+            days: -self.days,
+            secs: -self.secs,
+        }
+    }
+
+    /// `date` moved by this span, as a date unless either has a time of day;
+    /// `NULL` if `date` is not a date string.
+    pub(super) fn shift(self, date: &Value) -> Value {
+        let Some(date) = date.as_str() else {
+            return Value::Null;
+        };
+        let Some((days, secs)) = parse_datetime(date) else {
+            return Value::Null;
+        };
+        let secs = secs + self.secs;
+        let days = add_months(days, self.months) + self.days + secs.div_euclid(86_400);
+        let secs = secs.rem_euclid(86_400);
+
+        if self.secs != 0 || date.trim().contains([' ', 'T']) {
+            Value::str(format_datetime(days, secs))
+        } else {
+            Value::str(format_date(days))
+        }
+    }
 }
 
 pub(super) fn eval_date_trunc(unit: &str, date: &str) -> Value {

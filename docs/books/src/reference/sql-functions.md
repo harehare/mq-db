@@ -97,6 +97,18 @@ FROM blocks WHERE block_type = 'code' AND lang = 'markdown';
 | `date(s)` | The date of a date or date-time string; `date('now')` is today |
 | `unixepoch()` / `unixepoch(s)` | Seconds since 1970-01-01; the string is read as UTC, ignoring any offset |
 
+### `INTERVAL`
+
+Add an `INTERVAL` to a date or date-time string, or subtract one:
+
+```sql
+-- Documents whose front matter `date` is more than 30 days old
+SELECT path FROM documents
+WHERE properties->>'date' < current_date - INTERVAL '30 days'
+```
+
+Write `INTERVAL '1 year 2 months'`, `INTERVAL '30' DAY` or `INTERVAL 30 DAY`, with years, months, weeks, days, hours, minutes and seconds in whole numbers. Adding months keeps the day where it can (`2026-01-31` plus a month is `2026-02-28`). The result is a date unless the input or the interval has a time of day, and `NULL` if the input is not a date. An `INTERVAL` on its own is an error.
+
 ## Null handling & control flow
 
 | Function | Description |
