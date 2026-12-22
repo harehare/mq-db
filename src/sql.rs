@@ -54,6 +54,7 @@
 //! ```
 
 mod aggregate;
+mod aggregate_kind;
 mod analysis;
 mod cancel;
 mod compiled;

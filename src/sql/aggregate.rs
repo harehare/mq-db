@@ -1,5 +1,6 @@
 //! Projection, `GROUP BY`, aggregates and `HAVING`.
 
+use super::aggregate_kind::AggKind;
 use super::analysis::ident_value;
 use super::analysis::{validate_expr_columns, value_to_expr};
 use super::compiled::{CompiledExpr, eval_const};
@@ -209,31 +210,7 @@ fn is_agg_expr(expr: &Expr) -> bool {
 }
 
 pub(super) fn is_aggregate_name(name: &str) -> bool {
-    matches!(
-        name,
-        "count"
-            | "sum"
-            | "min"
-            | "max"
-            | "avg"
-            | "group_concat"
-            | "string_agg"
-            | "array_agg"
-            | "json_agg"
-            | "json_group_array"
-            | "json_object_agg"
-            | "json_group_object"
-            | "median"
-            | "stddev"
-            | "stddev_samp"
-            | "stddev_pop"
-            | "variance"
-            | "var_samp"
-            | "var_pop"
-            | "bool_and"
-            | "bool_or"
-            | "every"
-    )
+    AggKind::from_name(name).is_some()
 }
 
 /// Rejects non-aggregate columns not covered by GROUP BY (PostgreSQL-style), instead of silently picking a row.
@@ -287,9 +264,7 @@ impl<'e> AggArg<'e> {
         let FunctionArguments::List(al) = &f.args else {
             return AggArg::Missing;
         };
-        let name = function_name(f).to_ascii_lowercase();
-
-        if matches!(name.as_str(), "json_object_agg" | "json_group_object")
+        if agg_kind(f) == Some(AggKind::Object)
             && let [
                 FunctionArg::Unnamed(FunctionArgExpr::Expr(key)),
                 FunctionArg::Unnamed(FunctionArgExpr::Expr(value)),
@@ -368,7 +343,6 @@ enum Acc {
     Min(Option<Value>),
     Max(Option<Value>),
     Avg(f64, usize),
-    Null,
     // Holds back `(ORDER BY keys, argument, second argument)` until all are in.
     Ordered {
         dirs: Vec<SortDir>,
@@ -394,37 +368,25 @@ fn agg_order_by(f: &Function) -> &[OrderByExpr] {
 
 impl Acc {
     fn new(f: &Function) -> Self {
-        let name = function_name(f).to_ascii_lowercase();
-        let spread = |sample, sqrt| Acc::Spread {
-            n: 0,
-            mean: 0.0,
-            m2: 0.0,
-            sample,
-            sqrt,
-        };
-        let acc = match name.as_str() {
-            "count" => Acc::Count(0),
-            "array_agg" | "json_agg" | "json_group_array" => Acc::Array(Vec::new()),
-            "json_object_agg" | "json_group_object" => Acc::Object(serde_json::Map::new()),
-            "median" => Acc::Median(Vec::new()),
-            "stddev" | "stddev_samp" => spread(true, true),
-            "stddev_pop" => spread(false, true),
-            "variance" | "var_samp" => spread(true, false),
-            "var_pop" => spread(false, false),
-            "bool_and" | "every" => Acc::Bool {
-                all: true,
-                value: None,
+        let kind = agg_kind(f).expect("only aggregate calls get an accumulator");
+        let acc = match kind {
+            AggKind::Count => Acc::Count(0),
+            AggKind::Array => Acc::Array(Vec::new()),
+            AggKind::Object => Acc::Object(serde_json::Map::new()),
+            AggKind::Median => Acc::Median(Vec::new()),
+            AggKind::Spread { sample, sqrt } => Acc::Spread {
+                n: 0,
+                mean: 0.0,
+                m2: 0.0,
+                sample,
+                sqrt,
             },
-            "bool_or" => Acc::Bool {
-                all: false,
-                value: None,
-            },
-            "group_concat" | "string_agg" => Acc::Concat(String::new(), agg_separator(f), false),
-            "sum" => Acc::Sum(empty_f64_sum(), Some(0), false),
-            "min" => Acc::Min(None),
-            "max" => Acc::Max(None),
-            "avg" => Acc::Avg(empty_f64_sum(), 0),
-            _ => Acc::Null,
+            AggKind::Bool { all } => Acc::Bool { all, value: None },
+            AggKind::Concat => Acc::Concat(String::new(), agg_separator(f), false),
+            AggKind::Sum => Acc::Sum(empty_f64_sum(), Some(0), false),
+            AggKind::Min => Acc::Min(None),
+            AggKind::Max => Acc::Max(None),
+            AggKind::Avg => Acc::Avg(empty_f64_sum(), 0),
         };
 
         let acc = if is_distinct(f) {
@@ -444,10 +406,6 @@ impl Acc {
                 inner: Box::new(acc),
             }
         }
-    }
-
-    fn needs_arg(&self) -> bool {
-        !matches!(self, Acc::Null)
     }
 
     fn push(&mut self, v: Value) {
@@ -524,7 +482,6 @@ impl Acc {
                     *n += 1;
                 }
             }
-            Acc::Null => {}
             // Fed through `push_ordered`.
             Acc::Ordered { .. } => {}
         }
@@ -578,7 +535,6 @@ impl Acc {
             Acc::Min(v) | Acc::Max(v) => v.clone().unwrap_or(Value::Null),
             Acc::Avg(_, 0) => Value::Null,
             Acc::Avg(sum, n) => Value::Float(*sum / *n as f64),
-            Acc::Null => Value::Null,
             Acc::Ordered {
                 dirs,
                 keys,
@@ -924,12 +880,7 @@ impl<'p> Aggregator<'p> {
                 continue;
             }
 
-            let v = if acc.needs_arg() {
-                arg.eval(row)
-            } else {
-                Value::Null
-            };
-            acc.push(v);
+            acc.push(arg.eval(row));
         }
     }
 
@@ -1036,6 +987,10 @@ fn keep_first_per_key(rows: &mut Vec<Row>, exprs: &[Expr]) {
         let key: Vec<Value> = compiled.iter().map(|c| c.eval(row)).collect();
         seen.insert(row_key(&key))
     });
+}
+
+fn agg_kind(f: &Function) -> Option<AggKind> {
+    AggKind::from_name(&function_name(f).to_ascii_lowercase())
 }
 
 fn is_distinct(f: &Function) -> bool {

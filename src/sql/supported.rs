@@ -2,6 +2,7 @@
 
 use super::aggregate::has_aggregate;
 use super::aggregate::is_aggregate_name;
+use super::aggregate_kind::AggKind;
 use super::analysis::expr_has_subquery;
 use super::datetime::IntervalSpan;
 use super::expand::is_expansion;
@@ -285,7 +286,9 @@ fn function(f: &Function) -> Check {
         )?;
         reject(expr_has_subquery(filter), &what("a subquery in FILTER"))?;
     }
-    if matches!(name.as_str(), "json_object_agg" | "json_group_object") {
+    let kind = AggKind::from_name(&name);
+
+    if kind == Some(AggKind::Object) {
         let two = matches!(&f.args, FunctionArguments::List(l) if l.args.len() == 2);
         reject(!two, &format!("{name}() without a key and a value"))?;
     }
@@ -300,16 +303,7 @@ fn function(f: &Function) -> Check {
         return ControlFlow::Continue(());
     };
 
-    let ordered = matches!(
-        name.as_str(),
-        "string_agg"
-            | "group_concat"
-            | "array_agg"
-            | "json_agg"
-            | "json_group_array"
-            | "json_object_agg"
-            | "json_group_object"
-    );
+    let ordered = kind.is_some_and(AggKind::takes_order_by);
     reject(
         !list.clauses.iter().all(|c| {
             ordered && f.over.is_none() && matches!(c, FunctionArgumentClause::OrderBy(_))
