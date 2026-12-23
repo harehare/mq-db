@@ -1,5 +1,7 @@
 //! A statement parsed once and analysed from its AST.
 
+use super::aggregate::{agg_kind, percentile_fraction};
+use super::aggregate_kind::AggKind;
 use super::copy::writes_files;
 use super::rows::{ColumnNeeds, ReferencedColumns};
 use super::table_function::TableFunction;
@@ -37,6 +39,8 @@ pub(super) struct StatementFacts {
     pub(super) uses_bm25: bool,
     reads_only_documents: bool,
     touches_files: bool,
+    /// A `percentile_cont()` whose fraction is unbound or outside 0 to 1.
+    pub(super) bad_percentile: bool,
 }
 
 /// How much a statement can change; see [`ParsedStatement::class`].
@@ -314,6 +318,7 @@ impl StatementFacts {
             reads_only_documents: is_plain_query
                 && !v.uses_bm25
                 && v.relations.iter().all(|r| r == "documents"),
+            bad_percentile: v.bad_percentile,
             touches_files: writes_files(stmt)
                 || matches!(stmt, Statement::AttachDatabase { .. })
                 || v.calls_file_reader,
@@ -399,6 +404,7 @@ struct FactsVisitor {
     relations: Vec<String>,
     /// A `read_csv(..)`-style table function call, not a table of that name.
     calls_file_reader: bool,
+    bad_percentile: bool,
 }
 
 impl Default for FactsVisitor {
@@ -410,6 +416,7 @@ impl Default for FactsVisitor {
             uses_bm25: false,
             relations: Vec::new(),
             calls_file_reader: false,
+            bad_percentile: false,
         }
     }
 }
@@ -505,6 +512,11 @@ impl Visitor for FactsVisitor {
             }
             Expr::Function(f) if f.name.to_string().eq_ignore_ascii_case("bm25") => {
                 self.uses_bm25 = true;
+            }
+            Expr::Function(f)
+                if agg_kind(f) == Some(AggKind::Percentile) && percentile_fraction(f).is_none() =>
+            {
+                self.bad_percentile = true;
             }
             _ => {}
         }

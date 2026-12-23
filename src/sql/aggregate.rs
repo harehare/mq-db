@@ -1137,7 +1137,7 @@ fn is_count_star(f: &Function) -> bool {
         )
 }
 
-fn agg_kind(f: &Function) -> Option<AggKind> {
+pub(super) fn agg_kind(f: &Function) -> Option<AggKind> {
     AggKind::from_name(&function_name(f).to_ascii_lowercase())
 }
 

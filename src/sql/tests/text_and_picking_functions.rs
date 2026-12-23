@@ -131,3 +131,28 @@ fn a_percentile_fraction_can_be_bound(
         expected
     );
 }
+
+#[rstest]
+#[case::bound_too_large("$1", "[95]")]
+#[case::bound_null("$1", "[null]")]
+#[case::unbound("$1", "")]
+fn a_view_never_saves_an_invalid_percentile(#[case] fraction: &str, #[case] params: &str) {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    engine.execute("CREATE TABLE t (x INTEGER)").unwrap();
+    // The table is empty, so the filter's subquery never runs.
+    let mut stmt = ParsedStatement::parse(&format!(
+        "CREATE VIEW v AS SELECT x FROM t WHERE EXISTS (SELECT percentile_cont({fraction}) \
+         WITHIN GROUP (ORDER BY s.x) FROM t AS s WHERE s.x = t.x)"
+    ))
+    .unwrap();
+
+    if !params.is_empty() {
+        stmt = stmt
+            .bind(&serde_json::from_str::<Vec<_>>(params).unwrap())
+            .unwrap();
+    }
+
+    assert!(engine.execute_parsed(&stmt).is_err());
+    assert!(engine.execute("SELECT * FROM v").is_err());
+}

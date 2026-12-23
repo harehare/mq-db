@@ -1,5 +1,6 @@
 //! `SqlEngine` and statement dispatch.
 
+use super::aggregate::PERCENTILE_FRACTION;
 use super::cancel::{CancelScope, CommitScope, cancelled};
 use super::fts::{BM25_CACHE, QUERY_HAS_BM25, QUERY_TOKENIZER};
 use super::limits::{LimitScope, QueryLimits};
@@ -211,6 +212,11 @@ impl<'a> SqlEngine<'a> {
             Kind::Meta(text) => return self.exec_meta(text),
             Kind::Sql(stmt, facts) => (stmt.as_ref(), facts),
         };
+
+        // Up front: a row path that evaluates nothing would let a view save it.
+        if facts.bad_percentile {
+            return Err(MqdbError::SqlExec(PERCENTILE_FRACTION.into()));
+        }
 
         let prev_has_bm25 = QUERY_HAS_BM25.with(std::cell::Cell::get);
         QUERY_HAS_BM25.with(|c| c.set(facts.uses_bm25));
