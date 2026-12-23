@@ -759,6 +759,7 @@ impl<'q> AggPlan<'q> {
             groups: Vec::new(),
             single: FxHashMap::default(),
             multi: FxHashMap::default(),
+            key_buf: Vec::new(),
         };
         if self.group_by.is_empty() {
             agg.groups.push(agg.new_group(Vec::new()));
@@ -787,6 +788,8 @@ pub(super) struct Aggregator<'p> {
     groups: Vec<Group>,
     single: FxHashMap<ValueKey, usize>,
     multi: FxHashMap<Vec<ValueKey>, usize>,
+    /// Reused by each row's `GROUP BY` of several keys.
+    key_buf: Vec<ValueKey>,
 }
 
 impl<'p> Aggregator<'p> {
@@ -833,21 +836,31 @@ impl<'p> Aggregator<'p> {
         let idx = if plan.group_by.is_empty() {
             0
         } else {
-            let key: Vec<Value> = compiled.keys.iter().map(|e| e.eval(row)).collect();
             let next = self.groups.len();
-            let found = if let [k] = key.as_slice() {
-                *self.single.entry(value_key(k)).or_insert(next)
+            // The group's key values are built only for a new group.
+            let (found, key) = if let [k] = compiled.keys.as_slice() {
+                let value = k.eval(row);
+                let found = *self.single.entry(value_key(&value)).or_insert(next);
+                (found, (found == next).then(|| vec![value]))
             } else {
-                *self.multi.entry(row_key(&key)).or_insert(next)
-            };
-            match found {
-                i if i < next => i,
-                _ => {
-                    let g = self.new_group(key);
-                    self.groups.push(g);
-                    self.groups.len() - 1
+                self.key_buf.clear();
+                self.key_buf
+                    .extend(compiled.keys.iter().map(|e| value_key(&e.eval(row))));
+                match self.multi.get(self.key_buf.as_slice()) {
+                    Some(&found) => (found, None),
+                    None => {
+                        self.multi.insert(self.key_buf.clone(), next);
+                        let values = compiled.keys.iter().map(|e| e.eval(row)).collect();
+                        (next, Some(values))
+                    }
                 }
+            };
+            if let Some(key) = key {
+                let group = self.new_group(key);
+                self.groups.push(group);
             }
+
+            found
         };
         let compiled = self.compiled.as_ref().expect("compiled above");
         let group = &mut self.groups[idx];

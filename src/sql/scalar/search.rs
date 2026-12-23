@@ -1,6 +1,6 @@
 //! Full-text and vector functions.
 
-use crate::indexes::{for_each_token, match_ranges, tokenize};
+use crate::indexes::{TokenizerKind, for_each_token, match_ranges, tokenize};
 use crate::search::window_around;
 use crate::sql::fts::{BM25_CORPUS, query_tokenizer};
 use crate::sql::limits::MAX_BUILT_LEN;
@@ -18,6 +18,33 @@ pub(super) fn l2_distance(args: &[Value]) -> Value {
     vector_metric(args, euclidean)
 }
 
+type CachedTerms = (String, TokenizerKind, std::rc::Rc<[String]>);
+
+thread_local! {
+    /// The last query's terms, so a constant query isn't tokenized per row.
+    static RECENT_TERMS: std::cell::RefCell<Option<CachedTerms>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn cached_query_terms(query: &str) -> std::rc::Rc<[String]> {
+    let kind = query_tokenizer();
+
+    RECENT_TERMS.with(|c| {
+        let mut recent = c.borrow_mut();
+
+        if let Some((q, k, terms)) = recent.as_ref()
+            && q == query
+            && *k == kind
+        {
+            return terms.clone();
+        }
+
+        let terms: std::rc::Rc<[String]> = tokenize(query, kind).into();
+        *recent = Some((query.to_string(), kind, terms.clone()));
+        terms
+    })
+}
+
 pub(super) fn matches(args: &[Value]) -> Value {
     let (Some(content), Some(query)) = (
         args.first().and_then(Value::as_text),
@@ -25,7 +52,7 @@ pub(super) fn matches(args: &[Value]) -> Value {
     ) else {
         return Value::Bool(false);
     };
-    let query_terms = tokenize(&query, query_tokenizer());
+    let query_terms = cached_query_terms(&query);
 
     if query_terms.is_empty() {
         return Value::Bool(false);
@@ -33,7 +60,7 @@ pub(super) fn matches(args: &[Value]) -> Value {
 
     let mut found = vec![false; query_terms.len()];
     for_each_token(&content, query_tokenizer(), |tok| {
-        for (hit, q) in found.iter_mut().zip(&query_terms) {
+        for (hit, q) in found.iter_mut().zip(query_terms.iter()) {
             if q == tok {
                 *hit = true;
             }
@@ -49,7 +76,7 @@ pub(super) fn score(args: &[Value]) -> Value {
     ) else {
         return Value::Float(0.0);
     };
-    let query_terms = tokenize(&query, query_tokenizer());
+    let query_terms = cached_query_terms(&query);
 
     if query_terms.is_empty() {
         return Value::Float(0.0);
@@ -61,7 +88,7 @@ pub(super) fn score(args: &[Value]) -> Value {
     for_each_token(&content, query_tokenizer(), |tok| {
         total += 1;
 
-        for (count, q) in counts.iter_mut().zip(&query_terms) {
+        for (count, q) in counts.iter_mut().zip(query_terms.iter()) {
             if q == tok {
                 *count += 1;
             }
