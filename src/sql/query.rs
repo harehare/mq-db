@@ -40,7 +40,8 @@ use sqlparser::ast::{
     CaseWhen, Distinct, Expr, FunctionArg, FunctionArgExpr, FunctionArgumentClause,
     FunctionArguments, Ident, InTarget, JoinConstraint, JoinOperator, LimitClause, OrderByExpr,
     OrderByKind, Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier, Statement,
-    TableFactor, TableWithJoins, Value as SqlValue, Values, Visit, Visitor, visit_expressions_mut,
+    TableFactor, TableWithJoins, Value as SqlValue, Values, Visit, VisitMut, Visitor, VisitorMut,
+    visit_expressions_mut,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
@@ -272,12 +273,42 @@ fn bind_to_hidden(
         return Ok(());
     }
 
-    let _ = visit_expressions_mut(expr, |e: &mut Expr| {
-        if expr_has_subquery(e) && !calls_window(e) {
-            take(e);
+    /// Takes the outermost subquery nodes, never looking inside a query.
+    struct Outermost<F>(usize, F);
+
+    impl<F: FnMut(&mut Expr)> VisitorMut for Outermost<F> {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+            self.0 += 1;
+            ControlFlow::Continue(())
         }
-        ControlFlow::<()>::Continue(())
-    });
+
+        fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+            self.0 -= 1;
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
+            let subquery = matches!(
+                e,
+                Expr::Subquery(_)
+                    | Expr::Exists { .. }
+                    | Expr::In {
+                        target: InTarget::Subquery(_),
+                        ..
+                    }
+            );
+
+            if self.0 == 0 && subquery && !calls_window(e) {
+                (self.1)(e);
+            }
+
+            ControlFlow::Continue(())
+        }
+    }
+
+    let _ = VisitMut::visit(expr, &mut Outermost(0, take));
 
     if expr_has_subquery(expr) {
         return Err(MqdbError::SqlExec(format!(

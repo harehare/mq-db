@@ -1,5 +1,7 @@
 //! Static analysis of expressions (column validation, subquery detection).
 
+use super::aggregate::projection_col_name;
+use super::expand::is_expansion;
 use super::parsed::ParsedStatement;
 use super::value::Value;
 use crate::MqdbError;
@@ -276,6 +278,15 @@ struct Scope {
     ctes: Vec<String>,
     /// Addresses of the `ORDER BY` names that refer to the subquery's own output.
     output_refs: Vec<usize>,
+    expansions: Vec<Preceding>,
+}
+
+/// What the argument of an `UNNEST` or `json_each` sees: the items before it.
+struct Preceding {
+    /// Address of the factor.
+    factor: usize,
+    aliases: Vec<String>,
+    columns: Option<Vec<String>>,
 }
 
 /// The scopes of the subqueries around an expression.
@@ -304,6 +315,7 @@ impl<'l> Scopes<'l> {
             columns: Some(Vec::new()),
             ctes,
             output_refs: output_refs(query),
+            expansions: Vec::new(),
         };
         self.collect(&query.body, &mut scope);
         self.stack.push(scope);
@@ -312,22 +324,30 @@ impl<'l> Scopes<'l> {
     fn collect(&self, body: &SetExpr, scope: &mut Scope) {
         match body {
             SetExpr::Select(select) => {
-                scope.aliases.extend(select_own_aliases(select));
+                let mut aliases = Vec::new();
+                let mut columns = Some(Vec::new());
 
                 for twj in &select.from {
                     for factor in
                         std::iter::once(&twj.relation).chain(twj.joins.iter().map(|j| &j.relation))
                     {
+                        if is_expansion(factor) {
+                            scope.expansions.push(Preceding {
+                                factor: std::ptr::from_ref(factor).addr(),
+                                aliases: aliases.clone(),
+                                columns: columns.clone(),
+                            });
+                        }
+                        aliases.extend(factor_alias(factor));
                         let found = (!self.names_cte(factor, scope))
                             .then(|| (self.lookup)(factor))
                             .flatten();
-
-                        match (&mut scope.columns, found) {
-                            (Some(columns), Some(found)) => columns.extend(found),
-                            (columns, _) => *columns = None,
-                        }
+                        extend_known(&mut columns, found);
                     }
                 }
+
+                scope.aliases.extend(aliases);
+                extend_known(&mut scope.columns, columns);
 
                 // `GROUP BY` and `HAVING` may name an output alias.
                 if !select.from.is_empty()
@@ -361,6 +381,20 @@ impl<'l> Scopes<'l> {
         self.stack.pop();
     }
 
+    /// Call on entering and on leaving each table factor: inside the argument of
+    /// an expansion, its own names and later ones are not visible.
+    pub(super) fn toggle_factor(&mut self, factor: &TableFactor) {
+        let address = std::ptr::from_ref(factor).addr();
+        let Some(scope) = self.stack.last_mut() else {
+            return;
+        };
+
+        if let Some(seen) = scope.expansions.iter_mut().find(|e| e.factor == address) {
+            std::mem::swap(&mut scope.aliases, &mut seen.aliases);
+            std::mem::swap(&mut scope.columns, &mut seen.columns);
+        }
+    }
+
     /// The qualifier of `expr` if it names a column that no enclosing subquery
     /// provides, or an empty one for such a bare name.
     pub(super) fn outer_ref(&self, expr: &Expr) -> Option<String> {
@@ -388,6 +422,14 @@ impl<'l> Scopes<'l> {
     }
 }
 
+/// Adds `found` to `columns`; unknown columns make the whole list unknown.
+fn extend_known(columns: &mut Option<Vec<String>>, found: Option<Vec<String>>) {
+    match (columns, found) {
+        (Some(columns), Some(found)) => columns.extend(found),
+        (columns, _) => *columns = None,
+    }
+}
+
 fn explicit_alias(item: &SelectItem) -> Option<String> {
     match item {
         SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.clone()),
@@ -395,8 +437,8 @@ fn explicit_alias(item: &SelectItem) -> Option<String> {
     }
 }
 
-/// The names `query`'s output columns can be referred to by, or `None` for a
-/// wildcard, whose names are not known from the text.
+/// The names `query`'s output columns can be referred to by, or `None` when they
+/// are not known from the text: a wildcard, or an unaliased subquery expression.
 pub(super) fn output_names(query: &Query) -> Option<Vec<String>> {
     fn leftmost(body: &SetExpr) -> Option<&Select> {
         match body {
@@ -409,14 +451,12 @@ pub(super) fn output_names(query: &Query) -> Option<Vec<String>> {
 
     let mut names = Vec::new();
 
-    for item in &leftmost(&query.body)?.projection {
+    for (i, item) in leftmost(&query.body)?.projection.iter().enumerate() {
         match item {
             SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => return None,
-            SelectItem::UnnamedExpr(Expr::Identifier(i)) => names.push(i.value.clone()),
-            SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => {
-                names.extend(parts.last().map(|i| i.value.clone()));
-            }
-            item => names.extend(explicit_alias(item)),
+            // Named after it is rewritten, or by its text if correlated.
+            SelectItem::UnnamedExpr(e) if expr_has_subquery(e) => return None,
+            item => names.push(projection_col_name(item, i)),
         }
     }
 
@@ -493,6 +533,16 @@ pub(super) fn has_correlated_subquery(
 
         fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
             self.scopes.leave();
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+            self.scopes.toggle_factor(factor);
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+            self.scopes.toggle_factor(factor);
             ControlFlow::Continue(())
         }
 
@@ -583,34 +633,29 @@ pub(super) fn collect_subqueries<'e>(expr: &'e Expr, out: &mut Vec<&'e Query>) {
     }
 }
 
+/// The name `factor`'s columns can be qualified with.
+fn factor_alias(factor: &TableFactor) -> Option<String> {
+    match factor {
+        TableFactor::Table { name, alias, .. } => Some(match alias {
+            Some(a) => a.name.value.to_lowercase(),
+            None => name.0.last().map(ident_value).unwrap_or("").to_lowercase(),
+        }),
+        TableFactor::Derived { alias: Some(a), .. }
+        | TableFactor::UNNEST { alias: Some(a), .. } => Some(a.name.value.to_lowercase()),
+        // The qualifier `Expansion` gives an unaliased one.
+        TableFactor::UNNEST { alias: None, .. } => Some("unnest".to_string()),
+        _ => None,
+    }
+}
+
 /// Table names/aliases `select` binds itself, as opposed to outer references.
 pub(super) fn select_own_aliases(select: &Select) -> Vec<String> {
-    fn factor_alias(factor: &TableFactor, out: &mut Vec<String>) {
-        match factor {
-            TableFactor::Table { name, alias, .. } => out.push(match alias {
-                Some(a) => a.name.value.to_lowercase(),
-                None => name.0.last().map(ident_value).unwrap_or("").to_lowercase(),
-            }),
-            TableFactor::Derived { alias: Some(a), .. }
-            | TableFactor::UNNEST { alias: Some(a), .. } => {
-                out.push(a.name.value.to_lowercase());
-            }
-            // The qualifier `Expansion` gives an unaliased one.
-            TableFactor::UNNEST { alias: None, .. } => out.push("unnest".to_string()),
-            _ => {}
-        }
-    }
-    let mut names = Vec::new();
-
-    for twj in &select.from {
-        factor_alias(&twj.relation, &mut names);
-
-        for j in &twj.joins {
-            factor_alias(&j.relation, &mut names);
-        }
-    }
-
-    names
+    select
+        .from
+        .iter()
+        .flat_map(|twj| std::iter::once(&twj.relation).chain(twj.joins.iter().map(|j| &j.relation)))
+        .filter_map(factor_alias)
+        .collect()
 }
 
 /// Whether running `sql` needs block data loaded. `false` only for a query

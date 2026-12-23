@@ -95,6 +95,10 @@ pub(super) fn expand_lateral(
 
 /// The column names an `UNNEST` or table function in `FROM` provides.
 pub(super) fn expanded_columns(factor: &TableFactor) -> Option<Vec<String>> {
+    if !is_expansion(factor) {
+        return None;
+    }
+
     Expansion::of(factor).ok().map(|e| e.columns.to_vec())
 }
 

@@ -85,7 +85,7 @@ fn wildcard_columns<'c>(
     })
 }
 
-fn projection_col_name(item: &SelectItem, idx: usize) -> String {
+pub(super) fn projection_col_name(item: &SelectItem, idx: usize) -> String {
     match item {
         SelectItem::UnnamedExpr(Expr::Identifier(i)) => i.value.clone(),
         SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => parts

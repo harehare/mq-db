@@ -4,7 +4,8 @@ use super::analysis::{ColumnLookup, Scopes, value_to_expr};
 use super::compiled::eval_const;
 use super::value::Row;
 use sqlparser::ast::{
-    Expr, GroupByExpr, InTarget, OrderByKind, Query, SelectItem, SetExpr, VisitMut, VisitorMut,
+    Expr, GroupByExpr, InTarget, OrderByKind, Query, SelectItem, SetExpr, TableFactor, VisitMut,
+    VisitorMut,
 };
 use std::ops::ControlFlow;
 
@@ -99,6 +100,16 @@ pub(super) fn substitute_outer_refs_query(
 
         fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
             self.scopes.leave();
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+            self.scopes.toggle_factor(factor);
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+            self.scopes.toggle_factor(factor);
             ControlFlow::Continue(())
         }
 

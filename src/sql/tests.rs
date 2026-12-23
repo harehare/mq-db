@@ -25,6 +25,7 @@ mod review_findings;
 mod scalar_robustness;
 mod select;
 mod subquery;
+mod subquery_scopes;
 mod syntax;
 mod table_functions;
 mod table_nulls;
