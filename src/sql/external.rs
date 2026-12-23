@@ -14,6 +14,7 @@ use crate::{DocumentStore, MqdbError};
 use rustc_hash::FxHashMap;
 use sha2::{Digest, Sha256};
 use sqlparser::ast::{FunctionArg, FunctionArgExpr, TableFactor, TableFunctionArgs};
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -242,6 +243,18 @@ fn parse_csv(text: &str) -> Vec<Vec<String>> {
     }
 
     records
+}
+
+/// The header of a `read_csv(..)` file, or `None` if it can't be read.
+pub(super) fn csv_columns(args: &TableFunctionArgs) -> Option<Vec<String>> {
+    let path = table_function_path_arg("read_csv", args).ok()?;
+    let mut reader = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    let mut header = String::new();
+
+    // A quoted field may span lines.
+    while reader.read_line(&mut header).ok()? > 0 && header.matches('"').count() % 2 == 1 {}
+
+    Some(parse_csv(&header).into_iter().next().unwrap_or_default())
 }
 
 fn read_csv_rows(path: &str, prefix: &str) -> Result<Vec<Row>, MqdbError> {

@@ -38,6 +38,26 @@ fn a_csv_subquery_reads_the_columns_of_the_file() {
     assert_eq!(run(&store, &sql), ["From file"]);
 }
 
+#[test]
+fn a_column_the_inner_source_lacks_is_read_from_the_outer_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("items.csv");
+    std::fs::write(&path, "\"a\nb\",title\n1,t\n").unwrap();
+    let store = DocumentStore::new();
+    run(&store, "CREATE TABLE r (x INT)");
+    run(&store, "INSERT INTO r VALUES (7)");
+
+    for sql in [
+        "SELECT (SELECT x FROM (SELECT (SELECT 1)) AS t) FROM r".to_string(),
+        format!(
+            "SELECT (SELECT x FROM read_csv('{}')) FROM r",
+            path.display()
+        ),
+    ] {
+        assert_eq!(run(&store, &sql), ["7"], "{sql}");
+    }
+}
+
 #[rstest::rstest]
 #[case::scalar(
     "SELECT CASE WHEN o.n > 0 THEN (SELECT (SELECT s.m) FROM s WHERE s.m = o.n) \

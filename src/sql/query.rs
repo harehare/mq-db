@@ -14,7 +14,7 @@ use super::compiled::{CompiledExpr, eval_const, eval_once};
 use super::compiled::{in_values, retain_matching};
 use super::engine::SqlEngine;
 use super::expand::{expanded_columns, is_expansion};
-use super::external::table_factor_ident;
+use super::external::{csv_columns, table_factor_ident};
 use super::fts::{
     Bm25CorpusScope, QUERY_HAS_BM25, TableBm25Scope, TableTokenizersScope, TokenizerScope,
 };
@@ -30,6 +30,7 @@ use super::result_ops::{
 };
 use super::rewrite::{fold_constants, substitute_outer_refs_query};
 use super::rows::{BLOCK_COLUMNS, DOCUMENT_COLUMNS, LINK_COLUMNS, qualified_block_columns};
+use super::table_function::TableFunction;
 use super::value::{Row, Value, ValueKey, resolve_column, row_key};
 use super::window;
 use super::window::HIDDEN_PREFIX;
@@ -1257,6 +1258,14 @@ impl<'a> SqlEngine<'a> {
                 }
                 _ => output_names(subquery),
             },
+            TableFactor::Table {
+                name,
+                args: Some(args),
+                ..
+            } if TableFunction::of(name) == Some(TableFunction::ReadCsv) => {
+                self.check_files_allowed("read_csv").ok()?;
+                csv_columns(args)
+            }
             _ => expanded_columns(factor),
         }
     }

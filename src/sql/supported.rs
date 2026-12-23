@@ -271,10 +271,14 @@ fn supported_binary(op: &BinaryOperator) -> bool {
 
 /// The only spelling is `percentile_cont(<0..1>) WITHIN GROUP (ORDER BY x)`.
 fn percentile(f: &Function) -> Check {
-    let fraction = percentile_fraction(f);
     let plain = matches!(&f.args, FunctionArguments::List(l) if l.duplicate_treatment.is_none());
+    let placeholder = matches!(&f.args, FunctionArguments::List(l) if matches!(
+        l.args.as_slice(),
+        [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(v)))]
+            if matches!(v.value, sqlparser::ast::Value::Placeholder(_))
+    ));
     reject(
-        !plain || !fraction.is_some_and(|p| (0.0..=1.0).contains(&p)),
+        !plain || (!placeholder && percentile_fraction(f).is_none()),
         "percentile_cont() without one constant fraction between 0 and 1",
     )?;
     reject(

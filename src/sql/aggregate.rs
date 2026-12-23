@@ -302,7 +302,10 @@ impl<'e> AggArg<'e> {
     }
 }
 
-/// The constant fraction of `percentile_cont(p)`.
+pub(super) const PERCENTILE_FRACTION: &str =
+    "percentile_cont() needs one constant fraction between 0 and 1";
+
+/// The constant fraction of `percentile_cont(p)`, if within 0 to 1.
 pub(super) fn percentile_fraction(f: &Function) -> Option<f64> {
     let FunctionArguments::List(list) = &f.args else {
         return None;
@@ -311,7 +314,7 @@ pub(super) fn percentile_fraction(f: &Function) -> Option<f64> {
         return None;
     };
     match &v.value {
-        sqlparser::ast::Value::Number(n, _) => n.parse().ok(),
+        sqlparser::ast::Value::Number(n, _) => n.parse().ok().filter(|p| (0.0..=1.0).contains(p)),
         _ => None,
     }
 }
@@ -346,7 +349,10 @@ fn empty_f64_sum() -> f64 {
 }
 
 fn cmp_or_equal(a: &Value, b: &Value) -> std::cmp::Ordering {
-    a.cmp_val(b).unwrap_or(std::cmp::Ordering::Equal)
+    match (a, b) {
+        (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
+        _ => a.cmp_val(b).unwrap_or(std::cmp::Ordering::Equal),
+    }
 }
 
 #[derive(Clone)]
@@ -832,6 +838,13 @@ impl<'q> AggPlan<'q> {
             collect_aggregates(e, &mut specs);
         }
 
+        // Here rather than at parse time, where `$1` is not bound yet.
+        for f in &specs {
+            if agg_kind(f) == Some(AggKind::Percentile) && percentile_fraction(f).is_none() {
+                return Err(MqdbError::SqlExec(PERCENTILE_FRACTION.into()));
+            }
+        }
+
         Ok(Self {
             select,
             group_by,
@@ -848,6 +861,7 @@ impl<'q> AggPlan<'q> {
             single: FxHashMap::default(),
             multi: FxHashMap::default(),
             key_buf: Vec::new(),
+            val_buf: Vec::new(),
         };
         if self.group_by.is_empty() {
             agg.groups.push(agg.new_group(Vec::new()));
@@ -878,6 +892,7 @@ pub(super) struct Aggregator<'p> {
     multi: FxHashMap<Vec<ValueKey>, usize>,
     /// Reused by each row's `GROUP BY` of several keys.
     key_buf: Vec<ValueKey>,
+    val_buf: Vec<Value>,
 }
 
 impl<'p> Aggregator<'p> {
@@ -931,15 +946,17 @@ impl<'p> Aggregator<'p> {
                 let found = *self.single.entry(value_key(&value)).or_insert(next);
                 (found, (found == next).then(|| vec![value]))
             } else {
+                // Evaluated once: a key such as `random()` differs each time.
+                self.val_buf.clear();
+                self.val_buf
+                    .extend(compiled.keys.iter().map(|e| e.eval(row)));
                 self.key_buf.clear();
-                self.key_buf
-                    .extend(compiled.keys.iter().map(|e| value_key(&e.eval(row))));
+                self.key_buf.extend(self.val_buf.iter().map(value_key));
                 match self.multi.get(self.key_buf.as_slice()) {
                     Some(&found) => (found, None),
                     None => {
                         self.multi.insert(self.key_buf.clone(), next);
-                        let values = compiled.keys.iter().map(|e| e.eval(row)).collect();
-                        (next, Some(values))
+                        (next, Some(std::mem::take(&mut self.val_buf)))
                     }
                 }
             };

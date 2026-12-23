@@ -179,9 +179,9 @@ pub(super) fn regexp_extract_all(args: &[Value]) -> Value {
         return Value::Null;
     }
 
-    json_strings(
+    json_array(
         re.captures_iter(&s)
-            .filter_map(|caps| caps.get(group).map(|m| m.as_str())),
+            .map(|caps| caps.get(group).map(|m| m.as_str())),
     )
 }
 
@@ -204,6 +204,11 @@ pub(super) fn string_to_array(args: &[Value]) -> Value {
 
 /// `parts` as a JSON array, or `NULL` past [`MAX_BUILT_LEN`].
 fn json_strings<'a>(parts: impl Iterator<Item = &'a str>) -> Value {
+    json_array(parts.map(Some))
+}
+
+/// [`json_strings`] with `null` for each `None`.
+fn json_array<'a>(parts: impl Iterator<Item = Option<&'a str>>) -> Value {
     let mut out = String::from("[");
 
     for part in parts {

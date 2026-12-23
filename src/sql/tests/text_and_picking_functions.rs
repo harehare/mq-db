@@ -1,4 +1,5 @@
 use super::*;
+use crate::sql::ParsedStatement;
 
 fn run(sql: &str) -> Result<Vec<String>, String> {
     let mut store = DocumentStore::new();
@@ -51,6 +52,10 @@ fn bad_aggregate_calls_are_errors(#[case] expr: &str) {
 #[case("regexp_extract_all('a1 b22', '[0-9]+')", r#"["1","22"]"#)]
 #[case("regexp_extract_all('a1 b22', '([a-z])[0-9]', 1)", r#"["a","b"]"#)]
 #[case("regexp_extract_all('a', 'z')", "[]")]
+#[case(
+    "regexp_extract_all('a1 2 b3', '([a-z])?[0-9]+', 1)",
+    r#"["a",null,"b"]"#
+)]
 #[case("regexp_extract_all('a', 'a', 1)", "NULL")]
 #[case("string_to_array('a,\"b\",', ',')", r#"["a","\"b\"",""]"#)]
 #[case("string_to_array('ab', '')", r#"["ab"]"#)]
@@ -66,5 +71,63 @@ fn text_functions(#[case] expr: &str, #[case] expected: &str) {
         run(&format!("SELECT {expr}")).unwrap(),
         [expected],
         "{expr}"
+    );
+}
+
+#[rstest::rstest]
+#[case("max_by(v, k)", "(false, 'a'), (true, 'b')", "b")]
+#[case("min_by(v, k)", "(true, 'b'), (false, 'a')", "a")]
+#[case("max(k)", "(false, 'a'), (true, 'b')", "true")]
+fn boolean_keys_are_ordered(#[case] expr: &str, #[case] rows: &str, #[case] expected: &str) {
+    let sql = format!("SELECT {expr} FROM (VALUES {rows}) AS t(k, v)");
+    assert_eq!(run(&sql).unwrap(), [expected], "{sql}");
+}
+
+#[test]
+fn a_volatile_group_key_is_evaluated_once_per_row() {
+    let numbers: Vec<String> = (0..200).map(|n| format!("({n})")).collect();
+    let sql = format!(
+        "SELECT 'g', random() < 0.5 FROM (VALUES {}) AS t(n) GROUP BY 1, 2",
+        numbers.join(", ")
+    );
+
+    // A key shown differently from the one grouped by repeats a bucket.
+    for _ in 0..20 {
+        let mut buckets = run(&sql).unwrap();
+        buckets.sort();
+        buckets.dedup();
+        assert_eq!(buckets.len(), 2, "{sql}");
+    }
+}
+
+#[test]
+fn a_missing_percentile_column_is_an_error() {
+    let err =
+        run("SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY typo) FROM (VALUES (10)) AS t(x)")
+            .unwrap_err();
+    assert!(err.contains("typo"), "{err}");
+}
+
+#[rstest::rstest]
+#[case(serde_json::json!(0.5), Some("15"))]
+#[case(serde_json::json!(1), Some("20"))]
+#[case(serde_json::json!(2), None)]
+#[case(serde_json::json!("0.5"), None)]
+#[case(serde_json::json!(null), None)]
+fn a_percentile_fraction_can_be_bound(
+    #[case] param: serde_json::Value,
+    #[case] expected: Option<&str>,
+) {
+    let sql =
+        "SELECT percentile_cont($1) WITHIN GROUP (ORDER BY x) FROM (VALUES (10), (20)) AS t(x)";
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    let parsed = ParsedStatement::parse(sql).unwrap();
+    assert!(engine.execute_parsed(&parsed).is_err());
+
+    let out = engine.execute_parsed(&parsed.bind(&[param]).unwrap());
+    assert_eq!(
+        out.ok().map(|o| o.text_rows()[0][0].clone()).as_deref(),
+        expected
     );
 }

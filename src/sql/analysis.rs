@@ -167,6 +167,10 @@ pub(super) fn collect_column_names(expr: &Expr, out: &mut Vec<String>) {
                     }
                 }
             }
+
+            for order in &f.within_group {
+                collect_column_names(&order.expr, out);
+            }
         }
         // Subqueries carry their own, independently-checked scope.
         _ => {}
@@ -438,7 +442,7 @@ fn explicit_alias(item: &SelectItem) -> Option<String> {
 }
 
 /// The names `query`'s output columns can be referred to by, or `None` when they
-/// are not known from the text: a wildcard, or an unaliased subquery expression.
+/// are not known from the text: a wildcard.
 pub(super) fn output_names(query: &Query) -> Option<Vec<String>> {
     fn leftmost(body: &SetExpr) -> Option<&Select> {
         match body {
@@ -454,8 +458,8 @@ pub(super) fn output_names(query: &Query) -> Option<Vec<String>> {
     for (i, item) in leftmost(&query.body)?.projection.iter().enumerate() {
         match item {
             SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => return None,
-            // Named after it is rewritten, or by its text if correlated.
-            SelectItem::UnnamedExpr(e) if expr_has_subquery(e) => return None,
+            // Execution names it by its text.
+            SelectItem::UnnamedExpr(e) if expr_has_subquery(e) => names.push(e.to_string()),
             item => names.push(projection_col_name(item, i)),
         }
     }
