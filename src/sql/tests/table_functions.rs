@@ -492,3 +492,23 @@ fn read_markdown_bm25_ranks_by_term_frequency_without_a_store() {
     let scores: Vec<f64> = out.rows.iter().map(|r| r[1].as_f64().unwrap()).collect();
     assert!(scores[0] > scores[1] && scores[1] > 0.0, "{scores:?}");
 }
+
+#[cfg(unix)]
+#[rstest::rstest]
+#[case("SELECT (SELECT title FROM read_csv('{}'))")]
+#[case("SELECT title FROM read_csv('{}')")]
+fn read_csv_reads_a_pipe_only_once(#[case] sql: &str) {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+
+    // No child process: it would briefly inherit other tests' file locks.
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    writer.write_all(b"title\nFrom pipe\n").unwrap();
+    drop(writer);
+    let sql = sql.replace("{}", &format!("/dev/fd/{}", reader.as_raw_fd()));
+
+    let store = DocumentStore::new();
+    let out = SqlEngine::new(&store).unwrap().execute(&sql).unwrap();
+
+    assert_eq!(out.rows, vec![vec![Value::str("From pipe")]]);
+}
