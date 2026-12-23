@@ -1,18 +1,84 @@
 //! Expression rewriting: outer-reference substitution and constant folding.
 
-use super::analysis::{Scopes, value_to_expr};
+use super::analysis::{ColumnLookup, Scopes, value_to_expr};
 use super::compiled::eval_const;
 use super::value::Row;
-use sqlparser::ast::{Expr, InTarget, Query, VisitMut, VisitorMut};
+use sqlparser::ast::{
+    Expr, GroupByExpr, InTarget, OrderByKind, Query, SelectItem, SetExpr, VisitMut, VisitorMut,
+};
 use std::ops::ControlFlow;
 
-/// Replaces `<alias>.<column>` with values from `outer_row` for aliases not
-/// bound locally. Unqualified names are left alone.
-/// Binds outer references in a correlated subquery to `outer_row`.
-pub(super) fn substitute_outer_refs_query(query: &Query, outer_row: &Row) -> Query {
+/// Binds the outer references of a correlated subquery to `outer_row`.
+pub(super) fn substitute_outer_refs_query(
+    query: &Query,
+    outer_row: &Row,
+    lookup: &ColumnLookup<'_>,
+) -> Query {
     struct Bind<'r> {
         outer_row: &'r Row,
-        scopes: Scopes,
+        scopes: Scopes<'r>,
+    }
+
+    impl Bind<'_> {
+        /// The value of `expr`, if it is an outer reference.
+        fn outer_value(&self, expr: &Expr) -> Option<Expr> {
+            self.scopes.outer_ref(expr)?;
+            let name = match expr {
+                Expr::Identifier(i) => i.value.clone(),
+                Expr::CompoundIdentifier(parts) => parts
+                    .iter()
+                    .map(|i| i.value.as_str())
+                    .collect::<Vec<_>>()
+                    .join("."),
+                _ => return None,
+            };
+            self.outer_row.get(&name).map(value_to_expr)
+        }
+
+        /// Substitutes a sort or group key, nested so that a number is not
+        /// read as a position.
+        fn bind_key(&self, key: &mut Expr) {
+            if let Some(value) = self.outer_value(key) {
+                *key = Expr::Nested(Box::new(value));
+            }
+        }
+
+        fn bind_group_keys(&self, body: &mut SetExpr) {
+            match body {
+                SetExpr::Select(select) => {
+                    // Keeps the column's name for a set operation's `ORDER BY`.
+                    for item in &mut select.projection {
+                        let SelectItem::UnnamedExpr(expr) = item else {
+                            continue;
+                        };
+                        let name = match expr {
+                            Expr::Identifier(i) => i.clone(),
+                            Expr::CompoundIdentifier(parts) => match parts.last() {
+                                Some(i) => i.clone(),
+                                None => continue,
+                            },
+                            _ => continue,
+                        };
+
+                        if let Some(value) = self.outer_value(expr) {
+                            *item = SelectItem::ExprWithAlias {
+                                expr: value,
+                                alias: name,
+                            };
+                        }
+                    }
+
+                    if let GroupByExpr::Expressions(keys, _) = &mut select.group_by {
+                        keys.iter_mut().for_each(|k| self.bind_key(k));
+                    }
+                }
+                SetExpr::SetOperation { left, right, .. } => {
+                    self.bind_group_keys(left);
+                    self.bind_group_keys(right);
+                }
+                _ => {}
+            }
+        }
     }
 
     impl VisitorMut for Bind<'_> {
@@ -20,6 +86,14 @@ pub(super) fn substitute_outer_refs_query(query: &Query, outer_row: &Row) -> Que
 
         fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
             self.scopes.enter(query);
+            self.bind_group_keys(&mut query.body);
+
+            if let Some(order_by) = &mut query.order_by
+                && let OrderByKind::Expressions(keys) = &mut order_by.kind
+            {
+                keys.iter_mut().for_each(|k| self.bind_key(&mut k.expr));
+            }
+
             ControlFlow::Continue(())
         }
 
@@ -29,19 +103,8 @@ pub(super) fn substitute_outer_refs_query(query: &Query, outer_row: &Row) -> Que
         }
 
         fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
-            if self.scopes.outer_ref(expr).is_some() {
-                let name = match expr {
-                    Expr::Identifier(i) => i.value.clone(),
-                    Expr::CompoundIdentifier(parts) => parts
-                        .iter()
-                        .map(|i| i.value.as_str())
-                        .collect::<Vec<_>>()
-                        .join("."),
-                    _ => return ControlFlow::Continue(()),
-                };
-                if let Some(v) = self.outer_row.get(&name) {
-                    *expr = value_to_expr(v);
-                }
+            if let Some(value) = self.outer_value(expr) {
+                *expr = value;
             }
             ControlFlow::Continue(())
         }
@@ -52,7 +115,7 @@ pub(super) fn substitute_outer_refs_query(query: &Query, outer_row: &Row) -> Que
         &mut bound,
         &mut Bind {
             outer_row,
-            scopes: Scopes::default(),
+            scopes: Scopes::new(lookup),
         },
     );
     bound

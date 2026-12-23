@@ -661,6 +661,10 @@ fn numeric_looking_cells_of_a_table_act_as_numbers() {
 #[case::named(
     "SELECT depth, lang FROM blocks WHERE block_type IN ('heading', 'code') ORDER BY pre"
 )]
+#[case::quoted(
+    "SELECT \"blocks.depth\" AS depth, \"blocks.lang\" AS lang FROM blocks \
+     WHERE block_type IN ('heading', 'code') ORDER BY pre"
+)]
 #[case::wildcard("SELECT * FROM blocks WHERE block_type IN ('heading', 'code') ORDER BY pre")]
 #[case::view("SELECT * FROM v ORDER BY pre")]
 fn test_sql_depth_and_lang_are_filled_when_read(#[case] sql: &str) {

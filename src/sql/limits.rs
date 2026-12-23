@@ -1,6 +1,6 @@
 //! Deadline, cancellation and intermediate-row cap for one statement.
 
-use super::cancel::{cancelled, committed, set_committed};
+use super::cancel::{cancelled, committed, seen_cancelled, set_committed};
 use crate::MqdbError;
 use crate::error::TIME_LIMIT_EXCEEDED;
 use std::cell::Cell;
@@ -57,6 +57,10 @@ pub(crate) fn stop() -> bool {
 
     if committed() {
         return false;
+    }
+
+    if seen_cancelled() {
+        return true;
     }
 
     // The first call looks too, so a loop started after a cancel does no work.
@@ -128,4 +132,26 @@ pub(super) fn join_within_limit(
     }
 
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::cancel::CancelScope;
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn an_observed_cancel_stays_observed() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let scope = CancelScope::enter(Arc::clone(&flag));
+        assert!(!stop());
+
+        flag.store(true, Ordering::Relaxed);
+        assert!((0..CANCEL_INTERVAL).any(|_| stop()));
+        assert!((0..CANCEL_INTERVAL * 2).all(|_| stop()));
+
+        drop(scope);
+        assert!(!stop());
+    }
 }

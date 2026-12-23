@@ -419,7 +419,7 @@ impl FactsVisitor {
         let short = name.rsplit('.').next().unwrap_or(name);
         self.columns.insert(short.to_ascii_lowercase().into());
 
-        match name.to_ascii_lowercase().as_str() {
+        match short.to_ascii_lowercase().as_str() {
             "content" => self.needs.content = true,
             "content_hash" => self.needs.content_hash = true,
             "properties" => self.needs.properties = true,

@@ -350,3 +350,64 @@ fn unsupported_correlated_sort_keys_are_errors(#[case] sql: &str) {
 
     assert!(error.contains("correlated subquery"), "{sql}: {error}");
 }
+
+#[rstest::rstest]
+// A window call survives the binding of a subquery beside it.
+#[case(
+    "SELECT row_number() OVER (ORDER BY o.n) + (SELECT o.n) FROM r o ORDER BY o.n",
+    &["2", "11"]
+)]
+#[case(
+    "SELECT sum((SELECT o.n)) OVER (ORDER BY o.n) FROM r o ORDER BY o.n",
+    &["1", "10"]
+)]
+// A subquery's own sort names win over outer columns.
+#[case(
+    "SELECT n FROM r WHERE (SELECT 1 AS n UNION ALL SELECT 2 ORDER BY n DESC LIMIT 1) = 2 ORDER BY k",
+    &["1", "9"]
+)]
+#[case(
+    "SELECT n FROM r WHERE (SELECT 2 AS n ORDER BY n) = 2 ORDER BY k",
+    &["1", "9"]
+)]
+// A bare name no inner table has is read from the outer row.
+#[case(
+    "SELECT o.k, (SELECT count(*) FROM s WHERE s.m = n) FROM r o ORDER BY o.k",
+    &["a,1", "b,0"]
+)]
+#[case(
+    "SELECT k FROM r WHERE EXISTS (SELECT 1 FROM s WHERE m = n)",
+    &["a"]
+)]
+#[case(
+    "SELECT o.k, (SELECT count(*) FROM (SELECT m FROM s) t WHERE m = n) FROM r o ORDER BY o.k",
+    &["a,1", "b,0"]
+)]
+// Inner columns and output aliases still come first.
+#[case(
+    "SELECT o.k, (SELECT m AS n FROM s ORDER BY n DESC LIMIT 1) FROM r o ORDER BY o.k",
+    &["a,3", "b,3"]
+)]
+// An outer integer sort key is a constant, not a position.
+#[case(
+    "SELECT (SELECT s.m FROM s ORDER BY o.n, s.m DESC LIMIT 1) FROM r o ORDER BY o.k",
+    &["3", "3"]
+)]
+#[case("SELECT (SELECT unnest.unnest) FROM UNNEST('[7,8]')", &["7", "8"])]
+#[case(
+    "SELECT (SELECT max(unnest.unnest) FROM UNNEST('[5]')) FROM UNNEST('[7,8]')",
+    &["5", "5"]
+)]
+fn subqueries_resolve_names_from_the_nearest_scope(#[case] sql: &str, #[case] expected: &[&str]) {
+    let mut store = store();
+    for setup in [
+        "CREATE TABLE r (k TEXT, n INTEGER)",
+        "INSERT INTO r VALUES ('a', 1), ('b', 9)",
+        "CREATE TABLE s (m INTEGER)",
+        "INSERT INTO s VALUES (1), (3)",
+    ] {
+        store.execute_sql_mut(setup).unwrap();
+    }
+
+    assert_eq!(rows(&mut store, sql), expected, "{sql}");
+}

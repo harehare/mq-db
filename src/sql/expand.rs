@@ -93,6 +93,11 @@ pub(super) fn expand_lateral(
     Ok(out)
 }
 
+/// The column names an `UNNEST` or table function in `FROM` provides.
+pub(super) fn expanded_columns(factor: &TableFactor) -> Option<Vec<String>> {
+    Expansion::of(factor).ok().map(|e| e.columns.to_vec())
+}
+
 impl<'f> Expansion<'f> {
     fn of(factor: &'f TableFactor) -> Result<Self, MqdbError> {
         match factor {

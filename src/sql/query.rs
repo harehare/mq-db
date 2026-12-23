@@ -6,13 +6,14 @@ use super::aggregate::{
 use super::analysis::ident_value;
 use super::analysis::{
     collect_column_names, collect_subqueries, expr_has_subquery, has_correlated_subquery,
-    select_own_aliases, validate_expr_columns, validate_projection_columns, value_to_expr,
+    output_names, select_own_aliases, validate_expr_columns, validate_projection_columns,
+    value_to_expr,
 };
 use super::cancel::cancelled;
 use super::compiled::{CompiledExpr, eval_const, eval_once};
 use super::compiled::{in_values, retain_matching};
 use super::engine::SqlEngine;
-use super::expand::is_expansion;
+use super::expand::{expanded_columns, is_expansion};
 use super::external::table_factor_ident;
 use super::fts::{
     Bm25CorpusScope, QUERY_HAS_BM25, TableBm25Scope, TableTokenizersScope, TokenizerScope,
@@ -28,7 +29,7 @@ use super::result_ops::{
     offset_expr_of, reorder, sorted_order, unwrap_nested,
 };
 use super::rewrite::{fold_constants, substitute_outer_refs_query};
-use super::rows::qualified_block_columns;
+use super::rows::{BLOCK_COLUMNS, DOCUMENT_COLUMNS, LINK_COLUMNS, qualified_block_columns};
 use super::value::{Row, Value, ValueKey, resolve_column, row_key};
 use super::window;
 use super::window::HIDDEN_PREFIX;
@@ -38,9 +39,11 @@ use rustc_hash::FxHashMap;
 use sqlparser::ast::{
     CaseWhen, Distinct, Expr, FunctionArg, FunctionArgExpr, FunctionArgumentClause,
     FunctionArguments, Ident, InTarget, JoinConstraint, JoinOperator, LimitClause, OrderByExpr,
-    OrderByKind, Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier, TableFactor,
-    TableWithJoins, Value as SqlValue, Values, visit_expressions_mut,
+    OrderByKind, Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier, Statement,
+    TableFactor, TableWithJoins, Value as SqlValue, Values, Visit, Visitor, visit_expressions_mut,
 };
+use sqlparser::dialect::GenericDialect;
+use sqlparser::parser::Parser;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -246,6 +249,72 @@ fn order_set_output(
     let order = sorted_order(&values, &dirs, out.rows.len(), keep);
     reorder(&mut out.rows, order);
     Ok(out)
+}
+
+/// Moves what `expr` needs evaluated per row into `exprs`, leaving a hidden
+/// column in its place. That is all of `expr`, unless it calls a window
+/// function: then only its subquery nodes, so the window pass sees the call.
+fn bind_to_hidden(
+    expr: &mut Expr,
+    tag: &str,
+    names: &mut Vec<String>,
+    exprs: &mut Vec<Expr>,
+) -> Result<(), MqdbError> {
+    let mut take = |e: &mut Expr| {
+        let name = format!("{HIDDEN_PREFIX}{tag}_{}", names.len());
+        let column = Expr::Identifier(Ident::new(name.clone()));
+        exprs.push(std::mem::replace(e, column));
+        names.push(name);
+    };
+
+    if !calls_window(expr) {
+        take(expr);
+        return Ok(());
+    }
+
+    let _ = visit_expressions_mut(expr, |e: &mut Expr| {
+        if expr_has_subquery(e) && !calls_window(e) {
+            take(e);
+        }
+        ControlFlow::<()>::Continue(())
+    });
+
+    if expr_has_subquery(expr) {
+        return Err(MqdbError::SqlExec(format!(
+            "unsupported: window function and subquery in {expr}"
+        )));
+    }
+
+    Ok(())
+}
+
+/// Whether `expr` itself, outside its subqueries, calls a window function.
+fn calls_window(expr: &Expr) -> bool {
+    #[derive(Default)]
+    struct FindWindow(usize);
+
+    impl Visitor for FindWindow {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            self.0 += 1;
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            self.0 -= 1;
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            match expr {
+                Expr::Function(f) if self.0 == 0 && f.over.is_some() => ControlFlow::Break(()),
+                _ => ControlFlow::Continue(()),
+            }
+        }
+    }
+
+    expr.visit(&mut FindWindow::default()).is_break()
 }
 
 /// Rewrites a sort key's positions and column names to `slots`.
@@ -904,7 +973,8 @@ impl<'a> SqlEngine<'a> {
         }
 
         let outer = select_own_aliases(select);
-        let correlated = |e: &Expr| has_correlated_subquery(e, &outer);
+        let lookup = |f: &TableFactor| self.factor_columns(f);
+        let correlated = |e: &Expr| has_correlated_subquery(e, &outer, &lookup);
         let aggregated = has_aggregate(&select.projection)
             || select.having.is_some()
             || !group_by_of(select).is_empty();
@@ -967,7 +1037,9 @@ impl<'a> SqlEngine<'a> {
             && let OrderByKind::Expressions(exprs) = &mut ob.kind
         {
             for oe in exprs {
-                if expr_has_subquery(&oe.expr) && !has_correlated_subquery(&oe.expr, outer) {
+                if expr_has_subquery(&oe.expr)
+                    && !has_correlated_subquery(&oe.expr, outer, &|f| self.factor_columns(f))
+                {
                     // Nested, so that a resolved number is not read as a position.
                     let value = self.resolve_subqueries(&oe.expr, None)?;
                     oe.expr = Expr::Nested(Box::new(value));
@@ -994,7 +1066,7 @@ impl<'a> SqlEngine<'a> {
         let mut exprs = Vec::new();
 
         for (i, item) in bound.projection.iter_mut().enumerate() {
-            let Some(expr) = projected_expr(item)
+            let Some(mut expr) = projected_expr(item)
                 .filter(|e| expr_has_subquery(e))
                 .cloned()
             else {
@@ -1004,13 +1076,8 @@ impl<'a> SqlEngine<'a> {
                 SelectItem::ExprWithAlias { alias, .. } => alias.clone(),
                 _ => Ident::new(expr.to_string()),
             };
-            let name = format!("{HIDDEN_PREFIX}sub{i}");
-            *item = SelectItem::ExprWithAlias {
-                expr: Expr::Identifier(Ident::new(name.clone())),
-                alias,
-            };
-            names.push(name);
-            exprs.push(expr);
+            bind_to_hidden(&mut expr, &format!("sub{i}"), &mut names, &mut exprs)?;
+            *item = SelectItem::ExprWithAlias { expr, alias };
         }
 
         if let Some(ob) = &mut bound_order
@@ -1018,10 +1085,7 @@ impl<'a> SqlEngine<'a> {
         {
             for (i, oe) in keys.iter_mut().enumerate() {
                 if expr_has_subquery(&oe.expr) {
-                    let name = format!("{HIDDEN_PREFIX}ord{i}");
-                    let key = Expr::Identifier(Ident::new(name.clone()));
-                    exprs.push(std::mem::replace(&mut oe.expr, key));
-                    names.push(name);
+                    bind_to_hidden(&mut oe.expr, &format!("ord{i}"), &mut names, &mut exprs)?;
                 }
             }
         }
@@ -1105,6 +1169,65 @@ impl<'a> SqlEngine<'a> {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// The column names `factor` provides, or `None` when they can't be told
+    /// without running it.
+    fn factor_columns(&self, factor: &TableFactor) -> Option<Vec<String>> {
+        let owned = |columns: &[&str]| Some(columns.iter().map(ToString::to_string).collect());
+
+        match factor {
+            TableFactor::Table {
+                name, args: None, ..
+            } => {
+                let [ident] = name.0.as_slice() else {
+                    return None;
+                };
+                let table = ident_value(ident).to_lowercase();
+
+                if let Some(out) = self
+                    .cte_scopes
+                    .borrow()
+                    .iter()
+                    .rev()
+                    .find_map(|scope| scope.get(&table))
+                {
+                    return Some(out.columns.clone());
+                }
+
+                match table.as_str() {
+                    "blocks" => owned(&BLOCK_COLUMNS),
+                    "links" => owned(&LINK_COLUMNS),
+                    "documents" => owned(&DOCUMENT_COLUMNS),
+                    _ => {
+                        if let Some(sql) = self.store.views.read().unwrap().get(&table) {
+                            let statements = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
+
+                            return match statements.first()? {
+                                Statement::Query(query) => output_names(query),
+                                _ => None,
+                            };
+                        }
+
+                        self.store
+                            .custom_tables
+                            .read()
+                            .unwrap()
+                            .get(&table)
+                            .map(|state| state.columns.clone())
+                    }
+                }
+            }
+            TableFactor::Derived {
+                subquery, alias, ..
+            } => match alias {
+                Some(a) if !a.columns.is_empty() => {
+                    Some(a.columns.iter().map(|c| c.name.value.clone()).collect())
+                }
+                _ => output_names(subquery),
+            },
+            _ => expanded_columns(factor),
+        }
     }
 
     fn streamable_blocks_prefix(&self, select: &Select) -> Option<String> {
@@ -1541,7 +1664,7 @@ impl<'a> SqlEngine<'a> {
         collect_subqueries(expr, &mut subqueries);
         subqueries
             .into_iter()
-            .any(|q| substitute_outer_refs_query(q, sample) != *q)
+            .any(|q| self.correlate_subquery(q, Some(sample)) != *q)
     }
 
     /// Errors on an unknown table name in `query` or its WHERE subqueries.
@@ -1825,7 +1948,7 @@ impl<'a> SqlEngine<'a> {
     /// Binds `query`'s outer references to `outer_row`, if any.
     fn correlate_subquery(&self, query: &Query, outer_row: Option<&Row>) -> Query {
         match outer_row {
-            Some(row) => substitute_outer_refs_query(query, row),
+            Some(row) => substitute_outer_refs_query(query, row, &|f| self.factor_columns(f)),
             None => query.clone(),
         }
     }

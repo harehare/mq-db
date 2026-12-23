@@ -8,6 +8,8 @@ thread_local! {
     static FLAG: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
     // Set once a statement starts applying its change; nothing may stop it then.
     static COMMITTED: Cell<bool> = const { Cell::new(false) };
+    // Sticky, so loops don't resume between two polls of the flag.
+    static SEEN: Cell<bool> = const { Cell::new(false) };
 }
 
 pub(super) fn committed() -> bool {
@@ -36,24 +38,36 @@ impl Drop for CommitScope {
 /// Row loops stop early on this; the partial result must never be returned or
 /// applied. Never check it while building a cache that outlives the query.
 pub(super) fn cancelled() -> bool {
-    !committed()
-        && FLAG.with(|f| {
+    if committed() {
+        return false;
+    }
+
+    let cancelled = SEEN.get()
+        || FLAG.with(|f| {
             f.borrow()
                 .as_ref()
                 .is_some_and(|f| f.load(Ordering::Relaxed))
-        })
+        });
+    SEEN.set(cancelled);
+    cancelled
 }
 
-pub(super) struct CancelScope(Option<Arc<AtomicBool>>);
+/// Whether this statement has already observed its cancellation.
+pub(super) fn seen_cancelled() -> bool {
+    SEEN.get()
+}
+
+pub(super) struct CancelScope(Option<Arc<AtomicBool>>, bool);
 
 impl CancelScope {
     pub(super) fn enter(flag: Arc<AtomicBool>) -> Self {
-        Self(FLAG.with(|f| f.replace(Some(flag))))
+        Self(FLAG.with(|f| f.replace(Some(flag))), SEEN.replace(false))
     }
 }
 
 impl Drop for CancelScope {
     fn drop(&mut self) {
         FLAG.with(|f| *f.borrow_mut() = self.0.take());
+        SEEN.set(self.1);
     }
 }

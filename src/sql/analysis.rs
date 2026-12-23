@@ -5,8 +5,8 @@ use super::value::Value;
 use crate::MqdbError;
 use sqlparser::ast::{
     Expr, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, InTarget,
-    ObjectNamePart, Query, Select, SelectItem, SetExpr, TableFactor, Value as SqlValue, Visit,
-    Visitor,
+    ObjectNamePart, OrderByKind, Query, Select, SelectItem, SetExpr, TableFactor,
+    Value as SqlValue, Visit, Visitor, visit_expressions,
 };
 use std::ops::ControlFlow;
 
@@ -265,47 +265,122 @@ pub(super) fn expr_has_subquery(expr: &Expr) -> bool {
     expr.visit(&mut FindQuery).is_break()
 }
 
-/// The `FROM` clauses of the subqueries around an expression.
-#[derive(Default)]
-pub(super) struct Scopes(Vec<(bool, Vec<String>)>);
+/// The column names a `FROM` item provides, or `None` when unknown.
+pub(super) type ColumnLookup<'l> = dyn Fn(&TableFactor) -> Option<Vec<String>> + 'l;
 
-impl Scopes {
-    pub(super) fn enter(&mut self, query: &Query) {
-        fn collect(body: &SetExpr, has_from: &mut bool, aliases: &mut Vec<String>) {
-            match body {
-                SetExpr::Select(select) => {
-                    *has_from |= !select.from.is_empty();
-                    aliases.extend(select_own_aliases(select));
-                }
-                SetExpr::SetOperation { left, right, .. } => {
-                    collect(left, has_from, aliases);
-                    collect(right, has_from, aliases);
-                }
-                _ => {}
-            }
+/// What one subquery binds itself.
+struct Scope {
+    aliases: Vec<String>,
+    /// `None` when some `FROM` item's columns are unknown.
+    columns: Option<Vec<String>>,
+    ctes: Vec<String>,
+    /// Addresses of the `ORDER BY` names that refer to the subquery's own output.
+    output_refs: Vec<usize>,
+}
+
+/// The scopes of the subqueries around an expression.
+pub(super) struct Scopes<'l> {
+    lookup: &'l ColumnLookup<'l>,
+    stack: Vec<Scope>,
+}
+
+impl<'l> Scopes<'l> {
+    pub(super) fn new(lookup: &'l ColumnLookup<'l>) -> Self {
+        Self {
+            lookup,
+            stack: Vec::new(),
         }
+    }
 
-        let (mut has_from, mut aliases) = (false, Vec::new());
-        collect(&query.body, &mut has_from, &mut aliases);
-        self.0.push((has_from, aliases));
+    pub(super) fn enter(&mut self, query: &Query) {
+        let ctes = query
+            .with
+            .iter()
+            .flat_map(|w| &w.cte_tables)
+            .map(|c| c.alias.name.value.to_lowercase())
+            .collect();
+        let mut scope = Scope {
+            aliases: Vec::new(),
+            columns: Some(Vec::new()),
+            ctes,
+            output_refs: output_refs(query),
+        };
+        self.collect(&query.body, &mut scope);
+        self.stack.push(scope);
+    }
+
+    fn collect(&self, body: &SetExpr, scope: &mut Scope) {
+        match body {
+            SetExpr::Select(select) => {
+                scope.aliases.extend(select_own_aliases(select));
+
+                for twj in &select.from {
+                    for factor in
+                        std::iter::once(&twj.relation).chain(twj.joins.iter().map(|j| &j.relation))
+                    {
+                        let found = (!self.names_cte(factor, scope))
+                            .then(|| (self.lookup)(factor))
+                            .flatten();
+
+                        match (&mut scope.columns, found) {
+                            (Some(columns), Some(found)) => columns.extend(found),
+                            (columns, _) => *columns = None,
+                        }
+                    }
+                }
+
+                // `GROUP BY` and `HAVING` may name an output alias.
+                if !select.from.is_empty()
+                    && let Some(columns) = &mut scope.columns
+                {
+                    columns.extend(select.projection.iter().filter_map(explicit_alias));
+                }
+            }
+            SetExpr::SetOperation { left, right, .. } => {
+                self.collect(left, scope);
+                self.collect(right, scope);
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether `factor` reads a CTE defined inside the subqueries themselves.
+    fn names_cte(&self, factor: &TableFactor, scope: &Scope) -> bool {
+        let TableFactor::Table { name, .. } = factor else {
+            return false;
+        };
+        let name = name.0.last().map(ident_value).unwrap_or("").to_lowercase();
+
+        self.stack
+            .iter()
+            .chain([scope])
+            .any(|s| s.ctes.contains(&name))
     }
 
     pub(super) fn leave(&mut self) {
-        self.0.pop();
+        self.stack.pop();
     }
 
     /// The qualifier of `expr` if it names a column that no enclosing subquery
-    /// provides, or an empty one for a bare name with no `FROM` around it.
+    /// provides, or an empty one for such a bare name.
     pub(super) fn outer_ref(&self, expr: &Expr) -> Option<String> {
-        if self.0.is_empty() {
+        if self.stack.is_empty() {
             return None;
         }
-        let no_from = !self.0.iter().any(|(has_from, _)| *has_from);
         match expr {
-            Expr::Identifier(_) if no_from => Some(String::new()),
+            Expr::Identifier(ident) => {
+                let address = std::ptr::from_ref(expr).addr();
+                let local = self.stack.iter().any(|s| {
+                    s.output_refs.contains(&address)
+                        || s.columns
+                            .as_ref()
+                            .is_none_or(|c| column_known(c, &ident.value))
+                });
+                (!local).then(String::new)
+            }
             Expr::CompoundIdentifier(parts) => {
                 let qualifier = parts[parts.len().saturating_sub(2)].value.to_lowercase();
-                let inner = self.0.iter().any(|(_, a)| a.contains(&qualifier));
+                let inner = self.stack.iter().any(|s| s.aliases.contains(&qualifier));
                 (!inner).then_some(qualifier)
             }
             _ => None,
@@ -313,12 +388,99 @@ impl Scopes {
     }
 }
 
+fn explicit_alias(item: &SelectItem) -> Option<String> {
+    match item {
+        SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.clone()),
+        _ => None,
+    }
+}
+
+/// The names `query`'s output columns can be referred to by, or `None` for a
+/// wildcard, whose names are not known from the text.
+pub(super) fn output_names(query: &Query) -> Option<Vec<String>> {
+    fn leftmost(body: &SetExpr) -> Option<&Select> {
+        match body {
+            SetExpr::Select(select) => Some(select),
+            SetExpr::SetOperation { left, .. } => leftmost(left),
+            SetExpr::Query(query) => leftmost(&query.body),
+            _ => None,
+        }
+    }
+
+    let mut names = Vec::new();
+
+    for item in &leftmost(&query.body)?.projection {
+        match item {
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => return None,
+            SelectItem::UnnamedExpr(Expr::Identifier(i)) => names.push(i.value.clone()),
+            SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => {
+                names.extend(parts.last().map(|i| i.value.clone()));
+            }
+            item => names.extend(explicit_alias(item)),
+        }
+    }
+
+    Some(names)
+}
+
+/// Addresses of the names in `query`'s own `ORDER BY` that mean an output
+/// column: a bare alias, or any output name after a set operation.
+fn output_refs(query: &Query) -> Vec<usize> {
+    let Some(OrderByKind::Expressions(keys)) = query.order_by.as_ref().map(|o| &o.kind) else {
+        return Vec::new();
+    };
+    let mut refs = Vec::new();
+
+    match query.body.as_ref() {
+        SetExpr::Select(select) => {
+            let aliases: Vec<String> = select
+                .projection
+                .iter()
+                .filter_map(explicit_alias)
+                .collect();
+
+            for key in keys {
+                let mut expr = &key.expr;
+                while let Expr::Nested(inner) = expr {
+                    expr = inner;
+                }
+
+                if let Expr::Identifier(i) = expr
+                    && column_known(&aliases, &i.value)
+                {
+                    refs.push(std::ptr::from_ref(expr).addr());
+                }
+            }
+        }
+        _ => {
+            let names = output_names(query).unwrap_or_default();
+
+            for key in keys {
+                let _ = visit_expressions(&key.expr, |e: &Expr| {
+                    if let Expr::Identifier(i) = e
+                        && column_known(&names, &i.value)
+                    {
+                        refs.push(std::ptr::from_ref(e).addr());
+                    }
+                    ControlFlow::<()>::Continue(())
+                });
+            }
+        }
+    }
+
+    refs
+}
+
 /// Whether a subquery in `expr` reads a column of the surrounding row, whose
 /// `FROM` aliases are `outer`.
-pub(super) fn has_correlated_subquery(expr: &Expr, outer: &[String]) -> bool {
+pub(super) fn has_correlated_subquery(
+    expr: &Expr,
+    outer: &[String],
+    lookup: &ColumnLookup<'_>,
+) -> bool {
     struct Correlated<'o> {
         outer: &'o [String],
-        scopes: Scopes,
+        scopes: Scopes<'o>,
     }
 
     impl Visitor for Correlated<'_> {
@@ -344,7 +506,7 @@ pub(super) fn has_correlated_subquery(expr: &Expr, outer: &[String]) -> bool {
 
     expr.visit(&mut Correlated {
         outer,
-        scopes: Scopes::default(),
+        scopes: Scopes::new(lookup),
     })
     .is_break()
 }
@@ -433,6 +595,8 @@ pub(super) fn select_own_aliases(select: &Select) -> Vec<String> {
             | TableFactor::UNNEST { alias: Some(a), .. } => {
                 out.push(a.name.value.to_lowercase());
             }
+            // The qualifier `Expansion` gives an unaliased one.
+            TableFactor::UNNEST { alias: None, .. } => out.push("unnest".to_string()),
             _ => {}
         }
     }
