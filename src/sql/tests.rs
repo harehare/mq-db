@@ -28,6 +28,7 @@ mod subquery;
 mod syntax;
 mod table_functions;
 mod table_nulls;
+mod text_and_picking_functions;
 mod transaction;
 mod unsupported;
 mod upsert;

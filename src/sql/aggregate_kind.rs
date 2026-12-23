@@ -10,6 +10,14 @@ pub(super) enum AggKind {
     Max,
     Avg,
     Median,
+    /// `max_by` when `max`, else `min_by`; takes a value and a key.
+    Extreme {
+        max: bool,
+    },
+    AnyValue,
+    Mode,
+    /// `percentile_cont(p) WITHIN GROUP (ORDER BY x)`.
+    Percentile,
     /// `group_concat` / `string_agg`.
     Concat,
     /// `array_agg` and its JSON spellings.
@@ -38,6 +46,11 @@ impl AggKind {
             "max" => Self::Max,
             "avg" => Self::Avg,
             "median" => Self::Median,
+            "max_by" => Self::Extreme { max: true },
+            "min_by" => Self::Extreme { max: false },
+            "any_value" => Self::AnyValue,
+            "mode" => Self::Mode,
+            "percentile_cont" => Self::Percentile,
             "group_concat" | "string_agg" => Self::Concat,
             "array_agg" | "json_agg" | "json_group_array" => Self::Array,
             "json_object_agg" | "json_group_object" => Self::Object,

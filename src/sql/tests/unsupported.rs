@@ -2,7 +2,7 @@ use super::*;
 
 #[rstest::rstest]
 #[case("SELECT no_such_function(1)", "no_such_function()")]
-#[case("SELECT mode(x) FROM (VALUES (1)) t(x)", "mode()")]
+#[case("SELECT corr(x, x) FROM (VALUES (1)) t(x)", "corr()")]
 #[case("SELECT row_number()", "without OVER")]
 #[case("SELECT median(x) OVER () FROM (VALUES (1)) t(x)", "median()")]
 #[case("SELECT upper('a') FILTER (WHERE true)", "FILTER")]

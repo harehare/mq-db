@@ -29,6 +29,10 @@ impl SortDir {
         Self { desc, nulls_first }
     }
 
+    pub(super) fn is_desc(self) -> bool {
+        self.desc
+    }
+
     pub(super) fn cmp(self, a: &Value, b: &Value) -> std::cmp::Ordering {
         use std::cmp::Ordering::{Greater, Less};
 

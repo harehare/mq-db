@@ -1,6 +1,8 @@
 //! Text functions.
 
+use crate::indexes::is_cjk;
 use crate::sql::limits::{MAX_BUILT_LEN, join_within_limit};
+use crate::sql::links::github_slug;
 use crate::sql::pattern::compile_regex;
 use crate::sql::value::Value;
 use regex::Regex;
@@ -144,6 +146,109 @@ pub(super) fn regexp_extract(args: &[Value]) -> Value {
         .and_then(|caps| caps.get(group))
         .map(|m| Value::str(m.as_str().to_string()))
         .unwrap_or(Value::Null)
+}
+
+pub(super) fn regexp_count(args: &[Value]) -> Value {
+    let (Some(s), Some(pat)) = (
+        args.first().and_then(Value::as_text),
+        args.get(1).and_then(Value::as_text),
+    ) else {
+        return Value::Null;
+    };
+    compile_regex(&pat).map_or(
+        Value::Null,
+        |re| Value::Int(re.find_iter(&s).count() as i64),
+    )
+}
+
+/// Every match, or its capture group `args[2]`, as a JSON array.
+pub(super) fn regexp_extract_all(args: &[Value]) -> Value {
+    let (Some(s), Some(pat)) = (
+        args.first().and_then(Value::as_text),
+        args.get(1).and_then(Value::as_text),
+    ) else {
+        return Value::Null;
+    };
+    let group = args.get(2).map_or(Some(0), |g| {
+        g.as_i64().and_then(|n| usize::try_from(n).ok())
+    });
+    let (Some(re), Some(group)) = (compile_regex(&pat), group) else {
+        return Value::Null;
+    };
+    if group >= re.captures_len() {
+        return Value::Null;
+    }
+
+    json_strings(
+        re.captures_iter(&s)
+            .filter_map(|caps| caps.get(group).map(|m| m.as_str())),
+    )
+}
+
+pub(super) fn string_to_array(args: &[Value]) -> Value {
+    let (Some(s), Some(delim)) = (
+        args.first().and_then(Value::as_text),
+        args.get(1).and_then(Value::as_text),
+    ) else {
+        return Value::Null;
+    };
+
+    if s.is_empty() {
+        json_strings(std::iter::empty())
+    } else if delim.is_empty() {
+        json_strings(std::iter::once(&*s))
+    } else {
+        json_strings(s.split(&*delim))
+    }
+}
+
+/// `parts` as a JSON array, or `NULL` past [`MAX_BUILT_LEN`].
+fn json_strings<'a>(parts: impl Iterator<Item = &'a str>) -> Value {
+    let mut out = String::from("[");
+
+    for part in parts {
+        if out.len() > 1 {
+            out.push(',');
+        }
+
+        out.push_str(&serde_json::Value::from(part).to_string());
+
+        if out.len() >= MAX_BUILT_LEN {
+            return Value::Null;
+        }
+    }
+
+    out.push(']');
+    Value::str(out)
+}
+
+/// Words separated by spaces, plus each CJK character as a word of its own.
+/// Punctuation on its own, such as Markdown markers, is not a word.
+pub(super) fn word_count(args: &[Value]) -> Value {
+    let Some(s) = args.first().and_then(Value::as_text) else {
+        return Value::Null;
+    };
+    let mut count = 0i64;
+    let mut in_word = false;
+
+    for c in s.chars() {
+        if is_cjk(c) && c.is_alphanumeric() {
+            count += 1;
+            in_word = false;
+        } else if c.is_whitespace() || is_cjk(c) {
+            in_word = false;
+        } else if c.is_alphanumeric() && !in_word {
+            count += 1;
+            in_word = true;
+        }
+    }
+
+    Value::Int(count)
+}
+
+/// The GitHub-style `#fragment` of a heading, as link resolution reads it.
+pub(super) fn slugify(args: &[Value]) -> Value {
+    str_fn(args, github_slug)
 }
 
 pub(super) fn left(args: &[Value]) -> Value {

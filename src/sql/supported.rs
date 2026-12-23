@@ -2,6 +2,7 @@
 
 use super::aggregate::has_aggregate;
 use super::aggregate::is_aggregate_name;
+use super::aggregate::percentile_fraction;
 use super::aggregate_kind::AggKind;
 use super::analysis::expr_has_subquery;
 use super::datetime::IntervalSpan;
@@ -268,6 +269,21 @@ fn supported_binary(op: &BinaryOperator) -> bool {
     )
 }
 
+/// The only spelling is `percentile_cont(<0..1>) WITHIN GROUP (ORDER BY x)`.
+fn percentile(f: &Function) -> Check {
+    let fraction = percentile_fraction(f);
+    let plain = matches!(&f.args, FunctionArguments::List(l) if l.duplicate_treatment.is_none());
+    reject(
+        !plain || !fraction.is_some_and(|p| (0.0..=1.0).contains(&p)),
+        "percentile_cont() without one constant fraction between 0 and 1",
+    )?;
+    reject(
+        !matches!(f.within_group.as_slice(), [key]
+            if key.with_fill.is_none() && !expr_has_subquery(&key.expr)),
+        "percentile_cont() without WITHIN GROUP (ORDER BY <one expression>)",
+    )
+}
+
 fn function(f: &Function) -> Check {
     let name = function_name(f).to_ascii_lowercase();
     let what = |clause: &str| format!("{clause} in {name}()");
@@ -302,7 +318,19 @@ fn function(f: &Function) -> Check {
         let two = matches!(&f.args, FunctionArguments::List(l) if l.args.len() == 2);
         reject(!two, &format!("{name}() without a key and a value"))?;
     }
-    reject(!f.within_group.is_empty(), &what("WITHIN GROUP"))?;
+    if matches!(kind, Some(AggKind::Extreme { .. })) {
+        let two = matches!(&f.args, FunctionArguments::List(l)
+            if l.args.len() == 2 && l.duplicate_treatment != Some(DuplicateTreatment::Distinct));
+        reject(
+            !two,
+            &format!("{name}() without a value and a key, or with DISTINCT"),
+        )?;
+    }
+    if kind == Some(AggKind::Percentile) {
+        percentile(f)?;
+    } else {
+        reject(!f.within_group.is_empty(), &what("WITHIN GROUP"))?;
+    }
     reject(f.null_treatment.is_some(), &what("IGNORE / RESPECT NULLS"))?;
     reject(
         !matches!(f.parameters, FunctionArguments::None),

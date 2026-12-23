@@ -123,7 +123,7 @@ fn heading_fragments(blocks: &[Block]) -> FxHashMap<String, String> {
     out
 }
 
-fn github_slug(heading: &str) -> String {
+pub(super) fn github_slug(heading: &str) -> String {
     heading
         .trim()
         .to_lowercase()

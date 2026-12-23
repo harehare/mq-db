@@ -63,6 +63,11 @@ FROM blocks WHERE block_type = 'code' AND lang = 'markdown';
 | `initcap` | Capitalize each word |
 | `ascii` / `chr` | Char ↔ code point |
 | `split_part` | Extract the nth delimiter-separated field |
+| `string_to_array(s, delim)` | Split into a JSON array; expand it with `UNNEST` |
+| `regexp_count(s, pattern)` | Number of matches |
+| `regexp_extract_all(s, pattern[, group])` | Every match, or its capture group, as a JSON array |
+| `word_count(s)` | Words separated by spaces, plus each CJK character; punctuation on its own is not counted |
+| `slugify(s)` | The GitHub-style `#fragment` of a heading, as link resolution reads it |
 | `starts_with` / `ends_with` | Whether a string begins / ends with another |
 | `octet_length` | Length in bytes |
 | `translate(s, from, to)` | Replace each character of `from` with the one at its place in `to`; characters with none are removed |
@@ -135,13 +140,17 @@ Usable with `GROUP BY`:
 | `array_agg` / `json_agg` / `json_group_array` | Group values as a JSON array, `NULL`s included; expand it with `UNNEST` |
 | `json_object_agg(key, value)` / `json_group_object` | Group pairs as a JSON object. A repeated key keeps the last value and `NULL` keys are skipped |
 | `median` | Median of the numeric values |
+| `percentile_cont(p) WITHIN GROUP (ORDER BY x)` | The value at fraction `p` (0 to 1) of the numeric values, interpolated |
+| `max_by(value, key)` / `min_by(value, key)` | `value` from the row with the greatest / least `key`; the first of a tie |
+| `any_value` | The first non-`NULL` value |
+| `mode` | The most frequent non-`NULL` value; the first seen of a tie |
 | `stddev` / `stddev_samp` / `stddev_pop` | Standard deviation (sample, sample, population) |
 | `variance` / `var_samp` / `var_pop` | Variance (sample, sample, population) |
 | `bool_and` / `every` / `bool_or` | Whether all / any values are true |
 
 `group_concat`, `string_agg`, `array_agg` and the JSON aggregates take an `ORDER BY` inside the parentheses, which fixes the order of their input: `string_agg(content, ' > ' ORDER BY pre)`.
 
-Every aggregate accepts `DISTINCT` and `FILTER (WHERE …)`:
+Every aggregate accepts `FILTER (WHERE …)`, and all but `max_by`, `min_by` and `percentile_cont` accept `DISTINCT`:
 
 ```sql
 SELECT count(*) FILTER (WHERE block_type = 'code') AS code_blocks,

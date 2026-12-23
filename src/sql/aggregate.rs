@@ -261,10 +261,15 @@ enum AggArg<'e> {
 
 impl<'e> AggArg<'e> {
     fn new(f: &'e Function, columns: &Arc<[String]>) -> Self {
+        // The values are those of `ORDER BY`; the argument is the fraction.
+        if let [key] = f.within_group.as_slice() {
+            return AggArg::Expr(CompiledExpr::new(&key.expr, columns));
+        }
+
         let FunctionArguments::List(al) = &f.args else {
             return AggArg::Missing;
         };
-        if agg_kind(f) == Some(AggKind::Object)
+        if matches!(agg_kind(f), Some(AggKind::Object | AggKind::Extreme { .. }))
             && let [
                 FunctionArg::Unnamed(FunctionArgExpr::Expr(key)),
                 FunctionArg::Unnamed(FunctionArgExpr::Expr(value)),
@@ -297,6 +302,33 @@ impl<'e> AggArg<'e> {
     }
 }
 
+/// The constant fraction of `percentile_cont(p)`.
+pub(super) fn percentile_fraction(f: &Function) -> Option<f64> {
+    let FunctionArguments::List(list) = &f.args else {
+        return None;
+    };
+    let [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(v)))] = list.args.as_slice() else {
+        return None;
+    };
+    match &v.value {
+        sqlparser::ast::Value::Number(n, _) => n.parse().ok(),
+        _ => None,
+    }
+}
+
+/// The value at `fraction` of the sorted values, interpolating between two.
+fn percentile(values: &[f64], fraction: f64) -> Value {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let Some(last) = sorted.len().checked_sub(1) else {
+        return Value::Null;
+    };
+    let at = fraction * last as f64;
+    let (low, high) = (sorted[at.floor() as usize], sorted[at.ceil() as usize]);
+
+    Value::Float(low + (high - low) * at.fract())
+}
+
 fn median(values: &[f64]) -> Value {
     let mut sorted = values.to_vec();
     sorted.sort_by(f64::total_cmp);
@@ -325,6 +357,15 @@ enum Acc {
     Array(Vec<serde_json::Value>),
     Object(serde_json::Map<String, serde_json::Value>),
     Median(Vec<f64>),
+    Percentile(Vec<f64>, f64),
+    // The value of the greatest or least non-`NULL` key so far.
+    Extreme {
+        max: bool,
+        best: Option<(Value, Value)>,
+    },
+    AnyValue(Option<Value>),
+    // Values with their counts, in order of first appearance.
+    Mode(FxHashMap<ValueKey, usize>, Vec<(Value, usize)>),
     // Welford's running count, mean and sum of squared deviations.
     Spread {
         n: usize,
@@ -374,6 +415,14 @@ impl Acc {
             AggKind::Array => Acc::Array(Vec::new()),
             AggKind::Object => Acc::Object(serde_json::Map::new()),
             AggKind::Median => Acc::Median(Vec::new()),
+            AggKind::Percentile => {
+                let p = percentile_fraction(f).expect("checked before execution");
+                let desc = f.within_group.iter().any(|k| SortDir::new(k).is_desc());
+                Acc::Percentile(Vec::new(), if desc { 1.0 - p } else { p })
+            }
+            AggKind::Extreme { max } => Acc::Extreme { max, best: None },
+            AggKind::AnyValue => Acc::AnyValue(None),
+            AggKind::Mode => Acc::Mode(FxHashMap::default(), Vec::new()),
             AggKind::Spread { sample, sqrt } => Acc::Spread {
                 n: 0,
                 mean: 0.0,
@@ -419,7 +468,25 @@ impl Acc {
             Acc::Array(items) => items.push(v.to_json()),
             // Takes two arguments, through `push_pair`.
             Acc::Object(_) => {}
-            Acc::Median(values) => values.extend(numeric(v).as_f64()),
+            Acc::Median(values) | Acc::Percentile(values, _) => {
+                values.extend(numeric(v).as_f64());
+            }
+            // Takes two arguments, through `push_pair`.
+            Acc::Extreme { .. } => {}
+            Acc::AnyValue(seen) => {
+                if seen.is_none() && !v.is_null() {
+                    *seen = Some(v);
+                }
+            }
+            Acc::Mode(index, counts) => {
+                if !v.is_null() {
+                    let at = *index.entry(value_key(&v)).or_insert(counts.len());
+                    match counts.get_mut(at) {
+                        Some((_, n)) => *n += 1,
+                        None => counts.push((v, 1)),
+                    }
+                }
+            }
             Acc::Spread { n, mean, m2, .. } => {
                 if let Some(x) = numeric(v).as_f64() {
                     *n += 1;
@@ -486,13 +553,26 @@ impl Acc {
         }
     }
 
-    /// A later value replaces an earlier one of the same key; `NULL` keys are skipped.
-    fn push_pair(&mut self, key: Value, value: Value) {
+    /// The two arguments of `json_object_agg(key, value)` or `max_by(value, key)`.
+    /// `NULL` keys are skipped. In an object a later value replaces an earlier one
+    /// of the same key; for `max_by` and `min_by` the first of a tie stays.
+    fn push_pair(&mut self, first: Value, second: Value) {
         match self {
-            Acc::Object(map) if !key.is_null() => {
-                map.insert(key.display(), value.to_json());
+            Acc::Extreme { max, best } => {
+                let (value, key) = (first, second);
+                let wins = !key.is_null()
+                    && best.as_ref().is_none_or(|(_, held)| {
+                        let order = cmp_or_equal(&key, held);
+                        if *max { order.is_gt() } else { order.is_lt() }
+                    });
+                if wins {
+                    *best = Some((value, key));
+                }
             }
-            Acc::Distinct(_, inner) => inner.push_pair(key, value),
+            Acc::Object(map) if !first.is_null() => {
+                map.insert(first.display(), second.to_json());
+            }
+            Acc::Distinct(_, inner) => inner.push_pair(first, second),
             _ => {}
         }
     }
@@ -513,6 +593,14 @@ impl Acc {
             Acc::Object(map) if map.is_empty() => Value::Null,
             Acc::Object(map) => Value::str(serde_json::Value::from(map.clone()).to_string()),
             Acc::Median(values) => median(values),
+            Acc::Percentile(values, fraction) => percentile(values, *fraction),
+            Acc::Extreme { best, .. } => best.as_ref().map_or(Value::Null, |(v, _)| v.clone()),
+            Acc::AnyValue(seen) => seen.clone().unwrap_or(Value::Null),
+            // `min_by_key` keeps the first of the most frequent.
+            Acc::Mode(_, counts) => counts
+                .iter()
+                .min_by_key(|(_, n)| std::cmp::Reverse(*n))
+                .map_or(Value::Null, |(v, _)| v.clone()),
             Acc::Spread {
                 n,
                 m2,
