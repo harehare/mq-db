@@ -1,6 +1,6 @@
 //! JSON functions and the `->` operators.
 
-use crate::sql::limits::MAX_BUILT_LEN;
+use crate::sql::limits::{MAX_BUILT_LEN, join_within_limit};
 use crate::sql::value::Value;
 
 pub(super) fn json_extract(args: &[Value]) -> Value {
@@ -193,6 +193,76 @@ pub(super) fn json_set(args: &[Value]) -> Value {
     }
 
     built(json)
+}
+
+/// `json_remove(json, path [, path]...)`; a missing path changes nothing.
+pub(super) fn json_remove(args: &[Value]) -> Value {
+    let Some((json, paths)) = args.split_first() else {
+        return Value::Null;
+    };
+    let Some(mut json) = parse_json(json) else {
+        return Value::Null;
+    };
+
+    for path in paths {
+        let Some(steps) = path.as_str().and_then(parse_path) else {
+            return Value::Null;
+        };
+        let Some((last, parents)) = steps.split_last() else {
+            return Value::Null;
+        };
+        let parent = parents.iter().try_fold(&mut json, |at, step| match step {
+            PathStep::Key(key) => at.get_mut(key),
+            PathStep::Index(i) => at.get_mut(*i),
+        });
+
+        match (parent, last) {
+            (Some(serde_json::Value::Object(map)), PathStep::Key(key)) => {
+                map.remove(key);
+            }
+            (Some(serde_json::Value::Array(items)), PathStep::Index(i)) if *i < items.len() => {
+                items.remove(*i);
+            }
+            _ => {}
+        }
+    }
+
+    built(json)
+}
+
+/// Whether an element of a JSON array equals the value; `NULL` for no array.
+pub(super) fn array_contains(args: &[Value]) -> Value {
+    let [array, wanted] = args else {
+        return Value::Null;
+    };
+
+    match parse_json(array) {
+        Some(serde_json::Value::Array(items)) if !wanted.is_null() => Value::Bool(
+            items
+                .into_iter()
+                .any(|item| json_to_value(item).sql_eq(wanted)),
+        ),
+        _ => Value::Null,
+    }
+}
+
+/// The elements of a JSON array joined by a separator, skipping `null`s.
+pub(super) fn array_to_string(args: &[Value]) -> Value {
+    let [array, sep] = args else {
+        return Value::Null;
+    };
+
+    match (parse_json(array), sep.as_text()) {
+        (Some(serde_json::Value::Array(items)), Some(sep)) => {
+            let parts = items
+                .into_iter()
+                .map(json_to_value)
+                .filter(|v| !v.is_null())
+                .map(|v| v.display());
+            join_within_limit(parts, &sep).map_or(Value::Null, Value::str)
+        }
+        _ => Value::Null,
+    }
 }
 
 fn parse_json(v: &Value) -> Option<serde_json::Value> {

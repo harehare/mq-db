@@ -4,6 +4,7 @@ use super::aggregate::PERCENTILE_FRACTION;
 use super::cancel::{CancelScope, CommitScope, cancelled};
 use super::fts::{BM25_CACHE, QUERY_HAS_BM25, QUERY_TOKENIZER};
 use super::limits::{LimitScope, QueryLimits};
+use super::memo::SubqueryMemo;
 use super::output::QueryOutput;
 use super::output::ok_result;
 use super::parsed::{Kind, ParsedStatement, StatementClass};
@@ -69,6 +70,8 @@ pub struct SqlEngine<'a> {
     /// read can move the rows out; `true` once moved.
     pub(super) cte_single_use: std::cell::RefCell<FxHashMap<usize, bool>>,
     pub(super) view_stack: std::cell::RefCell<Vec<String>>,
+    /// Results of the subqueries of each row loop running, innermost last.
+    pub(super) subquery_memos: std::cell::RefCell<Vec<SubqueryMemo>>,
     /// Lazy documents the statement has read, so each counts once in the cache
     /// statistics.
     read_docs: std::cell::RefCell<FxHashSet<usize>>,
@@ -114,6 +117,7 @@ impl<'a> SqlEngine<'a> {
             cte_scopes: std::cell::RefCell::new(Vec::new()),
             cte_single_use: std::cell::RefCell::new(FxHashMap::default()),
             view_stack: std::cell::RefCell::new(Vec::new()),
+            subquery_memos: Default::default(),
             read_docs: Default::default(),
             session_id,
             deny_files: false,

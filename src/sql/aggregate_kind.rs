@@ -17,7 +17,12 @@ pub(super) enum AggKind {
     AnyValue,
     Mode,
     /// `percentile_cont(p) WITHIN GROUP (ORDER BY x)`.
-    Percentile,
+    /// With `disc`, `percentile_disc`: a value of the input, not interpolated.
+    Percentile {
+        disc: bool,
+    },
+    /// `count_if(condition)`.
+    CountIf,
     /// `group_concat` / `string_agg`.
     Concat,
     /// `array_agg` and its JSON spellings.
@@ -50,7 +55,9 @@ impl AggKind {
             "min_by" => Self::Extreme { max: false },
             "any_value" => Self::AnyValue,
             "mode" => Self::Mode,
-            "percentile_cont" => Self::Percentile,
+            "percentile_cont" => Self::Percentile { disc: false },
+            "percentile_disc" => Self::Percentile { disc: true },
+            "count_if" => Self::CountIf,
             "group_concat" | "string_agg" => Self::Concat,
             "array_agg" | "json_agg" | "json_group_array" => Self::Array,
             "json_object_agg" | "json_group_object" => Self::Object,
@@ -62,6 +69,11 @@ impl AggKind {
             "bool_or" => Self::Bool { all: false },
             _ => return None,
         })
+    }
+
+    /// Whether it reads one argument, so that a second would be ignored.
+    pub(super) fn takes_one_argument(self) -> bool {
+        !matches!(self, Self::Object | Self::Extreme { .. } | Self::Concat)
     }
 
     /// Whether the order of the input changes the result, so `ORDER BY` is allowed.

@@ -303,7 +303,7 @@ impl<'e> AggArg<'e> {
 }
 
 pub(super) const PERCENTILE_FRACTION: &str =
-    "percentile_cont() needs one constant fraction between 0 and 1";
+    "percentile_cont() or percentile_disc() needs one constant fraction between 0 and 1";
 
 /// The constant fraction of `percentile_cont(p)`, if within 0 to 1.
 pub(super) fn percentile_fraction(f: &Function) -> Option<f64> {
@@ -319,13 +319,25 @@ pub(super) fn percentile_fraction(f: &Function) -> Option<f64> {
     }
 }
 
-/// The value at `fraction` of the sorted values, interpolating between two.
-fn percentile(values: &[f64], fraction: f64) -> Value {
+/// The value at `fraction` of the sorted values: with `disc` the first one that
+/// reaches it, else interpolated between two.
+fn percentile(values: &[f64], fraction: f64, desc: bool, disc: bool) -> Value {
     let mut sorted = values.to_vec();
     sorted.sort_by(f64::total_cmp);
+
+    if desc {
+        sorted.reverse();
+    }
+
     let Some(last) = sorted.len().checked_sub(1) else {
         return Value::Null;
     };
+
+    if disc {
+        let at = (fraction * sorted.len() as f64).ceil() as usize;
+        return Value::Float(sorted[at.saturating_sub(1).min(last)]);
+    }
+
     let at = fraction * last as f64;
     let (low, high) = (sorted[at.floor() as usize], sorted[at.ceil() as usize]);
 
@@ -363,7 +375,13 @@ enum Acc {
     Array(Vec<serde_json::Value>),
     Object(serde_json::Map<String, serde_json::Value>),
     Median(Vec<f64>),
-    Percentile(Vec<f64>, f64),
+    Percentile {
+        values: Vec<f64>,
+        fraction: f64,
+        desc: bool,
+        disc: bool,
+    },
+    CountIf(i64),
     // The value of the greatest or least non-`NULL` key so far.
     Extreme {
         max: bool,
@@ -421,11 +439,13 @@ impl Acc {
             AggKind::Array => Acc::Array(Vec::new()),
             AggKind::Object => Acc::Object(serde_json::Map::new()),
             AggKind::Median => Acc::Median(Vec::new()),
-            AggKind::Percentile => {
-                let p = percentile_fraction(f).expect("checked before execution");
-                let desc = f.within_group.iter().any(|k| SortDir::new(k).is_desc());
-                Acc::Percentile(Vec::new(), if desc { 1.0 - p } else { p })
-            }
+            AggKind::Percentile { disc } => Acc::Percentile {
+                values: Vec::new(),
+                fraction: percentile_fraction(f).expect("checked before execution"),
+                desc: f.within_group.iter().any(|k| SortDir::new(k).is_desc()),
+                disc,
+            },
+            AggKind::CountIf => Acc::CountIf(0),
             AggKind::Extreme { max } => Acc::Extreme { max, best: None },
             AggKind::AnyValue => Acc::AnyValue(None),
             AggKind::Mode => Acc::Mode(FxHashMap::default(), Vec::new()),
@@ -466,6 +486,7 @@ impl Acc {
     fn push(&mut self, v: Value) {
         match self {
             Acc::Count(n) => *n += i64::from(!v.is_null()),
+            Acc::CountIf(n) => *n += i64::from(v.is_truthy()),
             Acc::Distinct(seen, inner) => {
                 if seen.insert(value_key(&v)) {
                     inner.push(v);
@@ -474,7 +495,7 @@ impl Acc {
             Acc::Array(items) => items.push(v.to_json()),
             // Takes two arguments, through `push_pair`.
             Acc::Object(_) => {}
-            Acc::Median(values) | Acc::Percentile(values, _) => {
+            Acc::Median(values) | Acc::Percentile { values, .. } => {
                 values.extend(numeric(v).as_f64());
             }
             // Takes two arguments, through `push_pair`.
@@ -599,7 +620,13 @@ impl Acc {
             Acc::Object(map) if map.is_empty() => Value::Null,
             Acc::Object(map) => Value::str(serde_json::Value::from(map.clone()).to_string()),
             Acc::Median(values) => median(values),
-            Acc::Percentile(values, fraction) => percentile(values, *fraction),
+            Acc::Percentile {
+                values,
+                fraction,
+                desc,
+                disc,
+            } => percentile(values, *fraction, *desc, *disc),
+            Acc::CountIf(n) => Value::Int(*n),
             Acc::Extreme { best, .. } => best.as_ref().map_or(Value::Null, |(v, _)| v.clone()),
             Acc::AnyValue(seen) => seen.clone().unwrap_or(Value::Null),
             // `min_by_key` keeps the first of the most frequent.
@@ -840,7 +867,9 @@ impl<'q> AggPlan<'q> {
 
         // Here rather than at parse time, where `$1` is not bound yet.
         for f in &specs {
-            if agg_kind(f) == Some(AggKind::Percentile) && percentile_fraction(f).is_none() {
+            if matches!(agg_kind(f), Some(AggKind::Percentile { .. }))
+                && percentile_fraction(f).is_none()
+            {
                 return Err(MqdbError::SqlExec(PERCENTILE_FRACTION.into()));
             }
         }

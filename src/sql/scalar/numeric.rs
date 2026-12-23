@@ -1,6 +1,6 @@
 //! Math functions.
 
-use crate::sql::value::Value;
+use crate::sql::value::{Value, whole_number};
 
 pub(super) fn abs(args: &[Value]) -> Value {
     match args.first() {
@@ -10,44 +10,54 @@ pub(super) fn abs(args: &[Value]) -> Value {
     }
 }
 
-pub(super) fn round(args: &[Value]) -> Value {
-    let n = match args.first().and_then(|v| v.as_f64()) {
-        Some(n) => n,
-        None => return Value::Null,
+/// Applies `op` at `scale` decimal places. A scale of zero or less gives an
+/// integer, unless the result does not fit one.
+pub(in crate::sql) fn round_to_scale(v: &Value, scale: i64, op: fn(f64) -> f64) -> Value {
+    if matches!(v, Value::Int(_)) && scale >= 0 {
+        return v.clone();
+    }
+
+    let Some(n) = v.as_f64() else {
+        return Value::Null;
     };
-    let scale = args.get(1).and_then(|v| v.as_i64()).unwrap_or(0);
-    let factor = 10f64.powi(scale as i32);
-    let result = (n * factor).round() / factor;
+    // No float has a digit further than this from the point.
+    let factor = 10f64.powi(scale.clamp(-400, 400) as i32);
+    let scaled = n * factor;
+    let result = if factor == 0.0 {
+        0.0
+    } else if scaled.is_finite() && factor.is_finite() {
+        op(scaled) / factor
+    } else {
+        n
+    };
 
     if scale <= 0 {
-        Value::Int(result as i64)
+        whole_number(result)
     } else {
         Value::Float(result)
     }
 }
 
-pub(super) fn ceil(args: &[Value]) -> Value {
-    float_fn(args, |n| n.ceil())
+fn round_args(args: &[Value], op: fn(f64) -> f64) -> Value {
+    let scale = args.get(1).and_then(Value::as_i64).unwrap_or(0);
+    args.first()
+        .map_or(Value::Null, |v| round_to_scale(v, scale, op))
 }
 
-pub(super) fn floor(args: &[Value]) -> Value {
-    float_fn(args, |n| n.floor())
+pub(super) fn round(args: &[Value]) -> Value {
+    round_args(args, f64::round)
 }
 
 pub(super) fn trunc(args: &[Value]) -> Value {
-    let n = match args.first().and_then(|v| v.as_f64()) {
-        Some(n) => n,
-        None => return Value::Null,
-    };
-    let scale = args.get(1).and_then(|v| v.as_i64()).unwrap_or(0);
-    let factor = 10f64.powi(scale as i32);
-    let result = (n * factor).trunc() / factor;
+    round_args(args, f64::trunc)
+}
 
-    if scale <= 0 {
-        Value::Int(result as i64)
-    } else {
-        Value::Float(result)
-    }
+pub(super) fn ceil(args: &[Value]) -> Value {
+    round_args(args, f64::ceil)
+}
+
+pub(super) fn floor(args: &[Value]) -> Value {
+    round_args(args, f64::floor)
 }
 
 pub(super) fn modulo(args: &[Value]) -> Value {

@@ -514,7 +514,8 @@ impl Visitor for FactsVisitor {
                 self.uses_bm25 = true;
             }
             Expr::Function(f)
-                if agg_kind(f) == Some(AggKind::Percentile) && percentile_fraction(f).is_none() =>
+                if matches!(agg_kind(f), Some(AggKind::Percentile { .. }))
+                    && percentile_fraction(f).is_none() =>
             {
                 self.bad_percentile = true;
             }

@@ -1,10 +1,11 @@
 //! Date and time functions over [`crate::sql::datetime`].
 
 use crate::sql::datetime::{
-    current_datetime_utc, eval_date, eval_date_add, eval_date_diff, eval_date_trunc, eval_strftime,
-    eval_unixepoch,
+    current_datetime_utc, eval_date, eval_date_add, eval_date_diff, eval_date_trunc, eval_datetime,
+    eval_from_unixtime, eval_strftime, eval_unixepoch, extract_value,
 };
 use crate::sql::value::Value;
+use sqlparser::ast::DateTimeField;
 
 pub(super) fn now(_: &[Value]) -> Value {
     Value::str(current_datetime_utc(true, true))
@@ -86,4 +87,41 @@ pub(super) fn unixepoch(args: &[Value]) -> Value {
         [Value::Str(s)] => eval_unixepoch(s),
         _ => Value::Null,
     }
+}
+
+pub(super) fn datetime(args: &[Value]) -> Value {
+    match args {
+        [Value::Str(s)] => eval_datetime(s),
+        _ => Value::Null,
+    }
+}
+
+pub(super) fn from_unixtime(args: &[Value]) -> Value {
+    args.first()
+        .and_then(Value::as_i64)
+        .map_or(Value::Null, eval_from_unixtime)
+}
+
+/// `date_part('year', date)`: `EXTRACT` with the field as text.
+pub(super) fn date_part(args: &[Value]) -> Value {
+    let [Value::Str(field), date] = args else {
+        return Value::Null;
+    };
+    let field = match field.to_ascii_lowercase().as_str() {
+        "year" => DateTimeField::Year,
+        "quarter" => DateTimeField::Quarter,
+        "month" => DateTimeField::Month,
+        "week" => DateTimeField::Week(None),
+        "day" => DateTimeField::Day,
+        "hour" => DateTimeField::Hour,
+        "minute" => DateTimeField::Minute,
+        "second" => DateTimeField::Second,
+        "dow" => DateTimeField::Dow,
+        "isodow" => DateTimeField::Isodow,
+        "isoyear" => DateTimeField::Isoyear,
+        "doy" => DateTimeField::Doy,
+        "epoch" => DateTimeField::Epoch,
+        _ => return Value::Null,
+    };
+    extract_value(&field, date)
 }

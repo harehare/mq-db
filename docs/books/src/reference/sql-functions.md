@@ -8,7 +8,7 @@
 | `mq(program, content)` | Run an mq program against Markdown content |
 | `json_extract(json, path)` | Extract a value from a JSON string. `path` is a key, a dotted path or an index: `owner`, `$.a.b`, `tags[0]`. Scalars keep their type, objects and arrays come back as JSON text, and a missing path or invalid JSON gives `NULL` |
 | `json -> key`, `json ->> key` | `key` is an object key or array index. `->` returns JSON text (strings stay quoted); `->>` returns a typed value like `json_extract`. Chainable: `properties->'a'->>'b'`. Missing key or invalid JSON gives `NULL` |
-| `CAST(x AS type)` | `INTEGER`, `FLOAT`, `TEXT` and `BOOLEAN`; `NULL` when the value cannot convert. Other types pass the value through |
+| `CAST(x AS type)` | `INTEGER`, `FLOAT`, `DECIMAL(p, s)` (rounded to `s` places), `TEXT`, `BOOLEAN`, `DATE` and `TIMESTAMP`; `NULL` when the value cannot convert. Other types pass the value through |
 | `cosine_similarity(a, b)` | Cosine similarity of two vectors given as JSON arrays of numbers, e.g. `'[0.1,0.2]'`. `NULL` for invalid JSON, non-numbers, an empty array, mismatched lengths or a zero vector |
 | `dot_product(a, b)` | Dot product, same input rules |
 | `l2_distance(a, b)` | Euclidean distance, same input rules |
@@ -43,6 +43,9 @@ FROM blocks WHERE block_type = 'code' AND lang = 'markdown';
 | `json_array_length` | Number of elements of a JSON array |
 | `json_keys(json)` | The keys of an object as a JSON array; `NULL` for anything else |
 | `json_set(json, path, value, …)` | A copy with `value` at `path` (`$.a.b[0]`), creating missing members. A path that does not fit, or an index past the end of an array, changes nothing |
+| `json_remove(json, path, …)` | A copy without the members at the paths; a missing path changes nothing |
+| `array_contains(json, value)` | Whether an element of a JSON array equals `value`, such as a front matter tag: `array_contains(properties->'tags', 'rust')` |
+| `array_to_string(json, sep)` | The elements of a JSON array joined by `sep`, without `null`s |
 | `json_each(json)` | Table function: one `key`, `value`, `type` row per member of an object or array, see [`json_each`](select.md#json_each) |
 
 ## String
@@ -52,7 +55,7 @@ FROM blocks WHERE block_type = 'code' AND lang = 'markdown';
 | `lower` / `upper` | Case conversion |
 | `length` / `len` / `char_length` / `character_length` | Character count |
 | `trim` / `ltrim` / `rtrim` | Strip whitespace, or the given characters |
-| `concat` / `concat_ws` | Join strings (with optional separator) |
+| `concat` / `concat_ws` | Join strings (with optional separator), skipping `NULL`s; `\|\|` with a `NULL` is `NULL` |
 | `replace` | Replace all occurrences of a substring |
 | `substring` / `substr` | Extract a substring (1-based, `FROM`/`FOR` or comma form) |
 | `position` / `instr` / `strpos` | Find the 1-based index of a substring (`0` if absent) |
@@ -68,10 +71,26 @@ FROM blocks WHERE block_type = 'code' AND lang = 'markdown';
 | `regexp_extract_all(s, pattern[, group])` | Every match, or its capture group, as a JSON array |
 | `word_count(s)` | Words separated by spaces, plus each CJK character; punctuation on its own is not counted |
 | `slugify(s)` | The GitHub-style `#fragment` of a heading, as link resolution reads it |
-| `starts_with` / `ends_with` | Whether a string begins / ends with another |
+| `regexp_split_to_array(s, pattern)` | The text between the matches, as a JSON array |
+| `starts_with` / `ends_with` / `contains` | Whether a string begins / ends with / contains another; case-sensitive, unlike `LIKE` |
+| `levenshtein(a, b)` | Edit distance, for finding near-duplicates and typos; `NULL` above 10,000 characters |
+| `sha256(s)` | SHA-256 in hexadecimal |
 | `octet_length` | Length in bytes |
+| `overlay(s PLACING new FROM n [FOR len])` | Replace `len` characters from the `n`th; as many as `new` has by default |
+| `regexp_replace(s, pattern, new[, flags])` | Replace every match; `$1` is a capture group and the flag `i` ignores case |
 | `translate(s, from, to)` | Replace each character of `from` with the one at its place in `to`; characters with none are removed |
 | `format` / `printf` | `%s`, `%d`, `%f`, `%.2f` and `%%`, with a width and the `-` / `0` flags; other specifiers give `NULL` |
+
+### Pattern matching
+
+| Operator | Description |
+| --- | --- |
+| `LIKE` / `ILIKE` | `%` is any text and `_` any character; both ignore case |
+| `REGEXP` / `RLIKE` / `~` / `!~` | Regular expression found in the text, or not |
+| `~*` / `!~*` | The same, ignoring case |
+| `SIMILAR TO` | A pattern for the whole text: `%` and `_`, plus `\|`, `*`, `+`, `?`, `{}`, `()` and `[]` |
+
+A function called with the wrong number of arguments is an error.
 
 ## Numeric
 
@@ -94,6 +113,8 @@ FROM blocks WHERE block_type = 'code' AND lang = 'markdown';
 
 A string built by `concat`, `concat_ws`, `replace`, `regexp_replace`, `repeat`, `format`, `highlight`, `snippet`, the JSON functions or `||` is `NULL` if it would exceed 10,000,000 bytes. In an `UPDATE`, that writes `NULL`.
 
+`&`, `|`, `~`, `<<` and `>>` work on the bits of integers. Mixing `&`, `|` and shifts needs parentheses, as databases disagree on their order: `(flags | 1) & 3`.
+
 Integer `+`, `-`, `*` and `/` give a float when the result does not fit in an integer.
 
 ## Date/Time
@@ -104,6 +125,13 @@ Integer `+`, `-`, `*` and `/` give a float when the result does not fit in an in
 | `current_date` | Current UTC date |
 | `current_time` | Current UTC time |
 | `date(s)` | The date of a date or date-time string; `date('now')` is today |
+| `datetime(s)` | The date and time of a date or date-time string |
+| `date_trunc(unit, s)` | Start of the `year`, `quarter`, `month`, `week` (Monday), `day`, `hour`, `minute` or `second` |
+| `date_diff(unit, from, to)` | Number of unit boundaries between two dates; same units |
+| `date_add(s, n[, unit])` / `date_sub` | Move a date by `n` units (default `day`); same units |
+| `EXTRACT(field FROM s)` / `date_part('field', s)` | `year`, `quarter`, `month`, `week` (ISO), `day`, `hour`, `minute`, `second`, `dow`, `isodow`, `isoyear`, `doy` or `epoch` |
+| `strftime(format, s)` | `%Y %y %m %B %b %d %e %H %I %M %S %p %j %w %u %A %a %V %G %F %T %s %%` |
+| `from_unixtime(n)` | The UTC date and time `n` seconds after 1970-01-01 |
 | `unixepoch()` / `unixepoch(s)` | Seconds since 1970-01-01; the string is read as UTC, ignoring any offset |
 
 ### `INTERVAL`
@@ -141,6 +169,8 @@ Usable with `GROUP BY`:
 | `json_object_agg(key, value)` / `json_group_object` | Group pairs as a JSON object. A repeated key keeps the last value and `NULL` keys are skipped |
 | `median` | Median of the numeric values |
 | `percentile_cont(p) WITHIN GROUP (ORDER BY x)` | The value at fraction `p` (0 to 1) of the numeric values, interpolated |
+| `percentile_disc(p) WITHIN GROUP (ORDER BY x)` | Like `percentile_cont`, but always one of the values |
+| `count_if(condition)` | Number of rows where the condition is true |
 | `max_by(value, key)` / `min_by(value, key)` | `value` from the row with the greatest / least `key`; the first of a tie |
 | `any_value` | The first non-`NULL` value |
 | `mode` | The most frequent non-`NULL` value; the first seen of a tie |
@@ -150,7 +180,7 @@ Usable with `GROUP BY`:
 
 `group_concat`, `string_agg`, `array_agg` and the JSON aggregates take an `ORDER BY` inside the parentheses, which fixes the order of their input: `string_agg(content, ' > ' ORDER BY pre)`.
 
-Every aggregate accepts `FILTER (WHERE …)`, and all but `max_by`, `min_by` and `percentile_cont` accept `DISTINCT`:
+Every aggregate accepts `FILTER (WHERE …)`, and all but `max_by`, `min_by`, `percentile_cont` and `percentile_disc` accept `DISTINCT`:
 
 ```sql
 SELECT count(*) FILTER (WHERE block_type = 'code') AS code_blocks,

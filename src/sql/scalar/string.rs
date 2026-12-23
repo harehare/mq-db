@@ -6,6 +6,7 @@ use crate::sql::links::github_slug;
 use crate::sql::pattern::compile_regex;
 use crate::sql::value::Value;
 use regex::Regex;
+use sha2::{Digest, Sha256};
 
 pub(super) fn lower(args: &[Value]) -> Value {
     str_fn(args, |s| s.to_lowercase())
@@ -40,8 +41,11 @@ pub(super) fn rtrim(args: &[Value]) -> Value {
     })
 }
 
+/// Skips `NULL`s, unlike `||`.
 pub(super) fn concat(args: &[Value]) -> Value {
-    join_within_limit(args.iter().map(Value::display), "").map_or(Value::Null, Value::str)
+    let parts = args.iter().filter(|v| !v.is_null()).map(Value::display);
+
+    join_within_limit(parts, "").map_or(Value::Null, Value::str)
 }
 
 pub(super) fn concat_ws(args: &[Value]) -> Value {
@@ -95,8 +99,15 @@ pub(super) fn regexp_replace(args: &[Value]) -> Value {
         return Value::Null;
     }
 
+    // Every match is replaced, with or without `g`.
+    let prefix = match args.get(3).map(Value::as_str) {
+        None | Some(Some("" | "g")) => "",
+        Some(Some("i" | "gi" | "ig")) => "(?i)",
+        _ => return Value::Null,
+    };
+
     match (args[0].as_text(), args[1].as_text(), args[2].as_text()) {
-        (Some(s), Some(pat), Some(rep)) => compile_regex(&pat)
+        (Some(s), Some(pat), Some(rep)) => compile_regex(&format!("{prefix}{pat}"))
             .and_then(|re| replace_within_limit(&re, &s, &rep))
             .map_or(Value::Null, Value::str),
         _ => Value::Null,
@@ -257,17 +268,18 @@ pub(super) fn slugify(args: &[Value]) -> Value {
 }
 
 pub(super) fn left(args: &[Value]) -> Value {
-    str_int_fn(args, |chars, n| {
-        chars[..(n.max(0) as usize).min(chars.len())]
-            .iter()
-            .collect()
+    str_int_fn(args, |s, n| {
+        s.char_indices().nth(n).map_or(s, |(at, _)| &s[..at])
     })
 }
 
 pub(super) fn right(args: &[Value]) -> Value {
-    str_int_fn(args, |chars, n| {
-        let n = (n.max(0) as usize).min(chars.len());
-        chars[chars.len() - n..].iter().collect()
+    str_int_fn(args, |s, n| match n.checked_sub(1) {
+        Some(back) => s
+            .char_indices()
+            .nth_back(back)
+            .map_or(s, |(at, _)| &s[at..]),
+        None => "",
     })
 }
 
@@ -401,6 +413,68 @@ pub(super) fn ends_with(args: &[Value]) -> Value {
     affix_fn(args, |s, a| s.ends_with(a))
 }
 
+pub(super) fn contains(args: &[Value]) -> Value {
+    affix_fn(args, |s, part| s.contains(part))
+}
+
+/// The longest text, in characters, `levenshtein` compares: its cost is the
+/// product of both lengths.
+const MAX_LEVENSHTEIN_LEN: usize = 10_000;
+
+/// The fewest single-character edits between two strings.
+pub(super) fn levenshtein(args: &[Value]) -> Value {
+    let [a, b] = args else {
+        return Value::Null;
+    };
+    let (Some(a), Some(b)) = (a.as_text(), b.as_text()) else {
+        return Value::Null;
+    };
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+
+    if a.len().max(b.len()) > MAX_LEVENSHTEIN_LEN {
+        return Value::Null;
+    }
+
+    let mut distances: Vec<usize> = (0..=b.len()).collect();
+
+    for (i, x) in a.iter().enumerate() {
+        let mut diagonal = i;
+        distances[0] = i + 1;
+
+        for (j, y) in b.iter().enumerate() {
+            let above = distances[j + 1];
+            distances[j + 1] = (above + 1)
+                .min(distances[j] + 1)
+                .min(diagonal + usize::from(x != y));
+            diagonal = above;
+        }
+    }
+
+    Value::Int(distances[b.len()] as i64)
+}
+
+/// The SHA-256 of the text, in lowercase hexadecimal.
+pub(super) fn sha256(args: &[Value]) -> Value {
+    str_fn(args, |s| {
+        Sha256::digest(s)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    })
+}
+
+/// The text between the matches, as a JSON array.
+pub(super) fn regexp_split_to_array(args: &[Value]) -> Value {
+    let (Some(s), Some(pat)) = (
+        args.first().and_then(Value::as_text),
+        args.get(1).and_then(Value::as_text),
+    ) else {
+        return Value::Null;
+    };
+
+    compile_regex(&pat).map_or(Value::Null, |re| json_strings(re.split(&s)))
+}
+
 fn affix_fn(args: &[Value], f: fn(&str, &str) -> bool) -> Value {
     match (
         args.first().and_then(Value::as_text),
@@ -512,16 +586,13 @@ fn str_fn(args: &[Value], f: impl Fn(&str) -> String) -> Value {
         .unwrap_or(Value::Null)
 }
 
-fn str_int_fn(args: &[Value], f: impl Fn(&[char], i64) -> String) -> Value {
-    if args.len() < 2 {
-        return Value::Null;
-    }
-
-    match (args[0].as_text(), args[1].as_i64()) {
-        (Some(s), Some(n)) => {
-            let chars: Vec<char> = s.chars().collect();
-            Value::str(f(&chars, n))
-        }
+/// `f` of a string and a count, where a negative count is zero.
+fn str_int_fn(args: &[Value], f: impl for<'s> Fn(&'s str, usize) -> &'s str) -> Value {
+    match (
+        args.first().and_then(Value::as_text),
+        args.get(1).and_then(Value::as_i64),
+    ) {
+        (Some(s), Some(n)) => Value::str(f(&s, n.max(0) as usize)),
         _ => Value::Null,
     }
 }

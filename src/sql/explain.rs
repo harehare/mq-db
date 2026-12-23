@@ -5,7 +5,8 @@ use super::external::table_factor_ident;
 use super::limits;
 use super::output::QueryOutput;
 use super::plan::{
-    candidate_hints_for_where, expr_col_name, expr_int_val, expr_str_val, flatten_and_conjuncts,
+    candidate_hints_for_where, document_ids, expr_col_name, expr_int_val, expr_str_val,
+    flatten_and_conjuncts,
 };
 use super::profile;
 use super::result_ops::{limit_expr_of, offset_expr_of, unwrap_nested};
@@ -48,6 +49,11 @@ fn zone_map_candidate_fields(where_expr: &Expr) -> Vec<&'static str> {
     let mut fields = Vec::new();
 
     for conjunct in flatten_and_conjuncts(where_expr) {
+        if document_ids(conjunct, "document_id").is_some() {
+            fields.push("document_id");
+            continue;
+        }
+
         let Expr::BinaryOp {
             left,
             op: BinaryOperator::Eq,
@@ -301,7 +307,7 @@ impl<'a> SqlEngine<'a> {
                             if fields.is_empty() {
                                 out.push((
                                     format!("{label}:zone-map"),
-                                    "not eligible (no lang=/depth=/heading-content= conjunct)"
+                                    "not eligible (no document_id=/lang=/depth=/heading-content= conjunct)"
                                         .to_string(),
                                 ));
                             } else {

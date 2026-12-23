@@ -12,7 +12,7 @@ use super::limits;
 use super::links::{LinkResolver, definitions};
 use super::output::QueryOutput;
 use super::parsed::StatementFacts;
-use super::plan::zone_map_skip;
+use super::plan::ZoneFilter;
 use super::profile;
 use super::pushdown::Pushdown;
 use super::rewrite::fold_constants;
@@ -404,13 +404,14 @@ impl<'a> SqlEngine<'a> {
         let mut builder = BlockRowBuilder::new(Arc::clone(columns));
         let mut row = builder.scratch();
         let mut global_idx: u32 = 0;
+        let zone = ZoneFilter::new(zone_filter, "document_id");
 
         for i in 0..self.store.documents().len() {
             *docs += 1;
             let doc_len = self.store.doc_block_len(i) as u32;
             // Checked before `doc_view`, so a skipped document is never read.
-            if let Some(we) = zone_filter {
-                let skip = zone_map_skip(&self.store.documents()[i].zone_maps, we);
+            if zone_filter.is_some() {
+                let skip = zone.skips(&self.store.documents()[i]);
 
                 if count {
                     stats::ZONE_MAP_CHECKED.fetch_add(1, Relaxed);
@@ -527,8 +528,14 @@ impl<'a> SqlEngine<'a> {
                     .collect();
                 let mut resolver = LinkResolver::new(self);
                 let mut global_idx: u32 = 0;
+                let zone = ZoneFilter::new(zone_filter, "document_id");
 
-                for di in 0..self.store.documents().len() {
+                for (di, doc) in self.store.documents().iter().enumerate() {
+                    if zone.skips_id(doc) {
+                        global_idx += self.store.doc_block_len(di) as u32;
+                        continue;
+                    }
+
                     let view = self.doc_view(di)?;
                     let blocks = view.blocks();
                     let definitions = definitions(blocks);
@@ -570,7 +577,13 @@ impl<'a> SqlEngine<'a> {
                 }
             }
             "documents" => {
+                let zone = ZoneFilter::new(zone_filter, "id");
+
                 for doc in self.store.documents().iter() {
+                    if zone.skips_id(doc) {
+                        continue;
+                    }
+
                     if limits::stop() || sink(&qualify_row(doc_to_row(doc), prefix)).is_break() {
                         break;
                     }

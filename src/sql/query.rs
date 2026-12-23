@@ -47,6 +47,7 @@ use sqlparser::ast::{
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
 use std::ops::ControlFlow;
+use std::rc::Rc;
 use std::sync::Arc;
 
 const MAX_RECURSIVE_CTE_ITERATIONS: usize = 10_000;
@@ -915,6 +916,7 @@ impl<'a> SqlEngine<'a> {
                 }
 
                 // May be correlated, so resolve per row.
+                let _memo = self.memoize_subqueries([where_expr]);
                 let mut err = None;
                 rows.retain(|row| {
                     if err.is_some() || limits::stop() {
@@ -1138,6 +1140,7 @@ impl<'a> SqlEngine<'a> {
             known_columns.extend(names.iter().cloned());
         }
 
+        let _memo = self.memoize_subqueries(&exprs);
         let mut columns: Option<Arc<[String]>> = None;
         for row in rows {
             limits::check()?;
@@ -1345,6 +1348,8 @@ impl<'a> SqlEngine<'a> {
         };
         let filter = resolved.as_ref().map(|e| CompiledExpr::new(e, &columns));
         let passes = |row: &Row| filter.as_ref().is_none_or(|f| f.is_truthy(row));
+        // With its subqueries resolved, it may rule out more documents.
+        let zone_filter = zone_filter.map(|we| resolved.as_ref().unwrap_or(we));
 
         let group_by_exprs = group_by_of(select);
 
@@ -1835,8 +1840,7 @@ impl<'a> SqlEngine<'a> {
                 high: Box::new(self.resolve_subqueries(high, outer_row)?),
             }),
             Expr::Subquery(q) => {
-                let q = self.correlate_subquery(q, outer_row);
-                let out = self.exec_query(&q)?;
+                let out = self.exec_subquery(self.correlate_subquery(q, outer_row), outer_row)?;
 
                 if out.columns.len() != 1 {
                     return Err(MqdbError::SqlExec(format!(
@@ -1865,7 +1869,7 @@ impl<'a> SqlEngine<'a> {
                 global,
             } => {
                 let q = self.correlate_subquery(subquery, outer_row);
-                let out = self.exec_query(&q)?;
+                let out = self.exec_subquery(q, outer_row)?;
                 let needle_expr = self.resolve_subqueries(e, outer_row)?;
                 let Some(row) = outer_row else {
                     // Uncorrelated: expand into a literal list.
@@ -1891,8 +1895,13 @@ impl<'a> SqlEngine<'a> {
                 Ok(super::analysis::value_to_expr(&result))
             }
             Expr::Exists { subquery, negated } => {
-                let q = self.correlate_subquery(subquery, outer_row);
-                let out = self.exec_query(&q)?;
+                let mut q = self.correlate_subquery(subquery, outer_row);
+                // One row settles it.
+                if let Some(limited) = with_limit(&q, 1) {
+                    q = limited;
+                }
+
+                let out = self.exec_subquery(q, outer_row)?;
                 let exists = !out.rows.is_empty();
                 let result = if *negated { !exists } else { exists };
                 Ok(Expr::Value(SqlValue::Boolean(result).with_empty_span()))
@@ -1982,6 +1991,19 @@ impl<'a> SqlEngine<'a> {
                 "unsupported: subquery inside {other}"
             ))),
             other => Ok(other.clone()),
+        }
+    }
+
+    /// Runs a subquery already bound to `outer_row`, if any.
+    fn exec_subquery(
+        &self,
+        query: Query,
+        outer_row: Option<&Row>,
+    ) -> Result<Rc<QueryOutput>, MqdbError> {
+        if outer_row.is_some() {
+            self.exec_bound_subquery(query)
+        } else {
+            self.exec_query(&query).map(Rc::new)
         }
     }
 

@@ -8,7 +8,7 @@ use super::analysis::expr_has_subquery;
 use super::datetime::IntervalSpan;
 use super::expand::is_expansion;
 use super::function::function_name;
-use super::scalar::scalar_function;
+use super::scalar::{arity, scalar_function};
 use super::window::{is_window_aggregate_name, is_window_only_name};
 use crate::MqdbError;
 use sqlparser::ast::helpers::stmt_create_table::CreateTableBuilder;
@@ -174,6 +174,8 @@ impl Visitor for Checker {
             | Expr::Trim { .. }
             | Expr::Substring { .. }
             | Expr::Position { .. }
+            | Expr::SimilarTo { .. }
+            | Expr::Overlay { .. }
             | Expr::Ceil { .. }
             | Expr::Floor { .. }
             | Expr::Extract { .. }
@@ -191,12 +193,16 @@ impl Visitor for Checker {
             Expr::UnaryOp { op, .. } => reject(
                 !matches!(
                     op,
-                    UnaryOperator::Not | UnaryOperator::Minus | UnaryOperator::Plus
+                    UnaryOperator::Not
+                        | UnaryOperator::Minus
+                        | UnaryOperator::Plus
+                        | UnaryOperator::BitwiseNot
                 ),
                 &format!("operator {op}"),
             ),
             Expr::BinaryOp { left, op, right } => {
                 self.note_interval_operand(left, op, right);
+                bit_operands(left, op, right)?;
                 reject(!supported_binary(op), &format!("operator {op}"))
             }
             Expr::Interval(i) => {
@@ -245,6 +251,27 @@ fn is_interval(mut e: &Expr) -> bool {
     matches!(e, Expr::Interval(_))
 }
 
+/// SQL dialects disagree on how `&`, `|` and shifts bind to each other, so
+/// mixing them requires parentheses.
+fn bit_operands(left: &Expr, op: &BinaryOperator, right: &Expr) -> Check {
+    use BinaryOperator as Op;
+
+    let class = |op: &Op| match op {
+        Op::BitwiseAnd => Some(0),
+        Op::BitwiseOr => Some(1),
+        Op::PGBitwiseShiftLeft | Op::PGBitwiseShiftRight => Some(2),
+        _ => None,
+    };
+    let mixed = |e: &Expr| {
+        matches!(e, Expr::BinaryOp { op: inner, .. }
+            if class(inner).is_some() && class(inner) != class(op))
+    };
+    reject(
+        class(op).is_some() && (mixed(left) || mixed(right)),
+        "mixing &, | and shifts without parentheses",
+    )
+}
+
 fn supported_binary(op: &BinaryOperator) -> bool {
     use BinaryOperator as Op;
 
@@ -266,11 +293,20 @@ fn supported_binary(op: &BinaryOperator) -> bool {
             | Op::Arrow
             | Op::LongArrow
             | Op::StringConcat
+            | Op::PGRegexMatch
+            | Op::PGRegexIMatch
+            | Op::PGRegexNotMatch
+            | Op::PGRegexNotIMatch
+            | Op::BitwiseAnd
+            | Op::BitwiseOr
+            | Op::PGBitwiseShiftLeft
+            | Op::PGBitwiseShiftRight
     )
 }
 
-/// The only spelling is `percentile_cont(<0..1>) WITHIN GROUP (ORDER BY x)`.
+/// The only spelling is `percentile_cont(<0..1>)` or `percentile_disc(<0..1>)`, then `WITHIN GROUP (ORDER BY x)`.
 fn percentile(f: &Function) -> Check {
+    let name = function_name(f).to_ascii_lowercase();
     let plain = matches!(&f.args, FunctionArguments::List(l) if l.duplicate_treatment.is_none());
     let placeholder = matches!(&f.args, FunctionArguments::List(l) if matches!(
         l.args.as_slice(),
@@ -279,12 +315,12 @@ fn percentile(f: &Function) -> Check {
     ));
     reject(
         !plain || (!placeholder && percentile_fraction(f).is_none()),
-        "percentile_cont() without one constant fraction between 0 and 1",
+        &format!("{name}() without one constant fraction between 0 and 1"),
     )?;
     reject(
         !matches!(f.within_group.as_slice(), [key]
             if key.with_fill.is_none() && !expr_has_subquery(&key.expr)),
-        "percentile_cont() without WITHIN GROUP (ORDER BY <one expression>)",
+        &format!("{name}() without WITHIN GROUP (ORDER BY <one expression>)"),
     )
 }
 
@@ -306,6 +342,15 @@ fn function(f: &Function) -> Check {
         reject(
             !is_aggregate_name(&name) && scalar_function(&name).is_none(),
             &format!("function {name}()"),
+        )?;
+        let given = match &f.args {
+            FunctionArguments::List(list) => list.args.len(),
+            _ => 0,
+        };
+        let (least, most) = arity(&name);
+        reject(
+            !is_aggregate_name(&name) && !(least..=most).contains(&given),
+            &format!("{given} argument(s) to {name}()"),
         )?;
     }
 
@@ -330,7 +375,7 @@ fn function(f: &Function) -> Check {
             &format!("{name}() without a value and a key, or with DISTINCT"),
         )?;
     }
-    if kind == Some(AggKind::Percentile) {
+    if matches!(kind, Some(AggKind::Percentile { .. })) {
         percentile(f)?;
     } else {
         reject(!f.within_group.is_empty(), &what("WITHIN GROUP"))?;
@@ -345,6 +390,10 @@ fn function(f: &Function) -> Check {
         return ControlFlow::Continue(());
     };
 
+    reject(
+        kind.is_some_and(AggKind::takes_one_argument) && list.args.len() > 1,
+        &what("more than one argument"),
+    )?;
     let ordered = kind.is_some_and(AggKind::takes_order_by);
     reject(
         !list.clauses.iter().all(|c| {

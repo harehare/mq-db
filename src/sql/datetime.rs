@@ -134,6 +134,37 @@ const WEEKDAY_NAMES: [&str; 7] = [
     "Saturday",
 ];
 
+const MONTH_NAMES: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+/// Monday is 1 and Sunday 7.
+fn iso_weekday(days: i64) -> i64 {
+    (i64::from(weekday_from_days(days)) + 6) % 7 + 1
+}
+
+fn monday_of(days: i64) -> i64 {
+    days - (iso_weekday(days) - 1)
+}
+
+/// The ISO 8601 year and week. A week belongs to the year of its Thursday.
+fn iso_week(days: i64) -> (i64, i64) {
+    let thursday = monday_of(days) + 3;
+    let (year, _, _) = civil_from_days(thursday);
+    (year, (thursday - days_from_civil(year, 1, 1)) / 7 + 1)
+}
+
 pub(super) fn extract_value(field: &DateTimeField, v: &Value) -> Value {
     let Some(s) = v.as_str() else {
         return Value::Null;
@@ -152,6 +183,12 @@ pub(super) fn extract_value(field: &DateTimeField, v: &Value) -> Value {
         DateTimeField::Second | DateTimeField::Seconds => Value::Int(secs % 60),
         DateTimeField::Dow => Value::Int(weekday_from_days(days) as i64),
         DateTimeField::Doy => Value::Int(days - days_from_civil(y, 1, 1) + 1),
+        DateTimeField::Quarter => Value::Int(i64::from((m - 1) / 3 + 1)),
+        DateTimeField::Week(None) | DateTimeField::Weeks | DateTimeField::IsoWeek => {
+            Value::Int(iso_week(days).1)
+        }
+        DateTimeField::Isoyear => Value::Int(iso_week(days).0),
+        DateTimeField::Isodow => Value::Int(iso_weekday(days)),
         DateTimeField::Epoch => Value::Int(days * 86400 + secs),
         _ => Value::Null,
     }
@@ -177,6 +214,24 @@ fn parse_or_now(s: &str) -> Option<(i64, i64)> {
 
 pub(super) fn eval_date(s: &str) -> Value {
     parse_or_now(s).map_or(Value::Null, |(days, _)| Value::str(format_date(days)))
+}
+
+pub(super) fn eval_datetime(s: &str) -> Value {
+    parse_or_now(s).map_or(Value::Null, |(days, secs)| {
+        eval_from_unixtime(days * 86_400 + secs)
+    })
+}
+
+/// The UTC date and time `secs` after 1970-01-01.
+pub(super) fn eval_from_unixtime(secs: i64) -> Value {
+    if secs.unsigned_abs() > MAX_ADDEND * 100 {
+        return Value::Null;
+    }
+
+    Value::str(format_datetime(
+        secs.div_euclid(86_400),
+        secs.rem_euclid(86_400),
+    ))
 }
 
 pub(super) fn eval_unixepoch(s: &str) -> Value {
@@ -284,10 +339,13 @@ pub(super) fn eval_date_trunc(unit: &str, date: &str) -> Value {
 
     match unit.to_lowercase().as_str() {
         "year" => Value::str(format_date(days_from_civil(y, 1, 1))),
+        "quarter" => Value::str(format_date(days_from_civil(y, (m - 1) / 3 * 3 + 1, 1))),
         "month" => Value::str(format_date(days_from_civil(y, m, 1))),
+        "week" => Value::str(format_date(monday_of(days))),
         "day" => Value::str(format_date(days)),
         "hour" => Value::str(format_datetime(days, (secs / 3600) * 3600)),
         "minute" => Value::str(format_datetime(days, (secs / 60) * 60)),
+        "second" => Value::str(format_datetime(days, secs)),
         _ => Value::Null,
     }
 }
@@ -300,7 +358,17 @@ pub(super) fn eval_date_diff(unit: &str, date1: &str, date2: &str) -> Value {
     };
     match unit.to_lowercase().as_str() {
         "day" => Value::Int(days2 - days1),
+        "week" => Value::Int((monday_of(days2) - monday_of(days1)) / 7),
+        "hour" => Value::Int((days2 - days1) * 24 + (secs2 / 3600 - secs1 / 3600)),
+        "minute" => Value::Int((days2 - days1) * 1440 + (secs2 / 60 - secs1 / 60)),
         "second" => Value::Int((days2 - days1) * 86400 + (secs2 - secs1)),
+        "quarter" => {
+            let quarter = |days| {
+                let (y, m, _) = civil_from_days(days);
+                y * 4 + i64::from((m - 1) / 3)
+            };
+            Value::Int(quarter(days2) - quarter(days1))
+        }
         "month" => {
             let (y1, m1, _) = civil_from_days(days1);
             let (y2, m2, _) = civil_from_days(days2);
@@ -323,7 +391,9 @@ pub(super) fn eval_date_add(date: &str, n: i64, unit: &str) -> Value {
     let unit = unit.to_lowercase();
     let (days, added_secs) = match unit.as_str() {
         "day" => (days + n, 0),
+        "week" => (days + n * 7, 0),
         "month" => (add_months(days, n), 0),
+        "quarter" => (add_months(days, n * 3), 0),
         "year" => (add_months(days, n * 12), 0),
         "hour" => (days, n * 3600),
         "minute" => (days, n * 60),
@@ -361,6 +431,18 @@ pub(super) fn eval_strftime(format: &str, date: &str) -> Value {
 
         match chars.next() {
             Some('Y') => out.push_str(&format!("{y:04}")),
+            Some('y') => out.push_str(&format!("{:02}", y.rem_euclid(100))),
+            Some('B') => out.push_str(MONTH_NAMES[m as usize - 1]),
+            Some('b') => out.push_str(&MONTH_NAMES[m as usize - 1][..3]),
+            Some('e') => out.push_str(&format!("{d:>2}")),
+            Some('F') => out.push_str(&format!("{y:04}-{m:02}-{d:02}")),
+            Some('T') => out.push_str(&format!("{h:02}:{mi:02}:{s:02}")),
+            Some('I') => out.push_str(&format!("{:02}", (h + 11) % 12 + 1)),
+            Some('p') => out.push_str(if h % 24 < 12 { "AM" } else { "PM" }),
+            Some('s') => out.push_str(&(days * 86_400 + secs).to_string()),
+            Some('u') => out.push_str(&iso_weekday(days).to_string()),
+            Some('V') => out.push_str(&format!("{:02}", iso_week(days).1)),
+            Some('G') => out.push_str(&iso_week(days).0.to_string()),
             Some('m') => out.push_str(&format!("{m:02}")),
             Some('d') => out.push_str(&format!("{d:02}")),
             Some('H') => out.push_str(&format!("{h:02}")),

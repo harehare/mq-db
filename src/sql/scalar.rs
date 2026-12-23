@@ -11,6 +11,7 @@ mod string;
 use super::value::Value;
 
 pub(super) use json::json_arrow;
+pub(super) use numeric::round_to_scale;
 
 /// A scalar function over its evaluated arguments.
 pub(super) type ScalarFn = fn(&[Value]) -> Value;
@@ -57,6 +58,13 @@ pub(super) fn scalar_function(name: &str) -> Option<ScalarFn> {
         "regexp_count" => string::regexp_count,
         "regexp_extract_all" => string::regexp_extract_all,
         "word_count" => string::word_count,
+        "contains" => string::contains,
+        "levenshtein" => string::levenshtein,
+        "sha256" => string::sha256,
+        "regexp_split_to_array" => string::regexp_split_to_array,
+        "array_to_string" => json::array_to_string,
+        "array_contains" => json::array_contains,
+        "json_remove" => json::json_remove,
         "slugify" => string::slugify,
         "abs" => numeric::abs,
         "round" => numeric::round,
@@ -96,6 +104,9 @@ pub(super) fn scalar_function(name: &str) -> Option<ScalarFn> {
         "format" | "printf" => string::format_value,
         "translate" => string::translate,
         "date" => datetime::date,
+        "datetime" => datetime::datetime,
+        "date_part" => datetime::date_part,
+        "from_unixtime" => datetime::from_unixtime,
         "unixepoch" => datetime::unixepoch,
         "json_keys" => json::json_keys,
         "json_set" => json::json_set,
@@ -117,4 +128,62 @@ pub(super) fn scalar_function(name: &str) -> Option<ScalarFn> {
     };
 
     Some(function)
+}
+
+/// The fewest and most arguments of the function `name` (lowercase).
+pub(super) fn arity(name: &str) -> (usize, usize) {
+    const ANY: usize = usize::MAX;
+
+    match name {
+        "pi" | "random" | "now" => (0, 0),
+        // The clock functions take a precision, which is ignored.
+        "current_date" | "current_time" | "current_timestamp" | "unixepoch" => (0, 1),
+        "json_array" | "json_object" => (0, ANY),
+        "trim" | "ltrim" | "rtrim" | "round" | "trunc" | "truncate" | "ceil" | "ceiling"
+        | "floor" | "log" => (1, 2),
+        "concat" | "concat_ws" | "greatest" | "least" | "coalesce" | "ifnull" | "format"
+        | "printf" => (1, ANY),
+        "json_extract"
+        | "cosine_similarity"
+        | "dot_product"
+        | "l2_distance"
+        | "mq"
+        | "match"
+        | "score"
+        | "bm25"
+        | "regexp_like"
+        | "regexp_count"
+        | "regexp_split_to_array"
+        | "left"
+        | "right"
+        | "repeat"
+        | "instr"
+        | "strpos"
+        | "string_to_array"
+        | "contains"
+        | "starts_with"
+        | "ends_with"
+        | "levenshtein"
+        | "array_to_string"
+        | "array_contains"
+        | "mod"
+        | "power"
+        | "pow"
+        | "atan2"
+        | "nullif"
+        | "date_trunc"
+        | "date_part"
+        | "strftime" => (2, 2),
+        "regexp_extract" | "regexp_extract_all" | "lpad" | "rpad" | "date_add" | "date_sub" => {
+            (2, 3)
+        }
+        "highlight" => (2, 4),
+        "snippet" => (2, 5),
+        "json_remove" => (2, ANY),
+        "replace" | "translate" | "split_part" | "date_diff" | "iif" => (3, 3),
+        "regexp_replace" => (3, 4),
+        "json_set" => (3, ANY),
+        "under" => (4, 4),
+        _ => (1, 1),
+    }
 }

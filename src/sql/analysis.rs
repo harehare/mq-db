@@ -85,9 +85,23 @@ pub(super) fn collect_column_names(expr: &Expr, out: &mut Vec<String>) {
             collect_column_names(low, out);
             collect_column_names(high, out);
         }
-        Expr::Like { expr, pattern, .. } | Expr::RLike { expr, pattern, .. } => {
+        Expr::Like { expr, pattern, .. }
+        | Expr::RLike { expr, pattern, .. }
+        | Expr::SimilarTo { expr, pattern, .. } => {
             collect_column_names(expr, out);
             collect_column_names(pattern, out);
+        }
+        Expr::Overlay {
+            expr,
+            overlay_what,
+            overlay_from,
+            overlay_for,
+        } => {
+            let parts = [expr, overlay_what, overlay_from];
+
+            for e in parts.into_iter().chain(overlay_for) {
+                collect_column_names(e, out);
+            }
         }
         Expr::Position { expr, r#in } => {
             collect_column_names(expr, out);

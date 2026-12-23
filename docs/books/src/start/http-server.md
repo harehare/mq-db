@@ -194,7 +194,7 @@ A request refused by authentication (`401`) or for a missing scope (`403`) also 
 | `mqdb_auth_failures_total{reason}` | counter | Requests refused by authentication or for a missing scope; `reason` as in the request log. Requests the rate limiter refuses first are not counted |
 | `mqdb_request_duration_seconds{route}` | histogram | Latency by route |
 | `mqdb_query_duration_seconds{type,quantile}` | summary | SQL execution time by statement type (`select`, `insert`, `update`, `delete`, `create`, `drop`, `explain`, `show`, `other`), failed statements included. p50 and p95 cover the last 1024 of each type |
-| `mqdb_zone_map_documents_checked_total`, `mqdb_zone_map_documents_pruned_total` | counter | Documents that scans with a `WHERE` clause tested against zone maps, and those skipped without being read. Only equality on `lang`, `depth` or a heading's `content` can skip |
+| `mqdb_zone_map_documents_checked_total`, `mqdb_zone_map_documents_pruned_total` | counter | Documents that scans with a `WHERE` clause tested against zone maps, and those skipped without being read. Only equality on `document_id` (or an `IN` list of ids), `lang`, `depth` or a heading's `content` can skip |
 | `mqdb_doc_cache_hits_total`, `mqdb_doc_cache_misses_total` | counter | On-demand document cache of a read-only server: documents a statement needed that were already in memory, or had to be read. Each counts once per statement. Both stay `0` with `--writable`, which keeps every document in memory |
 | `mqdb_fsync_duration_seconds` | summary (sum, count) | Time spent in `fsync` |
 | `mqdb_wal_commit_duration_seconds` | summary (sum, count) | Time writing and syncing write-ahead log commits, their `fsync` included. `0` unless the log is enabled |

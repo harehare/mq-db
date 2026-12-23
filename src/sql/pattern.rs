@@ -8,76 +8,201 @@ thread_local! {
         std::cell::RefCell::new(FxHashMap::default());
 }
 
+/// Bounds the cache: patterns may come from a column.
+const MAX_CACHED_REGEXES: usize = 256;
+
 pub(super) fn compile_regex(pattern: &str) -> Option<std::rc::Rc<Regex>> {
-    REGEX_CACHE.with(|cache| {
-        cache
-            .borrow_mut()
-            .entry(pattern.to_string())
-            .or_insert_with(|| Regex::new(pattern).ok().map(std::rc::Rc::new))
-            .clone()
+    REGEX_CACHE.with_borrow_mut(|cache| {
+        if let Some(cached) = cache.get(pattern) {
+            return cached.clone();
+        }
+
+        if cache.len() >= MAX_CACHED_REGEXES {
+            cache.clear();
+        }
+
+        let compiled = Regex::new(pattern).ok().map(std::rc::Rc::new);
+        cache.insert(pattern.to_string(), compiled.clone());
+        compiled
     })
 }
 
-/// One element of a `LIKE` pattern.
-#[derive(Clone, Copy, PartialEq)]
-enum Tok {
-    Any,
-    One,
-    Lit(char),
-}
+/// The regex of a `SIMILAR TO` pattern: `%` and `_` as in `LIKE`, plus `|`, `*`,
+/// `+`, `?`, `{}`, `()` and `[]`. It matches the whole text and minds case.
+pub(super) fn similar_to_regex(pattern: &str, escape: Option<char>) -> String {
+    let mut out = String::from("(?s)^(?:");
+    let mut in_set = false;
+    let mut chars = pattern.chars();
 
-// LIKE pattern matching (% = .*, _ = any char); `escape` makes the next
-// character literal.
-pub(super) fn like_match_str(s: &str, pattern: &str, escape: Option<char>) -> bool {
-    let s: Vec<char> = s.to_lowercase().chars().collect();
-    let escape = escape.and_then(|c| c.to_lowercase().next());
-    let mut p = Vec::new();
-    let mut chars = pattern
-        .to_lowercase()
-        .chars()
-        .collect::<Vec<_>>()
-        .into_iter();
     while let Some(c) = chars.next() {
-        p.push(match c {
-            _ if Some(c) == escape => chars.next().map_or(Tok::Lit(c), Tok::Lit),
-            '%' => Tok::Any,
-            '_' => Tok::One,
-            c => Tok::Lit(c),
-        });
+        match c {
+            _ if Some(c) == escape => {
+                let literal = chars.next().unwrap_or(c);
+                out.push_str(&regex::escape(literal.encode_utf8(&mut [0; 4])));
+            }
+            ']' => {
+                in_set = false;
+                out.push(c);
+            }
+            '\\' => out.push_str("\\\\"),
+            _ if in_set => out.push(c),
+            '[' => {
+                in_set = true;
+                out.push(c);
+            }
+            '%' => out.push_str(".*"),
+            '_' => out.push('.'),
+            '.' | '^' | '$' => {
+                out.push('\\');
+                out.push(c);
+            }
+            c => out.push(c),
+        }
     }
 
-    like_dp(&s, &p, 0, 0)
+    out.push_str(")$");
+    out
 }
 
-fn like_dp(s: &[char], p: &[Tok], si: usize, pi: usize) -> bool {
-    if pi == p.len() {
-        return si == s.len();
+/// The part of a `LIKE` pattern between two `%`.
+enum Segment {
+    Text(String),
+    /// Holds a `_`, kept as `None`.
+    Chars(Vec<Option<char>>),
+}
+
+impl Segment {
+    fn new(chars: Vec<Option<char>>) -> Self {
+        match chars.iter().copied().collect::<Option<String>>() {
+            Some(text) => Self::Text(text),
+            None => Self::Chars(chars),
+        }
     }
 
-    if p[pi] == Tok::Any {
-        let mut npi = pi + 1;
+    /// The bytes it matches at the start of `s`.
+    fn match_start(&self, s: &str) -> Option<usize> {
+        match self {
+            Self::Text(text) => s.starts_with(text.as_str()).then_some(text.len()),
+            Self::Chars(chars) => {
+                let mut rest = s.chars();
 
-        while npi < p.len() && p[npi] == Tok::Any {
-            npi += 1;
+                for want in chars {
+                    let c = rest.next()?;
+
+                    if want.is_some_and(|w| w != c) {
+                        return None;
+                    }
+                }
+
+                Some(s.len() - rest.as_str().len())
+            }
         }
+    }
 
-        for k in si..=s.len() {
-            if like_dp(s, p, k, npi) {
-                return true;
+    /// Where its first match in `s` ends.
+    fn find_end(&self, s: &str) -> Option<usize> {
+        match self {
+            Self::Text(text) => s.find(text.as_str()).map(|at| at + text.len()),
+            Self::Chars(_) => s
+                .char_indices()
+                .find_map(|(at, _)| Some(at + self.match_start(&s[at..])?)),
+        }
+    }
+
+    fn matches_end(&self, s: &str) -> bool {
+        match self {
+            Self::Text(text) => s.ends_with(text.as_str()),
+            Self::Chars(chars) => s
+                .char_indices()
+                .nth_back(chars.len() - 1)
+                .is_some_and(|(at, _)| self.match_start(&s[at..]).is_some()),
+        }
+    }
+}
+
+/// A case-insensitive `LIKE` pattern: `%` is any text and `_` any character.
+pub(super) struct LikePattern(Vec<Segment>);
+
+impl LikePattern {
+    /// `escape` makes the character after it literal.
+    pub(super) fn new(pattern: &str, escape: Option<char>) -> Self {
+        let escape = escape.and_then(|c| c.to_lowercase().next());
+        let pattern = pattern.to_lowercase();
+        let mut chars = pattern.chars();
+        let mut segments = Vec::new();
+        let mut current = Vec::new();
+
+        while let Some(c) = chars.next() {
+            match c {
+                _ if Some(c) == escape => current.push(Some(chars.next().unwrap_or(c))),
+                '%' => segments.push(Segment::new(std::mem::take(&mut current))),
+                '_' => current.push(None),
+                c => current.push(Some(c)),
             }
         }
 
-        return false;
+        segments.push(Segment::new(current));
+        Self(segments)
     }
 
-    if si >= s.len() {
-        return false;
+    /// Takes the first match of each segment in turn, so it never backtracks.
+    pub(super) fn matches(&self, s: &str) -> bool {
+        let s = s.to_lowercase();
+        let Some((first, rest)) = self.0.split_first() else {
+            return false;
+        };
+        let Some(mut at) = first.match_start(&s) else {
+            return false;
+        };
+        let Some((last, middle)) = rest.split_last() else {
+            return at == s.len();
+        };
+
+        for segment in middle {
+            match segment.find_end(&s[at..]) {
+                Some(end) => at += end,
+                None => return false,
+            }
+        }
+
+        last.matches_end(&s[at..])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LikePattern;
+    use proptest::prelude::*;
+
+    /// The definition of `LIKE`, by brute force.
+    fn reference(s: &[char], p: &[char]) -> bool {
+        match p.split_first() {
+            None => s.is_empty(),
+            Some(('%', rest)) => (0..=s.len()).any(|i| reference(&s[i..], rest)),
+            Some((c, rest)) => s
+                .split_first()
+                .is_some_and(|(h, t)| (*c == '_' || c == h) && reference(t, rest)),
+        }
     }
 
-    let matches = match p[pi] {
-        Tok::One => true,
-        Tok::Lit(c) => c == s[si],
-        Tok::Any => unreachable!(),
-    };
-    matches && like_dp(s, p, si + 1, pi + 1)
+    proptest! {
+        #[test]
+        fn like_agrees_with_its_definition(s in "[abあ]{0,8}", p in "[abあ%_]{0,7}") {
+            let chars = |s: &str| s.chars().collect::<Vec<_>>();
+            prop_assert_eq!(
+                LikePattern::new(&p, None).matches(&s),
+                reference(&chars(&s), &chars(&p))
+            );
+        }
+    }
+
+    #[test]
+    fn an_escaped_wildcard_is_literal() {
+        let like = |s, p| LikePattern::new(p, Some('!')).matches(s);
+
+        assert!(like("50%", "50!%"));
+        assert!(!like("500", "50!%"));
+        assert!(like("A_b", "a!__"));
+        assert!(!like("axb", "a!_b"));
+    }
 }

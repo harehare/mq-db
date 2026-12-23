@@ -128,8 +128,11 @@ impl Value {
             (Value::Str(s), Value::Float(b)) => canonical_float(s)?.partial_cmp(b),
             (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
             (Value::Float(a), Value::Float(b)) => a.partial_cmp(b),
-            (Value::Int(a), Value::Float(b)) => (*a as f64).partial_cmp(b),
-            (Value::Float(a), Value::Int(b)) => a.partial_cmp(&(*b as f64)),
+            (Value::Int(a), Value::Float(b)) => (!b.is_nan()).then(|| cmp_i64_f64(*a, *b)),
+            (Value::Float(a), Value::Int(b)) => {
+                (!a.is_nan()).then(|| cmp_i64_f64(*b, *a).reverse())
+            }
+            (Value::Bool(a), Value::Bool(b)) => Some(a.cmp(b)),
             (Value::Str(a), Value::Str(b)) => Some(a.cmp(b)),
             (Value::Null, Value::Null) => Some(std::cmp::Ordering::Equal),
             _ => None,
@@ -229,7 +232,9 @@ fn cmp_i64_f64(i: i64, f: f64) -> std::cmp::Ordering {
 
 /// The integer `s` spells in canonical form (no sign prefix, padding or spaces).
 pub(super) fn canonical_int(s: &str) -> Option<i64> {
-    s.parse::<i64>().ok().filter(|n| n.to_string() == s)
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    let canonical = s == "0" || digits.starts_with(|c: char| matches!(c, '1'..='9'));
+    canonical.then(|| s.parse().ok()).flatten()
 }
 
 /// `s` as a finite float, if it is written the way one is displayed.
@@ -237,6 +242,19 @@ pub(super) fn canonical_float(s: &str) -> Option<f64> {
     s.parse::<f64>()
         .ok()
         .filter(|f| f.is_finite() && f.to_string() == s)
+}
+
+/// Truncates toward zero; `None` for non-finite or outside `[-2^63, 2^63)`.
+pub(super) fn float_to_i64(f: f64) -> Option<i64> {
+    let t = f.trunc();
+    (-9223372036854775808.0..9223372036854775808.0)
+        .contains(&t)
+        .then_some(t as i64)
+}
+
+/// `f` as an integer, or unchanged if it does not fit one.
+pub(super) fn whole_number(f: f64) -> Value {
+    float_to_i64(f).map_or(Value::Float(f), Value::Int)
 }
 
 /// `f` as an integer, if it is one exactly.
