@@ -779,7 +779,7 @@ fn binary_values(op: &BinaryOperator, l: Value, r: Value) -> Value {
             match (&l, &r) {
                 (Value::Int(a), Value::Int(b)) if *b != 0 => a
                     .checked_div(*b)
-                    .map_or_else(|| Value::Float(*a as f64 / *b as f64), Value::Int),
+                    .map_or(Value::Float(*a as f64 / *b as f64), Value::Int),
                 _ => match (l.as_f64(), r.as_f64()) {
                     (Some(a), Some(b)) if b != 0.0 => Value::Float(a / b),
                     _ => Value::Null,
@@ -904,7 +904,7 @@ fn negate(v: Value) -> Value {
     match numeric(v) {
         Value::Int(n) => n
             .checked_neg()
-            .map_or_else(|| Value::Float(-(n as f64)), Value::Int),
+            .map_or(Value::Float(-(n as f64)), Value::Int),
         Value::Float(f) => Value::Float(-f),
         _ => Value::Null,
     }
