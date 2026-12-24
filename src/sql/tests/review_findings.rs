@@ -650,3 +650,80 @@ fn unused_subquery_pipes_are_not_opened(#[case] sql: &str) {
 
     assert!(out.is_empty(), "{out:?}");
 }
+
+#[cfg(unix)]
+#[rstest]
+#[case(
+    "SELECT (SELECT count(*) FROM read_csv('{second}')) FROM (SELECT (SELECT count(*) FROM read_csv('{first}')) AS n) d"
+)]
+#[case(
+    "SELECT (SELECT count(*) FROM read_csv('{second}')) FROM (SELECT (SELECT count(*) FROM read_csv('{first}') f WHERE f.id = t.column1) FROM (VALUES (1)) t) d"
+)]
+#[case(
+    "SELECT (SELECT count(*) FROM read_csv('{second}')) FROM (VALUES (1)) a JOIN (VALUES (1)) b ON a.column1 = b.column1 AND EXISTS (SELECT 1 FROM read_csv('{first}'))"
+)]
+fn pipes_reached_by_from_are_read_before_projected_ones(#[case] sql: &str) {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+
+    let (first, mut first_writer) = std::io::pipe().unwrap();
+    let (second, mut second_writer) = std::io::pipe().unwrap();
+    let sql = sql
+        .replace("{first}", &format!("/dev/fd/{}", first.as_raw_fd()))
+        .replace("{second}", &format!("/dev/fd/{}", second.as_raw_fd()));
+    let producer = std::thread::spawn(move || {
+        let rows = "1\n".repeat(200_000);
+        write!(first_writer, "id\n{rows}").unwrap();
+        drop(first_writer);
+        second_writer.write_all(b"id\n1\n").unwrap();
+    });
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _readers = (first, second);
+        let store = make_store();
+        let out = SqlEngine::new(&store).unwrap().execute(&sql).unwrap();
+        sender.send(out.text_rows()).unwrap();
+    });
+
+    let out = receiver
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the query blocked on the projected pipe");
+
+    assert_eq!(out, [["1"]]);
+    producer.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cte_shadowing_a_view_leaves_its_pipe_unopened() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("input.csv");
+    std::fs::write(&path, "id\n").unwrap();
+    let view = format!(
+        "CREATE VIEW v AS SELECT * FROM read_csv('{}')",
+        path.display()
+    );
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let store = DocumentStore::new();
+        let engine = SqlEngine::new(&store).unwrap();
+        engine.execute(&view).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let sql = "SELECT (SELECT 1) FROM (WITH v AS (SELECT 42 AS id) SELECT * FROM v) d";
+        sender
+            .send(engine.execute(sql).unwrap().text_rows())
+            .unwrap();
+        drop(dir);
+    });
+
+    let out = receiver
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the query blocked on the shadowed view's pipe");
+
+    assert_eq!(out, [["1"]]);
+}

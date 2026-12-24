@@ -14,7 +14,7 @@ use super::compiled::{CompiledExpr, eval_const, eval_once};
 use super::compiled::{in_values, retain_matching};
 use super::engine::SqlEngine;
 use super::expand::{expanded_columns, is_expansion};
-use super::external::{buffer_pipe, csv_columns, table_factor_ident};
+use super::external::{csv_columns, table_factor_ident};
 use super::fts::{
     Bm25CorpusScope, QUERY_HAS_BM25, TableBm25Scope, TableTokenizersScope, TokenizerScope,
 };
@@ -174,6 +174,23 @@ fn sole_table(select: &Select) -> Option<String> {
 
 fn int_expr(n: i64) -> Expr {
     value_to_expr(&Value::Int(n))
+}
+
+fn sorts_by_subquery(order_by: &Option<sqlparser::ast::OrderBy>) -> bool {
+    matches!(
+        order_by.as_ref().map(|ob| &ob.kind),
+        Some(OrderByKind::Expressions(keys)) if keys.iter().any(|k| expr_has_subquery(&k.expr))
+    )
+}
+
+fn has_select_subquery(select: &Select, order_by: &Option<sqlparser::ast::OrderBy>) -> bool {
+    sorts_by_subquery(order_by)
+        || select
+            .projection
+            .iter()
+            .filter_map(projected_expr)
+            .chain(&select.having)
+            .any(expr_has_subquery)
 }
 
 /// `LIMIT` + `OFFSET` of a `SELECT` mapping each input row to one output row.
@@ -759,29 +776,13 @@ impl<'a> SqlEngine<'a> {
         limit: Option<&Expr>,
         offset: Option<&Expr>,
     ) -> Result<QueryOutput, MqdbError> {
-        self.buffer_outer_pipes(select, order_by);
-
-        if let Some(resolved) = self.resolve_projection_subqueries(select)? {
-            return self.exec_select_inner(&resolved, order_by, limit, offset);
-        }
-
-        let outer = select_own_aliases(select);
-        if let Some(resolved) = self.resolve_order_subqueries(order_by, &outer)? {
-            return self.exec_select_inner(select, &Some(resolved), limit, offset);
-        }
-        // Only correlated subqueries are left in either clause by now.
-        let sorts_by_subquery = matches!(
-            order_by.as_ref().map(|ob| &ob.kind),
-            Some(OrderByKind::Expressions(keys)) if keys.iter().any(|k| expr_has_subquery(&k.expr))
-        );
-        if sorts_by_subquery
-            && (has_aggregate(&select.projection)
-                || select.having.is_some()
-                || !group_by_of(select).is_empty())
+        // A sequential producer needs pipes read in execution order, so subqueries
+        // wait until a `FROM` that may read one is materialised.
+        let deferred = has_select_subquery(select, order_by) && self.may_read_pipes(&select.from);
+        if !deferred
+            && let Some((select, order_by)) = self.resolve_uncorrelated(select, order_by)?
         {
-            return Err(MqdbError::SqlExec(
-                "unsupported: a correlated subquery in an aggregate query".into(),
-            ));
+            return self.exec_select_inner(&select, &order_by, limit, offset);
         }
 
         let _using_scope = UsingScope::enter();
@@ -820,15 +821,17 @@ impl<'a> SqlEngine<'a> {
         };
         let pushdown = self.plan_pushdown(&select.from, where_expr);
         let windowed = window::has_window_or_qualify(select, order_by);
-        let correlated = sorts_by_subquery
+        let correlated = sorts_by_subquery(order_by)
             || select
                 .projection
                 .iter()
                 .filter_map(projected_expr)
                 .any(expr_has_subquery);
         // `DISTINCT ON` needs every row sorted before it picks any.
-        let streaming =
-            !windowed && !correlated && !matches!(select.distinct, Some(Distinct::On(_)));
+        let streaming = !deferred
+            && !windowed
+            && !correlated
+            && !matches!(select.distinct, Some(Distinct::On(_)));
         if streaming
             && let Some(prefix) = self.streamable_blocks_prefix(select)
             && let Some(out) = self.select_blocks_streaming(
@@ -862,6 +865,30 @@ impl<'a> SqlEngine<'a> {
         let joined_schema = EMPTY_SCHEMA
             .with(|s| s.borrow_mut().take())
             .filter(|_| rows.is_empty());
+
+        let late = if deferred {
+            self.resolve_uncorrelated(select, order_by)?
+        } else {
+            None
+        };
+        let (select, order_by) = late.as_ref().map_or((select, order_by), |(s, o)| (s, o));
+        // Only correlated subqueries are left in either clause by now.
+        let sorts_by_subquery = sorts_by_subquery(order_by);
+        if sorts_by_subquery
+            && (has_aggregate(&select.projection)
+                || select.having.is_some()
+                || !group_by_of(select).is_empty())
+        {
+            return Err(MqdbError::SqlExec(
+                "unsupported: a correlated subquery in an aggregate query".into(),
+            ));
+        }
+        let correlated = sorts_by_subquery
+            || select
+                .projection
+                .iter()
+                .filter_map(projected_expr)
+                .any(expr_has_subquery);
 
         // Skipped when empty (no FROM, or no rows and no declared schema).
         let known_columns: Vec<String> = match rows.first() {
@@ -994,109 +1021,49 @@ impl<'a> SqlEngine<'a> {
         Ok(out)
     }
 
-    /// Reads the pipes in `FROM` before a subquery in the SELECT list, `HAVING`
-    /// or `ORDER BY` opens its own, so a producer writing the outer one first
-    /// doesn't block.
-    fn buffer_outer_pipes(&self, select: &Select, order_by: &Option<sqlparser::ast::OrderBy>) {
-        let sorts = matches!(
-            order_by.as_ref().map(|ob| &ob.kind),
-            Some(OrderByKind::Expressions(keys)) if keys.iter().any(|k| expr_has_subquery(&k.expr))
-        );
-        let projects = select
-            .projection
-            .iter()
-            .filter_map(projected_expr)
-            .chain(&select.having)
-            .any(expr_has_subquery);
-
-        if sorts || projects {
-            self.buffer_from_pipes(&select.from, &mut Vec::new());
-        }
-    }
-
-    /// Reads the pipes `from` takes rows from, including through derived tables
-    /// and views. Those in expression subqueries are left to the executor, which
-    /// may never reach them. `views` holds the ones being followed.
-    fn buffer_from_pipes(&self, from: &[TableWithJoins], views: &mut Vec<String>) {
-        for twj in from {
-            self.buffer_factor_pipes(&twj.relation, views);
-
-            for join in &twj.joins {
-                self.buffer_factor_pipes(&join.relation, views);
-            }
-        }
-    }
-
-    fn buffer_factor_pipes(&self, factor: &TableFactor, views: &mut Vec<String>) {
-        match factor {
-            TableFactor::Table {
-                name,
-                args: Some(args),
-                ..
-            } => {
-                let function = match TableFunction::of(name) {
-                    Some(TableFunction::ReadCsv) => "read_csv",
-                    Some(TableFunction::ReadJson) => "read_json",
-                    _ => return,
-                };
-
-                if self.check_files_allowed(function).is_ok() {
-                    buffer_pipe(function, args);
-                }
-            }
-            TableFactor::Table {
+    /// Whether materialising `from` may read a file: it holds more than base
+    /// tables, or a join, whose `ON` may run a subquery.
+    fn may_read_pipes(&self, from: &[TableWithJoins]) -> bool {
+        from.iter().any(|twj| {
+            let TableFactor::Table {
                 name, args: None, ..
-            } => {
-                let [ident] = name.0.as_slice() else {
-                    return;
-                };
-                let view = ident_value(ident).to_lowercase();
-                let shadowed = self
-                    .cte_scopes
-                    .borrow()
-                    .iter()
-                    .any(|scope| scope.contains_key(&view));
+            } = &twj.relation
+            else {
+                return true;
+            };
+            let [ident] = name.0.as_slice() else {
+                return true;
+            };
+            let table = ident_value(ident).to_lowercase();
+            let is_cte = self
+                .cte_scopes
+                .borrow()
+                .iter()
+                .any(|scope| scope.contains_key(&table));
 
-                if shadowed || views.contains(&view) {
-                    return;
-                }
-
-                let sql = self.store.views.read().unwrap().get(&view).cloned();
-                let statements =
-                    sql.and_then(|sql| Parser::parse_sql(&GenericDialect {}, &sql).ok());
-
-                if let Some(Statement::Query(query)) = statements.as_ref().and_then(|s| s.first()) {
-                    views.push(view);
-                    self.buffer_query_pipes(query, views);
-                    views.pop();
-                }
-            }
-            TableFactor::Derived { subquery, .. } => self.buffer_query_pipes(subquery, views),
-            TableFactor::NestedJoin {
-                table_with_joins, ..
-            } => self.buffer_from_pipes(std::slice::from_ref(table_with_joins), views),
-            _ => {}
-        }
+            !twj.joins.is_empty()
+                || (!is_cte && self.store.views.read().unwrap().contains_key(&table))
+        })
     }
 
-    fn buffer_query_pipes(&self, query: &Query, views: &mut Vec<String>) {
-        for cte in query.with.iter().flat_map(|w| &w.cte_tables) {
-            self.buffer_query_pipes(&cte.query, views);
-        }
+    /// The SELECT list, `HAVING` and `ORDER BY` with uncorrelated subqueries
+    /// replaced by their values, or `None` when there are none.
+    #[allow(clippy::type_complexity)]
+    fn resolve_uncorrelated(
+        &self,
+        select: &Select,
+        order_by: &Option<sqlparser::ast::OrderBy>,
+    ) -> Result<Option<(Select, Option<sqlparser::ast::OrderBy>)>, MqdbError> {
+        let resolved = self.resolve_projection_subqueries(select)?;
+        let outer = select_own_aliases(select);
+        let resolved_order = self.resolve_order_subqueries(order_by, &outer)?;
 
-        self.buffer_body_pipes(&query.body, views);
-    }
-
-    fn buffer_body_pipes(&self, body: &SetExpr, views: &mut Vec<String>) {
-        match body {
-            SetExpr::Select(select) => self.buffer_from_pipes(&select.from, views),
-            SetExpr::SetOperation { left, right, .. } => {
-                self.buffer_body_pipes(left, views);
-                self.buffer_body_pipes(right, views);
-            }
-            SetExpr::Query(query) => self.buffer_query_pipes(query, views),
-            _ => {}
-        }
+        Ok((resolved.is_some() || resolved_order.is_some()).then(|| {
+            (
+                resolved.unwrap_or_else(|| select.clone()),
+                resolved_order.or_else(|| order_by.clone()),
+            )
+        }))
     }
 
     /// `select` with each uncorrelated subquery in its SELECT list and `HAVING`
