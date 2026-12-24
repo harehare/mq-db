@@ -569,12 +569,22 @@ fn a_header_only_csv_still_reports_missing_tables(#[case] subquery: &str) {
 #[case(
     "SELECT (SELECT count(*) FROM read_csv('{inner}') d WHERE d.id = o.id) FROM (SELECT * FROM read_csv('{outer}')) o LIMIT 1"
 )]
+#[case("SELECT (SELECT count(*) FROM read_csv('{inner}') d WHERE d.id = o.id) FROM v o LIMIT 1")]
 fn piped_outer_rows_are_read_before_the_subquery_pipe(#[case] sql: &str) {
     use std::io::Write;
     use std::os::fd::AsRawFd;
 
     let (outer, mut outer_writer) = std::io::pipe().unwrap();
     let (inner, mut inner_writer) = std::io::pipe().unwrap();
+    // `CREATE VIEW` reads its source, so the pipe replaces a file afterwards.
+    let dir = tempfile::tempdir().unwrap();
+    let link = dir.path().join("outer.csv");
+    std::fs::write(&link, "id\n").unwrap();
+    let view = format!(
+        "CREATE VIEW v AS SELECT * FROM read_csv('{}')",
+        link.display()
+    );
+    let outer_path = format!("/dev/fd/{}", outer.as_raw_fd());
     let sql = sql
         .replace("{outer}", &format!("/dev/fd/{}", outer.as_raw_fd()))
         .replace("{inner}", &format!("/dev/fd/{}", inner.as_raw_fd()));
@@ -588,7 +598,14 @@ fn piped_outer_rows_are_read_before_the_subquery_pipe(#[case] sql: &str) {
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _readers = (outer, inner);
-        sender.send(query(&sql)).unwrap();
+        let store = make_store();
+        let engine = SqlEngine::new(&store).unwrap();
+        engine.execute(&view).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(outer_path, &link).unwrap();
+        sender
+            .send(engine.execute(&sql).unwrap().text_rows())
+            .unwrap();
     });
 
     let out = receiver
@@ -597,4 +614,39 @@ fn piped_outer_rows_are_read_before_the_subquery_pipe(#[case] sql: &str) {
 
     assert_eq!(out, [["1"]]);
     producer.join().unwrap();
+}
+
+#[cfg(unix)]
+#[rstest]
+#[case(
+    "SELECT (SELECT 1) FROM (SELECT b.id FROM blocks b WHERE EXISTS (SELECT 1 FROM read_json('{p}') j WHERE j.id = b.id)) d"
+)]
+#[case(
+    "SELECT (SELECT 1) FROM (SELECT b.id FROM blocks b WHERE EXISTS (SELECT 1 FROM read_csv('{p}') j WHERE j.id = b.id)) d"
+)]
+#[case(
+    "SELECT b.id FROM blocks b WHERE EXISTS (SELECT 1 FROM read_csv('{p}') j WHERE j.id = b.id)"
+)]
+#[case("SELECT (SELECT count(*) FROM read_csv('{p}') j WHERE j.id = b.id) FROM blocks b")]
+fn unused_subquery_pipes_are_not_opened(#[case] sql: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unused.fifo");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let sql = sql.replace("{p}", &path.display().to_string());
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let store = DocumentStore::new();
+        let out = SqlEngine::new(&store).unwrap().execute(&sql).unwrap();
+        sender.send(out.text_rows()).unwrap();
+    });
+
+    let out = receiver
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the query blocked on an unused pipe");
+
+    assert!(out.is_empty(), "{out:?}");
 }

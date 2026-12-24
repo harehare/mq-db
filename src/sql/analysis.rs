@@ -335,6 +335,10 @@ impl<'l> Scopes<'l> {
             output_refs: output_refs(query),
             expansions: Vec::new(),
         };
+        // Columns only resolve bare names, and looking them up may read a pipe.
+        if !has_bare_name(query) {
+            scope.columns = None;
+        }
         self.collect(&query.body, &mut scope);
         self.stack.push(scope);
     }
@@ -357,9 +361,11 @@ impl<'l> Scopes<'l> {
                             });
                         }
                         aliases.extend(factor_alias(factor));
-                        let found = (!self.names_cte(factor, scope))
-                            .then(|| (self.lookup)(factor))
-                            .flatten();
+                        let found = (columns.is_some()
+                            && scope.columns.is_some()
+                            && !self.names_cte(factor, scope))
+                        .then(|| (self.lookup)(factor))
+                        .flatten();
                         extend_known(&mut columns, found);
                     }
                 }
@@ -438,6 +444,15 @@ impl<'l> Scopes<'l> {
             _ => None,
         }
     }
+}
+
+/// Whether `query` uses a column name without a qualifier.
+fn has_bare_name(query: &Query) -> bool {
+    visit_expressions(query, |e| match e {
+        Expr::Identifier(_) => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    })
+    .is_break()
 }
 
 /// Adds `found` to `columns`; unknown columns make the whole list unknown.

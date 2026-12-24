@@ -998,33 +998,6 @@ impl<'a> SqlEngine<'a> {
     /// or `ORDER BY` opens its own, so a producer writing the outer one first
     /// doesn't block.
     fn buffer_outer_pipes(&self, select: &Select, order_by: &Option<sqlparser::ast::OrderBy>) {
-        struct Buffer<'e, 's>(&'e SqlEngine<'s>);
-
-        impl Visitor for Buffer<'_, '_> {
-            type Break = ();
-
-            fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
-                if let TableFactor::Table {
-                    name,
-                    args: Some(args),
-                    ..
-                } = factor
-                {
-                    let function = match TableFunction::of(name) {
-                        Some(TableFunction::ReadCsv) => "read_csv",
-                        Some(TableFunction::ReadJson) => "read_json",
-                        _ => return ControlFlow::Continue(()),
-                    };
-
-                    if self.0.check_files_allowed(function).is_ok() {
-                        buffer_pipe(function, args);
-                    }
-                }
-
-                ControlFlow::Continue(())
-            }
-        }
-
         let sorts = matches!(
             order_by.as_ref().map(|ob| &ob.kind),
             Some(OrderByKind::Expressions(keys)) if keys.iter().any(|k| expr_has_subquery(&k.expr))
@@ -1037,7 +1010,92 @@ impl<'a> SqlEngine<'a> {
             .any(expr_has_subquery);
 
         if sorts || projects {
-            let _ = select.from.visit(&mut Buffer(self));
+            self.buffer_from_pipes(&select.from, &mut Vec::new());
+        }
+    }
+
+    /// Reads the pipes `from` takes rows from, including through derived tables
+    /// and views. Those in expression subqueries are left to the executor, which
+    /// may never reach them. `views` holds the ones being followed.
+    fn buffer_from_pipes(&self, from: &[TableWithJoins], views: &mut Vec<String>) {
+        for twj in from {
+            self.buffer_factor_pipes(&twj.relation, views);
+
+            for join in &twj.joins {
+                self.buffer_factor_pipes(&join.relation, views);
+            }
+        }
+    }
+
+    fn buffer_factor_pipes(&self, factor: &TableFactor, views: &mut Vec<String>) {
+        match factor {
+            TableFactor::Table {
+                name,
+                args: Some(args),
+                ..
+            } => {
+                let function = match TableFunction::of(name) {
+                    Some(TableFunction::ReadCsv) => "read_csv",
+                    Some(TableFunction::ReadJson) => "read_json",
+                    _ => return,
+                };
+
+                if self.check_files_allowed(function).is_ok() {
+                    buffer_pipe(function, args);
+                }
+            }
+            TableFactor::Table {
+                name, args: None, ..
+            } => {
+                let [ident] = name.0.as_slice() else {
+                    return;
+                };
+                let view = ident_value(ident).to_lowercase();
+                let shadowed = self
+                    .cte_scopes
+                    .borrow()
+                    .iter()
+                    .any(|scope| scope.contains_key(&view));
+
+                if shadowed || views.contains(&view) {
+                    return;
+                }
+
+                let sql = self.store.views.read().unwrap().get(&view).cloned();
+                let statements =
+                    sql.and_then(|sql| Parser::parse_sql(&GenericDialect {}, &sql).ok());
+
+                if let Some(Statement::Query(query)) = statements.as_ref().and_then(|s| s.first()) {
+                    views.push(view);
+                    self.buffer_query_pipes(query, views);
+                    views.pop();
+                }
+            }
+            TableFactor::Derived { subquery, .. } => self.buffer_query_pipes(subquery, views),
+            TableFactor::NestedJoin {
+                table_with_joins, ..
+            } => self.buffer_from_pipes(std::slice::from_ref(table_with_joins), views),
+            _ => {}
+        }
+    }
+
+    fn buffer_query_pipes(&self, query: &Query, views: &mut Vec<String>) {
+        for cte in query.with.iter().flat_map(|w| &w.cte_tables) {
+            self.buffer_query_pipes(&cte.query, views);
+        }
+
+        self.buffer_body_pipes(&query.body, views);
+    }
+
+    fn buffer_body_pipes(&self, body: &SetExpr, views: &mut Vec<String>) {
+        match body {
+            SetExpr::Select(select) => self.buffer_from_pipes(&select.from, views),
+            SetExpr::SetOperation { left, right, .. } => {
+                self.buffer_body_pipes(left, views);
+                self.buffer_body_pipes(right, views);
+            }
+            SetExpr::Query(query) => self.buffer_query_pipes(query, views),
+            _ => {}
         }
     }
 
