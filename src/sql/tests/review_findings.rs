@@ -147,13 +147,16 @@ fn subqueries_in_aggregate_clauses_are_resolved(#[case] sql: &str) {
 }
 
 #[test]
-fn a_subquery_in_a_window_specification_is_an_error() {
-    let error = store()
-        .execute_sql_mut("SELECT sum(x) OVER (ORDER BY (SELECT 1)) FROM a")
-        .unwrap_err()
-        .to_string();
+fn a_subquery_in_a_window_specification_is_resolved() {
+    let mut store = store();
 
-    assert!(error.contains("subquery inside"), "{error}");
+    assert_eq!(
+        rows(
+            &mut store,
+            "SELECT sum(x) OVER (ORDER BY (SELECT 1)) FROM a"
+        ),
+        ["2"]
+    );
 }
 
 #[rstest::rstest]

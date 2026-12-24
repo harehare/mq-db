@@ -42,7 +42,7 @@ use sqlparser::ast::{
     FunctionArguments, Ident, InTarget, JoinConstraint, JoinOperator, LimitClause, OrderByExpr,
     OrderByKind, Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier, Statement,
     TableFactor, TableWithJoins, Value as SqlValue, Values, Visit, VisitMut, Visitor, VisitorMut,
-    visit_expressions, visit_expressions_mut,
+    WindowType, visit_expressions, visit_expressions_mut,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
@@ -1131,6 +1131,14 @@ impl<'a> SqlEngine<'a> {
             && in_qualify
         {
             *qualify = self.resolve_subqueries(qualify, None)?;
+
+            // Reporting progress with one left would retry forever.
+            if expr_has_subquery(qualify) {
+                return Err(MqdbError::SqlExec(format!(
+                    "unsupported: subquery inside {qualify}"
+                )));
+            }
+
             changed = true;
         }
         if let Some(having) = &mut resolved.having
@@ -1966,6 +1974,14 @@ impl<'a> SqlEngine<'a> {
             } => {
                 let q = self.correlate_subquery(subquery, outer_row);
                 let out = self.exec_subquery(q, outer_row)?;
+
+                if out.columns.len() != 1 {
+                    return Err(MqdbError::SqlExec(format!(
+                        "IN subquery must return one column, got {}",
+                        out.columns.len()
+                    )));
+                }
+
                 let needle_expr = self.resolve_subqueries(e, outer_row)?;
                 let Some(row) = outer_row else {
                     // Uncorrelated: expand into a literal list.
@@ -2021,6 +2037,14 @@ impl<'a> SqlEngine<'a> {
                         }
                     }
                 }
+                if let Some(WindowType::WindowSpec(spec)) = &mut out.over {
+                    let order = spec.order_by.iter_mut().map(|o| &mut o.expr);
+
+                    for e in spec.partition_by.iter_mut().chain(order) {
+                        *e = self.resolve_subqueries(e, outer_row)?;
+                    }
+                }
+
                 let out = Expr::Function(out);
                 // A subquery left behind would be rewritten again forever.
                 if expr_has_subquery(&out) {
@@ -2081,7 +2105,10 @@ impl<'a> SqlEngine<'a> {
                 any: *any,
                 expr: Box::new(self.resolve_subqueries(e, outer_row)?),
                 pattern: Box::new(self.resolve_subqueries(pattern, outer_row)?),
-                escape_char: escape_char.clone(),
+                escape_char: escape_char
+                    .as_ref()
+                    .map(|e| self.resolve_subqueries(e, outer_row).map(Box::new))
+                    .transpose()?,
             }),
             other if expr_has_subquery(other) => Err(MqdbError::SqlExec(format!(
                 "unsupported: subquery inside {other}"

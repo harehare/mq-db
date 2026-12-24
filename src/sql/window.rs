@@ -43,7 +43,7 @@ pub(super) fn is_window_aggregate_name(name: &str) -> bool {
 pub(super) const HIDDEN_PREFIX: &str = "__window_";
 
 /// Calls `f` on every expression of `node`, leaving nested queries to their own SELECT.
-fn visit_own_expressions<N: Visit>(
+pub(super) fn visit_own_expressions<N: Visit>(
     node: &N,
     f: impl FnMut(&Expr) -> ControlFlow<()>,
 ) -> ControlFlow<()> {

@@ -4,6 +4,7 @@ use super::aggregate::projection_col_name;
 use super::expand::is_expansion;
 use super::parsed::ParsedStatement;
 use super::value::Value;
+use super::window::visit_own_expressions;
 use crate::MqdbError;
 use sqlparser::ast::{
     Expr, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, InTarget,
@@ -230,7 +231,16 @@ pub(super) fn null_safe_operands(expr: &Expr) -> Option<Vec<&Expr>> {
         | Expr::IsUnknown(e)
         | Expr::IsNotUnknown(e) => vec![e],
         Expr::IsDistinctFrom(a, b) | Expr::IsNotDistinctFrom(a, b) => vec![a, b],
-        Expr::ILike { expr, pattern, .. } => vec![expr, pattern],
+        Expr::ILike {
+            expr,
+            pattern,
+            escape_char,
+            ..
+        } => [expr, pattern]
+            .into_iter()
+            .chain(escape_char)
+            .map(|e| &**e)
+            .collect(),
         _ => return None,
     })
 }
@@ -263,7 +273,7 @@ pub(super) fn map_null_safe_operands<E>(
                 any: *any,
                 expr,
                 pattern: b(pattern)?,
-                escape_char: escape_char.clone(),
+                escape_char: escape_char.as_ref().map(|e| b(e)).transpose()?,
             })
         }),
         _ => return None,
@@ -294,7 +304,8 @@ struct Scope {
     /// `None` when some `FROM` item's columns are unknown.
     columns: Option<Vec<String>>,
     ctes: Vec<String>,
-    /// Addresses of the `ORDER BY` names that refer to the subquery's own output.
+    /// Addresses of the `ORDER BY` and `QUALIFY` names that refer to the
+    /// subquery's own output.
     output_refs: Vec<usize>,
     expansions: Vec<Preceding>,
 }
@@ -496,13 +507,42 @@ pub(super) fn output_names(query: &Query) -> Option<Vec<String>> {
     Some(names)
 }
 
-/// Addresses of the names in `query`'s own `ORDER BY` that mean an output
-/// column: a bare alias, or any output name after a set operation.
+/// Adds the addresses of the names in each `QUALIFY` of `body` that are aliases
+/// of its own `SELECT`. Nested queries follow their own scopes.
+fn qualify_refs(body: &SetExpr, refs: &mut Vec<usize>) {
+    match body {
+        SetExpr::Select(select) => {
+            let aliases: Vec<String> = select
+                .projection
+                .iter()
+                .filter_map(explicit_alias)
+                .collect();
+            let _ = visit_own_expressions(&select.qualify, |e: &Expr| {
+                if let Expr::Identifier(i) = e
+                    && column_known(&aliases, &i.value)
+                {
+                    refs.push(std::ptr::from_ref(e).addr());
+                }
+                ControlFlow::<()>::Continue(())
+            });
+        }
+        SetExpr::SetOperation { left, right, .. } => {
+            qualify_refs(left, refs);
+            qualify_refs(right, refs);
+        }
+        _ => {}
+    }
+}
+
+/// Addresses of the names in `query`'s own `ORDER BY` and `QUALIFY` that mean an
+/// output column: a bare alias, or any output name after a set operation.
 fn output_refs(query: &Query) -> Vec<usize> {
-    let Some(OrderByKind::Expressions(keys)) = query.order_by.as_ref().map(|o| &o.kind) else {
-        return Vec::new();
-    };
     let mut refs = Vec::new();
+    qualify_refs(&query.body, &mut refs);
+
+    let Some(OrderByKind::Expressions(keys)) = query.order_by.as_ref().map(|o| &o.kind) else {
+        return refs;
+    };
 
     match query.body.as_ref() {
         SetExpr::Select(select) => {
@@ -634,9 +674,15 @@ pub(super) fn collect_subqueries<'e>(expr: &'e Expr, out: &mut Vec<&'e Query>) {
             }
             else_result.iter().for_each(|e| collect_subqueries(e, out));
         }
-        Expr::Like { expr, pattern, .. } => {
+        Expr::Like {
+            expr,
+            pattern,
+            escape_char,
+            ..
+        } => {
             collect_subqueries(expr, out);
             collect_subqueries(pattern, out);
+            escape_char.iter().for_each(|e| collect_subqueries(e, out));
         }
         Expr::In {
             expr,

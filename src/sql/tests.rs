@@ -23,6 +23,7 @@ mod operators;
 mod planner;
 mod pruning;
 mod pushdown;
+mod qualify_subqueries;
 mod review_findings;
 mod scalar_robustness;
 mod select;
