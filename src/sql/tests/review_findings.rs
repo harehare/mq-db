@@ -491,6 +491,13 @@ fn pruned_scan_keeps_its_columns(#[case] table: &str) {
 #[case("CAST('1e3' AS DECIMAL(6, 1))", "1000")]
 #[case("CAST('0.004' AS DECIMAL(2, 2))", "0")]
 #[case("CAST(1250 AS DECIMAL(2, -2))", "1300")]
+#[case("CAST('9007199254740993' AS DECIMAL(18, 2))", "9007199254740993")]
+#[case("CAST('1.004999999999999999e0' AS DECIMAL(4, 2))", "1")]
+#[case("CAST('100.5E-2' AS DECIMAL(4, 2))", "1.01")]
+#[case("CAST('1e999999999999999999999' AS DECIMAL(10, 2))", "NULL")]
+#[case("CAST('1e-999999999999999999999' AS DECIMAL(10, 2))", "0")]
+#[case("CAST('0e999999999' AS DECIMAL(10, 2))", "0")]
+#[case(r#"json_extract('{"say \"hi\" now":1}', 'say "hi" now')"#, "1")]
 #[case(
     "CAST('2024-01-02 03:04:05.125' AS TIMESTAMP(3))",
     "2024-01-02 03:04:05.125"
@@ -529,4 +536,65 @@ fn piped_csv_subquery_binds_outer_columns(#[case] csv: &str, #[case] expected: &
     );
 
     assert_eq!(query(&sql), [[expected]], "{csv}");
+}
+
+#[rstest]
+#[case("SELECT 1 FROM (SELECT * FROM missing) AS t")]
+#[case("WITH c AS (SELECT * FROM missing) SELECT 1 FROM c")]
+#[case("SELECT 1 FROM blocks UNION SELECT 1 FROM missing")]
+fn a_header_only_csv_still_reports_missing_tables(#[case] subquery: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("headers.csv");
+    std::fs::write(&path, "id\n").unwrap();
+    let store = DocumentStore::new();
+    let err = SqlEngine::new(&store)
+        .unwrap()
+        .execute(&format!(
+            "SELECT 1 FROM read_csv('{}') WHERE EXISTS ({subquery})",
+            path.display()
+        ))
+        .unwrap_err();
+
+    assert!(err.to_string().contains("unknown table: missing"), "{err}");
+}
+
+#[cfg(unix)]
+#[rstest]
+#[case(
+    "SELECT (SELECT count(*) FROM read_csv('{inner}') d WHERE d.id = o.id) FROM read_csv('{outer}') o LIMIT 1"
+)]
+#[case(
+    "SELECT (SELECT count(*) FROM read_csv('{inner}') WHERE id = 1) FROM read_csv('{outer}') o LIMIT 1"
+)]
+#[case(
+    "SELECT (SELECT count(*) FROM read_csv('{inner}') d WHERE d.id = o.id) FROM (SELECT * FROM read_csv('{outer}')) o LIMIT 1"
+)]
+fn piped_outer_rows_are_read_before_the_subquery_pipe(#[case] sql: &str) {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+
+    let (outer, mut outer_writer) = std::io::pipe().unwrap();
+    let (inner, mut inner_writer) = std::io::pipe().unwrap();
+    let sql = sql
+        .replace("{outer}", &format!("/dev/fd/{}", outer.as_raw_fd()))
+        .replace("{inner}", &format!("/dev/fd/{}", inner.as_raw_fd()));
+    // More than a pipe buffers, so the inner one is written only once it's read.
+    let producer = std::thread::spawn(move || {
+        let rows = "1\n".repeat(200_000);
+        write!(outer_writer, "id\n{rows}").unwrap();
+        drop(outer_writer);
+        inner_writer.write_all(b"id\n1\n").unwrap();
+    });
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _readers = (outer, inner);
+        sender.send(query(&sql)).unwrap();
+    });
+
+    let out = receiver
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the query blocked on the subquery pipe");
+
+    assert_eq!(out, [["1"]]);
+    producer.join().unwrap();
 }

@@ -269,6 +269,16 @@ fn read_text(path: &str) -> Result<Rc<str>, String> {
     })
 }
 
+/// Reads and keeps the pipe a `read_csv(..)` or `read_json(..)` names, if any.
+pub(super) fn buffer_pipe(function: &str, args: &TableFunctionArgs) {
+    if let Ok(path) = table_function_path_arg(function, args)
+        && std::fs::metadata(&path).is_ok_and(|m| !m.is_file())
+    {
+        // A failure is kept too, and reported by the scan.
+        let _ = read_text(&path);
+    }
+}
+
 /// The first record of `reader`.
 fn read_header(mut reader: impl BufRead) -> Option<Vec<String>> {
     let mut header = String::new();
@@ -343,8 +353,8 @@ fn json_to_value(v: &serde_json::Value) -> Value {
 }
 
 fn read_json_rows(path: &str, prefix: &str) -> Result<Vec<Row>, MqdbError> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| MqdbError::SqlExec(format!("read_json('{path}'): {e}")))?;
+    let text =
+        read_text(path).map_err(|e| MqdbError::SqlExec(format!("read_json('{path}'): {e}")))?;
 
     let mut columns: Vec<String> = Vec::new();
     let mut objects: Vec<serde_json::Map<String, serde_json::Value>> = Vec::new();

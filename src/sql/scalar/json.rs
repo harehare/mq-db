@@ -133,7 +133,7 @@ fn parse_path(path: &str) -> Option<Vec<PathStep>> {
         } else {
             let (key, tail) = rest.split_at(rest.find(['.', '[']).unwrap_or(rest.len()));
 
-            if key.is_empty() || key.contains('"') {
+            if key.is_empty() {
                 return None;
             }
 

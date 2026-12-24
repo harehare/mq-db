@@ -14,7 +14,7 @@ use super::compiled::{CompiledExpr, eval_const, eval_once};
 use super::compiled::{in_values, retain_matching};
 use super::engine::SqlEngine;
 use super::expand::{expanded_columns, is_expansion};
-use super::external::{csv_columns, table_factor_ident};
+use super::external::{buffer_pipe, csv_columns, table_factor_ident};
 use super::fts::{
     Bm25CorpusScope, QUERY_HAS_BM25, TableBm25Scope, TableTokenizersScope, TokenizerScope,
 };
@@ -759,6 +759,8 @@ impl<'a> SqlEngine<'a> {
         limit: Option<&Expr>,
         offset: Option<&Expr>,
     ) -> Result<QueryOutput, MqdbError> {
+        self.buffer_outer_pipes(select, order_by);
+
         if let Some(resolved) = self.resolve_projection_subqueries(select)? {
             return self.exec_select_inner(&resolved, order_by, limit, offset);
         }
@@ -990,6 +992,53 @@ impl<'a> SqlEngine<'a> {
             self.project_and_aggregate(select, rows, order_by, limit, offset, known_columns)?;
         timer.finish("project", out.rows.len() as u64, String::new);
         Ok(out)
+    }
+
+    /// Reads the pipes in `FROM` before a subquery in the SELECT list, `HAVING`
+    /// or `ORDER BY` opens its own, so a producer writing the outer one first
+    /// doesn't block.
+    fn buffer_outer_pipes(&self, select: &Select, order_by: &Option<sqlparser::ast::OrderBy>) {
+        struct Buffer<'e, 's>(&'e SqlEngine<'s>);
+
+        impl Visitor for Buffer<'_, '_> {
+            type Break = ();
+
+            fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+                if let TableFactor::Table {
+                    name,
+                    args: Some(args),
+                    ..
+                } = factor
+                {
+                    let function = match TableFunction::of(name) {
+                        Some(TableFunction::ReadCsv) => "read_csv",
+                        Some(TableFunction::ReadJson) => "read_json",
+                        _ => return ControlFlow::Continue(()),
+                    };
+
+                    if self.0.check_files_allowed(function).is_ok() {
+                        buffer_pipe(function, args);
+                    }
+                }
+
+                ControlFlow::Continue(())
+            }
+        }
+
+        let sorts = matches!(
+            order_by.as_ref().map(|ob| &ob.kind),
+            Some(OrderByKind::Expressions(keys)) if keys.iter().any(|k| expr_has_subquery(&k.expr))
+        );
+        let projects = select
+            .projection
+            .iter()
+            .filter_map(projected_expr)
+            .chain(&select.having)
+            .any(expr_has_subquery);
+
+        if sorts || projects {
+            let _ = select.from.visit(&mut Buffer(self));
+        }
     }
 
     /// `select` with each uncorrelated subquery in its SELECT list and `HAVING`
@@ -1675,7 +1724,8 @@ impl<'a> SqlEngine<'a> {
             .any(|q| self.correlate_subquery(q, Some(sample)) != *q)
     }
 
-    /// Errors on an unknown table name in `query` or its WHERE subqueries.
+    /// Errors on an unknown table name in `query`, its CTEs, derived tables or
+    /// subqueries.
     fn check_query_relations(
         &self,
         query: &Query,
@@ -1684,19 +1734,39 @@ impl<'a> SqlEngine<'a> {
         let before = ctes.len();
 
         if let Some(with) = &query.with {
-            ctes.extend(
-                with.cte_tables
-                    .iter()
-                    .map(|c| c.alias.name.value.to_lowercase()),
-            );
+            for cte in &with.cte_tables {
+                let name = cte.alias.name.value.to_lowercase();
+
+                // Only a recursive CTE can name itself.
+                if with.recursive {
+                    ctes.push(name.clone());
+                    self.check_query_relations(&cte.query, ctes)?;
+                } else {
+                    self.check_query_relations(&cte.query, ctes)?;
+                    ctes.push(name);
+                }
+            }
         }
 
-        let result = match query.body.as_ref() {
-            SetExpr::Select(select) => self.check_select_relations(select, ctes),
-            _ => Ok(()),
-        };
+        let result = self.check_body_relations(&query.body, ctes);
         ctes.truncate(before);
         result
+    }
+
+    fn check_body_relations(
+        &self,
+        body: &SetExpr,
+        ctes: &mut Vec<String>,
+    ) -> Result<(), MqdbError> {
+        match body {
+            SetExpr::Select(select) => self.check_select_relations(select, ctes),
+            SetExpr::SetOperation { left, right, .. } => {
+                self.check_body_relations(left, ctes)?;
+                self.check_body_relations(right, ctes)
+            }
+            SetExpr::Query(query) => self.check_query_relations(query, ctes),
+            _ => Ok(()),
+        }
     }
 
     fn check_select_relations(
@@ -1708,6 +1778,10 @@ impl<'a> SqlEngine<'a> {
             let factors =
                 std::iter::once(&twj.relation).chain(twj.joins.iter().map(|j| &j.relation));
             for factor in factors {
+                if let TableFactor::Derived { subquery, .. } = factor {
+                    self.check_query_relations(subquery, ctes)?;
+                }
+
                 let TableFactor::Table {
                     name, args: None, ..
                 } = factor
@@ -1736,13 +1810,15 @@ impl<'a> SqlEngine<'a> {
             }
         }
 
-        if let Some(where_expr) = &select.selection {
-            let mut nested = Vec::new();
-            collect_subqueries(where_expr, &mut nested);
+        let mut nested = Vec::new();
+        let exprs = select.projection.iter().filter_map(projected_expr);
 
-            for q in nested {
-                self.check_query_relations(q, ctes)?;
-            }
+        for e in exprs.chain(&select.selection).chain(&select.having) {
+            collect_subqueries(e, &mut nested);
+        }
+
+        for q in nested {
+            self.check_query_relations(q, ctes)?;
         }
 
         Ok(())

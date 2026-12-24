@@ -346,14 +346,31 @@ pub(super) fn numeric(v: Value) -> Value {
 /// `v` as `DECIMAL(precision, scale)`, rounded half away from zero on its
 /// decimal digits, or `NULL` if it does not fit.
 pub(super) fn cast_decimal(v: &Value, precision: u64, scale: i64) -> Value {
-    fn split(text: &str) -> Option<(bool, &str, &str)> {
-        let negative = text.starts_with('-');
-        let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
-        let (int, frac) = digits.split_once('.').unwrap_or((digits, ""));
+    /// Sign, integer digits, fraction digits and exponent.
+    fn split(text: &str) -> Option<(bool, &str, &str, i64)> {
         let all_digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+        let (mantissa, exponent) = match text.split_once(['e', 'E']) {
+            Some((mantissa, e)) => {
+                let digits = e.strip_prefix(['-', '+']).unwrap_or(e);
+
+                if digits.is_empty() || !all_digits(digits) {
+                    return None;
+                }
+
+                // Capped far past any value that fits, so it can't overflow.
+                let size = digits.bytes().fold(0i64, |n, d| {
+                    (n * 10 + i64::from(d - b'0')).min(1_000_000_000_000)
+                });
+                (mantissa, if e.starts_with('-') { -size } else { size })
+            }
+            None => (text, 0),
+        };
+        let negative = mantissa.starts_with('-');
+        let digits = mantissa.strip_prefix(['-', '+']).unwrap_or(mantissa);
+        let (int, frac) = digits.split_once('.').unwrap_or((digits, ""));
 
         (all_digits(int) && all_digits(frac) && !(int.is_empty() && frac.is_empty()))
-            .then_some((negative, int, frac))
+            .then_some((negative, int, frac, exponent))
     }
 
     // Text is read as written; a float by its shortest form, as a literal was.
@@ -364,16 +381,21 @@ pub(super) fn cast_decimal(v: &Value, precision: u64, scale: i64) -> Value {
             _ => return Value::Null,
         },
     };
-    let Some((negative, int, frac)) = split(&text) else {
+    let Some((negative, int, frac, exponent)) = split(&text) else {
         return Value::Null;
     };
     let scale = scale.clamp(-400, 400);
     let mut digits: Vec<u8> = int.bytes().chain(frac.bytes()).collect();
+    let zeros = digits.iter().take_while(|&&d| d == b'0').count();
+    digits.drain(..zeros);
     // How many of the digits are kept.
-    let keep = int.len() as i64 + scale;
+    let keep = int.len() as i64 - zeros as i64 + exponent + scale;
 
-    if keep < 0 {
+    if keep < 0 || digits.is_empty() {
         digits.clear();
+    } else if keep as u64 > precision.min(800) {
+        // Too long, and not worth padding out: no float is this large.
+        return Value::Null;
     } else {
         let keep = keep as usize;
         let round_up = digits.get(keep).is_some_and(|&d| d >= b'5');
@@ -400,8 +422,10 @@ pub(super) fn cast_decimal(v: &Value, precision: u64, scale: i64) -> Value {
         return Value::Null;
     }
 
-    if matches!(v, Value::Int(_)) && scale >= 0 {
-        return v.clone();
+    if scale >= 0
+        && let n @ Value::Int(_) = numeric(v.clone())
+    {
+        return n;
     }
 
     let sign = if negative && !digits.is_empty() {
@@ -415,7 +439,7 @@ pub(super) fn cast_decimal(v: &Value, precision: u64, scale: i64) -> Value {
         std::str::from_utf8(digits).unwrap_or("0")
     };
     let number = format!("{sign}{unscaled}e{}", -scale);
-    let Ok(float) = number.parse::<f64>() else {
+    let Some(float) = number.parse::<f64>().ok().filter(|f| f.is_finite()) else {
         return Value::Null;
     };
 
