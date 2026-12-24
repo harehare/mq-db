@@ -23,3 +23,31 @@ fn test_sql_join_custom_table_text_key_to_block_id() {
         vec![vec!["beta".to_string()], vec!["One".to_string()]]
     );
 }
+
+#[test]
+fn a_limited_equijoin_with_a_scalar_subquery_stays_under_the_row_cap() {
+    let store = DocumentStore::new();
+    let setup = SqlEngine::new(&store).unwrap();
+    let rows = vec!["(1)"; 50].join(",");
+
+    for table in ["a", "b"] {
+        setup
+            .execute(&format!("CREATE TABLE {table} (k INTEGER)"))
+            .unwrap();
+        setup
+            .execute(&format!("INSERT INTO {table} VALUES {rows}"))
+            .unwrap();
+    }
+
+    let capped = SqlEngine::new(&store)
+        .unwrap()
+        .with_limits(crate::QueryLimits {
+            max_intermediate_rows: Some(100),
+            ..Default::default()
+        });
+    let out = capped
+        .execute("SELECT a.k, (SELECT 2) FROM a JOIN b ON a.k = b.k LIMIT 1")
+        .unwrap();
+
+    assert_eq!(out.rows, [[Value::Int(1), Value::Int(2)]]);
+}

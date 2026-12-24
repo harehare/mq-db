@@ -42,7 +42,7 @@ use sqlparser::ast::{
     FunctionArguments, Ident, InTarget, JoinConstraint, JoinOperator, LimitClause, OrderByExpr,
     OrderByKind, Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier, Statement,
     TableFactor, TableWithJoins, Value as SqlValue, Values, Visit, VisitMut, Visitor, VisitorMut,
-    visit_expressions_mut,
+    visit_expressions, visit_expressions_mut,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
@@ -190,6 +190,7 @@ fn has_select_subquery(select: &Select, order_by: &Option<sqlparser::ast::OrderB
             .iter()
             .filter_map(projected_expr)
             .chain(&select.having)
+            .chain(&select.qualify)
             .any(expr_has_subquery)
 }
 
@@ -1022,17 +1023,17 @@ impl<'a> SqlEngine<'a> {
     }
 
     /// Whether materialising `from` may read a file: it holds more than base
-    /// tables, or a join, whose `ON` may run a subquery.
+    /// tables, or an `ON` that runs a subquery.
     fn may_read_pipes(&self, from: &[TableWithJoins]) -> bool {
-        from.iter().any(|twj| {
+        let is_local_table = |factor: &TableFactor| {
             let TableFactor::Table {
                 name, args: None, ..
-            } = &twj.relation
+            } = factor
             else {
-                return true;
+                return false;
             };
             let [ident] = name.0.as_slice() else {
-                return true;
+                return false;
             };
             let table = ident_value(ident).to_lowercase();
             let is_cte = self
@@ -1041,12 +1042,26 @@ impl<'a> SqlEngine<'a> {
                 .iter()
                 .any(|scope| scope.contains_key(&table));
 
-            !twj.joins.is_empty()
-                || (!is_cte && self.store.views.read().unwrap().contains_key(&table))
+            is_cte || !self.store.views.read().unwrap().contains_key(&table)
+        };
+
+        from.iter().any(|twj| {
+            !is_local_table(&twj.relation)
+                || twj.joins.iter().any(|join| {
+                    !is_local_table(&join.relation)
+                        || visit_expressions(&join.join_operator, |e| {
+                            if expr_has_subquery(e) {
+                                ControlFlow::Break(())
+                            } else {
+                                ControlFlow::Continue(())
+                            }
+                        })
+                        .is_break()
+                })
         })
     }
 
-    /// The SELECT list, `HAVING` and `ORDER BY` with uncorrelated subqueries
+    /// The SELECT list, `HAVING`, `QUALIFY` and `ORDER BY` with uncorrelated subqueries
     /// replaced by their values, or `None` when there are none.
     #[allow(clippy::type_complexity)]
     fn resolve_uncorrelated(
@@ -1066,8 +1081,8 @@ impl<'a> SqlEngine<'a> {
         }))
     }
 
-    /// `select` with each uncorrelated subquery in its SELECT list and `HAVING`
-    /// replaced by its value, or `None` when there are none. Correlated ones are
+    /// `select` with each uncorrelated subquery in its SELECT list, `HAVING` and
+    /// `QUALIFY` replaced by its value, or `None` when there are none. Correlated ones are
     /// left for [`bind_row_subqueries`](Self::bind_row_subqueries).
     fn resolve_projection_subqueries(&self, select: &Select) -> Result<Option<Select>, MqdbError> {
         let in_projection = select.projection.iter().any(|item| match item {
@@ -1078,7 +1093,9 @@ impl<'a> SqlEngine<'a> {
         });
         let in_having = select.having.as_ref().is_some_and(expr_has_subquery);
 
-        if !in_projection && !in_having {
+        let in_qualify = select.qualify.as_ref().is_some_and(expr_has_subquery);
+
+        if !in_projection && !in_having && !in_qualify {
             return Ok(None);
         }
 
@@ -1101,8 +1118,21 @@ impl<'a> SqlEngine<'a> {
             ));
         }
 
+        // Nothing binds these per row, and unresolved ones would match no row.
+        if select.qualify.as_ref().is_some_and(correlated) {
+            return Err(MqdbError::SqlExec(
+                "unsupported: a correlated subquery in QUALIFY".into(),
+            ));
+        }
+
         let mut changed = false;
         let mut resolved = select.clone();
+        if let Some(qualify) = &mut resolved.qualify
+            && in_qualify
+        {
+            *qualify = self.resolve_subqueries(qualify, None)?;
+            changed = true;
+        }
         if let Some(having) = &mut resolved.having
             && in_having
         {
@@ -1838,7 +1868,9 @@ impl<'a> SqlEngine<'a> {
         let mut nested = Vec::new();
         let exprs = select.projection.iter().filter_map(projected_expr);
 
-        for e in exprs.chain(&select.selection).chain(&select.having) {
+        let clauses = [&select.selection, &select.having, &select.qualify];
+
+        for e in exprs.chain(clauses.into_iter().flatten()) {
             collect_subqueries(e, &mut nested);
         }
 

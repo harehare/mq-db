@@ -11,8 +11,8 @@ use crate::MqdbError;
 use rustc_hash::FxHashMap;
 use sqlparser::ast::{
     Expr, Function, FunctionArg, FunctionArgExpr, Ident, NamedWindowExpr, OrderBy, OrderByExpr,
-    Select, SelectItem, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowSpec, WindowType,
-    visit_expressions, visit_expressions_mut,
+    Query, Select, SelectItem, Visit, Visitor, WindowFrame, WindowFrameBound, WindowFrameUnits,
+    WindowSpec, WindowType, visit_expressions_mut,
 };
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -42,6 +42,41 @@ pub(super) fn is_window_aggregate_name(name: &str) -> bool {
 
 pub(super) const HIDDEN_PREFIX: &str = "__window_";
 
+/// Calls `f` on every expression of `node`, leaving nested queries to their own SELECT.
+fn visit_own_expressions<N: Visit>(
+    node: &N,
+    f: impl FnMut(&Expr) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    struct Own<F> {
+        depth: usize,
+        f: F,
+    }
+
+    impl<F: FnMut(&Expr) -> ControlFlow<()>> Visitor for Own<F> {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            self.depth += 1;
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            self.depth -= 1;
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+            if self.depth == 0 {
+                (self.f)(e)
+            } else {
+                ControlFlow::Continue(())
+            }
+        }
+    }
+
+    node.visit(&mut Own { depth: 0, f })
+}
+
 pub(super) fn has_window_or_qualify(select: &Select, order_by: &Option<OrderBy>) -> bool {
     if select.qualify.is_some() {
         return true;
@@ -54,8 +89,8 @@ pub(super) fn has_window_or_qualify(select: &Select, order_by: &Option<OrderBy>)
             ControlFlow::Continue(())
         }
     };
-    visit_expressions(&select.projection, is_window).is_break()
-        || visit_expressions(order_by, is_window).is_break()
+    visit_own_expressions(&select.projection, is_window).is_break()
+        || visit_own_expressions(order_by, is_window).is_break()
 }
 
 /// Rewritten SELECT, ORDER BY, rows and the schema they resolve against.

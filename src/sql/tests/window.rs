@@ -136,3 +136,54 @@ fn window_order_by_alias_on_empty_declared_table() {
         .unwrap();
     assert!(out.text_rows().is_empty());
 }
+
+#[rstest::rstest]
+#[case::select_list("SELECT count(*), (SELECT row_number() OVER ()) FROM (VALUES (1), (2)) d")]
+#[case::order_by(
+    "SELECT count(*), 1 FROM (VALUES (1), (2)) d ORDER BY (SELECT row_number() OVER ())"
+)]
+fn a_window_inside_a_subquery_leaves_the_outer_aggregate_alone(#[case] sql: &str) {
+    let store = DocumentStore::new();
+    let rows = SqlEngine::new(&store).unwrap().execute(sql).unwrap().rows;
+
+    assert_eq!(rows, [[Value::Int(2), Value::Int(1)]]);
+}
+
+#[rstest::rstest]
+#[case::in_list("d.column1 IN (SELECT 1)")]
+#[case::scalar("d.column1 = (SELECT 1)")]
+#[case::exists("d.column1 = 1 AND EXISTS (SELECT 1)")]
+#[case::window_in_subquery("d.column1 IN (SELECT row_number() OVER ())")]
+#[case::window_on_the_left("row_number() OVER (ORDER BY d.column1) IN (SELECT 1)")]
+fn qualify_evaluates_uncorrelated_subqueries(#[case] predicate: &str) {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+
+    for from in ["(VALUES (1), (2)) d", "t d"] {
+        engine
+            .execute("CREATE TABLE IF NOT EXISTS t (column1 INTEGER)")
+            .unwrap();
+        engine.execute("DELETE FROM t").unwrap();
+        engine.execute("INSERT INTO t VALUES (1), (2)").unwrap();
+        let sql = format!("SELECT d.column1 FROM {from} QUALIFY {predicate}");
+
+        assert_eq!(
+            engine.execute(&sql).unwrap().rows,
+            [[Value::Int(1)]],
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn a_correlated_subquery_in_qualify_is_rejected() {
+    let store = DocumentStore::new();
+    let sql = "SELECT d.column1 FROM (VALUES (1), (2)) d \
+               QUALIFY d.column1 IN (SELECT d.column1)";
+    let error = SqlEngine::new(&store).unwrap().execute(sql).unwrap_err();
+
+    assert!(
+        error.to_string().contains("correlated subquery in QUALIFY"),
+        "{error}"
+    );
+}
