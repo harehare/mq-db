@@ -411,3 +411,122 @@ fn subqueries_resolve_names_from_the_nearest_scope(#[case] sql: &str, #[case] ex
 
     assert_eq!(rows(&mut store, sql), expected, "{sql}");
 }
+
+fn query(sql: &str) -> Vec<Vec<String>> {
+    SqlEngine::new(&make_store())
+        .unwrap()
+        .execute(sql)
+        .unwrap_or_else(|e| panic!("{sql}: {e}"))
+        .text_rows()
+}
+
+#[rstest]
+#[case(
+    "SELECT b.id FROM blocks b WHERE b.document_id = 999 \
+     AND EXISTS (SELECT 1 FROM documents d WHERE d.id = b.document_id)"
+)]
+#[case(
+    "SELECT b.id FROM blocks b WHERE b.document_id = 999 \
+     AND EXISTS (SELECT 1 FROM documents d WHERE d.id = b.document_id) ORDER BY b.id"
+)]
+#[case(
+    "SELECT d.id FROM documents d WHERE d.id = 999 \
+     AND EXISTS (SELECT 1 FROM blocks b WHERE b.document_id = d.id)"
+)]
+#[case(
+    "WITH c AS (SELECT * FROM documents WHERE id = 999) SELECT * FROM c \
+     WHERE EXISTS (SELECT 1 FROM blocks b WHERE b.document_id = c.id)"
+)]
+fn correlated_filter_over_no_rows(#[case] sql: &str) {
+    assert!(query(sql).is_empty(), "{sql}");
+}
+
+#[rstest]
+#[case("documents")]
+#[case("links")]
+fn pruned_scan_keeps_its_columns(#[case] table: &str) {
+    let key = if table == "links" {
+        "document_id"
+    } else {
+        "id"
+    };
+    let engine_store = make_store();
+    let engine = SqlEngine::new(&engine_store).unwrap();
+    let columns = |filter: &str| {
+        engine
+            .execute(&format!("SELECT * FROM {table} {filter}"))
+            .unwrap()
+            .columns
+    };
+
+    assert_eq!(columns(&format!("WHERE {key} = 999")), columns(""));
+}
+
+#[rstest]
+#[case(
+    r#"json_remove('{"a.b":1,"a":{"b":2}}', '$."a.b"')"#,
+    r#"{"a":{"b":2}}"#
+)]
+#[case(r#"json_extract('{"a.b":1,"a":{"b":2}}', '$."a.b"')"#, "1")]
+#[case(r#"json_set('{}', '$."a[0].b"', 1)"#, r#"{"a[0].b":1}"#)]
+#[case(r#"json_remove('{"a":1}', '$."a')"#, "NULL")]
+#[case(r#"json_remove('{"a":1}', '$..a')"#, "NULL")]
+#[case(
+    "(SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY x) \
+     FROM (VALUES ('alpha'), ('gamma'), ('beta')) AS t(x))",
+    "beta"
+)]
+#[case(
+    "(SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY x) \
+     FROM (VALUES (9007199254740993)) AS t(x))",
+    "9007199254740993"
+)]
+#[case("CAST('1.005' AS DECIMAL(4, 2))", "1.01")]
+#[case("CAST(1.005 AS DECIMAL(4, 2))", "1.01")]
+#[case("CAST('-1.005' AS DECIMAL(4, 2))", "-1.01")]
+#[case("CAST('99.99' AS DECIMAL(4, 2))", "99.99")]
+#[case("CAST('99.995' AS DECIMAL(4, 2))", "NULL")]
+#[case("CAST('100' AS DECIMAL(4, 2))", "NULL")]
+#[case("CAST(100 AS DECIMAL(2))", "NULL")]
+#[case("CAST('1e3' AS DECIMAL(6, 1))", "1000")]
+#[case("CAST('0.004' AS DECIMAL(2, 2))", "0")]
+#[case("CAST(1250 AS DECIMAL(2, -2))", "1300")]
+#[case(
+    "CAST('2024-01-02 03:04:05.125' AS TIMESTAMP(3))",
+    "2024-01-02 03:04:05.125"
+)]
+#[case(
+    "CAST('2024-01-02T03:04:05.125Z' AS TIMESTAMP)",
+    "2024-01-02 03:04:05.125"
+)]
+#[case(
+    "CAST('2024-01-02 03:04:05.125' AS TIMESTAMP(1))",
+    "2024-01-02 03:04:05.1"
+)]
+#[case(
+    "CAST('2024-01-02 03:04:05.125' AS TIMESTAMP(0))",
+    "2024-01-02 03:04:05"
+)]
+fn exact_values(#[case] expr: &str, #[case] expected: &str) {
+    assert_eq!(query(&format!("SELECT {expr}"))[0][0], expected, "{expr}");
+}
+
+#[cfg(unix)]
+#[rstest]
+#[case("title\nFrom pipe\n", "7")]
+#[case("x\nfrom csv\n", "from csv")]
+fn piped_csv_subquery_binds_outer_columns(#[case] csv: &str, #[case] expected: &str) {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    writer.write_all(csv.as_bytes()).unwrap();
+    drop(writer);
+
+    let sql = format!(
+        "SELECT (SELECT x FROM read_csv('/dev/fd/{}')) FROM (VALUES (7)) AS r(x)",
+        reader.as_raw_fd()
+    );
+
+    assert_eq!(query(&sql), [[expected]], "{csv}");
+}

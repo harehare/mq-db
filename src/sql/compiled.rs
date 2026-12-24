@@ -4,7 +4,7 @@
 use super::aggregate::is_aggregate_name;
 use super::analysis::collect_column_names;
 use super::datetime::IntervalSpan;
-use super::datetime::{eval_date, eval_datetime, extract_value};
+use super::datetime::{cast_datetime, eval_date, extract_value};
 use super::fts::{Bm25CorpusScope, QUERY_TABLE_BM25, QUERY_TABLE_TOKENIZERS, TokenizerScope};
 use super::function::{function_arg_exprs, function_name};
 use super::limits;
@@ -12,7 +12,7 @@ use super::limits::join_within_limit;
 use super::pattern::{LikePattern, compile_regex, similar_to_regex};
 use super::scalar::{ScalarFn, json_arrow, round_to_scale, scalar_function};
 use super::value::{JoinKey, Row, Value, numeric, resolve_column, value_join_key};
-use super::value::{eval_sql_value, float_to_i64};
+use super::value::{cast_decimal, eval_sql_value, float_to_i64};
 use rustc_hash::FxHashSet;
 use sqlparser::ast::{
     BinaryOperator, CeilFloorKind, DataType, DateTimeField, ExactNumberInfo, Expr, Function,
@@ -859,24 +859,23 @@ fn eval_cast(v: Value, ty: &DataType) -> Value {
             _ => Value::Null,
         },
         DataType::Numeric(info) | DataType::Decimal(info) | DataType::Dec(info) => {
-            let scale = match info {
-                ExactNumberInfo::None => None,
-                ExactNumberInfo::Precision(_) => Some(0),
-                ExactNumberInfo::PrecisionAndScale(_, scale) => Some(*scale),
+            let (precision, scale) = match info {
+                ExactNumberInfo::None => {
+                    return match numeric(v) {
+                        n @ (Value::Int(_) | Value::Float(_)) => n,
+                        _ => Value::Null,
+                    };
+                }
+                ExactNumberInfo::Precision(precision) => (*precision, 0),
+                ExactNumberInfo::PrecisionAndScale(precision, scale) => (*precision, *scale),
             };
 
-            match (numeric(v), scale) {
-                (n @ (Value::Int(_) | Value::Float(_)), None) => n,
-                (n @ (Value::Int(_) | Value::Float(_)), Some(scale)) => {
-                    round_to_scale(&n, scale, f64::round)
-                }
-                _ => Value::Null,
-            }
+            cast_decimal(&v, precision, scale)
         }
         DataType::Date => v.as_str().map_or(Value::Null, eval_date),
-        DataType::Timestamp(..) | DataType::Datetime(_) => {
-            v.as_str().map_or(Value::Null, eval_datetime)
-        }
+        DataType::Timestamp(precision, _) | DataType::Datetime(precision) => v
+            .as_str()
+            .map_or(Value::Null, |s| cast_datetime(s, *precision)),
         DataType::Text
         | DataType::String(_)
         | DataType::Varchar(_)

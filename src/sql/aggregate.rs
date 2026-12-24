@@ -319,9 +319,15 @@ pub(super) fn percentile_fraction(f: &Function) -> Option<f64> {
     }
 }
 
-/// The value at `fraction` of the sorted values: with `disc` the first one that
-/// reaches it, else interpolated between two.
-fn percentile(values: &[f64], fraction: f64, desc: bool, disc: bool) -> Value {
+/// The position in `len` sorted values of the first one that reaches `fraction`.
+fn discrete_index(len: usize, fraction: f64) -> usize {
+    ((fraction * len as f64).ceil() as usize)
+        .saturating_sub(1)
+        .min(len - 1)
+}
+
+/// The value at `fraction` of the sorted values, interpolated between two.
+fn percentile_cont(values: &[f64], fraction: f64, desc: bool) -> Value {
     let mut sorted = values.to_vec();
     sorted.sort_by(f64::total_cmp);
 
@@ -332,16 +338,25 @@ fn percentile(values: &[f64], fraction: f64, desc: bool, disc: bool) -> Value {
     let Some(last) = sorted.len().checked_sub(1) else {
         return Value::Null;
     };
-
-    if disc {
-        let at = (fraction * sorted.len() as f64).ceil() as usize;
-        return Value::Float(sorted[at.saturating_sub(1).min(last)]);
-    }
-
     let at = fraction * last as f64;
     let (low, high) = (sorted[at.floor() as usize], sorted[at.ceil() as usize]);
 
     Value::Float(low + (high - low) * at.fract())
+}
+
+/// The first of the sorted values that reaches `fraction`, unchanged.
+fn percentile_disc(values: &[Value], fraction: f64, desc: bool) -> Value {
+    if values.is_empty() {
+        return Value::Null;
+    }
+
+    let mut sorted: Vec<&Value> = values.iter().collect();
+    sorted.sort_by(|a, b| {
+        let order = a.sort_cmp(b);
+        if desc { order.reverse() } else { order }
+    });
+
+    sorted[discrete_index(sorted.len(), fraction)].clone()
 }
 
 fn median(values: &[f64]) -> Value {
@@ -379,7 +394,11 @@ enum Acc {
         values: Vec<f64>,
         fraction: f64,
         desc: bool,
-        disc: bool,
+    },
+    DiscretePercentile {
+        values: Vec<Value>,
+        fraction: f64,
+        desc: bool,
     },
     CountIf(i64),
     // The value of the greatest or least non-`NULL` key so far.
@@ -439,12 +458,24 @@ impl Acc {
             AggKind::Array => Acc::Array(Vec::new()),
             AggKind::Object => Acc::Object(serde_json::Map::new()),
             AggKind::Median => Acc::Median(Vec::new()),
-            AggKind::Percentile { disc } => Acc::Percentile {
-                values: Vec::new(),
-                fraction: percentile_fraction(f).expect("checked before execution"),
-                desc: f.within_group.iter().any(|k| SortDir::new(k).is_desc()),
-                disc,
-            },
+            AggKind::Percentile { disc } => {
+                let fraction = percentile_fraction(f).expect("checked before execution");
+                let desc = f.within_group.iter().any(|k| SortDir::new(k).is_desc());
+
+                if disc {
+                    Acc::DiscretePercentile {
+                        values: Vec::new(),
+                        fraction,
+                        desc,
+                    }
+                } else {
+                    Acc::Percentile {
+                        values: Vec::new(),
+                        fraction,
+                        desc,
+                    }
+                }
+            }
             AggKind::CountIf => Acc::CountIf(0),
             AggKind::Extreme { max } => Acc::Extreme { max, best: None },
             AggKind::AnyValue => Acc::AnyValue(None),
@@ -497,6 +528,11 @@ impl Acc {
             Acc::Object(_) => {}
             Acc::Median(values) | Acc::Percentile { values, .. } => {
                 values.extend(numeric(v).as_f64());
+            }
+            Acc::DiscretePercentile { values, .. } => {
+                if !v.is_null() {
+                    values.push(v);
+                }
             }
             // Takes two arguments, through `push_pair`.
             Acc::Extreme { .. } => {}
@@ -624,8 +660,12 @@ impl Acc {
                 values,
                 fraction,
                 desc,
-                disc,
-            } => percentile(values, *fraction, *desc, *disc),
+            } => percentile_cont(values, *fraction, *desc),
+            Acc::DiscretePercentile {
+                values,
+                fraction,
+                desc,
+            } => percentile_disc(values, *fraction, *desc),
             Acc::CountIf(n) => Value::Int(*n),
             Acc::Extreme { best, .. } => best.as_ref().map_or(Value::Null, |(v, _)| v.clone()),
             Acc::AnyValue(seen) => seen.clone().unwrap_or(Value::Null),

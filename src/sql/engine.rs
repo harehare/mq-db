@@ -210,6 +210,7 @@ impl<'a> SqlEngine<'a> {
         // Reads too: memory may hold rows that a reopen would not.
         self.store.check_commit_certain()?;
         let _limit_scope = self.limits.map(LimitScope::enter);
+        let _file_scope = super::external::MarkdownQueryScope::enter();
         let _tokenizer_guard = TokenizerRestore(QUERY_TOKENIZER.with(std::cell::Cell::get));
         QUERY_TOKENIZER.with(|c| c.set(self.store.tokenizer()));
         let (stmt, facts) = match &parsed.kind {
@@ -225,7 +226,6 @@ impl<'a> SqlEngine<'a> {
         let prev_has_bm25 = QUERY_HAS_BM25.with(std::cell::Cell::get);
         QUERY_HAS_BM25.with(|c| c.set(facts.uses_bm25));
         let _bm25_guard = Bm25QueryScope(prev_has_bm25);
-        let _markdown_scope = super::external::MarkdownQueryScope::enter();
 
         let prev_needs = QUERY_NEEDS.with(std::cell::Cell::get);
         QUERY_NEEDS.with(|c| c.set(facts.needs));

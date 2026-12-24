@@ -343,6 +343,96 @@ pub(super) fn numeric(v: Value) -> Value {
     }
 }
 
+/// `v` as `DECIMAL(precision, scale)`, rounded half away from zero on its
+/// decimal digits, or `NULL` if it does not fit.
+pub(super) fn cast_decimal(v: &Value, precision: u64, scale: i64) -> Value {
+    fn split(text: &str) -> Option<(bool, &str, &str)> {
+        let negative = text.starts_with('-');
+        let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+        let (int, frac) = digits.split_once('.').unwrap_or((digits, ""));
+        let all_digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+
+        (all_digits(int) && all_digits(frac) && !(int.is_empty() && frac.is_empty()))
+            .then_some((negative, int, frac))
+    }
+
+    // Text is read as written; a float by its shortest form, as a literal was.
+    let text = match v {
+        Value::Str(s) if split(s.trim()).is_some() => s.trim().to_string(),
+        _ => match numeric(v.clone()) {
+            n @ (Value::Int(_) | Value::Float(_)) => n.display(),
+            _ => return Value::Null,
+        },
+    };
+    let Some((negative, int, frac)) = split(&text) else {
+        return Value::Null;
+    };
+    let scale = scale.clamp(-400, 400);
+    let mut digits: Vec<u8> = int.bytes().chain(frac.bytes()).collect();
+    // How many of the digits are kept.
+    let keep = int.len() as i64 + scale;
+
+    if keep < 0 {
+        digits.clear();
+    } else {
+        let keep = keep as usize;
+        let round_up = digits.get(keep).is_some_and(|&d| d >= b'5');
+        digits.resize(keep, b'0');
+
+        if round_up {
+            match digits.iter().rposition(|&d| d != b'9') {
+                Some(i) => {
+                    digits[i] += 1;
+                    digits[i + 1..].fill(b'0');
+                }
+                None => {
+                    digits.fill(b'0');
+                    digits.insert(0, b'1');
+                }
+            }
+        }
+    }
+
+    let start = digits.iter().position(|&d| d != b'0');
+    let digits = start.map_or(&[][..], |i| &digits[i..]);
+
+    if digits.len() as u64 > precision {
+        return Value::Null;
+    }
+
+    if matches!(v, Value::Int(_)) && scale >= 0 {
+        return v.clone();
+    }
+
+    let sign = if negative && !digits.is_empty() {
+        "-"
+    } else {
+        ""
+    };
+    let unscaled = if digits.is_empty() {
+        "0"
+    } else {
+        std::str::from_utf8(digits).unwrap_or("0")
+    };
+    let number = format!("{sign}{unscaled}e{}", -scale);
+    let Ok(float) = number.parse::<f64>() else {
+        return Value::Null;
+    };
+
+    if scale > 0 {
+        return Value::Float(float);
+    }
+
+    let zeros = "0".repeat(if digits.is_empty() {
+        0
+    } else {
+        scale.unsigned_abs() as usize
+    });
+    format!("{sign}{unscaled}{zeros}")
+        .parse()
+        .map_or_else(|_| whole_number(float), Value::Int)
+}
+
 pub(super) fn eval_sql_value(v: &sqlparser::ast::Value) -> Value {
     match v {
         sqlparser::ast::Value::Number(n, _) => {

@@ -82,6 +82,9 @@ thread_local! {
     static VALIDATED: std::cell::RefCell<std::collections::HashSet<String>> =
         std::cell::RefCell::new(std::collections::HashSet::new());
     static QUERY_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// What the current query read from each pipe, which can be read only once.
+    static PIPES: std::cell::RefCell<FxHashMap<String, Result<Rc<str>, String>>> =
+        std::cell::RefCell::new(FxHashMap::default());
 }
 
 /// Held while a query runs. When the outermost one ends, cached stores must be
@@ -103,6 +106,7 @@ impl Drop for MarkdownQueryScope {
         });
         if depth == 0 {
             VALIDATED.with(|c| c.borrow_mut().clear());
+            PIPES.with(|c| c.borrow_mut().clear());
         }
     }
 }
@@ -245,31 +249,55 @@ fn parse_csv(text: &str) -> Vec<Vec<String>> {
     records
 }
 
-/// The header of a `read_csv(..)` file, or `None` if it can't be told without
-/// consuming the input.
+/// The text of the file at `path`; a pipe's is kept until the query ends.
+fn read_text(path: &str) -> Result<Rc<str>, String> {
+    let read = || {
+        std::fs::read_to_string(path)
+            .map(Rc::from)
+            .map_err(|e| e.to_string())
+    };
+
+    if std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return read();
+    }
+
+    PIPES.with(|c| {
+        c.borrow_mut()
+            .entry(path.to_string())
+            .or_insert_with(read)
+            .clone()
+    })
+}
+
+/// The first record of `reader`.
+fn read_header(mut reader: impl BufRead) -> Option<Vec<String>> {
+    let mut header = String::new();
+
+    // A quoted field may span lines.
+    while reader.read_line(&mut header).ok()? > 0 && header.matches('"').count() % 2 == 1 {}
+
+    Some(parse_csv(&header).into_iter().next().unwrap_or_default())
+}
+
+/// The header of a `read_csv(..)` file, or `None` if it can't be read.
 pub(super) fn csv_columns(args: &TableFunctionArgs) -> Option<Vec<String>> {
     let path = table_function_path_arg("read_csv", args).ok()?;
-    // A pipe can be read only once, so leave it to execution.
+
     if !std::fs::metadata(&path).ok()?.is_file() {
-        return None;
+        return read_header(read_text(&path).ok()?.as_bytes());
     }
 
     let mut file = std::fs::File::open(path).ok()?;
     // `/dev/stdin` can share its offset with the reopening read.
     let start = file.stream_position().ok()?;
-    let mut reader = std::io::BufReader::new(&file);
-    let mut header = String::new();
-
-    // A quoted field may span lines.
-    while reader.read_line(&mut header).ok()? > 0 && header.matches('"').count() % 2 == 1 {}
+    let header = read_header(std::io::BufReader::new(&file));
     file.seek(SeekFrom::Start(start)).ok()?;
-
-    Some(parse_csv(&header).into_iter().next().unwrap_or_default())
+    header
 }
 
 fn read_csv_rows(path: &str, prefix: &str) -> Result<Vec<Row>, MqdbError> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| MqdbError::SqlExec(format!("read_csv('{path}'): {e}")))?;
+    let text =
+        read_text(path).map_err(|e| MqdbError::SqlExec(format!("read_csv('{path}'): {e}")))?;
     let mut records = parse_csv(&text).into_iter();
     let header = records.next().unwrap_or_default();
     let rows = records

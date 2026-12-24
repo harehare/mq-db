@@ -101,26 +101,56 @@ enum PathStep {
     Index(usize),
 }
 
-/// The steps of a path such as `$.a.b[0]`; `None` if malformed.
+/// The steps of a path such as `$.a."b.c"[0]`; `None` if malformed or
+/// unsupported.
 fn parse_path(path: &str) -> Option<Vec<PathStep>> {
-    let path = path.trim().trim_start_matches('$').trim_start_matches('.');
+    let path = path.trim();
+    let path = path.strip_prefix('$').unwrap_or(path);
+    let mut rest = path.strip_prefix('.').unwrap_or(path);
     let mut steps = Vec::new();
+    // Whether a key must come next, as after a `.`.
+    let mut need_key = rest.len() < path.len();
 
-    for part in path.split('.').filter(|p| !p.is_empty()) {
-        let (key, mut rest) = part.split_at(part.find('[').unwrap_or(part.len()));
-        let key = key.trim_matches('"');
+    while !rest.is_empty() {
+        if let Some(inner) = rest.strip_prefix('[') {
+            if need_key && !steps.is_empty() {
+                return None;
+            }
 
-        if !key.is_empty() {
-            steps.push(PathStep::Key(key.to_string()));
-        }
-
-        while let Some(inner) = rest.strip_prefix('[') {
             let (index, tail) = inner.split_once(']')?;
             steps.push(PathStep::Index(index.trim().parse().ok()?));
             rest = tail;
+        } else if let Some(inner) = rest.strip_prefix('"') {
+            let (key, tail) = inner.split_once('"')?;
+
+            // Escapes are not supported.
+            if key.contains('\\') {
+                return None;
+            }
+
+            steps.push(PathStep::Key(key.to_string()));
+            rest = tail;
+        } else {
+            let (key, tail) = rest.split_at(rest.find(['.', '[']).unwrap_or(rest.len()));
+
+            if key.is_empty() || key.contains('"') {
+                return None;
+            }
+
+            steps.push(PathStep::Key(key.to_string()));
+            rest = tail;
         }
 
-        if !rest.is_empty() {
+        need_key = false;
+
+        if let Some(tail) = rest.strip_prefix('.') {
+            if tail.is_empty() || tail.starts_with('[') {
+                return None;
+            }
+
+            rest = tail;
+            need_key = true;
+        } else if !rest.is_empty() && !rest.starts_with('[') {
             return None;
         }
     }
@@ -277,36 +307,19 @@ fn extract_json_path(json: &str, path: &str) -> Value {
     let Ok(mut cur) = serde_json::from_str::<serde_json::Value>(json) else {
         return Value::Null;
     };
-    let path = path.trim().trim_start_matches('$').trim_start_matches('.');
+    let Some(steps) = parse_path(path) else {
+        return Value::Null;
+    };
 
-    for part in path.split('.').filter(|p| !p.is_empty()) {
-        let (key, mut rest) = match part.find('[') {
-            Some(i) => (&part[..i], &part[i..]),
-            None => (part, ""),
+    for step in steps {
+        let next = match &step {
+            PathStep::Key(key) => cur.get(key),
+            PathStep::Index(i) => cur.get(i),
         };
-        let key = key.trim_matches('"');
-
-        if !key.is_empty() {
-            let Some(next) = cur.get(key) else {
-                return Value::Null;
-            };
-            cur = next.clone();
-        }
-
-        while let Some(inner) = rest.strip_prefix('[') {
-            let Some((idx, tail)) = inner.split_once(']') else {
-                return Value::Null;
-            };
-            let Some(next) = idx.trim().parse::<usize>().ok().and_then(|i| cur.get(i)) else {
-                return Value::Null;
-            };
-            cur = next.clone();
-            rest = tail;
-        }
-
-        if !rest.is_empty() {
+        let Some(next) = next else {
             return Value::Null;
-        }
+        };
+        cur = next.clone();
     }
 
     json_to_value(cur)

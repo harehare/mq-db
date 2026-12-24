@@ -222,6 +222,25 @@ pub(super) fn eval_datetime(s: &str) -> Value {
     })
 }
 
+/// `s` as a timestamp keeping up to `precision` fraction digits, all if `None`.
+pub(super) fn cast_datetime(s: &str, precision: Option<u64>) -> Value {
+    let Value::Str(whole) = eval_datetime(s) else {
+        return Value::Null;
+    };
+    let time = s.trim().split_once(['T', ' ']).map_or("", |(_, t)| t);
+    let fraction: String = time.split_once('.').map_or_else(String::new, |(_, f)| {
+        f.chars()
+            .take_while(char::is_ascii_digit)
+            .take(precision.map_or(usize::MAX, |p| p.min(64) as usize))
+            .collect()
+    });
+
+    match fraction.trim_end_matches('0') {
+        "" => Value::Str(whole),
+        fraction => Value::str(format!("{whole}.{fraction}")),
+    }
+}
+
 /// The UTC date and time `secs` after 1970-01-01.
 pub(super) fn eval_from_unixtime(secs: i64) -> Value {
     if secs.unsigned_abs() > MAX_ADDEND * 100 {

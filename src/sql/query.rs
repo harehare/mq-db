@@ -902,7 +902,9 @@ impl<'a> SqlEngine<'a> {
                 }
                 None => None,
             };
-            if expr_has_subquery(where_expr) && self.where_is_correlated(where_expr, sample) {
+            if expr_has_subquery(where_expr)
+                && (sample.is_none() || self.where_is_correlated(where_expr, sample))
+            {
                 if rows.is_empty() {
                     // No row will execute the subquery, so an unknown table
                     // in it would otherwise go unreported.
@@ -1160,8 +1162,8 @@ impl<'a> SqlEngine<'a> {
         Ok((bound, bound_order))
     }
 
-    /// Qualified columns of a `CREATE TABLE` table that is the whole FROM
-    /// clause, so an empty one still has a schema for `*` and column checks.
+    /// Qualified columns of a real table that is the whole FROM clause, so an
+    /// empty scan of it still has a schema for `*` and column checks.
     fn declared_columns(&self, from: &[TableWithJoins]) -> Vec<String> {
         let [twj] = from else { return Vec::new() };
         let TableFactor::Table {
@@ -1177,32 +1179,15 @@ impl<'a> SqlEngine<'a> {
             return Vec::new();
         };
         let table = ident_value(ident).to_lowercase();
-        let shadowed = !twj.joins.is_empty()
-            || self
-                .cte_scopes
-                .borrow()
-                .iter()
-                .any(|scope| scope.contains_key(&table))
-            || self.store.views.read().unwrap().contains_key(&table);
-        if shadowed {
+        if !twj.joins.is_empty() || self.store.views.read().unwrap().contains_key(&table) {
             return Vec::new();
         }
 
         let prefix = alias
             .as_ref()
             .map_or(table.as_str(), |a| a.name.value.as_str());
-        self.store
-            .custom_tables
-            .read()
-            .unwrap()
-            .get(&table)
-            .map(|state| {
-                state
-                    .columns
-                    .iter()
-                    .map(|c| format!("{prefix}.{c}"))
-                    .collect()
-            })
+        self.static_columns(&table, prefix)
+            .map(|columns| columns.to_vec())
             .unwrap_or_default()
     }
 
@@ -1306,14 +1291,8 @@ impl<'a> SqlEngine<'a> {
         offset: Option<&Expr>,
     ) -> Result<Option<QueryOutput>, MqdbError> {
         let columns = qualified_block_columns(prefix);
-        let mut nonempty = false;
-        self.scan_blocks_counted(&columns, hint, zone_filter, false, &mut |_| {
-            nonempty = true;
-            ControlFlow::Break(())
-        })?;
         let where_expr = select.selection.as_ref();
-        if nonempty
-            && let Some(we) = where_expr
+        if let Some(we) = where_expr
             && expr_has_subquery(we)
         {
             let sample = Row {
@@ -1325,19 +1304,12 @@ impl<'a> SqlEngine<'a> {
             }
         }
 
-        let known_columns: Vec<String> = if nonempty {
-            columns.to_vec()
-        } else {
-            Vec::new()
-        };
-        if !known_columns.is_empty() {
-            if let Some(we) = where_expr {
-                validate_expr_columns(we, &known_columns)?;
-            }
-
-            validate_projection_columns(&select.projection, &known_columns)?;
+        if let Some(we) = where_expr {
+            validate_expr_columns(we, &columns)?;
         }
+        validate_projection_columns(&select.projection, &columns)?;
 
+        let known_columns = &columns[..];
         let where_fully_indexed = matches!(hint, IndexHint::TermMatch(_))
             && matches!(where_expr.map(unwrap_nested), Some(Expr::Function(_)));
         let resolved = match where_expr {
@@ -1354,10 +1326,8 @@ impl<'a> SqlEngine<'a> {
         let group_by_exprs = group_by_of(select);
 
         if has_aggregate(&select.projection) || !group_by_exprs.is_empty() {
-            if !known_columns.is_empty() {
-                for e in &group_by_exprs {
-                    validate_expr_columns(e, &known_columns)?;
-                }
+            for e in &group_by_exprs {
+                validate_expr_columns(e, &columns)?;
             }
 
             let plan = AggPlan::new(select, &group_by_exprs, order_by)?;
@@ -1424,7 +1394,7 @@ impl<'a> SqlEngine<'a> {
                 ControlFlow::Continue(())
             })?;
             return Ok(Some(QueryOutput {
-                columns: projection_columns(&select.projection, None, &known_columns),
+                columns: projection_columns(&select.projection, None, known_columns),
                 rows: out,
             }));
         }
@@ -1444,7 +1414,7 @@ impl<'a> SqlEngine<'a> {
                 .collect();
             if !known_columns.is_empty() {
                 for oe in &resolved {
-                    validate_expr_columns(&oe.expr, &known_columns)?;
+                    validate_expr_columns(&oe.expr, known_columns)?;
                 }
             }
 
@@ -1457,14 +1427,7 @@ impl<'a> SqlEngine<'a> {
                 ControlFlow::Continue(())
             })?;
             return self
-                .project_and_aggregate(
-                    select,
-                    top.finish(),
-                    order_by,
-                    limit,
-                    offset,
-                    &known_columns,
-                )
+                .project_and_aggregate(select, top.finish(), order_by, limit, offset, known_columns)
                 .map(Some);
         }
         let mut rows = Vec::new();
@@ -1475,7 +1438,7 @@ impl<'a> SqlEngine<'a> {
 
             ControlFlow::Continue(())
         })?;
-        self.project_and_aggregate(select, rows, order_by, limit, offset, &known_columns)
+        self.project_and_aggregate(select, rows, order_by, limit, offset, known_columns)
             .map(Some)
     }
 

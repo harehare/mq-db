@@ -8,7 +8,7 @@
 | `mq(program, content)` | Run an mq program against Markdown content |
 | `json_extract(json, path)` | Extract a value from a JSON string. `path` is a key, a dotted path or an index: `owner`, `$.a.b`, `tags[0]`. Scalars keep their type, objects and arrays come back as JSON text, and a missing path or invalid JSON gives `NULL` |
 | `json -> key`, `json ->> key` | `key` is an object key or array index. `->` returns JSON text (strings stay quoted); `->>` returns a typed value like `json_extract`. Chainable: `properties->'a'->>'b'`. Missing key or invalid JSON gives `NULL` |
-| `CAST(x AS type)` | `INTEGER`, `FLOAT`, `DECIMAL(p, s)` (rounded to `s` places), `TEXT`, `BOOLEAN`, `DATE` and `TIMESTAMP`; `NULL` when the value cannot convert. Other types pass the value through |
+| `CAST(x AS type)` | `INTEGER`, `FLOAT`, `DECIMAL(p, s)` (rounded to `s` places, halves away from zero; `NULL` past `p` digits), `TEXT`, `BOOLEAN`, `DATE` and `TIMESTAMP(p)` (up to `p` fraction digits, all without `p`); `NULL` when the value cannot convert. Other types pass the value through |
 | `cosine_similarity(a, b)` | Cosine similarity of two vectors given as JSON arrays of numbers, e.g. `'[0.1,0.2]'`. `NULL` for invalid JSON, non-numbers, an empty array, mismatched lengths or a zero vector |
 | `dot_product(a, b)` | Dot product, same input rules |
 | `l2_distance(a, b)` | Euclidean distance, same input rules |
@@ -169,7 +169,7 @@ Usable with `GROUP BY`:
 | `json_object_agg(key, value)` / `json_group_object` | Group pairs as a JSON object. A repeated key keeps the last value and `NULL` keys are skipped |
 | `median` | Median of the numeric values |
 | `percentile_cont(p) WITHIN GROUP (ORDER BY x)` | The value at fraction `p` (0 to 1) of the numeric values, interpolated |
-| `percentile_disc(p) WITHIN GROUP (ORDER BY x)` | Like `percentile_cont`, but always one of the values |
+| `percentile_disc(p) WITHIN GROUP (ORDER BY x)` | The first value whose position reaches fraction `p`, returned unchanged; text works too |
 | `count_if(condition)` | Number of rows where the condition is true |
 | `max_by(value, key)` / `min_by(value, key)` | `value` from the row with the greatest / least `key`; the first of a tie |
 | `any_value` | The first non-`NULL` value |
