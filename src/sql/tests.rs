@@ -22,6 +22,7 @@ mod null_semantics;
 mod operators;
 mod path_array_series;
 mod planner;
+mod properties;
 mod pruning;
 mod pushdown;
 mod qualify_subqueries;

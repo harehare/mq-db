@@ -173,3 +173,26 @@ fn slots_map_to_pages_and_back() {
     assert_eq!(Slot::for_generation(Generation::FIRST), Slot::A);
     assert_eq!(Slot::for_generation(Generation::new(2)), Slot::B);
 }
+
+#[test]
+fn a_page_written_after_it_was_read_ahead_reads_back_new() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut file = PageFile::create(&dir.path().join("p")).unwrap();
+    let page = |id, body: &[u8]| make_page(PageType::BlockData, id, None, body);
+    let ids: Vec<PageId> = (0..8)
+        .map(|_| {
+            let id = PageId::new(file.num_pages);
+            file.append_page(&page(id, b"old")).unwrap()
+        })
+        .filter(|id| id.is_data_page())
+        .collect();
+
+    // The second read is sequential, so it buffers the third page too.
+    for &id in &ids[..2] {
+        file.read_page(id).unwrap();
+    }
+
+    file.write_page(ids[2], &page(ids[2], b"new")).unwrap();
+
+    assert_eq!(file.read_page(ids[2]).unwrap(), page(ids[2], b"new"));
+}
