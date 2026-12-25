@@ -2,7 +2,7 @@
 //! to indexes once instead of being looked up by name for every row.
 
 use super::aggregate::is_aggregate_name;
-use super::analysis::collect_column_names;
+use super::analysis::{collect_column_names, expr_has_subquery};
 use super::datetime::IntervalSpan;
 use super::datetime::{cast_datetime, eval_date, extract_value};
 use super::fts::{Bm25CorpusScope, QUERY_TABLE_BM25, QUERY_TABLE_TOKENIZERS, TokenizerScope};
@@ -17,9 +17,10 @@ use rustc_hash::FxHashSet;
 use sqlparser::ast::{
     BinaryOperator, CeilFloorKind, DataType, DateTimeField, ExactNumberInfo, Expr, Function,
     FunctionArg, FunctionArgExpr, FunctionArguments, InTarget, TrimWhereField, UnaryOperator,
-    Value as SqlValue,
+    Value as SqlValue, visit_expressions,
 };
 use std::borrow::Cow;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 /// An [`Expr`] bound to one schema; rows of another schema are compiled on the fly.
@@ -202,6 +203,23 @@ fn unnested(mut e: &Expr) -> &Expr {
     }
 
     e
+}
+
+/// The places in `columns` that `expr` reads; all of them if it has a subquery,
+/// which may read any.
+pub(super) fn columns_read(expr: &Expr, columns: &[String]) -> Vec<usize> {
+    if expr_has_subquery(expr) {
+        return (0..columns.len()).collect();
+    }
+
+    let mut found = Vec::new();
+    let _ = visit_expressions(expr, |e| {
+        found.extend(column_index(e, columns));
+        ControlFlow::<()>::Continue(())
+    });
+    found.sort_unstable();
+    found.dedup();
+    found
 }
 
 /// The place in `columns` of the column that `expr` names, if it is one.

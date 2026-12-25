@@ -79,3 +79,37 @@ fn on_conditions_match_sqlite(
         "{PAIRS} SELECT a.k, b.k FROM t a {join} t b ON {on} ORDER BY a.k, b.k"
     ));
 }
+
+#[rstest::rstest]
+#[case("under(b.pre, b.post, h.pre, h.post)")]
+#[case("b.pre > h.pre AND b.post < h.post")]
+#[case("b.pre > h.pre AND b.post < h.post AND b.content <> h.content")]
+fn a_join_lists_every_block_below_its_heading(
+    #[case] below: &str,
+    #[values("", "h.document_id = b.document_id AND")] same_document: &str,
+) {
+    let mut store = DocumentStore::new();
+    store
+        .add_str("# A\n\nx\n\n## B\n\ny\n\n# C\n\nz\n")
+        .unwrap();
+    let out = SqlEngine::new(&store)
+        .unwrap()
+        .execute(&format!(
+            "SELECT h.content, b.content, b.block_type FROM blocks h \
+             LEFT JOIN blocks b ON {same_document} {below} \
+             WHERE h.block_type = 'heading'"
+        ))
+        .unwrap();
+    let rows: Vec<String> = out.text_rows().iter().map(|r| r.join(" ")).collect();
+
+    assert_eq!(
+        rows,
+        [
+            "A x paragraph",
+            "A B heading",
+            "A y paragraph",
+            "B y paragraph",
+            "C z paragraph"
+        ]
+    );
+}
