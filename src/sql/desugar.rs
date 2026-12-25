@@ -112,7 +112,7 @@ fn membership(left: &Expr, right: &Expr, negated: bool) -> Result<Expr, MqdbErro
     let target = match right {
         Expr::Subquery(query) => InTarget::Subquery(query.clone()),
         other => match array_elements(other) {
-            Some([]) => return Ok(empty_membership(left, negated)),
+            Some([]) => return empty_membership(left, negated),
             // An array among the elements has not been visited yet.
             Some(elements) if elements.iter().any(|e| array_elements(e).is_some()) => {
                 return Err(nested_array());
@@ -140,19 +140,38 @@ fn membership(left: &Expr, right: &Expr, negated: bool) -> Result<Expr, MqdbErro
 
 /// `false` for `ANY` of no elements and `true` for `ALL`, still reading `left`.
 /// A view is saved as text, and `IN ()` does not parse.
-fn empty_membership(left: &Expr, negated: bool) -> Expr {
-    let is_null = Expr::IsNull(Box::new(Expr::Nested(Box::new(left.clone()))));
+fn empty_membership(left: &Expr, negated: bool) -> Result<Expr, MqdbError> {
+    // A row is not a value, so each of its fields is read on its own.
+    let fields = match unnested(left) {
+        Expr::Tuple(fields) => fields.as_slice(),
+        _ => std::slice::from_ref(left),
+    };
+    let is_null = combine(
+        fields
+            .iter()
+            .map(|e| Expr::IsNull(Box::new(Expr::Nested(Box::new(e.clone())))))
+            .collect(),
+        BinaryOperator::And,
+    )?;
     let (op, constant) = if negated {
         (BinaryOperator::Or, true)
     } else {
         (BinaryOperator::And, false)
     };
 
-    Expr::Nested(Box::new(Expr::BinaryOp {
+    Ok(Expr::Nested(Box::new(Expr::BinaryOp {
         left: Box::new(is_null),
         op,
         right: Box::new(Expr::value(Value::Boolean(constant))),
-    }))
+    })))
+}
+
+/// `expr` without the parentheses around it.
+fn unnested(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Nested(inner) => unnested(inner),
+        _ => expr,
+    }
 }
 
 /// The elements of an `ARRAY[..]`.

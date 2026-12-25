@@ -79,6 +79,9 @@ fn mistakes_are_errors(#[case] sql: &str, #[case] expected: &str) {
 #[case("1 = ANY(ARRAY[])", "false")]
 #[case("NULL = ANY(ARRAY[])", "false")]
 #[case("1 <> ALL(ARRAY[])", "true")]
+#[case("(1, 2) = ANY(ARRAY[])", "false")]
+#[case("(1, NULL) = ANY(ARRAY[])", "false")]
+#[case("((1, 2)) <> ALL(ARRAY[])", "true")]
 #[case("2 = ANY((ARRAY[1, 2]))", "true")]
 #[case("2 = ANY(json_array(1, NULL))", "false")]
 #[case("2 = ANY(JSON_ARRAY(1, NULL))", "false")]
@@ -107,6 +110,10 @@ fn any_all_and_row_comparisons(#[case] condition: &str, #[case] expected: &str) 
 #[case("SELECT 1 = ANY(ARRAY[ARRAY[1]])", "nested ARRAY")]
 #[case("SELECT ARRAY[ARRAY[1]]", "nested ARRAY")]
 #[case("SELECT nope = ANY(ARRAY[]) FROM (VALUES (1)) t(x)", "unknown column")]
+#[case(
+    "SELECT (x, nope) <> ALL(ARRAY[]) FROM (VALUES (1)) t(x)",
+    "unknown column"
+)]
 fn forms_without_a_rewrite_are_errors(#[case] sql: &str, #[case] message: &str) {
     let store = DocumentStore::new();
     let error = SqlEngine::new(&store).unwrap().execute(sql).unwrap_err();
@@ -117,6 +124,8 @@ fn forms_without_a_rewrite_are_errors(#[case] sql: &str, #[case] message: &str) 
 #[rstest]
 #[case("1 = ANY(ARRAY[])", "false")]
 #[case("1 <> ALL(ARRAY[])", "true")]
+#[case("(1, 2) = ANY(ARRAY[])", "false")]
+#[case("(1, 2) <> ALL(ARRAY[])", "true")]
 fn empty_array_comparisons_survive_a_view(#[case] condition: &str, #[case] expected: &str) {
     let store = DocumentStore::new();
     let engine = SqlEngine::new(&store).unwrap();
