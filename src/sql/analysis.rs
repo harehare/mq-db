@@ -763,9 +763,12 @@ fn factor_alias(factor: &TableFactor) -> Option<String> {
 
 /// Table names/aliases `select` binds itself, as opposed to outer references.
 pub(super) fn select_own_aliases(select: &Select) -> Vec<String> {
-    select
-        .from
-        .iter()
+    from_aliases(&select.from)
+}
+
+/// Table names/aliases that `from` binds.
+pub(super) fn from_aliases(from: &[sqlparser::ast::TableWithJoins]) -> Vec<String> {
+    from.iter()
         .flat_map(|twj| std::iter::once(&twj.relation).chain(twj.joins.iter().map(|j| &j.relation)))
         .filter_map(factor_alias)
         .collect()

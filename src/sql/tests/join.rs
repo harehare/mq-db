@@ -113,3 +113,34 @@ fn a_join_lists_every_block_below_its_heading(
         ]
     );
 }
+
+#[rstest::rstest]
+#[case("b.k = (SELECT a.y)")]
+#[case("b.k > 0 AND EXISTS (SELECT 1 FROM t c WHERE c.k = a.y AND c.k = b.k)")]
+#[case("b.k IN (SELECT c.k FROM t c WHERE c.x = a.x)")]
+fn a_correlated_subquery_in_on_is_rejected(
+    #[case] on: &str,
+    #[values("JOIN", "LEFT JOIN")] join: &str,
+) {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    engine
+        .execute("CREATE TABLE t (k INTEGER, x INTEGER, y INTEGER)")
+        .unwrap();
+    engine.execute("INSERT INTO t VALUES (1, 1, 1)").unwrap();
+    let error = engine
+        .execute(&format!("SELECT a.k FROM t a {join} t b ON {on}"))
+        .unwrap_err()
+        .to_string();
+
+    assert!(error.contains("correlated subquery in ON"), "{error}");
+}
+
+#[rstest::rstest]
+#[case("b.k IN (SELECT c.k FROM t c WHERE c.x = 1)")]
+#[case("b.k = (SELECT max(t.k) FROM t) - 1 AND a.x = 1")]
+fn an_uncorrelated_subquery_in_on_matches_sqlite(#[case] on: &str) {
+    assert_same_as_sqlite(&format!(
+        "{PAIRS} SELECT a.k, b.k FROM t a JOIN t b ON {on} ORDER BY a.k, b.k"
+    ));
+}

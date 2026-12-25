@@ -15,7 +15,6 @@ use super::parsed::StatementFacts;
 use super::plan::ZoneFilter;
 use super::profile;
 use super::pushdown::Pushdown;
-use super::rewrite::fold_constants;
 use super::rows::{
     BlockRowBuilder, LINK_COLUMNS, QUERY_COLUMNS, QUERY_NEEDS, block_anchors, block_links,
     doc_to_row, qualified_block_columns, qualify_row, row_values,
@@ -116,9 +115,7 @@ impl<'a> SqlEngine<'a> {
                     }
                 };
                 let on = match constraint {
-                    JoinConstraint::On(on) => {
-                        Some(fold_constants(&self.resolve_subqueries(on, None)?))
-                    }
+                    JoinConstraint::On(on) => Some(self.resolve_on(on, from)?),
                     JoinConstraint::None => None,
                     _ => {
                         return Err(MqdbError::SqlExec(
@@ -182,7 +179,7 @@ impl<'a> SqlEngine<'a> {
                 (rows, columns, item_start) =
                     merge_using(joined, &keys, &pairs, &columns, &right_cols, item_start);
             } else if let JoinConstraint::On(on) = constraint {
-                let on = fold_constants(&self.resolve_subqueries(on, None)?);
+                let on = self.resolve_on(on, from)?;
                 rows = predicate_join(rows, &columns, right, &right_cols, &on, keep)?;
                 columns = combined_columns(&columns, &right_cols);
             } else if keep.left || keep.right {

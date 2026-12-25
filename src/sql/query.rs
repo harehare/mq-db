@@ -5,9 +5,9 @@ use super::aggregate::{
 };
 use super::analysis::ident_value;
 use super::analysis::{
-    collect_column_names, collect_subqueries, expr_has_subquery, has_correlated_subquery,
-    output_names, select_own_aliases, validate_expr_columns, validate_projection_columns,
-    value_to_expr,
+    collect_column_names, collect_subqueries, expr_has_subquery, from_aliases,
+    has_correlated_subquery, output_names, select_own_aliases, validate_expr_columns,
+    validate_projection_columns, value_to_expr,
 };
 use super::cancel::cancelled;
 use super::compiled::{CompiledExpr, eval_const, eval_once};
@@ -1081,6 +1081,20 @@ impl<'a> SqlEngine<'a> {
         }))
     }
 
+    /// The `ON` condition of a join in `from`, with its subqueries replaced by their
+    /// values. Nothing binds correlated ones per row, so those are an error.
+    pub(super) fn resolve_on(&self, on: &Expr, from: &[TableWithJoins]) -> Result<Expr, MqdbError> {
+        let outer = from_aliases(from);
+
+        if has_correlated_subquery(on, &outer, &|f| self.factor_columns(f)) {
+            return Err(MqdbError::SqlExec(
+                "unsupported: a correlated subquery in ON".into(),
+            ));
+        }
+
+        Ok(fold_constants(&self.resolve_subqueries(on, None)?))
+    }
+
     /// `select` with each uncorrelated subquery in its SELECT list, `HAVING` and
     /// `QUALIFY` replaced by its value, or `None` when there are none. Correlated ones are
     /// left for [`bind_row_subqueries`](Self::bind_row_subqueries).
@@ -1584,7 +1598,7 @@ impl<'a> SqlEngine<'a> {
                 return Ok(None);
             }
 
-            let on = fold_constants(&self.resolve_subqueries(on, None)?);
+            let on = self.resolve_on(on, &select.from)?;
             joins.push((&join.relation, on, outer));
         }
 
