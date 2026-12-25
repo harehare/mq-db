@@ -4,6 +4,7 @@ use super::analysis::ident_value;
 use super::engine::SqlEngine;
 use super::expand::{expand_lateral, expansion_columns, is_expansion};
 use super::external::{resolve_file_function, unknown_table_function};
+use super::fts::QUERY_HAS_BM25;
 use super::join::{
     EMPTY_SCHEMA, Keep, combined_columns, cross_join, into_rows, merge_using, natural_keys,
     output_to_rows, predicate_join, using_predicate,
@@ -651,6 +652,7 @@ impl<'a> SqlEngine<'a> {
         let outer_needs = QUERY_NEEDS.with(std::cell::Cell::get);
         // The view body names columns the outer statement does not.
         let outer_columns = QUERY_COLUMNS.with(|c| c.replace(None));
+        let outer_bm25 = QUERY_HAS_BM25.with(std::cell::Cell::get);
         let result = (|| {
             let stmt = Parser::parse_sql(&GenericDialect {}, sql_text)
                 .map_err(|e| MqdbError::SqlParse(e.to_string()))?
@@ -660,11 +662,13 @@ impl<'a> SqlEngine<'a> {
             let Statement::Query(query) = &stmt else {
                 return Err(MqdbError::SqlExec("view query is not a SELECT".into()));
             };
-            let view_needs = StatementFacts::of(&stmt).needs;
-            QUERY_NEEDS.with(|c| c.set(outer_needs.merge(view_needs)));
+            let facts = StatementFacts::of(&stmt);
+            QUERY_NEEDS.with(|c| c.set(outer_needs.merge(facts.needs)));
+            QUERY_HAS_BM25.with(|c| c.set(outer_bm25 || facts.uses_bm25));
             self.exec_query(query)
         })();
         QUERY_NEEDS.with(|c| c.set(outer_needs));
+        QUERY_HAS_BM25.with(|c| c.set(outer_bm25));
         QUERY_COLUMNS.with(|c| *c.borrow_mut() = outer_columns);
         self.view_stack.borrow_mut().pop();
         result

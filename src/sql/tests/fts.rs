@@ -327,3 +327,27 @@ fn highlight_follows_the_store_tokenizer_for_cjk() {
         vec![vec!["全文**検索**の仕組み".to_string()]]
     );
 }
+
+#[rstest::rstest]
+#[case("SELECT score FROM ranked")]
+#[case("SELECT score FROM nested")]
+#[case("WITH c AS (SELECT * FROM ranked) SELECT score FROM c")]
+#[case("SELECT (SELECT max(score) FROM ranked)")]
+fn bm25_in_a_view_scores_without_bm25_in_the_outer_query(#[case] sql: &str) {
+    let mut store = DocumentStore::new();
+    store.add_str("alpha\n\nbeta\n").unwrap();
+    let engine = SqlEngine::new(&store).unwrap();
+    for view in [
+        "CREATE VIEW ranked AS SELECT bm25(content, 'beta') AS score FROM blocks",
+        "CREATE VIEW nested AS SELECT * FROM ranked",
+    ] {
+        engine.execute(view).unwrap();
+    }
+    let rows = engine.execute(sql).unwrap().rows;
+
+    assert!(
+        rows.iter()
+            .any(|row| row[0].as_f64().is_some_and(|s| s > 0.0)),
+        "{sql}: {rows:?}"
+    );
+}
