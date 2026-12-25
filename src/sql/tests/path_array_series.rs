@@ -215,3 +215,43 @@ fn long_loops_stop_at_the_deadline(#[case] sql: &str) {
 
     assert!(result.is_err(), "{sql}");
 }
+
+#[rstest::rstest]
+#[case("SELECT ARRAY[1, 2]", "[1,2]")]
+#[case("SELECT ARRAY[]", "[]")]
+#[case("SELECT ARRAY['a', NULL, 1 + 1]", "[\"a\",null,2]")]
+#[case("SELECT array_position(ARRAY['a', 'b'], 'b')", "2")]
+#[case(
+    "SELECT array_to_string(ARRAY[k, k], '-') FROM (VALUES (7)) t(k)",
+    "7-7"
+)]
+#[case(
+    "SELECT count(*) FROM (VALUES (1)) t(k) WHERE array_contains(ARRAY[k], 1)",
+    "1"
+)]
+#[case("SELECT sum(v) FROM UNNEST(ARRAY[1, 2, 3]) AS u(v)", "6")]
+#[case("SELECT ARRAY[(SELECT max(k) FROM (VALUES (3)) t(k))]", "[3]")]
+fn an_array_literal_is_a_json_array(#[case] sql: &str, #[case] expected: &str) {
+    assert_eq!(run(sql).unwrap(), [expected], "{sql}");
+}
+
+#[test]
+fn a_nested_array_literal_is_rejected_rather_than_nested_as_text() {
+    let error = run("SELECT ARRAY[ARRAY[1]]").unwrap_err();
+
+    assert!(error.to_string().contains("nested ARRAY"), "{error}");
+}
+
+#[test]
+fn a_view_keeps_an_array_literal() {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    engine
+        .execute("CREATE VIEW v AS SELECT ARRAY[1] AS a")
+        .unwrap();
+
+    assert_eq!(
+        engine.execute("SELECT a FROM v").unwrap().text_rows(),
+        [["[1]"]]
+    );
+}

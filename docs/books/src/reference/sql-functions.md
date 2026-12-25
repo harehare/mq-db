@@ -38,6 +38,7 @@ FROM blocks WHERE block_type = 'code' AND lang = 'markdown';
 | --- | --- |
 | `json` | Validate and minify JSON text; `NULL` if invalid |
 | `json_array(a, …)` / `json_object(key, value, …)` | Build JSON text. A string argument stays a string, even if it looks like JSON |
+| `ARRAY[a, …]` | The same as `json_array(a, …)`. Arrays cannot be nested |
 | `json_valid` | Whether the text is JSON |
 | `json_type` | `object`, `array`, `string`, `number`, `boolean` or `null` |
 | `json_array_length` / `array_length` | Number of elements of a JSON array |

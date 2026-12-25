@@ -8,8 +8,9 @@ use super::table_function::TableFunction;
 use super::write_back::statement_writes_markdown;
 use crate::MqdbError;
 use sqlparser::ast::{
-    Expr, JoinConstraint, JoinOperator, Query, SelectItem, SetExpr, Statement, TableFactor, Value,
-    Visit, VisitMut, Visitor, VisitorMut,
+    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident,
+    JoinConstraint, JoinOperator, Query, SelectItem, SetExpr, Statement, TableFactor, Value, Visit,
+    VisitMut, Visitor, VisitorMut, visit_expressions_mut,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
@@ -113,11 +114,12 @@ impl ParsedStatement {
             });
         }
         super::nesting::check(sql)?;
-        let stmt = Parser::parse_sql(&GenericDialect {}, sql)
+        let mut stmt = Parser::parse_sql(&GenericDialect {}, sql)
             .map_err(|e| MqdbError::SqlParse(e.to_string()))?
             .into_iter()
             .next()
             .ok_or_else(|| MqdbError::SqlParse("empty query".into()))?;
+        desugar_arrays(&mut stmt)?;
         super::supported::check(&stmt)?;
         let facts = StatementFacts::of(&stmt);
         Ok(Self {
@@ -298,6 +300,55 @@ impl ParsedStatement {
             Kind::Sql(stmt, _) => statement_writes_markdown(stmt),
         }
     }
+}
+
+/// Rewrites `ARRAY[a, b]` to `json_array(a, b)`: an array is a JSON array here,
+/// and no later step then needs to know the literal form.
+fn desugar_arrays(stmt: &mut Statement) -> Result<(), MqdbError> {
+    let flow = visit_expressions_mut(stmt, |expr| {
+        let Expr::Array(array) = expr else {
+            return ControlFlow::Continue(());
+        };
+        // An inner array has been rewritten by now, and would nest as text.
+        if array.elem.iter().any(is_json_array_call) {
+            return ControlFlow::Break(());
+        }
+
+        let args = std::mem::take(&mut array.elem)
+            .into_iter()
+            .map(|e| FunctionArg::Unnamed(FunctionArgExpr::Expr(e)))
+            .collect();
+        *expr = json_array_call(args);
+        ControlFlow::Continue(())
+    });
+
+    match flow {
+        ControlFlow::Continue(()) => Ok(()),
+        ControlFlow::Break(()) => Err(MqdbError::SqlExec("unsupported: nested ARRAY".into())),
+    }
+}
+
+const JSON_ARRAY: &str = "json_array";
+
+fn is_json_array_call(expr: &Expr) -> bool {
+    matches!(expr, Expr::Function(f) if f.name.to_string().eq_ignore_ascii_case(JSON_ARRAY))
+}
+
+fn json_array_call(args: Vec<FunctionArg>) -> Expr {
+    Expr::Function(Function {
+        name: vec![Ident::new(JSON_ARRAY)].into(),
+        uses_odbc_syntax: false,
+        parameters: FunctionArguments::None,
+        args: FunctionArguments::List(FunctionArgumentList {
+            duplicate_treatment: None,
+            args,
+            clauses: Vec::new(),
+        }),
+        filter: None,
+        null_treatment: None,
+        over: None,
+        within_group: Vec::new(),
+    })
 }
 
 impl StatementFacts {
