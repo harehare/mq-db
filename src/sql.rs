@@ -61,6 +61,7 @@ mod compiled;
 mod copy;
 mod datetime;
 mod ddl;
+mod desugar;
 mod dml;
 mod engine;
 mod expand;

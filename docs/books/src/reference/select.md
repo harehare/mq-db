@@ -4,6 +4,8 @@
 
 mq-db runs standard `SELECT` statements: `WHERE`, `JOIN` (inner, left, right, full, cross, with `ON`, `USING` or `NATURAL`), `GROUP BY` / `HAVING`, `ORDER BY`, `LIMIT` / `OFFSET`, `DISTINCT`, `UNION` / `INTERSECT` / `EXCEPT`, subqueries and [CTEs](cte.md). A subquery in `ON` cannot read the joined tables; move that condition to `WHERE`. This page covers the parts that go beyond that, plus how values are typed. The examples run against the [sample handbook](../cookbook/index.md#the-sample-handbook).
 
+`x = ANY(…)` is `x IN (…)` and `x <> ALL(…)` is `x NOT IN (…)`, over an `ARRAY[…]` or a subquery; `x = ANY(column)` looks into a stored JSON array, as `array_contains` does. Rows compare value by value, as in `(depth, lang) = (2, 'rust')` or `(a, b) IN ((1, 2), (3, 4))`; a row cannot be compared with a subquery.
+
 ## `DISTINCT ON`
 
 `SELECT DISTINCT ON (expr, …)` keeps the first row of each value of the expressions, in `ORDER BY` order. Start the `ORDER BY` with the same expressions, then add what decides which row wins:
