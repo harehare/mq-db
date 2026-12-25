@@ -8,6 +8,7 @@ use super::engine::SqlEngine;
 use super::function::function_name;
 use super::join::in_wildcard;
 use super::limits;
+use super::median::Median;
 use super::output::QueryOutput;
 use super::result_ops::{
     SortDir, apply_limit_offset, apply_order_by_exprs, expr_structurally_eq, limit_offset_counts,
@@ -359,28 +360,6 @@ fn percentile_disc(values: &[Value], fraction: f64, desc: bool) -> Value {
     sorted[discrete_index(sorted.len(), fraction)].clone()
 }
 
-fn median(values: &[f64]) -> Value {
-    if values.is_empty() {
-        return Value::Null;
-    }
-
-    let mut values = values.to_vec();
-    let odd = values.len() % 2 == 1;
-    let middle = values.len() / 2;
-    let (lower, &mut upper_middle, _) = values.select_nth_unstable_by(middle, f64::total_cmp);
-
-    if odd {
-        return Value::Float(upper_middle);
-    }
-
-    let lower_middle = lower
-        .iter()
-        .copied()
-        .max_by(f64::total_cmp)
-        .expect("an even count has a lower half");
-    Value::Float((lower_middle + upper_middle) / 2.0)
-}
-
 fn empty_f64_sum() -> f64 {
     std::iter::empty::<f64>().sum()
 }
@@ -400,7 +379,7 @@ pub(super) enum Acc {
     Distinct(FxHashSet<ValueKey>, Box<Acc>),
     Array(Vec<serde_json::Value>),
     Object(serde_json::Map<String, serde_json::Value>),
-    Median(Vec<f64>),
+    Median(Median),
     Percentile {
         values: Vec<f64>,
         fraction: f64,
@@ -468,7 +447,7 @@ impl Acc {
             AggKind::Count => Acc::Count(0),
             AggKind::Array => Acc::Array(Vec::new()),
             AggKind::Object => Acc::Object(serde_json::Map::new()),
-            AggKind::Median => Acc::Median(Vec::new()),
+            AggKind::Median => Acc::Median(Median::default()),
             AggKind::Percentile { disc } => {
                 let fraction = percentile_fraction(f).expect("checked before execution");
                 let desc = f.within_group.iter().any(|k| SortDir::new(k).is_desc());
@@ -537,7 +516,12 @@ impl Acc {
             Acc::Array(items) => items.push(v.to_json()),
             // Takes two arguments, through `push_pair`.
             Acc::Object(_) => {}
-            Acc::Median(values) | Acc::Percentile { values, .. } => {
+            Acc::Median(median) => {
+                if let Some(x) = numeric(v).as_f64() {
+                    median.push(x);
+                }
+            }
+            Acc::Percentile { values, .. } => {
                 values.extend(numeric(v).as_f64());
             }
             Acc::DiscretePercentile { values, .. } => {
@@ -666,7 +650,7 @@ impl Acc {
             Acc::Array(items) => Value::str(serde_json::Value::from(items.clone()).to_string()),
             Acc::Object(map) if map.is_empty() => Value::Null,
             Acc::Object(map) => Value::str(serde_json::Value::from(map.clone()).to_string()),
-            Acc::Median(values) => median(values),
+            Acc::Median(median) => median.value().map_or(Value::Null, Value::Float),
             Acc::Percentile {
                 values,
                 fraction,

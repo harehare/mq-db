@@ -118,14 +118,17 @@ fn window_aggregates_over_growing_and_fixed_frames() {
 }
 
 #[test]
-fn unpartitioned_window_count_scales_linearly() {
+fn unpartitioned_window_aggregates_scale() {
     let mut store = DocumentStore::new();
     let md: String = (0..40_000).map(|i| format!("para {i}\n\n")).collect();
     store.add_str(&md).unwrap();
     let engine = SqlEngine::new(&store).unwrap();
     let started = std::time::Instant::now();
     let out = engine
-        .execute("SELECT count(*) OVER () AS c, sum(pre) OVER (ORDER BY pre) AS s FROM blocks")
+        .execute(
+            "SELECT count(*) OVER () AS c, sum(pre) OVER (ORDER BY pre) AS s, \
+             median(pre) OVER (ORDER BY pre) AS m FROM blocks",
+        )
         .unwrap();
     assert_eq!(out.rows.len(), 40_000);
     assert_eq!(out.rows[0][0], Value::Int(40_000));

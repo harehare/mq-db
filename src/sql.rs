@@ -73,6 +73,7 @@ mod inline_edit;
 mod join;
 pub(crate) mod limits;
 mod links;
+mod median;
 mod memo;
 mod nesting;
 mod output;
