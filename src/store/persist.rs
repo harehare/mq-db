@@ -230,16 +230,16 @@ impl DocumentStore {
         Ok(replacement)
     }
 
-    /// Whether an uncertain commit has closed the store until it is reopened.
+    /// Whether a commit that failed midway has closed the store until it is reopened.
     pub fn needs_reopen(&self) -> bool {
         self.storage
             .lock()
             .unwrap()
             .as_ref()
-            .is_some_and(Storage::is_commit_uncertain)
+            .is_some_and(Storage::must_reopen)
     }
 
-    /// After [`MqdbError::CommitUncertain`], loads the store again from its file,
+    /// Once [`needs_reopen`](Self::needs_reopen), loads the store again from its file,
     /// running log recovery, makes the commit it finds durable, and returns
     /// `true`. Otherwise does nothing. On failure reads and writes stay refused,
     /// and this can be called again.
@@ -247,7 +247,7 @@ impl DocumentStore {
     /// The writer lock is briefly released, and any open transaction is dropped.
     pub fn reopen_if_uncertain(&mut self) -> Result<bool, MqdbError> {
         let path = match self.storage.get_mut().unwrap().as_mut() {
-            Some(storage) if storage.is_commit_uncertain() => {
+            Some(storage) if storage.must_reopen() => {
                 storage.release_lock();
                 storage.path().to_path_buf()
             }

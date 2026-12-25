@@ -11,11 +11,25 @@ fn invalid_data(message: impl Into<String>) -> MqdbError {
     MqdbError::Storage(message.into())
 }
 
+fn nested_too_deeply() -> MqdbError {
+    invalid_data(format!(
+        "a property nests more than {MAX_ARRAY_DEPTH} arrays"
+    ))
+}
+
 fn too_big(field: &str) -> MqdbError {
     invalid_data(format!("{field} is too large to store"))
 }
 
+/// How deep a property's arrays may nest. Decoding recurses, so this bounds the
+/// stack a damaged file can use.
+const MAX_ARRAY_DEPTH: usize = 255;
+
 fn check_property_value(value: &PropertyValue) -> Result<(), MqdbError> {
+    check_property_value_at(value, 0)
+}
+
+fn check_property_value_at(value: &PropertyValue, depth: usize) -> Result<(), MqdbError> {
     match value {
         PropertyValue::String(s) if u32::try_from(s.len()).is_err() => {
             Err(too_big("property string"))
@@ -25,7 +39,13 @@ fn check_property_value(value: &PropertyValue) -> Result<(), MqdbError> {
                 return Err(too_big("property array"));
             }
 
-            values.iter().try_for_each(check_property_value)
+            if depth == MAX_ARRAY_DEPTH {
+                return Err(nested_too_deeply());
+            }
+
+            values
+                .iter()
+                .try_for_each(|v| check_property_value_at(v, depth + 1))
         }
         _ => Ok(()),
     }
@@ -226,6 +246,13 @@ fn encode_property_value(value: &PropertyValue, out: &mut Vec<u8>) {
 }
 
 fn decode_property_value(decoder: &mut Decoder<'_>) -> Result<PropertyValue, MqdbError> {
+    decode_property_value_at(decoder, 0)
+}
+
+fn decode_property_value_at(
+    decoder: &mut Decoder<'_>,
+    depth: usize,
+) -> Result<PropertyValue, MqdbError> {
     let tag = decoder.read_u8()?;
     match PropTag::try_from(tag)
         .map_err(|t| invalid_data(format!("unknown property value tag: {t}")))?
@@ -240,11 +267,15 @@ fn decode_property_value(decoder: &mut Decoder<'_>) -> Result<PropertyValue, Mqd
             value => Err(invalid_data(format!("invalid bool tag: {value}"))),
         },
         PropTag::Array => {
+            if depth == MAX_ARRAY_DEPTH {
+                return Err(nested_too_deeply());
+            }
+
             let count = usize::from(decoder.read_u16()?);
-            let mut values = Vec::with_capacity(count);
+            let mut values = Vec::with_capacity(count.min(decoder.remaining()));
 
             for _ in 0..count {
-                values.push(decode_property_value(decoder)?);
+                values.push(decode_property_value_at(decoder, depth + 1)?);
             }
 
             Ok(PropertyValue::Array(values))
@@ -344,9 +375,18 @@ pub fn decode_block(data: &[u8]) -> Result<(Block, usize), MqdbError> {
     ))
 }
 
+/// The size of an encoded block without span, content or properties:
+/// id | document_id | block_type | pre | post | span tag | content len | property count
+const MIN_BLOCK_LEN: usize = 4 + 4 + 1 + 4 + 4 + 1 + 4 + 2;
+
 /// Decodes `count` blocks stored back to back.
 pub fn decode_blocks(data: &[u8], count: u32) -> Result<Vec<Block>, MqdbError> {
-    let mut blocks = Vec::with_capacity((count as usize).min(data.len()));
+    // Checked before reserving: the count comes from disk.
+    if count as usize > data.len() / MIN_BLOCK_LEN {
+        return Err(invalid_data("more blocks than the stored data can hold"));
+    }
+
+    let mut blocks = Vec::with_capacity(count as usize);
     let mut rest = data;
 
     for _ in 0..count {
@@ -363,6 +403,8 @@ pub type Cell = Option<String>;
 
 /// Length prefix that marks a NULL cell; no text cell can be that long.
 const NULL_CELL_LEN: u32 = u32::MAX;
+/// Width of a cell's length prefix.
+const CELL_PREFIX_LEN: usize = 4;
 
 /// Rows back to back, each cell `len u32 | utf-8`, or `len = 0xFFFF_FFFF` for NULL
 /// ([`NULL_CELL_LEN`]) with no bytes after it. No row or column counts are stored;
@@ -387,12 +429,17 @@ pub fn decode_table_rows(
     num_rows: usize,
     num_cols: usize,
 ) -> Result<Vec<Vec<Cell>>, MqdbError> {
-    let mut decoder = Decoder::new(data);
     // Counts come from disk: never reserve more than the data could hold.
-    let mut rows = Vec::with_capacity(num_rows.min(data.len()));
+    let row_len = num_cols.saturating_mul(CELL_PREFIX_LEN);
+    if num_rows > 0 && data.len().checked_div(row_len).is_none_or(|n| n < num_rows) {
+        return Err(invalid_data("more rows than the stored data can hold"));
+    }
+
+    let mut decoder = Decoder::new(data);
+    let mut rows = Vec::with_capacity(num_rows);
 
     for _ in 0..num_rows {
-        let mut row = Vec::with_capacity(num_cols.min(data.len()));
+        let mut row = Vec::with_capacity(num_cols);
 
         for _ in 0..num_cols {
             row.push(read_cell(&mut decoder)?);
@@ -700,6 +747,37 @@ mod encodable_tests {
         };
         block.properties.set("k".repeat(300), PropertyValue::Null);
         assert!(check_block_encodable(&block).is_err());
+    }
+
+    fn nested(depth: usize) -> PropertyValue {
+        (0..depth).fold(PropertyValue::Null, |v, _| PropertyValue::Array(vec![v]))
+    }
+
+    #[test]
+    fn an_array_nested_as_deep_as_allowed_round_trips_and_no_deeper() {
+        let deepest = nested(MAX_ARRAY_DEPTH);
+        assert!(check_property_value(&deepest).is_ok());
+        let mut bytes = Vec::new();
+        encode_property_value(&deepest, &mut bytes);
+        assert_eq!(
+            decode_property_value(&mut Decoder::new(&bytes)).unwrap(),
+            deepest
+        );
+        assert!(check_property_value(&nested(MAX_ARRAY_DEPTH + 1)).is_err());
+    }
+
+    #[test]
+    fn arrays_nested_without_end_are_rejected() {
+        let bytes = [PropTag::Array as u8, 1, 0].repeat(200_000);
+        assert!(decode_property_value(&mut Decoder::new(&bytes)).is_err());
+    }
+
+    #[test]
+    fn counts_the_data_cannot_hold_are_rejected() {
+        assert!(decode_table_rows(&[], usize::MAX, 0).is_err());
+        assert!(decode_table_rows(&[0; 8], 3, 1).is_err());
+        assert!(decode_blocks(&[0; 64], u32::MAX).is_err());
+        assert_eq!(decode_table_rows(&[], 0, 0).unwrap().len(), 0);
     }
 }
 

@@ -318,3 +318,41 @@ fn constraints_survive_reopening_whether_or_not_the_commit_applied() {
         }
     }
 }
+
+/// A failed sync may drop pages from the cache, so a retry that syncs cleanly
+/// would commit pages that never reached the disk.
+#[test]
+fn a_failed_page_sync_closes_the_store_until_it_is_reopened() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("s.mq-db");
+    DocumentStore::new().save(&db).unwrap();
+    let mut store = DocumentStore::open(&db).unwrap();
+    store.execute_sql_mut("CREATE TABLE t (x TEXT)").unwrap();
+    store
+        .storage
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .fail_page_sync_for_test();
+
+    let failed = store
+        .execute_sql_mut("INSERT INTO t VALUES ('a')")
+        .unwrap_err();
+    // Not `CommitUncertain`: nothing was published.
+    assert!(matches!(failed, MqdbError::Io(_)), "{failed}");
+    let retried = store.execute_sql_mut("INSERT INTO t VALUES ('a')");
+    assert!(
+        matches!(retried, Err(MqdbError::ReopenRequired)),
+        "{retried:?}"
+    );
+
+    assert!(store.reopen_if_uncertain().unwrap());
+    store.execute_sql_mut("INSERT INTO t VALUES ('b')").unwrap();
+    drop(store);
+    let reopened = DocumentStore::open(&db).unwrap();
+    assert_eq!(
+        reopened.custom_tables.read().unwrap()["t"].rows,
+        [[Some("b".to_string())]]
+    );
+}

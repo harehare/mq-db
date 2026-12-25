@@ -1064,8 +1064,12 @@ impl PageFile {
         page_id: PageId,
         data: &[u8; PAGE_SIZE],
     ) -> Result<(), MqdbError> {
+        let pages = page_id
+            .get()
+            .checked_add(1)
+            .ok_or_else(|| invalid_data("page count overflow"))?;
         self.write_at(self.offset(page_id), data)?;
-        self.num_pages = self.num_pages.max(page_id.get() + 1);
+        self.num_pages = self.num_pages.max(pages);
         Ok(())
     }
 

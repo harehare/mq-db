@@ -3,7 +3,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     hash::{BuildHasher, RandomState},
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     sync::{
         Arc, Mutex, MutexGuard, RwLock,
         atomic::{AtomicBool, Ordering},
@@ -20,7 +20,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use mq_db::metrics::AuthFailure;
 
-use super::keys::{Access, KeySet};
+use super::keys::{Access, KeySet, hash_secret, same_hash};
 
 const RATE_WINDOW: Duration = Duration::from_secs(1);
 const RATE_SHARDS: usize = 16;
@@ -92,6 +92,15 @@ impl RateShard {
     }
 }
 
+/// The address a client is counted by: an IPv6 client can pick any address in
+/// its /64, so the whole /64 counts as one.
+fn client_prefix(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from_bits(v6.to_bits() & (!0 << 64))),
+        v4 => v4,
+    }
+}
+
 impl RateLimiter {
     pub(crate) fn new(limit_per_second: u32) -> Self {
         Self {
@@ -102,6 +111,7 @@ impl RateLimiter {
     }
 
     pub(crate) fn allow(&self, ip: IpAddr) -> bool {
+        let ip = client_prefix(ip);
         let mut shard = self.shard(ip);
         // Read the clock under the lock so each log stays in time order.
         shard.allow(ip, Instant::now(), self.limit_per_second)
@@ -111,6 +121,23 @@ impl RateLimiter {
         let index = self.hasher.hash_one(ip) as usize % RATE_SHARDS;
         self.shards[index].lock().unwrap_or_else(|p| p.into_inner())
     }
+}
+
+/// Whether a web page of another site could have sent this change without the
+/// browser asking first. Such a request carries cached Basic credentials, a
+/// client certificate, or needs none; one with a JSON body is always asked for.
+fn is_forged_by_a_page(request: &Request) -> bool {
+    let headers = request.headers();
+    let json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim_start().starts_with("application/json"));
+
+    !json
+        && !request.method().is_safe()
+        && headers
+            .get("sec-fetch-site")
+            .is_some_and(|site| site != "same-origin" && site != "none")
 }
 
 pub(crate) async fn serve_security(
@@ -139,6 +166,10 @@ pub(crate) async fn serve_security(
         return (StatusCode::SERVICE_UNAVAILABLE, "Starting").into_response();
     }
 
+    if is_forged_by_a_page(&request) {
+        return (StatusCode::FORBIDDEN, "Cross-site request refused").into_response();
+    }
+
     let access = if probe {
         Access::full("probe") // answers nothing but liveness
     } else {
@@ -158,11 +189,9 @@ pub(crate) async fn serve_security(
 
     let started = Instant::now();
     // A write can't be abandoned (we'd answer 408 while it still commits), so read
-    // the body under a deadline first; `/sql` hands the time left to the engine.
-    let may_write = matches!(
-        request.uri().path(),
-        "/sql" | "/sql/transaction" | "/documents" | "/branches"
-    );
+    // the body under a deadline first; handlers apply the time left themselves.
+    let may_write = !request.method().is_safe();
+
     if may_write {
         let limit = security.body_read_timeout;
         let d = security.timeout.map_or(limit, |t| t.min(limit));
@@ -201,13 +230,10 @@ pub(crate) async fn serve_security(
     response
 }
 
-/// Compares secrets without stopping at the first difference.
+/// Compares secrets by hash, so the time taken tells neither where they differ
+/// nor how long the expected one is.
 fn same(a: &str, b: &str) -> bool {
-    a.len() == b.len()
-        && a.bytes()
-            .zip(b.bytes())
-            .fold(0u8, |acc, (x, y)| acc | (x ^ y))
-            == 0
+    same_hash(&hash_secret(a), &hash_secret(b))
 }
 
 /// What the request is allowed to do, or why it is not authenticated.
@@ -231,12 +257,8 @@ pub(crate) fn authenticate(
 
     if !keys.is_empty() {
         let provided = [
-            request
-                .headers()
-                .get("api-key")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned),
-            bearer_token(request),
+            headers.get("api-key").and_then(|v| v.to_str().ok()),
+            credentials(request, "Bearer"),
         ];
         for key in provided.iter().flatten() {
             match keys.authenticate(key) {
@@ -251,11 +273,7 @@ pub(crate) fn authenticate(
     let Some(expected) = security.basic_auth.as_ref() else {
         return Err(failure);
     };
-    let provided = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Basic "))
+    let provided = credentials(request, "Basic")
         .and_then(|encoded| STANDARD.decode(encoded).ok())
         .and_then(|bytes| String::from_utf8(bytes).ok());
     provided
@@ -265,13 +283,19 @@ pub(crate) fn authenticate(
         .ok_or(failure)
 }
 
-pub(crate) fn bearer_token(request: &Request) -> Option<String> {
-    request
+/// What follows `scheme` in the `Authorization` header. Scheme names are
+/// case-insensitive.
+fn credentials<'r>(request: &'r Request, scheme: &str) -> Option<&'r str> {
+    let value = request
         .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::to_owned)
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?;
+    let (given, rest) = value.split_once(' ')?;
+
+    given
+        .eq_ignore_ascii_case(scheme)
+        .then(|| rest.trim_start_matches(' '))
 }
 
 pub(crate) fn auth_error_response(security: &ServeSecurity) -> Response {
@@ -495,6 +519,62 @@ mod serve_security_tests {
         let req = HttpRequest::builder().body(Body::empty()).unwrap();
         let access = authenticate(&sec, &req).unwrap();
         assert!(access.has(Scope::Schema) && access.has(Scope::Metrics));
+    }
+
+    #[rstest]
+    #[case::same_64("2001:db8::1", "2001:db8::2:3", false)]
+    #[case::other_64("2001:db8::1", "2001:db8:0:1::1", true)]
+    #[case::mapped_v4("::ffff:1.2.3.4", "1.2.3.4", false)]
+    #[case::two_mapped_v4("::ffff:1.2.3.4", "::ffff:1.2.3.5", true)]
+    fn an_ipv6_client_is_counted_by_its_64(
+        #[case] first: &str,
+        #[case] second: &str,
+        #[case] admitted: bool,
+    ) {
+        let limiter = RateLimiter::new(1);
+        assert!(limiter.allow(ip(first)));
+        assert_eq!(limiter.allow(ip(second)), admitted);
+    }
+
+    #[rstest]
+    #[case("bearer secret", true)]
+    #[case("BEARER  secret", true)]
+    #[case("basic YWRtaW46cGFzcw==", true)]
+    #[case("Bearersecret", false)]
+    #[case("Digest secret", false)]
+    fn authorization_schemes_ignore_case(#[case] value: &str, #[case] expected: bool) {
+        let sec = security(Some("secret"), Some("admin:pass"));
+        let req = HttpRequest::builder()
+            .header("authorization", value)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(check_auth(&sec, &req), expected);
+    }
+
+    #[rstest]
+    #[case::other_site("POST", Some("cross-site"), None, true)]
+    #[case::other_port("POST", Some("same-site"), Some("text/plain"), true)]
+    #[case::asked_first("POST", Some("cross-site"), Some("application/json"), false)]
+    #[case::own_page("POST", Some("same-origin"), None, false)]
+    #[case::typed_in("POST", Some("none"), None, false)]
+    #[case::not_a_browser("POST", None, None, false)]
+    #[case::only_reads("GET", Some("cross-site"), None, false)]
+    fn a_page_of_another_site_cannot_send_a_change(
+        #[case] method: &str,
+        #[case] site: Option<&str>,
+        #[case] content_type: Option<&str>,
+        #[case] forged: bool,
+    ) {
+        let mut req = HttpRequest::builder().method(method);
+        for (name, value) in [("sec-fetch-site", site), ("content-type", content_type)] {
+            if let Some(value) = value {
+                req = req.header(name, value);
+            }
+        }
+        assert_eq!(
+            is_forged_by_a_page(&req.body(Body::empty()).unwrap()),
+            forged
+        );
     }
 
     #[test]

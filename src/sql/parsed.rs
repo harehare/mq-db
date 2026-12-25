@@ -42,6 +42,8 @@ pub(super) struct StatementFacts {
     touches_files: bool,
     /// A `percentile_cont()` whose fraction is unbound or outside 0 to 1.
     pub(super) bad_percentile: bool,
+    /// Queries in the statement, nested ones included.
+    queries: usize,
 }
 
 /// How much a statement can change; see [`ParsedStatement::class`].
@@ -257,7 +259,7 @@ impl ParsedStatement {
     pub fn reads_existing_data(&self) -> bool {
         match &self.kind {
             Kind::Meta(_) => false,
-            Kind::Sql(stmt, _) => match &**stmt {
+            Kind::Sql(stmt, facts) => match &**stmt {
                 // A conflict clause or `RETURNING` reports on rows already there.
                 Statement::Insert(i) => {
                     i.on.is_some()
@@ -265,14 +267,14 @@ impl ParsedStatement {
                         || i.replace_into
                         || i.ignore
                         || i.returning.is_some()
+                        // The `VALUES` itself is one; more read something.
+                        || facts.queries > 1
                         || i.source
                             .as_ref()
-                            .is_some_and(|q| !matches!(*q.body, sqlparser::ast::SetExpr::Values(_)))
+                            .is_some_and(|q| !matches!(*q.body, SetExpr::Values(_)))
                 }
                 Statement::Update(_) | Statement::Delete(_) => true,
-                Statement::CreateTable(c) => c.query.is_some(),
-                Statement::CreateView { .. } => true,
-                _ => false,
+                _ => facts.queries > 0,
             },
         }
     }
@@ -321,6 +323,7 @@ impl StatementFacts {
                 && !v.uses_bm25
                 && v.relations.iter().all(|r| r == "documents"),
             bad_percentile: v.bad_percentile,
+            queries: v.queries,
             touches_files: writes_files(stmt)
                 || matches!(stmt, Statement::AttachDatabase { .. })
                 || v.calls_file_reader,
@@ -407,6 +410,7 @@ struct FactsVisitor {
     /// A `read_csv(..)`-style table function call, not a table of that name.
     calls_file_reader: bool,
     bad_percentile: bool,
+    queries: usize,
 }
 
 impl Default for FactsVisitor {
@@ -419,6 +423,7 @@ impl Default for FactsVisitor {
             relations: Vec::new(),
             calls_file_reader: false,
             bad_percentile: false,
+            queries: 0,
         }
     }
 }
@@ -491,6 +496,7 @@ impl Visitor for FactsVisitor {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+        self.queries += 1;
         self.note_set_expr(&query.body);
         ControlFlow::Continue(())
     }

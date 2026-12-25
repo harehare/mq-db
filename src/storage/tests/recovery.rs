@@ -274,3 +274,30 @@ fn dropping_a_lock_releases_it_while_a_duplicate_handle_is_open() {
     DatabaseLock::acquire(&path).unwrap();
     cleanup(&path);
 }
+
+#[test]
+fn a_reader_opened_before_two_commits_still_finds_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.mq-db");
+    let mut storage = Storage::create(&path).unwrap();
+    let mut reader = PageFile::open_read_only(&path).unwrap();
+
+    for _ in 0..2 {
+        storage.flush_catalog(&CatalogRef::default()).unwrap();
+    }
+
+    let (generation, ..) = newest_superblock(&mut reader).expect("a commit is there");
+    assert_eq!(generation, storage.generation());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_branch_whose_path_would_split_its_list_entry_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("s.mq-db");
+    drop(Storage::create(&base).unwrap());
+    let branch = dir.path().join("a\nb.mq-db");
+
+    assert!(Storage::create_branch(&base, &branch).is_err());
+    assert!(!branch.exists());
+}

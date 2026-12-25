@@ -141,7 +141,19 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         anyhow::bail!("--read-api-key must differ from --api-key, or it would not be read-only");
     }
 
+    if basic_auth.as_deref().is_some_and(|c| {
+        c.split_once(':')
+            .is_none_or(|(_, password)| password.is_empty())
+    }) {
+        anyhow::bail!("--basic-auth must be user:password with a password");
+    }
+
     for (flag, key) in [("--api-key", &api_key), ("--read-api-key", &read_api_key)] {
+        // An unset variable often arrives as an empty one.
+        if key.as_ref().is_some_and(String::is_empty) {
+            anyhow::bail!("{flag} must not be empty");
+        }
+
         if key.as_ref().is_some_and(|k| k.len() < keys::MIN_KEY_LEN) {
             eprintln!(
                 "mq-db: warning: {flag} is shorter than {} characters and easy to guess; \

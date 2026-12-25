@@ -180,7 +180,17 @@ fn upserts_persist_and_roll_back() {
 #[case("INSERT OR REPLACE INTO t VALUES ('1')", true)]
 #[case("REPLACE INTO t VALUES ('1')", true)]
 #[case("INSERT INTO t VALUES ('1') RETURNING *", true)]
-fn conflict_clauses_and_returning_need_read_access(#[case] sql: &str, #[case] reads: bool) {
+#[case("INSERT INTO t VALUES ((SELECT content FROM blocks LIMIT 1))", true)]
+#[case(
+    "INSERT INTO t VALUES (CASE WHEN EXISTS (SELECT 1 FROM u) THEN '1' END)",
+    true
+)]
+#[case("INSERT INTO t SELECT * FROM u", true)]
+#[case("CREATE TABLE u (a TEXT)", false)]
+#[case("CREATE TABLE u AS SELECT * FROM t", true)]
+#[case("CREATE VIEW v AS SELECT * FROM t", true)]
+#[case("DROP TABLE t", false)]
+fn statements_that_reveal_rows_need_read_access(#[case] sql: &str, #[case] reads: bool) {
     let parsed = ParsedStatement::parse_single(sql).unwrap();
 
     assert_eq!(parsed.reads_existing_data(), reads, "{sql}");

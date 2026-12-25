@@ -505,3 +505,44 @@ fn create_view_with_column_list() {
         .unwrap_err();
     assert!(err.to_string().contains("column names"));
 }
+
+/// Names the catalog cannot store fail the statement, not the process.
+#[test]
+fn a_name_too_long_to_store_is_an_error_and_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("s.mq-db");
+    DocumentStore::new().save(&db).unwrap();
+    let mut store = DocumentStore::open(&db).unwrap();
+    store
+        .execute_sql_mut("CREATE TABLE e (id INTEGER, emb TEXT)")
+        .unwrap();
+    store
+        .execute_sql_mut("INSERT INTO e VALUES (1, '[1,0]')")
+        .unwrap();
+    let long = "n".repeat(70_000);
+    let columns = (0..70_000)
+        .map(|i| format!("c{i} TEXT"))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    for sql in [
+        format!("CREATE TABLE {long} (a TEXT)"),
+        format!("CREATE TABLE t ({long} TEXT)"),
+        format!("CREATE TABLE t ({columns})"),
+        format!("CREATE TABLE t AS SELECT 1 AS {long}"),
+        format!("CREATE VIEW {long} AS SELECT 1 AS x"),
+        format!("CREATE INDEX {long} ON e USING hnsw (emb)"),
+    ] {
+        assert!(store.execute_sql_mut(&sql).is_err(), "{:.60}", sql);
+    }
+
+    // Nothing refused is left behind to fail the next commit.
+    store
+        .execute_sql_mut("INSERT INTO e VALUES (2, '[0,1]')")
+        .unwrap();
+    drop(store);
+    let store = DocumentStore::open(&db).unwrap();
+    let engine = SqlEngine::new(&store).unwrap();
+    assert_eq!(engine.execute("SELECT * FROM e").unwrap().rows.len(), 2);
+    assert!(engine.execute("SELECT * FROM t").is_err());
+}

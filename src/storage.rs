@@ -84,12 +84,15 @@ pub struct Storage {
     generation: Generation,
     /// Document segments of the committed catalog, reused by the next commit.
     catalog_segments: Vec<CatalogSegment>,
-    /// A commit may or may not be durable; publishing again could overwrite it.
-    commit_uncertain: bool,
+    /// A write whose fate is unknown closed this handle: a commit that may or may
+    /// not be durable, or pages a failed sync may have lost.
+    must_reopen: bool,
     #[cfg(test)]
     fail_superblock_write: bool,
     #[cfg(test)]
     fail_superblock_sync: bool,
+    #[cfg(test)]
+    fail_page_sync: bool,
 }
 
 const SUPERBLOCK_MAGIC: u32 = 0x4D51_5342; // "MQSB"
@@ -559,6 +562,11 @@ fn register_branch(base: &Path, branch: &Path) -> Result<(), MqdbError> {
     let line = branch
         .to_str()
         .ok_or_else(|| invalid_data("a branch path must be valid UTF-8"))?;
+    // It would read back as two entries, and the base would forget the branch.
+    if line.contains(['\n', '\r']) {
+        return Err(invalid_data("a branch path must not contain line breaks"));
+    }
+
     let registry = branch_registry(base);
     if std::fs::read_to_string(&registry).is_ok_and(|text| text.lines().any(|l| l == line)) {
         return Ok(());
@@ -576,22 +584,29 @@ fn invalid_data(message: impl Into<String>) -> MqdbError {
     MqdbError::Storage(message.into())
 }
 
-/// The newest valid superblock: `(generation, slot, page image)`.
+/// The newest valid superblock: `(generation, slot, page image)`. Takes in pages
+/// appended since the file was opened, which a newer commit may refer to.
 fn newest_superblock(
     page_file: &mut PageFile,
 ) -> Option<(Generation, Slot, Box<[u8; crate::storage::page::PAGE_SIZE]>)> {
-    let mut best = None;
+    newest_commit(page_file).map(|(sb, slot, page)| (sb.generation, slot, page))
+}
 
-    for slot in Slot::BOTH {
-        if let Ok(page) = page_file.read_page(slot.page())
-            && let Some(sb) = Superblock::decode(slot, &page, page_file.num_pages)
-            && best.as_ref().is_none_or(|(g, _, _)| sb.generation > *g)
-        {
-            best = Some((sb.generation, slot, Box::new(page)));
-        }
-    }
+/// [`newest_superblock`] with the superblock decoded.
+fn newest_commit(
+    page_file: &mut PageFile,
+) -> Option<(Superblock, Slot, Box<[u8; page::PAGE_SIZE]>)> {
+    let read = Slot::BOTH.map(|slot| (slot, page_file.read_page(slot.page())));
+    // After the superblocks: a commit's pages are in the file before it is.
+    let _ = page_file.refresh_len();
 
-    best
+    read.into_iter()
+        .filter_map(|(slot, page)| {
+            let page = page.ok()?;
+            let sb = Superblock::decode(slot, &page, page_file.num_pages)?;
+            Some((sb, slot, Box::new(page)))
+        })
+        .max_by_key(|(sb, ..)| sb.generation)
 }
 
 /// Fingerprint of the file's current catalog (0 if it has none): what
@@ -848,21 +863,21 @@ impl Storage {
     }
 
     pub(crate) fn check_commit_certain(&self) -> Result<(), MqdbError> {
-        if self.commit_uncertain {
+        if self.must_reopen {
             return Err(MqdbError::ReopenRequired);
         }
 
         Ok(())
     }
 
-    pub(crate) fn is_commit_uncertain(&self) -> bool {
-        self.commit_uncertain
+    pub(crate) fn must_reopen(&self) -> bool {
+        self.must_reopen
     }
 
     /// Gives up the writer lock so the file can be opened again. Only for a
     /// handle that can no longer write.
     pub(crate) fn release_lock(&mut self) {
-        debug_assert!(self.commit_uncertain);
+        debug_assert!(self.must_reopen);
         self._lock = None;
     }
 
@@ -875,6 +890,12 @@ impl Storage {
     #[cfg(test)]
     pub(crate) fn fail_superblock_sync_for_test(&mut self) {
         self.fail_superblock_sync = true;
+    }
+
+    /// Fails the next commit while its pages are synced, before it is published.
+    #[cfg(test)]
+    pub(crate) fn fail_page_sync_for_test(&mut self) {
+        self.fail_page_sync = true;
     }
 
     /// Rewrites and syncs the log and the commit this handle opened at. After a
@@ -920,25 +941,16 @@ impl Storage {
     /// so it can be used on a file another process is writing.
     pub fn peek_commit(path: &Path) -> Result<CommitState, MqdbError> {
         let mut page_file = PageFile::open_read_only(path)?;
-        let physical_pages = page_file.num_pages;
-        let mut best: Option<CommitState> = None;
+        let (sb, ..) = newest_commit(&mut page_file)
+            .ok_or_else(|| invalid_data("no valid superblock found"))?;
 
-        for slot in Slot::BOTH {
-            if let Ok(page) = page_file.read_page(slot.page())
-                && let Some(sb) = Superblock::decode(slot, &page, physical_pages)
-                && best.is_none_or(|b| sb.generation > b.generation)
-            {
-                best = Some(CommitState {
-                    generation: sb.generation,
-                    committed_pages: sb.committed_pages,
-                    catalog_root: sb.catalog_root,
-                    physical_pages,
-                    file_version: page_file.version,
-                });
-            }
-        }
-
-        best.ok_or_else(|| invalid_data("no valid superblock found"))
+        Ok(CommitState {
+            generation: sb.generation,
+            committed_pages: sb.committed_pages,
+            catalog_root: sb.catalog_root,
+            physical_pages: page_file.num_pages,
+            file_version: page_file.version,
+        })
     }
 }
 
@@ -1018,24 +1030,12 @@ impl Storage {
         {
             page_file.attach_wal(w);
         }
-        let (catalog_root, generation) = {
-            let mut candidates = Vec::new();
-
-            for slot in Slot::BOTH {
-                if let Ok(page) = page_file.read_page(slot.page())
-                    && let Some(candidate) = Superblock::decode(slot, &page, page_file.num_pages)
-                {
-                    candidates.push(candidate);
-                }
-            }
-
-            if let Some(newest) = candidates.into_iter().max_by_key(|sb| sb.generation) {
-                (newest.catalog_root, newest.generation)
-            } else if page_file.version.has_superblocks() {
+        let (catalog_root, generation) = match newest_commit(&mut page_file) {
+            Some((newest, ..)) => (newest.catalog_root, newest.generation),
+            None if page_file.version.has_superblocks() => {
                 return Err(invalid_data("no valid superblock found"));
-            } else {
-                (PageId::new(1), Generation::ZERO)
             }
+            None => (PageId::new(1), Generation::ZERO),
         };
         Ok(Self {
             page_file,
@@ -1044,11 +1044,13 @@ impl Storage {
             catalog_root,
             generation,
             catalog_segments: Vec::new(),
-            commit_uncertain: false,
+            must_reopen: false,
             #[cfg(test)]
             fail_superblock_write: false,
             #[cfg(test)]
             fail_superblock_sync: false,
+            #[cfg(test)]
+            fail_page_sync: false,
         })
     }
     /// Create a new empty database file. Writes file header + empty catalog.
@@ -1083,11 +1085,13 @@ impl Storage {
             catalog_root,
             generation: Generation::FIRST,
             catalog_segments: Vec::new(),
-            commit_uncertain: false,
+            must_reopen: false,
             #[cfg(test)]
             fail_superblock_write: false,
             #[cfg(test)]
             fail_superblock_sync: false,
+            #[cfg(test)]
+            fail_page_sync: false,
         })
     }
 
@@ -1196,11 +1200,13 @@ impl Storage {
             catalog_root: root,
             generation,
             catalog_segments: Vec::new(),
-            commit_uncertain: false,
+            must_reopen: false,
             #[cfg(test)]
             fail_superblock_write: false,
             #[cfg(test)]
             fail_superblock_sync: false,
+            #[cfg(test)]
+            fail_page_sync: false,
         })
     }
 
@@ -1227,7 +1233,7 @@ impl Storage {
         }
         .encode(slot);
         if let Err(e) = storage.write_commit(None, slot, &commit) {
-            storage.commit_uncertain = true;
+            storage.must_reopen = true;
             return Err(MqdbError::CommitUncertain(e.to_string()));
         }
         // Only now that the fork point is the newest commit may its successors
@@ -1351,7 +1357,7 @@ impl Storage {
             .page_file
             .wal_record(generation, own_root, slot, &commit)?;
         if let Err(e) = into.write_commit(wal, slot, &commit) {
-            into.commit_uncertain = true;
+            into.must_reopen = true;
             return Err(MqdbError::CommitUncertain(e.to_string()));
         }
         Ok((generation, own_end - record.pages))
@@ -1683,7 +1689,7 @@ impl Storage {
         let (catalog_root, segments) =
             append_catalog(&mut self.page_file, &self.catalog_segments, catalog)?;
         // A commit record must never point at unsynced catalog pages.
-        self.page_file.sync_all()?;
+        self.sync_pages()?;
         let generation = self
             .generation
             .next()
@@ -1700,7 +1706,7 @@ impl Storage {
             .wal_record(generation, catalog_root, slot, &commit)?;
         // From here a failure leaves the commit possibly durable.
         if let Err(e) = self.write_commit(record, slot, &commit) {
-            self.commit_uncertain = true;
+            self.must_reopen = true;
             return Err(MqdbError::CommitUncertain(e.to_string()));
         }
 
@@ -1708,6 +1714,20 @@ impl Storage {
         self.generation = generation;
         self.catalog_segments = segments;
         Ok(())
+    }
+
+    /// Syncs the pages a commit is about to refer to. Pages whose sync failed may
+    /// be gone yet look clean, so a later sync proves nothing about them.
+    fn sync_pages(&mut self) -> Result<(), MqdbError> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_page_sync) {
+            self.must_reopen = true;
+            return Err(std::io::Error::other("injected page sync failure").into());
+        }
+
+        self.page_file
+            .sync_all()
+            .inspect_err(|_| self.must_reopen = true)
     }
 
     fn write_commit(
