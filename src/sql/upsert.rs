@@ -328,11 +328,12 @@ pub(super) fn returning(
         )
     };
     let shape = row(&vec![None; columns.len()]);
-    super::analysis::validate_projection_columns(items, &shape.columns)?;
-    let projector = Projector::new(items, &shape.columns);
+    let qualifiers = [prefix.to_lowercase()];
+    super::analysis::validate_projection_columns(items, &shape.columns, &qualifiers)?;
+    let projector = Projector::new(items, &shape.columns, &qualifiers);
 
     Ok(QueryOutput {
-        columns: super::aggregate::projection_columns(items, Some(&shape), &[]),
+        columns: super::aggregate::projection_columns(items, &qualifiers, Some(&shape), &[]),
         rows: rows
             .iter()
             .map(|cells| projector.project(&row(cells)))

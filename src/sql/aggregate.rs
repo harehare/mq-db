@@ -2,7 +2,7 @@
 
 use super::aggregate_kind::AggKind;
 use super::analysis::ident_value;
-use super::analysis::{validate_expr_columns, value_to_expr};
+use super::analysis::{select_own_aliases, validate_expr_columns, value_to_expr};
 use super::compiled::{CompiledExpr, column_index, eval_const};
 use super::engine::SqlEngine;
 use super::function::function_name;
@@ -29,8 +29,10 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 
 /// `known_columns` keeps wildcard names when WHERE filters out every row.
+/// `qualifiers` are the names `FROM` binds, in lower case.
 pub(super) fn projection_columns(
     projection: &[SelectItem],
+    qualifiers: &[String],
     first_row: Option<&Row>,
     known_columns: &[String],
 ) -> Vec<String> {
@@ -44,7 +46,7 @@ pub(super) fn projection_columns(
     };
 
     if projection.len() == 1 && matches!(projection[0], SelectItem::Wildcard(_)) {
-        return wildcard_columns(&projection[0], columns)
+        return wildcard_columns(&projection[0], columns, qualifiers)
             .map(short)
             .collect();
     }
@@ -54,7 +56,7 @@ pub(super) fn projection_columns(
     for (i, item) in projection.iter().enumerate() {
         match item {
             SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) if !columns.is_empty() => {
-                names.extend(wildcard_columns(item, columns).map(short));
+                names.extend(wildcard_columns(item, columns, qualifiers).map(short));
             }
             _ => names.push(projection_col_name(item, i)),
         }
@@ -66,6 +68,7 @@ pub(super) fn projection_columns(
 pub(super) fn wildcard_columns<'c>(
     item: &'c SelectItem,
     columns: &'c [String],
+    qualifiers: &'c [String],
 ) -> impl Iterator<Item = usize> + 'c {
     let prefix = match item {
         SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(name), _) => {
@@ -84,22 +87,32 @@ pub(super) fn wildcard_columns<'c>(
             Some(p) => c.to_lowercase().starts_with(p),
             None => !c.starts_with(HIDDEN_PREFIX) && in_wildcard(c),
         };
-        (shown && !excluded.iter().any(|e| names_column(e, c))).then_some(i)
+        (shown && !excluded.iter().any(|e| names_column(e, c, qualifiers))).then_some(i)
     })
 }
 
-/// Whether `name`, qualified or not, refers to `column`.
-fn names_column(name: &str, column: &str) -> bool {
-    let (name, column) = (name.as_bytes(), column.as_bytes());
-    let Some(at) = column.len().checked_sub(name.len()) else {
-        return false;
-    };
-
-    column[at..].eq_ignore_ascii_case(name) && (at == 0 || column[at - 1] == b'.')
+/// Whether the identifiers `name` refer to `column`. One identifier is never
+/// read as a qualified name, even with a dot.
+fn names_column(name: &[&str], column: &str, qualifiers: &[String]) -> bool {
+    match name {
+        [name] => unqualified(column, qualifiers).eq_ignore_ascii_case(name),
+        parts => column.eq_ignore_ascii_case(&parts.join(".")),
+    }
 }
 
-/// The names in `* EXCLUDE (..)`, with their qualifiers.
-fn excluded_columns(item: &SelectItem) -> Vec<String> {
+/// `column` without its qualifier. Either may hold a dot, so the longest of
+/// `qualifiers` goes first, then whatever precedes the first dot.
+fn unqualified<'c>(column: &'c str, qualifiers: &[String]) -> &'c str {
+    column
+        .rmatch_indices('.')
+        .map(|(at, _)| at)
+        .find(|&at| qualifiers.contains(&column[..at].to_lowercase()))
+        .or_else(|| column.find('.'))
+        .map_or(column, |at| &column[at + 1..])
+}
+
+/// The identifiers of each name in `* EXCLUDE (..)`.
+fn excluded_columns(item: &SelectItem) -> Vec<Vec<&str>> {
     let (SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options)) = item else {
         return Vec::new();
     };
@@ -111,15 +124,16 @@ fn excluded_columns(item: &SelectItem) -> Vec<String> {
 
     names
         .iter()
-        .map(|name| {
-            let parts: Vec<&str> = name.0.iter().map(ident_value).collect();
-            parts.join(".")
-        })
+        .map(|name| name.0.iter().map(ident_value).collect())
         .collect()
 }
 
 /// A name in `item`'s `EXCLUDE` that none of the columns it expands to has.
-pub(super) fn unknown_exclusion(item: &SelectItem, columns: &[String]) -> Option<String> {
+pub(super) fn unknown_exclusion(
+    item: &SelectItem,
+    columns: &[String],
+    qualifiers: &[String],
+) -> Option<String> {
     let excluded = excluded_columns(item);
 
     if excluded.is_empty() {
@@ -132,10 +146,15 @@ pub(super) fn unknown_exclusion(item: &SelectItem, columns: &[String]) -> Option
         options.opt_exclude = None;
     }
 
-    let shown: Vec<usize> = wildcard_columns(&all, columns).collect();
+    let shown: Vec<usize> = wildcard_columns(&all, columns, qualifiers).collect();
     excluded
         .into_iter()
-        .find(|name| !shown.iter().any(|&i| names_column(name, &columns[i])))
+        .find(|name| {
+            !shown
+                .iter()
+                .any(|&i| names_column(name, &columns[i], qualifiers))
+        })
+        .map(|name| name.join("."))
 }
 
 pub(super) fn projection_col_name(item: &SelectItem, idx: usize) -> String {
@@ -165,7 +184,11 @@ pub(super) struct Projector<'e> {
 }
 
 impl<'e> Projector<'e> {
-    pub(super) fn new(projection: &'e [SelectItem], columns: &Arc<[String]>) -> Self {
+    pub(super) fn new(
+        projection: &'e [SelectItem],
+        columns: &Arc<[String]>,
+        qualifiers: &[String],
+    ) -> Self {
         let mut items = Vec::with_capacity(projection.len());
 
         for item in projection {
@@ -176,7 +199,7 @@ impl<'e> Projector<'e> {
                     items.push(ProjItem::Expr(CompiledExpr::new(e, columns)));
                 }
                 SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => {
-                    items.extend(wildcard_columns(item, columns).map(ProjItem::Column));
+                    items.extend(wildcard_columns(item, columns, qualifiers).map(ProjItem::Column));
                 }
             }
         }
@@ -1368,7 +1391,9 @@ impl<'a> SqlEngine<'a> {
             return self.aggregate(select, rows, order_by, limit, offset, &group_by_exprs);
         }
 
-        let columns = projection_columns(&select.projection, rows.first(), known_columns);
+        let qualifiers = select_own_aliases(select);
+        let columns =
+            projection_columns(&select.projection, &qualifiers, rows.first(), known_columns);
         let mut rows = rows;
         let distinct_on = match &select.distinct {
             Some(Distinct::On(exprs)) => exprs.as_slice(),
@@ -1419,7 +1444,7 @@ impl<'a> SqlEngine<'a> {
             let Some(first) = rows.first() else {
                 return Vec::new();
             };
-            let projector = Projector::new(&select.projection, &first.columns);
+            let projector = Projector::new(&select.projection, &first.columns, &qualifiers);
             rows.iter()
                 .take_while(|_| !limits::stop())
                 .map(|row| projector.project(row))

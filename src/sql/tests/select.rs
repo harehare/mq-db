@@ -741,6 +741,46 @@ fn a_qualified_exclusion_drops_one_side(#[case] sql: &str, #[case] columns: &[&s
 }
 
 #[rstest::rstest]
+#[case(r#"SELECT * EXCLUDE ("a.id") FROM t AS a"#, &["1", "3"])]
+#[case("SELECT * EXCLUDE (a.id) FROM t AS a", &["2", "3"])]
+#[case("SELECT * EXCLUDE (id) FROM t AS a", &["2", "3"])]
+#[case(r#"SELECT * EXCLUDE (a."a.id") FROM t AS a"#, &["1", "3"])]
+fn a_quoted_name_with_a_dot_is_not_a_qualified_one(#[case] sql: &str, #[case] row: &[&str]) {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    engine
+        .execute(r#"CREATE TABLE t (id INTEGER, "a.id" INTEGER, label INTEGER)"#)
+        .unwrap();
+    engine.execute("INSERT INTO t VALUES (1, 2, 3)").unwrap();
+
+    assert_eq!(engine.execute(sql).unwrap().text_rows(), [row], "{sql}");
+}
+
+#[rstest::rstest]
+#[case(r#"SELECT * EXCLUDE (id) FROM "x.y""#, &["2", "3"])]
+#[case(r#"SELECT * EXCLUDE (id) FROM "x.y" ORDER BY n"#, &["2", "3"])]
+#[case(r#"SELECT * EXCLUDE ("y.id") FROM "x.y""#, &["1", "3"])]
+#[case(r#"SELECT * EXCLUDE ("X.Y".id) FROM "x.y""#, &["2", "3"])]
+#[case(r#"SELECT * EXCLUDE (id) FROM "x.y" AS "P.q""#, &["2", "3"])]
+#[case(r#"SELECT "x.y".* EXCLUDE (id) FROM "x.y" CROSS JOIN u"#, &["2", "3"])]
+#[case(r#"SELECT * EXCLUDE (id, k) FROM "x.y" JOIN u ON u.k = n"#, &["2", "3"])]
+#[case(r#"UPDATE "x.y" SET n = 3 RETURNING * EXCLUDE (id)"#, &["2", "3"])]
+fn exclude_reads_a_table_name_with_a_dot(#[case] sql: &str, #[case] row: &[&str]) {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    engine
+        .execute(r#"CREATE TABLE "x.y" (id INTEGER, "y.id" INTEGER, n INTEGER)"#)
+        .unwrap();
+    engine
+        .execute(r#"INSERT INTO "x.y" VALUES (1, 2, 3)"#)
+        .unwrap();
+    engine.execute("CREATE TABLE u (k INTEGER)").unwrap();
+    engine.execute("INSERT INTO u VALUES (3)").unwrap();
+
+    assert_eq!(engine.execute(sql).unwrap().text_rows(), [row], "{sql}");
+}
+
+#[rstest::rstest]
 #[case("SELECT t.* EXCLUDE (u.id) FROM t CROSS JOIN u")]
 #[case("SELECT * EXCLUDE (nope.id) FROM t")]
 fn excluding_a_column_the_wildcard_lacks_is_an_error(#[case] sql: &str) {

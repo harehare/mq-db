@@ -906,7 +906,11 @@ impl<'a> SqlEngine<'a> {
                 validate_expr_columns(where_expr, &known_columns)?;
             }
 
-            validate_projection_columns(&select.projection, &known_columns)?;
+            validate_projection_columns(
+                &select.projection,
+                &known_columns,
+                &select_own_aliases(select),
+            )?;
         }
 
         // 2. WHERE (index only pre-filtered)
@@ -1408,7 +1412,8 @@ impl<'a> SqlEngine<'a> {
         if let Some(we) = where_expr {
             validate_expr_columns(we, &columns)?;
         }
-        validate_projection_columns(&select.projection, &columns)?;
+        let qualifiers = select_own_aliases(select);
+        validate_projection_columns(&select.projection, &columns, &qualifiers)?;
 
         let known_columns = &columns[..];
         let where_fully_indexed = matches!(hint, IndexHint::TermMatch(_))
@@ -1462,7 +1467,7 @@ impl<'a> SqlEngine<'a> {
         if order_by.is_none() {
             let stop_at = take.map(|t| t.saturating_add(skip));
             let distinct = select.distinct.is_some();
-            let projector = Projector::new(&select.projection, &columns);
+            let projector = Projector::new(&select.projection, &columns, &qualifiers);
             let mut seen = rustc_hash::FxHashSet::default();
             let mut out = Vec::new();
             let mut passed = 0usize;
@@ -1495,7 +1500,7 @@ impl<'a> SqlEngine<'a> {
                 ControlFlow::Continue(())
             })?;
             return Ok(Some(QueryOutput {
-                columns: projection_columns(&select.projection, None, known_columns),
+                columns: projection_columns(&select.projection, &qualifiers, None, known_columns),
                 rows: out,
             }));
         }
@@ -1679,7 +1684,8 @@ impl<'a> SqlEngine<'a> {
             None => None,
         };
         let predicate = filter.as_ref().map(|e| CompiledExpr::new(e, &columns));
-        let projector = Projector::new(&select.projection, &columns);
+        let qualifiers = select_own_aliases(select);
+        let projector = Projector::new(&select.projection, &columns, &qualifiers);
         let distinct = select.distinct.is_some();
         let mut seen = rustc_hash::FxHashSet::default();
         let mut out = Vec::new();
@@ -1695,7 +1701,9 @@ impl<'a> SqlEngine<'a> {
                     .selection
                     .as_ref()
                     .map_or(Ok(()), |we| validate_expr_columns(we, &columns))
-                    .and_then(|()| validate_projection_columns(&select.projection, &columns));
+                    .and_then(|()| {
+                        validate_projection_columns(&select.projection, &columns, &qualifiers)
+                    });
                 if let Err(e) = checked {
                     invalid = Some(e);
                     return ControlFlow::Break(());
@@ -1752,7 +1760,7 @@ impl<'a> SqlEngine<'a> {
         }
 
         Ok(Some(QueryOutput {
-            columns: projection_columns(&select.projection, None, &columns),
+            columns: projection_columns(&select.projection, &qualifiers, None, &columns),
             rows: out,
         }))
     }

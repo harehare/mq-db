@@ -183,12 +183,15 @@ impl<'a> SqlEngine<'a> {
             .iter()
             .map(|c| format!("{prefix}.{c}"))
             .collect();
+        let qualifiers = [prefix.to_lowercase()];
         let mut types = Vec::with_capacity(width);
 
         for item in &select.projection {
             match item {
                 SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => {
-                    types.extend(wildcard_columns(item, &qualified).map(|i| Some(type_at(i))));
+                    types.extend(
+                        wildcard_columns(item, &qualified, &qualifiers).map(|i| Some(type_at(i))),
+                    );
                 }
                 SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
                     let column = match expr {

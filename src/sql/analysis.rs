@@ -209,6 +209,7 @@ pub(super) fn validate_expr_columns(expr: &Expr, known: &[String]) -> Result<(),
 pub(super) fn validate_projection_columns(
     projection: &[SelectItem],
     known: &[String],
+    qualifiers: &[String],
 ) -> Result<(), MqdbError> {
     for item in projection {
         match item {
@@ -216,7 +217,7 @@ pub(super) fn validate_projection_columns(
             | SelectItem::ExprWithAlias { expr: e, .. }
             | SelectItem::ExprWithAliases { expr: e, .. } => validate_expr_columns(e, known)?,
             SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => {
-                if let Some(name) = unknown_exclusion(item, known) {
+                if let Some(name) = unknown_exclusion(item, known, qualifiers) {
                     return Err(MqdbError::SqlExec(format!("unknown column: {name}")));
                 }
             }
