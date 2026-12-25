@@ -17,9 +17,9 @@ use super::*;
 #[case("SELECT id FROM documents FOR UPDATE", "FOR UPDATE")]
 #[case("SELECT * FROM documents TABLESAMPLE BERNOULLI (1)", "TABLESAMPLE")]
 #[case("SELECT * FROM documents d, LATERAL (SELECT 1) x", "LATERAL")]
-#[case("SELECT * EXCLUDE (id) FROM documents", "after *")]
+#[case("SELECT * REPLACE (1 AS id) FROM documents", "after *")]
 #[case("SELECT DATE '2026-01-01'", "expression")]
-#[case("SELECT 1 = ANY(SELECT 1)", "expression")]
+#[case("SELECT 1 > ANY(SELECT 1)", "expression")]
 #[case(
     "SELECT * FROM (SELECT 1 WHERE no_such_function()) t",
     "no_such_function()"
