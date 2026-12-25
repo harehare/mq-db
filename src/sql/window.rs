@@ -1,20 +1,18 @@
 //! Window functions and `QUALIFY`. Each call is computed into a hidden column
 //! that the rest of the query reads.
 
-use super::aggregate::{AggCall, agg_kind};
-use super::aggregate_kind::AggKind;
+use super::aggregate::{AggCall, AggInput, agg_kind};
 use super::compiled::{CompiledExpr, eval_const};
-use super::function::{arg_expr, args, function_name};
+use super::function::{arg_expr, function_name};
 use super::limits;
 use super::result_ops::SortDir;
-use super::value::numeric;
 use super::value::{Row, Value, ValueKey, row_key};
 use crate::MqdbError;
 use rustc_hash::FxHashMap;
 use sqlparser::ast::{
-    Expr, Function, FunctionArg, FunctionArgExpr, Ident, NamedWindowExpr, OrderBy, OrderByExpr,
-    Query, Select, SelectItem, Visit, Visitor, WindowFrame, WindowFrameBound, WindowFrameUnits,
-    WindowSpec, WindowType, visit_expressions_mut,
+    Expr, Function, Ident, NamedWindowExpr, OrderBy, OrderByExpr, Query, Select, SelectItem, Visit,
+    Visitor, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowSpec, WindowType,
+    visit_expressions_mut,
 };
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -38,6 +36,7 @@ pub(super) fn is_window_only_name(name: &str) -> bool {
 }
 
 const MAX_WINDOW_TEXT: usize = 100_000_000;
+const ROWS_PER_CHECK: usize = 64;
 
 pub(super) const HIDDEN_PREFIX: &str = "__window_";
 
@@ -419,10 +418,9 @@ fn compute(
     let name = function_name(f).to_ascii_lowercase();
     let has_order = !spec.order_by.is_empty();
     let arg0 = arg_expr(f, 0).map(|e| CompiledExpr::new(e, columns));
-    let star = matches!(
-        args(f).first(),
-        Some(FunctionArg::Unnamed(FunctionArgExpr::Wildcard))
-    );
+    let aggregate = agg_kind(f)
+        .filter(|kind| kind.takes_window())
+        .map(|_| AggCall::new(f, columns));
     let eval0 = |i: usize| arg0.as_ref().map_or(Value::Null, |e| e.eval(&rows[i]));
 
     let mut out = vec![Value::Null; rows.len()];
@@ -518,38 +516,21 @@ fn compute(
                     out[part.order[pos]] = target.map_or(Value::Null, |t| eval0(part.order[t]));
                 }
             }
-            "count" | "sum" | "avg" | "min" | "max" if f.filter.is_none() => {
-                let vals: Vec<Value> = part
-                    .order
-                    .iter()
-                    .map(|&i| if star { Value::Int(1) } else { eval0(i) })
-                    .collect();
-                let frames = (0..n)
-                    .map(|pos| frame_bounds(spec.window_frame.as_ref(), has_order, &part, pos));
-                for (pos, v) in frame_aggregates(&name, &vals, frames)?
-                    .into_iter()
-                    .enumerate()
-                {
-                    out[part.order[pos]] = v;
-                }
-            }
-            _ if agg_kind(f).is_some_and(AggKind::takes_window) => {
-                let call = AggCall::new(f, columns);
-                let frames = (0..n)
-                    .map(|pos| frame_bounds(spec.window_frame.as_ref(), has_order, &part, pos));
-                let part_rows = |pos: usize| &rows[part.order[pos]];
-
-                for (pos, v) in running_aggregate(&call, part_rows, frames, &mut text_len)?
-                    .into_iter()
-                    .enumerate()
-                {
-                    out[part.order[pos]] = v;
-                }
-            }
             other => {
-                return Err(MqdbError::SqlExec(format!(
-                    "unsupported window function: {other}"
-                )));
+                let Some(call) = &aggregate else {
+                    return Err(MqdbError::SqlExec(format!(
+                        "unsupported window function: {other}"
+                    )));
+                };
+                let inputs: Vec<Option<AggInput>> =
+                    part.order.iter().map(|&i| call.input(&rows[i])).collect();
+                let frames = (0..n)
+                    .map(|pos| frame_bounds(spec.window_frame.as_ref(), has_order, &part, pos));
+                let values = running_aggregate(call, &inputs, frames, &mut text_len)?;
+
+                for (&i, value) in part.order.iter().zip(values) {
+                    out[i] = value;
+                }
             }
         }
     }
@@ -557,12 +538,15 @@ fn compute(
     Ok(out)
 }
 
-fn running_aggregate<'r>(
+/// `call` over `inputs[s..e]` for each frame, reusing the previous frame's
+/// result when the frame is unchanged and extending it when only `e` grew.
+fn running_aggregate(
     call: &AggCall<'_>,
-    row_at: impl Fn(usize) -> &'r Row,
+    inputs: &[Option<AggInput>],
     frames: impl Iterator<Item = Result<(usize, usize), MqdbError>>,
     text_len: &mut usize,
 ) -> Result<Vec<Value>, MqdbError> {
+    let builds_text = call.builds_text();
     let mut acc = call.accumulator();
     let (mut start, mut end) = (0, 0);
     let mut results: Vec<Value> = Vec::new();
@@ -582,18 +566,23 @@ fn running_aggregate<'r>(
             (start, end) = (s, s);
         }
 
-        for pos in end..e {
+        for chunk in inputs[end..e].chunks(ROWS_PER_CHECK) {
             if limits::stop() {
                 limits::check()?;
             }
 
-            call.push(&mut acc, row_at(pos));
+            for input in chunk.iter().flatten() {
+                acc.add(input.clone());
+            }
         }
 
         end = e;
         limits::check()?;
         let value = acc.value();
-        *text_len += value.as_str().map_or(0, str::len);
+
+        if builds_text {
+            *text_len += value.as_str().map_or(0, str::len);
+        }
 
         if *text_len > MAX_WINDOW_TEXT {
             return Err(MqdbError::SqlExec(format!(
@@ -603,113 +592,6 @@ fn running_aggregate<'r>(
         }
 
         results.push(value);
-    }
-
-    Ok(results)
-}
-
-/// Running state of `count`/`sum`/`avg`/`min`/`max` over a frame, so a frame
-/// that only grows is extended instead of rescanned.
-#[derive(Default)]
-struct FrameAcc {
-    start: usize,
-    end: usize,
-    count: i64,
-    any: bool,
-    sum_any: bool,
-    int_sum: Option<i64>,
-    nums: usize,
-    num_sum: f64,
-    min: Option<Value>,
-    max: Option<Value>,
-}
-
-impl FrameAcc {
-    fn new(start: usize) -> Self {
-        Self {
-            start,
-            end: start,
-            int_sum: Some(0),
-            ..Self::default()
-        }
-    }
-
-    fn add(&mut self, v: &Value) {
-        self.end += 1;
-
-        if v.is_null() {
-            return;
-        }
-
-        self.count += 1;
-        self.any = true;
-        // Text that reads as a number sums as one.
-        let num = numeric(v.clone());
-
-        if let Some(x) = num.as_f64() {
-            self.sum_any = true;
-
-            match &num {
-                Value::Int(i) => self.int_sum = self.int_sum.and_then(|s| s.checked_add(*i)),
-                _ => self.int_sum = None,
-            }
-
-            self.nums += 1;
-            self.num_sum += x;
-        }
-
-        // Ties keep the first minimum and the last maximum, as `min_by`/`max_by` do.
-        if self.min.as_ref().is_none_or(|m| v.sort_cmp(m).is_lt()) {
-            self.min = Some(v.clone());
-        }
-
-        if self.max.as_ref().is_none_or(|m| v.sort_cmp(m).is_ge()) {
-            self.max = Some(v.clone());
-        }
-    }
-
-    fn value(&self, name: &str) -> Value {
-        match name {
-            "count" => Value::Int(self.count),
-            "sum" => match (self.sum_any, self.int_sum) {
-                (false, _) => Value::Null,
-                (true, Some(i)) => Value::Int(i),
-                (true, None) => Value::Float(self.num_sum),
-            },
-            "avg" if self.nums > 0 => Value::Float(self.num_sum / self.nums as f64),
-            "min" => self.min.clone().unwrap_or(Value::Null),
-            "max" => self.max.clone().unwrap_or(Value::Null),
-            _ => Value::Null,
-        }
-    }
-}
-
-/// `name` over `vals[s..e]` for each position, reusing the previous frame's
-/// result when the frame is unchanged and extending it when only `e` grew.
-fn frame_aggregates(
-    name: &str,
-    vals: &[Value],
-    frames: impl Iterator<Item = Result<(usize, usize), MqdbError>>,
-) -> Result<Vec<Value>, MqdbError> {
-    let mut acc = FrameAcc::new(0);
-    let mut results = Vec::new();
-
-    for frame in frames {
-        if limits::stop() {
-            limits::check()?;
-        }
-
-        let (s, e) = frame?;
-
-        if acc.start != s || e < acc.end {
-            acc = FrameAcc::new(s);
-        }
-
-        for v in &vals[acc.end..e] {
-            acc.add(v);
-        }
-
-        results.push(acc.value(name));
     }
 
     Ok(results)

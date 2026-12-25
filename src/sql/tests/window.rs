@@ -228,3 +228,13 @@ fn a_running_text_aggregate_is_bounded() {
 
     assert!(error.contains("bytes of text"), "{error}");
 }
+
+#[test]
+fn a_running_max_of_long_text_is_not_bounded() {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    let sql = "SELECT count(m) FROM (SELECT max(t.x) OVER (ORDER BY s.value) AS m \
+               FROM (SELECT repeat('x', 1000000) AS x) t CROSS JOIN generate_series(1, 200) s) r";
+
+    assert_eq!(engine.execute(sql).unwrap().text_rows(), [["200"]]);
+}

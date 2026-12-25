@@ -628,6 +628,14 @@ impl Acc {
         }
     }
 
+    pub(super) fn add(&mut self, input: AggInput) {
+        match input {
+            AggInput::One(value) => self.push(value),
+            AggInput::Pair(first, second) => self.push_pair(first, second),
+            AggInput::Ordered(input) => self.push_ordered(input.keys, input.first, input.second),
+        }
+    }
+
     fn push_ordered(&mut self, sort_keys: Vec<Value>, arg: Value, second: Option<Value>) {
         if let Acc::Ordered { keys, args, .. } = self {
             keys.extend(sort_keys);
@@ -933,6 +941,22 @@ struct Group {
     accs: Vec<Acc>,
 }
 
+/// What an aggregate reads from one row.
+#[derive(Clone)]
+pub(super) enum AggInput {
+    One(Value),
+    Pair(Value, Value),
+    Ordered(Box<OrderedInput>),
+}
+
+/// The input of an aggregate with an `ORDER BY` of its own.
+#[derive(Clone)]
+pub(super) struct OrderedInput {
+    keys: Vec<Value>,
+    first: Value,
+    second: Option<Value>,
+}
+
 /// An aggregate call compiled against the columns of its input rows.
 pub(super) struct AggCall<'f> {
     function: &'f Function,
@@ -957,13 +981,18 @@ impl<'f> AggCall<'f> {
         }
     }
 
+    pub(super) fn builds_text(&self) -> bool {
+        agg_kind(self.function).is_some_and(AggKind::builds_text)
+    }
+
     pub(super) fn accumulator(&self) -> Acc {
         Acc::new(self.function)
     }
 
-    pub(super) fn push(&self, acc: &mut Acc, row: &Row) {
+    /// The input `row` gives, or `None` if the `FILTER` rejects it.
+    pub(super) fn input(&self, row: &Row) -> Option<AggInput> {
         if self.filter.as_ref().is_some_and(|f| !f.is_truthy(row)) {
-            return;
+            return None;
         }
 
         let (first, second) = match &self.arg {
@@ -971,14 +1000,17 @@ impl<'f> AggCall<'f> {
             arg => (arg.eval(row), None),
         };
 
-        if !self.order.is_empty() {
-            let keys = self.order.iter().map(|e| e.eval(row)).collect();
-            acc.push_ordered(keys, first, second);
+        Some(if !self.order.is_empty() {
+            AggInput::Ordered(Box::new(OrderedInput {
+                keys: self.order.iter().map(|e| e.eval(row)).collect(),
+                first,
+                second,
+            }))
         } else if let Some(second) = second {
-            acc.push_pair(first, second);
+            AggInput::Pair(first, second)
         } else {
-            acc.push(first);
-        }
+            AggInput::One(first)
+        })
     }
 }
 
@@ -1056,7 +1088,9 @@ impl<'p> Aggregator<'p> {
         let group = &mut self.groups[idx];
 
         for (acc, call) in group.accs.iter_mut().zip(&compiled.calls) {
-            call.push(acc, row);
+            if let Some(input) = call.input(row) {
+                acc.add(input);
+            }
         }
     }
 

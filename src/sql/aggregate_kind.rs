@@ -76,6 +76,11 @@ impl AggKind {
         !matches!(self, Self::Percentile { .. })
     }
 
+    /// Whether its result is new text, rather than a number or one of its inputs.
+    pub(super) fn builds_text(self) -> bool {
+        matches!(self, Self::Concat | Self::Array | Self::Object)
+    }
+
     /// Whether it reads one argument, so that a second would be ignored.
     pub(super) fn takes_one_argument(self) -> bool {
         !matches!(self, Self::Object | Self::Extreme { .. } | Self::Concat)
