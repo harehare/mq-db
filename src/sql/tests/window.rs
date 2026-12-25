@@ -21,6 +21,12 @@ use super::*;
 #[case("min(x) OVER (ORDER BY k ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)")]
 #[case("max(x) OVER (PARTITION BY g ORDER BY k ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)")]
 #[case("sum(k) OVER (ORDER BY k ROWS BETWEEN 3 PRECEDING AND 2 PRECEDING)")]
+#[case("group_concat(x) OVER (PARTITION BY g ORDER BY k)")]
+#[case("group_concat(k, '/') OVER (ORDER BY k ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING)")]
+#[case("json_group_array(x) OVER (ORDER BY k)")]
+#[case("count(*) FILTER (WHERE x > 1) OVER (PARTITION BY g ORDER BY k)")]
+#[case("sum(k) FILTER (WHERE x IS NOT NULL) OVER (ORDER BY k)")]
+#[case("max(k) FILTER (WHERE x > 1) OVER (ORDER BY k ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)")]
 fn window_functions_match_sqlite(#[case] call: &str) {
     assert_same_as_sqlite(&format!(
         "{WINDOW_DATA} SELECT g, x, k, {call} AS w FROM t ORDER BY k"
@@ -186,4 +192,36 @@ fn a_correlated_subquery_in_qualify_is_rejected() {
         error.to_string().contains("correlated subquery in QUALIFY"),
         "{error}"
     );
+}
+
+#[rstest]
+#[case("median(x) OVER (ORDER BY k)", &["4", "3", "2", "2.5"])]
+#[case("median(x) OVER ()", &["2.5", "2.5", "2.5", "2.5"])]
+#[case("median(x) OVER (ORDER BY k ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)", &["4", "3", "1.5", "2"])]
+#[case("count_if(x > 1) OVER (ORDER BY k)", &["1", "2", "2", "3"])]
+#[case("bool_and(x > 1) OVER (ORDER BY k)", &["true", "true", "false", "false"])]
+#[case("max_by(k, x) OVER (ORDER BY k)", &["1", "1", "1", "1"])]
+#[case("min_by(k, x) OVER (ORDER BY k)", &["1", "2", "3", "3"])]
+#[case("any_value(x) OVER (ORDER BY k DESC)", &["3", "3", "3", "3"])]
+#[case("var_pop(x) OVER (ORDER BY k ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING)", &["1", "0.25", "1", "0"])]
+#[case("string_agg(x, '-') OVER (ORDER BY k)", &["4", "4-2", "4-2-1", "4-2-1-3"])]
+#[case("array_agg(x) FILTER (WHERE x < 4) OVER (ORDER BY k)", &["NULL", "[2]", "[2,1]", "[2,1,3]"])]
+fn every_aggregate_runs_over_a_window(#[case] call: &str, #[case] expected: &[&str]) {
+    let store = DocumentStore::new();
+    let sql =
+        format!("SELECT {call} FROM (VALUES (1, 4), (2, 2), (3, 1), (4, 3)) t(k, x) ORDER BY k");
+    let rows = SqlEngine::new(&store).unwrap().execute(&sql).unwrap();
+
+    assert_eq!(rows.text_rows().concat(), expected, "{call}");
+}
+
+#[test]
+fn a_running_text_aggregate_is_bounded() {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    let sql = "SELECT string_agg(repeat('x', 1000), ',') OVER (ORDER BY value) \
+               FROM generate_series(1, 1000)";
+    let error = engine.execute(sql).unwrap_err().to_string();
+
+    assert!(error.contains("bytes of text"), "{error}");
 }

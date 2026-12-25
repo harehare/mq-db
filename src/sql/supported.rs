@@ -9,7 +9,7 @@ use super::datetime::IntervalSpan;
 use super::expand::is_expansion;
 use super::function::function_name;
 use super::scalar::{arity, scalar_function};
-use super::window::{is_window_aggregate_name, is_window_only_name};
+use super::window::is_window_only_name;
 use crate::MqdbError;
 use sqlparser::ast::helpers::stmt_create_table::CreateTableBuilder;
 use sqlparser::ast::{
@@ -331,7 +331,8 @@ fn function(f: &Function) -> Check {
     reject(f.name.0.len() > 1, &format!("function {}", f.name))?;
     if f.over.is_some() {
         reject(
-            !is_window_only_name(&name) && !is_window_aggregate_name(&name),
+            !is_window_only_name(&name)
+                && !AggKind::from_name(&name).is_some_and(AggKind::takes_window),
             &format!("window function {name}()"),
         )?;
     } else {
@@ -355,10 +356,7 @@ fn function(f: &Function) -> Check {
     }
 
     if let Some(filter) = &f.filter {
-        reject(
-            f.over.is_some() || !is_aggregate_name(&name),
-            &what("FILTER"),
-        )?;
+        reject(!is_aggregate_name(&name), &what("FILTER"))?;
         reject(expr_has_subquery(filter), &what("a subquery in FILTER"))?;
     }
     let kind = AggKind::from_name(&name);

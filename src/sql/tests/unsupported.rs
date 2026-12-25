@@ -4,9 +4,13 @@ use super::*;
 #[case("SELECT no_such_function(1)", "no_such_function()")]
 #[case("SELECT corr(x, x) FROM (VALUES (1)) t(x)", "corr()")]
 #[case("SELECT row_number()", "without OVER")]
-#[case("SELECT median(x) OVER () FROM (VALUES (1)) t(x)", "median()")]
+#[case(
+    "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY x) OVER () FROM (VALUES (1)) t(x)",
+    "percentile_cont()"
+)]
+#[case("SELECT count(DISTINCT x) OVER () FROM (VALUES (1)) t(x)", "DISTINCT")]
 #[case("SELECT upper('a') FILTER (WHERE true)", "FILTER")]
-#[case("SELECT count(*) FILTER (WHERE true) OVER ()", "FILTER")]
+#[case("SELECT rank() FILTER (WHERE true) OVER ()", "FILTER")]
 #[case("SELECT upper(DISTINCT 'a')", "DISTINCT")]
 #[case("SELECT TOP 1 id FROM documents", "TOP")]
 #[case("SELECT id FROM documents FETCH FIRST 1 ROWS ONLY", "FETCH")]

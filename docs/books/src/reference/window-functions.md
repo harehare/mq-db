@@ -71,7 +71,7 @@ WHERE b.block_type = 'heading' AND d.path LIKE '%onboarding%'
 
 ## Aggregates over a window
 
-`count`, `sum`, `avg`, `min` and `max` accept `OVER (...)`. With `ORDER BY` they become running totals; without it they cover the whole partition:
+Every [aggregate](sql-functions.md#aggregates) except `percentile_cont` and `percentile_disc` accepts `OVER (...)`, also with `FILTER (WHERE ...)` before it, but not with `DISTINCT` or an `ORDER BY` of its own. With `ORDER BY` they become running totals; without it they cover the whole partition:
 
 ```sql
 SELECT path, block_count,
@@ -203,5 +203,6 @@ SELECT lang, n, rank() OVER (ORDER BY n DESC) AS r FROM per_lang ORDER BY r, lan
 (5 rows)
 ```
 
+- A running `string_agg`, `array_agg` or similar repeats the earlier rows in every row. One that builds more than 100,000,000 bytes in total is an error.
 - Window functions are allowed in the `SELECT` list, `ORDER BY` and `QUALIFY`, not in `WHERE`.
 - `NULL` sorts first in ascending order and last in descending order unless `NULLS FIRST` / `NULLS LAST` says otherwise.

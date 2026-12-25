@@ -360,15 +360,25 @@ fn percentile_disc(values: &[Value], fraction: f64, desc: bool) -> Value {
 }
 
 fn median(values: &[f64]) -> Value {
-    let mut sorted = values.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let mid = sorted.len() / 2;
-
-    match sorted.len() {
-        0 => Value::Null,
-        n if n % 2 == 1 => Value::Float(sorted[mid]),
-        _ => Value::Float((sorted[mid - 1] + sorted[mid]) / 2.0),
+    if values.is_empty() {
+        return Value::Null;
     }
+
+    let mut values = values.to_vec();
+    let odd = values.len() % 2 == 1;
+    let middle = values.len() / 2;
+    let (lower, &mut upper_middle, _) = values.select_nth_unstable_by(middle, f64::total_cmp);
+
+    if odd {
+        return Value::Float(upper_middle);
+    }
+
+    let lower_middle = lower
+        .iter()
+        .copied()
+        .max_by(f64::total_cmp)
+        .expect("an even count has a lower half");
+    Value::Float((lower_middle + upper_middle) / 2.0)
 }
 
 fn empty_f64_sum() -> f64 {
@@ -382,8 +392,9 @@ fn cmp_or_equal(a: &Value, b: &Value) -> std::cmp::Ordering {
     }
 }
 
+/// The running state of one aggregate over one group or window frame.
 #[derive(Clone)]
-enum Acc {
+pub(super) enum Acc {
     Count(i64),
     // Passes each value to the inner accumulator once.
     Distinct(FxHashSet<ValueKey>, Box<Acc>),
@@ -647,7 +658,7 @@ impl Acc {
         }
     }
 
-    fn value(&self) -> Value {
+    pub(super) fn value(&self) -> Value {
         match self {
             Acc::Count(n) => Value::Int(*n),
             Acc::Distinct(_, inner) => inner.value(),
@@ -945,11 +956,58 @@ struct Group {
     accs: Vec<Acc>,
 }
 
+/// An aggregate call compiled against the columns of its input rows.
+pub(super) struct AggCall<'f> {
+    function: &'f Function,
+    arg: AggArg<'f>,
+    order: Vec<CompiledExpr<'f>>,
+    filter: Option<CompiledExpr<'f>>,
+}
+
+impl<'f> AggCall<'f> {
+    pub(super) fn new(function: &'f Function, columns: &Arc<[String]>) -> Self {
+        Self {
+            function,
+            arg: AggArg::new(function, columns),
+            order: agg_order_by(function)
+                .iter()
+                .map(|o| CompiledExpr::new(&o.expr, columns))
+                .collect(),
+            filter: function
+                .filter
+                .as_deref()
+                .map(|e| CompiledExpr::new(e, columns)),
+        }
+    }
+
+    pub(super) fn accumulator(&self) -> Acc {
+        Acc::new(self.function)
+    }
+
+    pub(super) fn push(&self, acc: &mut Acc, row: &Row) {
+        if self.filter.as_ref().is_some_and(|f| !f.is_truthy(row)) {
+            return;
+        }
+
+        let (first, second) = match &self.arg {
+            AggArg::Pair(first, second) => (first.eval(row), Some(second.eval(row))),
+            arg => (arg.eval(row), None),
+        };
+
+        if !self.order.is_empty() {
+            let keys = self.order.iter().map(|e| e.eval(row)).collect();
+            acc.push_ordered(keys, first, second);
+        } else if let Some(second) = second {
+            acc.push_pair(first, second);
+        } else {
+            acc.push(first);
+        }
+    }
+}
+
 struct Compiled<'p> {
     keys: Vec<CompiledExpr<'p>>,
-    args: Vec<AggArg<'p>>,
-    orders: Vec<Vec<CompiledExpr<'p>>>,
-    filters: Vec<Option<CompiledExpr<'p>>>,
+    calls: Vec<AggCall<'p>>,
 }
 
 /// Folds rows into per-group accumulators without keeping the rows.
@@ -980,29 +1038,10 @@ impl<'p> Aggregator<'p> {
                 .iter()
                 .map(|e| CompiledExpr::new(e, &row.columns))
                 .collect(),
-            args: plan
+            calls: plan
                 .specs
                 .iter()
-                .map(|f| AggArg::new(f, &row.columns))
-                .collect(),
-            orders: plan
-                .specs
-                .iter()
-                .map(|f| {
-                    agg_order_by(f)
-                        .iter()
-                        .map(|o| CompiledExpr::new(&o.expr, &row.columns))
-                        .collect()
-                })
-                .collect(),
-            filters: plan
-                .specs
-                .iter()
-                .map(|f| {
-                    f.filter
-                        .as_deref()
-                        .map(|e| CompiledExpr::new(e, &row.columns))
-                })
+                .map(|f| AggCall::new(f, &row.columns))
                 .collect(),
         });
         let idx = if plan.group_by.is_empty() {
@@ -1039,34 +1078,8 @@ impl<'p> Aggregator<'p> {
         let compiled = self.compiled.as_ref().expect("compiled above");
         let group = &mut self.groups[idx];
 
-        for (((acc, arg), order), filter) in group
-            .accs
-            .iter_mut()
-            .zip(&compiled.args)
-            .zip(&compiled.orders)
-            .zip(&compiled.filters)
-        {
-            if filter.as_ref().is_some_and(|f| !f.is_truthy(row)) {
-                continue;
-            }
-
-            if !order.is_empty() {
-                let keys = order.iter().map(|e| e.eval(row)).collect();
-                match arg {
-                    AggArg::Pair(key, value) => {
-                        acc.push_ordered(keys, key.eval(row), Some(value.eval(row)));
-                    }
-                    _ => acc.push_ordered(keys, arg.eval(row), None),
-                }
-                continue;
-            }
-
-            if let AggArg::Pair(key, value) = arg {
-                acc.push_pair(key.eval(row), value.eval(row));
-                continue;
-            }
-
-            acc.push(arg.eval(row));
+        for (acc, call) in group.accs.iter_mut().zip(&compiled.calls) {
+            call.push(acc, row);
         }
     }
 

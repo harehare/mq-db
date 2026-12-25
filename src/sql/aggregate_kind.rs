@@ -71,6 +71,11 @@ impl AggKind {
         })
     }
 
+    /// Whether it accepts `OVER`.
+    pub(super) fn takes_window(self) -> bool {
+        !matches!(self, Self::Percentile { .. })
+    }
+
     /// Whether it reads one argument, so that a second would be ignored.
     pub(super) fn takes_one_argument(self) -> bool {
         !matches!(self, Self::Object | Self::Extreme { .. } | Self::Concat)

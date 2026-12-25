@@ -1,6 +1,8 @@
 //! Window functions and `QUALIFY`. Each call is computed into a hidden column
 //! that the rest of the query reads.
 
+use super::aggregate::{AggCall, agg_kind};
+use super::aggregate_kind::AggKind;
 use super::compiled::{CompiledExpr, eval_const};
 use super::function::{arg_expr, args, function_name};
 use super::limits;
@@ -35,10 +37,7 @@ pub(super) fn is_window_only_name(name: &str) -> bool {
     )
 }
 
-/// Aggregates that also accept `OVER`.
-pub(super) fn is_window_aggregate_name(name: &str) -> bool {
-    matches!(name, "count" | "sum" | "avg" | "min" | "max")
-}
+const MAX_WINDOW_TEXT: usize = 100_000_000;
 
 pub(super) const HIDDEN_PREFIX: &str = "__window_";
 
@@ -427,6 +426,7 @@ fn compute(
     let eval0 = |i: usize| arg0.as_ref().map_or(Value::Null, |e| e.eval(&rows[i]));
 
     let mut out = vec![Value::Null; rows.len()];
+    let mut text_len = 0;
 
     for part in partitions(&spec, rows, columns) {
         if limits::stop() {
@@ -518,7 +518,7 @@ fn compute(
                     out[part.order[pos]] = target.map_or(Value::Null, |t| eval0(part.order[t]));
                 }
             }
-            "count" | "sum" | "avg" | "min" | "max" => {
+            "count" | "sum" | "avg" | "min" | "max" if f.filter.is_none() => {
                 let vals: Vec<Value> = part
                     .order
                     .iter()
@@ -527,6 +527,19 @@ fn compute(
                 let frames = (0..n)
                     .map(|pos| frame_bounds(spec.window_frame.as_ref(), has_order, &part, pos));
                 for (pos, v) in frame_aggregates(&name, &vals, frames)?
+                    .into_iter()
+                    .enumerate()
+                {
+                    out[part.order[pos]] = v;
+                }
+            }
+            _ if agg_kind(f).is_some_and(AggKind::takes_window) => {
+                let call = AggCall::new(f, columns);
+                let frames = (0..n)
+                    .map(|pos| frame_bounds(spec.window_frame.as_ref(), has_order, &part, pos));
+                let part_rows = |pos: usize| &rows[part.order[pos]];
+
+                for (pos, v) in running_aggregate(&call, part_rows, frames, &mut text_len)?
                     .into_iter()
                     .enumerate()
                 {
@@ -542,6 +555,57 @@ fn compute(
     }
 
     Ok(out)
+}
+
+fn running_aggregate<'r>(
+    call: &AggCall<'_>,
+    row_at: impl Fn(usize) -> &'r Row,
+    frames: impl Iterator<Item = Result<(usize, usize), MqdbError>>,
+    text_len: &mut usize,
+) -> Result<Vec<Value>, MqdbError> {
+    let mut acc = call.accumulator();
+    let (mut start, mut end) = (0, 0);
+    let mut results: Vec<Value> = Vec::new();
+
+    for frame in frames {
+        let (s, e) = frame?;
+
+        if let Some(last) = results.last()
+            && (s, e) == (start, end)
+        {
+            results.push(last.clone());
+            continue;
+        }
+
+        if s != start || e < end {
+            acc = call.accumulator();
+            (start, end) = (s, s);
+        }
+
+        for pos in end..e {
+            if limits::stop() {
+                limits::check()?;
+            }
+
+            call.push(&mut acc, row_at(pos));
+        }
+
+        end = e;
+        limits::check()?;
+        let value = acc.value();
+        *text_len += value.as_str().map_or(0, str::len);
+
+        if *text_len > MAX_WINDOW_TEXT {
+            return Err(MqdbError::SqlExec(format!(
+                "a window aggregate built more than {MAX_WINDOW_TEXT} bytes of text; \
+                 narrow its frame or partitions"
+            )));
+        }
+
+        results.push(value);
+    }
+
+    Ok(results)
 }
 
 /// Running state of `count`/`sum`/`avg`/`min`/`max` over a frame, so a frame
