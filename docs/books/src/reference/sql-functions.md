@@ -40,11 +40,14 @@ FROM blocks WHERE block_type = 'code' AND lang = 'markdown';
 | `json_array(a, …)` / `json_object(key, value, …)` | Build JSON text. A string argument stays a string, even if it looks like JSON |
 | `json_valid` | Whether the text is JSON |
 | `json_type` | `object`, `array`, `string`, `number`, `boolean` or `null` |
-| `json_array_length` | Number of elements of a JSON array |
+| `json_array_length` / `array_length` | Number of elements of a JSON array |
 | `json_keys(json)` | The keys of an object as a JSON array; `NULL` for anything else |
 | `json_set(json, path, value, …)` | A copy with `value` at `path` (`$.a.b[0]`), creating missing members. A path that does not fit, or an index past the end of an array, changes nothing |
 | `json_remove(json, path, …)` | A copy without the members at the paths; a missing path changes nothing |
 | `array_contains(json, value)` | Whether an element of a JSON array equals `value`, such as a front matter tag: `array_contains(properties->'tags', 'rust')` |
+| `array_overlaps(a, b)` | Whether two JSON arrays share an element other than `null`: `array_overlaps(tags, '["api", "ops"]')` |
+| `array_distinct(json)` | A JSON array without repeated elements, keeping the first of each |
+| `array_sort(json)` | A JSON array in `ORDER BY` order: `null`, booleans, numbers, then text |
 | `array_to_string(json, sep)` | The elements of a JSON array joined by `sep`, without `null`s |
 | `json_each(json)` | Table function: one `key`, `value`, `type` row per member of an object or array, see [`json_each`](select.md#json_each) |
 
@@ -80,6 +83,21 @@ FROM blocks WHERE block_type = 'code' AND lang = 'markdown';
 | `regexp_replace(s, pattern, new[, flags])` | Replace every match; `$1` is a capture group and the flag `i` ignores case |
 | `translate(s, from, to)` | Replace each character of `from` with the one at its place in `to`; characters with none are removed |
 | `format` / `printf` | `%s`, `%d`, `%f`, `%.2f` and `%%`, with a width and the `-` / `0` flags; other specifiers give `NULL` |
+
+### Paths and URLs
+
+| Function | Description |
+| --- | --- |
+| `basename(path[, suffix])` | The last component of a path, without `suffix` if it ends with it: `basename(path, '.md')` |
+| `dirname(path)` | The path without its last component; `.` if there is only one |
+| `url_encode(s)` | Percent-encode everything but letters, digits, `-`, `.`, `_` and `~` |
+| `url_decode(s)` | Decode `%XX`, such as in `links.url`; `+` stays as it is |
+
+```sql
+-- Documents and blocks per directory
+SELECT dirname(path) AS dir, count(*) AS documents, sum(block_count) AS blocks
+FROM documents GROUP BY dirname(path) ORDER BY dir;
+```
 
 ### Pattern matching
 
@@ -129,6 +147,8 @@ Integer `+`, `-`, `*` and `/` give a float when the result does not fit in an in
 | `date_trunc(unit, s)` | Start of the `year`, `quarter`, `month`, `week` (Monday), `day`, `hour`, `minute` or `second` |
 | `date_diff(unit, from, to)` | Number of unit boundaries between two dates; same units |
 | `date_add(s, n[, unit])` / `date_sub` | Move a date by `n` units (default `day`); same units |
+| `last_day(s)` | The last day of the month of a date |
+| `generate_series(start, stop[, unit])` | Table function: one row per date, see [`generate_series`](select.md#generate_series) |
 | `EXTRACT(field FROM s)` / `date_part('field', s)` | `year`, `quarter`, `month`, `week` (ISO), `day`, `hour`, `minute`, `second`, `dow`, `isodow`, `isoyear`, `doy` or `epoch` |
 | `strftime(format, s)` | `%Y %y %m %B %b %d %e %H %I %M %S %p %j %w %u %A %a %V %G %F %T %s %%` |
 | `from_unixtime(n)` | The UTC date and time `n` seconds after 1970-01-01 |

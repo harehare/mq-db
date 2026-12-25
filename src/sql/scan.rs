@@ -296,7 +296,9 @@ impl<'a> SqlEngine<'a> {
                     resolve_file_function(function, &table_name, func_args, &prefix)
                 }
                 // Expanded per row before getting here unless schema-qualified.
-                TableFunction::JsonEach => Err(unknown_table_function(&table_name)),
+                TableFunction::JsonEach | TableFunction::GenerateSeries => {
+                    Err(unknown_table_function(&table_name))
+                }
             };
         }
 

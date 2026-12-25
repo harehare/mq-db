@@ -5,6 +5,7 @@ mod json;
 mod misc;
 mod mq;
 mod numeric;
+mod path;
 mod search;
 mod string;
 
@@ -64,8 +65,15 @@ pub(super) fn scalar_function(name: &str) -> Option<ScalarFn> {
         "regexp_split_to_array" => string::regexp_split_to_array,
         "array_to_string" => json::array_to_string,
         "array_contains" => json::array_contains,
+        "array_distinct" => json::array_distinct,
+        "array_sort" => json::array_sort,
+        "array_overlaps" => json::array_overlaps,
         "json_remove" => json::json_remove,
         "slugify" => string::slugify,
+        "basename" => path::basename,
+        "dirname" => path::dirname,
+        "url_encode" => path::url_encode,
+        "url_decode" => path::url_decode,
         "abs" => numeric::abs,
         "round" => numeric::round,
         "ceil" | "ceiling" => numeric::ceil,
@@ -99,13 +107,14 @@ pub(super) fn scalar_function(name: &str) -> Option<ScalarFn> {
         "json_object" => json::json_object,
         "json_valid" => json::json_valid,
         "json_type" => json::json_type,
-        "json_array_length" => json::json_array_length,
+        "json_array_length" | "array_length" => json::json_array_length,
         "iif" => misc::iif,
         "format" | "printf" => string::format_value,
         "translate" => string::translate,
         "date" => datetime::date,
         "datetime" => datetime::datetime,
         "date_part" => datetime::date_part,
+        "last_day" => datetime::last_day,
         "from_unixtime" => datetime::from_unixtime,
         "unixepoch" => datetime::unixepoch,
         "json_keys" => json::json_keys,
@@ -140,7 +149,7 @@ pub(super) fn arity(name: &str) -> (usize, usize) {
         "current_date" | "current_time" | "current_timestamp" | "unixepoch" => (0, 1),
         "json_array" | "json_object" => (0, ANY),
         "trim" | "ltrim" | "rtrim" | "round" | "trunc" | "truncate" | "ceil" | "ceiling"
-        | "floor" | "log" => (1, 2),
+        | "floor" | "log" | "basename" => (1, 2),
         "concat" | "concat_ws" | "greatest" | "least" | "coalesce" | "ifnull" | "format"
         | "printf" => (1, ANY),
         "json_extract"
@@ -166,6 +175,7 @@ pub(super) fn arity(name: &str) -> (usize, usize) {
         | "levenshtein"
         | "array_to_string"
         | "array_contains"
+        | "array_overlaps"
         | "mod"
         | "power"
         | "pow"

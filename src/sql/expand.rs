@@ -1,8 +1,9 @@
-//! `UNNEST` and `json_each`: table factors whose rows come from each row on their left.
+//! `UNNEST`, `json_each` and `generate_series`: table factors whose rows come from each row on their left.
 
 use super::compiled::CompiledExpr;
 use super::join::{combine_rows, combined_columns};
 use super::limits;
+use super::series::generate_series;
 use super::table_function::TableFunction;
 use super::value::{Row, Value};
 use crate::MqdbError;
@@ -15,6 +16,7 @@ enum Source {
         ordinal: Option<i64>,
     },
     JsonEach,
+    Series,
 }
 
 struct Expansion<'f> {
@@ -31,7 +33,7 @@ pub(super) fn is_expansion(factor: &TableFactor) -> bool {
             name,
             args: Some(_),
             ..
-        } => name.0.len() == 1 && TableFunction::of(name) == Some(TableFunction::JsonEach),
+        } => name.0.len() == 1 && TableFunction::of(name).is_some_and(TableFunction::is_lateral),
         _ => false,
     }
 }
@@ -142,6 +144,32 @@ impl<'f> Expansion<'f> {
                 })
             }
             TableFactor::Table {
+                name,
+                alias,
+                args: Some(args),
+                ..
+            } if TableFunction::of(name) == Some(TableFunction::GenerateSeries) => {
+                let names = column_names(alias.as_ref(), vec!["value".to_string()]);
+                let exprs = args.args.iter().map(|arg| match arg {
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Ok(e),
+                    _ => Err(MqdbError::SqlExec(
+                        "generate_series takes only positional arguments".into(),
+                    )),
+                });
+
+                Ok(Self {
+                    source: Source::Series,
+                    columns: qualified(
+                        "generate_series",
+                        alias.as_ref(),
+                        "generate_series",
+                        names,
+                        1,
+                    )?,
+                    exprs: exprs.collect::<Result<_, _>>()?,
+                })
+            }
+            TableFactor::Table {
                 alias,
                 args: Some(args),
                 ..
@@ -185,6 +213,10 @@ impl<'f> Expansion<'f> {
                     })
                     .collect())
             }
+            Source::Series => Ok(generate_series(inputs)?
+                .into_iter()
+                .map(|value| vec![value])
+                .collect()),
             Source::JsonEach => inputs.first().map_or(Ok(Vec::new()), members),
         }
     }

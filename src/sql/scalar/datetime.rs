@@ -2,7 +2,7 @@
 
 use crate::sql::datetime::{
     current_datetime_utc, eval_date, eval_date_add, eval_date_diff, eval_date_trunc, eval_datetime,
-    eval_from_unixtime, eval_strftime, eval_unixepoch, extract_value,
+    eval_from_unixtime, eval_last_day, eval_strftime, eval_unixepoch, extract_value,
 };
 use crate::sql::value::Value;
 use sqlparser::ast::DateTimeField;
@@ -77,6 +77,14 @@ pub(super) fn strftime(args: &[Value]) -> Value {
 pub(super) fn date(args: &[Value]) -> Value {
     match args {
         [Value::Str(s)] => eval_date(s),
+        _ => Value::Null,
+    }
+}
+
+/// The last day of the date's month.
+pub(super) fn last_day(args: &[Value]) -> Value {
+    match args {
+        [Value::Str(s)] => eval_last_day(s),
         _ => Value::Null,
     }
 }

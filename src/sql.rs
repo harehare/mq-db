@@ -88,6 +88,7 @@ mod rewrite;
 mod rows;
 mod scalar;
 mod scan;
+mod series;
 mod source_file;
 mod summarize;
 mod supported;

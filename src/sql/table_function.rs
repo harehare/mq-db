@@ -13,6 +13,7 @@ pub(super) enum TableFunction {
     ReadJson,
     ReadMarkdown,
     JsonEach,
+    GenerateSeries,
 }
 
 impl TableFunction {
@@ -31,8 +32,14 @@ impl TableFunction {
             "read_json" => Self::ReadJson,
             "read_markdown" => Self::ReadMarkdown,
             "json_each" => Self::JsonEach,
+            "generate_series" => Self::GenerateSeries,
             _ => return None,
         })
+    }
+
+    /// Whether its arguments may read the tables before it (see `expand_lateral`).
+    pub(super) fn is_lateral(self) -> bool {
+        matches!(self, Self::JsonEach | Self::GenerateSeries)
     }
 
     /// Whether it opens files, which a server connection may not.

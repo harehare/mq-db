@@ -185,6 +185,20 @@ ORDER BY documents DESC
 
 Nested objects and arrays come back as JSON text, `NULL` gives no rows, and any other value is an error.
 
+## `generate_series`
+
+`generate_series(start, stop[, step])` returns a `value` column counting from `start` to `stop`, both included. Integers take an integer `step` (default 1, negative to count down). Dates take a unit: `'day'` (default), `'week'`, `'month'`, `'quarter'` or `'year'`. Join it to show the gaps in a series, such as months without a document:
+
+```sql
+SELECT strftime('%Y-%m', m.month) AS month, count(d.id) AS documents
+FROM generate_series('2026-01-01', '2026-12-01', 'month') AS m(month)
+LEFT JOIN documents d ON date_trunc('month', d.properties->>'date') = m.month
+GROUP BY m.month
+ORDER BY m.month
+```
+
+A `NULL` argument gives no rows. A call that would return more than 1,000,000 rows is an error.
+
 ## `SUMMARIZE`
 
 `SUMMARIZE <table>` or `SUMMARIZE <SELECT ...>` profiles every column: type, minimum, maximum, distinct count, average (numeric columns), most common value, count, and `NULL` count and percentage.

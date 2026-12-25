@@ -216,6 +216,13 @@ pub(super) fn eval_date(s: &str) -> Value {
     parse_or_now(s).map_or(Value::Null, |(days, _)| Value::str(format_date(days)))
 }
 
+pub(super) fn eval_last_day(s: &str) -> Value {
+    parse_or_now(s).map_or(Value::Null, |(days, _)| {
+        let (y, m, _) = civil_from_days(days);
+        Value::str(format_date(days_from_civil(y, m, days_in_month(y, m))))
+    })
+}
+
 pub(super) fn eval_datetime(s: &str) -> Value {
     parse_or_now(s).map_or(Value::Null, |(days, secs)| {
         eval_from_unixtime(days * 86_400 + secs)

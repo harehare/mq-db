@@ -2,6 +2,7 @@
 
 use crate::sql::limits::{MAX_BUILT_LEN, join_within_limit};
 use crate::sql::value::Value;
+use rustc_hash::FxHashSet;
 
 pub(super) fn json_extract(args: &[Value]) -> Value {
     if args.len() < 2 {
@@ -274,6 +275,52 @@ pub(super) fn array_contains(args: &[Value]) -> Value {
         ),
         _ => Value::Null,
     }
+}
+
+fn parse_array(v: &Value) -> Option<Vec<serde_json::Value>> {
+    match parse_json(v)? {
+        serde_json::Value::Array(items) => Some(items),
+        _ => None,
+    }
+}
+
+/// A JSON array without repeated elements, keeping the first of each.
+pub(super) fn array_distinct(args: &[Value]) -> Value {
+    let Some(mut items) = args.first().and_then(parse_array) else {
+        return Value::Null;
+    };
+    let mut seen = FxHashSet::default();
+    items.retain(|item| seen.insert(item.to_string()));
+    built(items.into())
+}
+
+/// A JSON array in the order `ORDER BY` gives its elements.
+pub(super) fn array_sort(args: &[Value]) -> Value {
+    let Some(items) = args.first().and_then(parse_array) else {
+        return Value::Null;
+    };
+    let mut keyed: Vec<_> = items
+        .into_iter()
+        .map(|item| (json_to_value(item.clone()), item))
+        .collect();
+    keyed.sort_by(|(a, _), (b, _)| a.sort_cmp(b));
+    built(keyed.into_iter().map(|(_, item)| item).collect())
+}
+
+/// Whether two JSON arrays share an element other than `null`.
+pub(super) fn array_overlaps(args: &[Value]) -> Value {
+    let [a, b] = args else {
+        return Value::Null;
+    };
+    let (Some(a), Some(b)) = (parse_array(a), parse_array(b)) else {
+        return Value::Null;
+    };
+    let texts: FxHashSet<String> = a
+        .iter()
+        .filter(|item| !item.is_null())
+        .map(ToString::to_string)
+        .collect();
+    Value::Bool(b.iter().any(|item| texts.contains(&item.to_string())))
 }
 
 /// The elements of a JSON array joined by a separator, skipping `null`s.
