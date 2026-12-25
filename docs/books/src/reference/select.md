@@ -83,6 +83,8 @@ SELECT block_type, count(*) AS n FROM blocks GROUP BY ALL ORDER BY 2 DESC, 1 LIM
 (4 rows)
 ```
 
+`SELECT * EXCLUDE (content, properties) FROM blocks` selects every column but those; it also works as `b.* EXCLUDE (…)`.
+
 ## Subqueries in `FROM`
 
 A subquery in `FROM` needs an alias. Column aliases after it rename its columns:

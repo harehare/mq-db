@@ -21,7 +21,7 @@ use super::window::HIDDEN_PREFIX;
 use crate::MqdbError;
 use rustc_hash::{FxHashMap, FxHashSet};
 use sqlparser::ast::{
-    Distinct, DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr,
+    Distinct, DuplicateTreatment, ExcludeSelectItem, Expr, Function, FunctionArg, FunctionArgExpr,
     FunctionArgumentClause, FunctionArguments, GroupByExpr, OrderByExpr, OrderByKind, Query,
     Select, SelectItem, SelectItemQualifiedWildcardKind, Visit, VisitMut, Visitor, VisitorMut,
 };
@@ -77,13 +77,34 @@ fn wildcard_columns<'c>(
         _ => None,
     };
 
+    let excluded = excluded_columns(item);
+
     columns.iter().enumerate().filter_map(move |(i, c)| {
         let shown = match &prefix {
             Some(p) => c.to_lowercase().starts_with(p),
             None => !c.starts_with(HIDDEN_PREFIX) && in_wildcard(c),
         };
-        shown.then_some(i)
+        let name = c.rsplit('.').next().unwrap_or(c);
+        (shown && !excluded.iter().any(|e| e.eq_ignore_ascii_case(name))).then_some(i)
     })
+}
+
+/// The names in `* EXCLUDE (..)`.
+pub(super) fn excluded_columns(item: &SelectItem) -> Vec<&str> {
+    let (SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options)) = item else {
+        return Vec::new();
+    };
+
+    match &options.opt_exclude {
+        Some(ExcludeSelectItem::Single(name)) => {
+            name.0.last().map(ident_value).into_iter().collect()
+        }
+        Some(ExcludeSelectItem::Multiple(names)) => names
+            .iter()
+            .filter_map(|name| name.0.last().map(ident_value))
+            .collect(),
+        None => Vec::new(),
+    }
 }
 
 pub(super) fn projection_col_name(item: &SelectItem, idx: usize) -> String {

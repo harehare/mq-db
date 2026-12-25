@@ -1,5 +1,6 @@
 //! DDL, custom-table `INSERT` and metadata statements.
 
+use super::aggregate::excluded_columns;
 use super::analysis::ident_value;
 use super::dml::{check_constraints, surviving_segments};
 use super::engine::SqlEngine;
@@ -174,7 +175,8 @@ impl<'a> SqlEngine<'a> {
         };
         let type_at = |i: usize| state.types.get(i).copied().unwrap_or_default();
 
-        if let [SelectItem::Wildcard(_)] = select.projection.as_slice()
+        if let [item @ SelectItem::Wildcard(_)] = select.projection.as_slice()
+            && excluded_columns(item).is_empty()
             && state.columns.len() == width
         {
             return (0..width).map(|i| Some(type_at(i))).collect();

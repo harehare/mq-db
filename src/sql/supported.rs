@@ -506,7 +506,6 @@ fn select(s: &Select) -> Check {
 fn wildcard(o: &WildcardAdditionalOptions) -> Check {
     reject(
         o.opt_ilike.is_some()
-            || o.opt_exclude.is_some()
             || o.opt_except.is_some()
             || o.opt_replace.is_some()
             || o.opt_rename.is_some(),

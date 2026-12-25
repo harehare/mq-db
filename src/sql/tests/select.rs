@@ -698,3 +698,58 @@ fn test_sql_count_star_without_where(#[case] sql: &str, #[case] expected: &[i64]
     let got: Vec<i64> = out.rows.concat().iter().filter_map(Value::as_i64).collect();
     assert_eq!(got, expected);
 }
+
+#[rstest::rstest]
+#[case("SELECT * EXCLUDE (b) FROM t", &["a", "c"])]
+#[case("SELECT * EXCLUDE b FROM t", &["a", "c"])]
+#[case("SELECT * EXCLUDE (A, c) FROM t", &["b"])]
+#[case("SELECT t.* EXCLUDE (a), a FROM t", &["b", "c", "a"])]
+#[case("SELECT * EXCLUDE (b) FROM t WHERE b > 0 ORDER BY b", &["a", "c"])]
+#[case("SELECT * EXCLUDE (b) FROM t WHERE false", &["a", "c"])]
+fn exclude_drops_columns_from_a_wildcard(#[case] sql: &str, #[case] columns: &[&str]) {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    engine
+        .execute("CREATE TABLE t (a INTEGER, b INTEGER, c INTEGER)")
+        .unwrap();
+    engine.execute("INSERT INTO t VALUES (1, 2, 3)").unwrap();
+    let out = engine.execute(sql).unwrap();
+
+    assert_eq!(out.columns, columns, "{sql}");
+    assert!(
+        out.rows.iter().all(|row| row.len() == columns.len()),
+        "{sql}"
+    );
+}
+
+#[test]
+fn exclude_works_on_blocks_and_in_a_new_table() {
+    let mut store = DocumentStore::new();
+    store.add_str("# a\n").unwrap();
+    let engine = SqlEngine::new(&store).unwrap();
+    let all = engine
+        .execute("SELECT * FROM blocks")
+        .unwrap()
+        .columns
+        .len();
+    engine
+        .execute("CREATE TABLE u AS SELECT * EXCLUDE (content, properties) FROM blocks")
+        .unwrap();
+
+    assert_eq!(
+        engine.execute("SELECT * FROM u").unwrap().columns.len(),
+        all - 2
+    );
+}
+
+#[test]
+fn exclude_of_an_unknown_column_is_an_error() {
+    let mut store = DocumentStore::new();
+    store.add_str("# a\n").unwrap();
+    let engine = SqlEngine::new(&store).unwrap();
+    let error = engine
+        .execute("SELECT * EXCLUDE (nope) FROM blocks")
+        .unwrap_err();
+
+    assert!(error.to_string().contains("nope"), "{error}");
+}
