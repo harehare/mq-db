@@ -68,7 +68,7 @@ impl<'a> SqlEngine<'a> {
                 columns: Vec::<String>::new().into(),
                 values: vec![],
             };
-            expand_lateral(vec![unit], &from[0].relation, false, None)?
+            expand_lateral(self, from, vec![unit], &from[0].relation, false, None)?
         } else {
             table_rows(0, &from[0].relation, hint, zone_filter)?
         };
@@ -124,7 +124,7 @@ impl<'a> SqlEngine<'a> {
                         ));
                     }
                 };
-                rows = expand_lateral(rows, relation, outer, on.as_ref())?;
+                rows = expand_lateral(self, from, rows, relation, outer, on.as_ref())?;
                 columns = combined_columns(&columns, &expansion_columns(relation)?);
                 continue;
             }

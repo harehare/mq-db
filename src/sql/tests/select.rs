@@ -722,6 +722,84 @@ fn exclude_drops_columns_from_a_wildcard(#[case] sql: &str, #[case] columns: &[&
     );
 }
 
+#[rstest::rstest]
+#[case("SELECT * EXCLUDE (t.id) FROM t CROSS JOIN u", &["n", "id"])]
+#[case("SELECT * EXCLUDE (U.ID) FROM t CROSS JOIN u", &["id", "n"])]
+#[case("SELECT * EXCLUDE (id) FROM t CROSS JOIN u", &["n"])]
+#[case("SELECT t.* EXCLUDE (t.id), u.* FROM t CROSS JOIN u", &["n", "id"])]
+fn a_qualified_exclusion_drops_one_side(#[case] sql: &str, #[case] columns: &[&str]) {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    engine
+        .execute("CREATE TABLE t (id INTEGER, n TEXT)")
+        .unwrap();
+    engine.execute("CREATE TABLE u (id INTEGER)").unwrap();
+    engine.execute("INSERT INTO t VALUES (1, 'a')").unwrap();
+    engine.execute("INSERT INTO u VALUES (2)").unwrap();
+
+    assert_eq!(engine.execute(sql).unwrap().columns, columns, "{sql}");
+}
+
+#[rstest::rstest]
+#[case("SELECT t.* EXCLUDE (u.id) FROM t CROSS JOIN u")]
+#[case("SELECT * EXCLUDE (nope.id) FROM t")]
+fn excluding_a_column_the_wildcard_lacks_is_an_error(#[case] sql: &str) {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    engine.execute("CREATE TABLE t (id INTEGER)").unwrap();
+    engine.execute("CREATE TABLE u (id INTEGER)").unwrap();
+    engine.execute("INSERT INTO t VALUES (1)").unwrap();
+    engine.execute("INSERT INTO u VALUES (2)").unwrap();
+    let error = engine.execute(sql).unwrap_err().to_string();
+
+    assert!(error.contains("unknown column"), "{sql}: {error}");
+}
+
+#[rstest::rstest]
+#[case("SELECT * EXCLUDE (note) FROM t WHERE false")]
+#[case("SELECT * EXCLUDE (t.note) FROM t")]
+#[case("SELECT a.* EXCLUDE (note) FROM t AS a")]
+fn a_copy_of_a_wildcard_keeps_column_types(#[case] query: &str) {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    engine
+        .execute("CREATE TABLE t (id INTEGER, note TEXT)")
+        .unwrap();
+    engine.execute("INSERT INTO t VALUES (NULL, 'a')").unwrap();
+    engine
+        .execute(&format!("CREATE TABLE u AS {query}"))
+        .unwrap();
+
+    assert_eq!(
+        engine.execute("DESC u").unwrap().text_rows(),
+        [["id", "integer"]],
+        "{query}"
+    );
+}
+
+#[rstest::rstest]
+#[case("block_type")]
+#[case("(block_type)")]
+fn group_by_reads_a_parenthesised_name(#[case] key: &str) {
+    let mut store = DocumentStore::new();
+    store.add_str("# a\n").unwrap();
+    let engine = SqlEngine::new(&store).unwrap();
+
+    // An alias of another name, then one an input column shadows.
+    for sql in [
+        format!(
+            "SELECT upper(block_type) AS kind, count(*) FROM blocks GROUP BY {}",
+            key.replace("block_type", "kind")
+        ),
+        format!("SELECT block_type, count(*) FROM blocks GROUP BY {key}"),
+    ] {
+        let out = engine
+            .execute(&sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(out.rows.len(), 1, "{sql}");
+    }
+}
+
 #[test]
 fn exclude_works_on_blocks_and_in_a_new_table() {
     let mut store = DocumentStore::new();

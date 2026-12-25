@@ -1084,10 +1084,13 @@ impl<'a> SqlEngine<'a> {
 
     /// The `ON` condition of a join in `from`, with its subqueries replaced by their
     /// values. Nothing binds correlated ones per row, so those are an error.
-    pub(super) fn resolve_on(&self, on: &Expr, from: &[TableWithJoins]) -> Result<Expr, MqdbError> {
-        let outer = from_aliases(from);
+    /// Whether a subquery in `expr` reads a table of `from`.
+    pub(super) fn is_correlated(&self, expr: &Expr, from: &[TableWithJoins]) -> bool {
+        has_correlated_subquery(expr, &from_aliases(from), &|f| self.factor_columns(f))
+    }
 
-        if has_correlated_subquery(on, &outer, &|f| self.factor_columns(f)) {
+    pub(super) fn resolve_on(&self, on: &Expr, from: &[TableWithJoins]) -> Result<Expr, MqdbError> {
+        if self.is_correlated(on, from) {
             return Err(MqdbError::SqlExec(
                 "unsupported: a correlated subquery in ON".into(),
             ));

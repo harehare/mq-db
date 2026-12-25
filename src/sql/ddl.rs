@@ -1,6 +1,6 @@
 //! DDL, custom-table `INSERT` and metadata statements.
 
-use super::aggregate::excluded_columns;
+use super::aggregate::wildcard_columns;
 use super::analysis::ident_value;
 use super::dml::{check_constraints, surviving_segments};
 use super::engine::SqlEngine;
@@ -158,7 +158,10 @@ impl<'a> SqlEngine<'a> {
             return unknown;
         };
         let TableFactor::Table {
-            name, args: None, ..
+            name,
+            alias,
+            args: None,
+            ..
         } = &from.relation
         else {
             return unknown;
@@ -174,39 +177,38 @@ impl<'a> SqlEngine<'a> {
             return unknown;
         };
         let type_at = |i: usize| state.types.get(i).copied().unwrap_or_default();
-
-        if let [item @ SelectItem::Wildcard(_)] = select.projection.as_slice()
-            && excluded_columns(item).is_empty()
-            && state.columns.len() == width
-        {
-            return (0..width).map(|i| Some(type_at(i))).collect();
-        }
-
-        if select.projection.len() != width {
-            return unknown;
-        }
-
-        select
-            .projection
+        let prefix = alias.as_ref().map_or(table.as_str(), |a| &a.name.value);
+        let qualified: Vec<String> = state
+            .columns
             .iter()
-            .map(|item| {
-                let (SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }) = item
-                else {
-                    return None;
-                };
-                let column = match expr {
-                    Expr::Identifier(i) => &i.value,
-                    Expr::CompoundIdentifier(parts) => &parts.last()?.value,
-                    _ => return None,
-                };
+            .map(|c| format!("{prefix}.{c}"))
+            .collect();
+        let mut types = Vec::with_capacity(width);
 
-                state
-                    .columns
-                    .iter()
-                    .position(|c| c.eq_ignore_ascii_case(column))
-                    .map(type_at)
-            })
-            .collect()
+        for item in &select.projection {
+            match item {
+                SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => {
+                    types.extend(wildcard_columns(item, &qualified).map(|i| Some(type_at(i))));
+                }
+                SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+                    let column = match expr {
+                        Expr::Identifier(i) => Some(&i.value),
+                        Expr::CompoundIdentifier(parts) => parts.last().map(|p| &p.value),
+                        _ => None,
+                    };
+                    let at = column.and_then(|column| {
+                        state
+                            .columns
+                            .iter()
+                            .position(|c| c.eq_ignore_ascii_case(column))
+                    });
+                    types.push(at.map(type_at));
+                }
+                _ => return unknown,
+            }
+        }
+
+        if types.len() == width { types } else { unknown }
     }
 
     /// `DETACH [DATABASE] <alias>`: not parsed generically by `sqlparser`

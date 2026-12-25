@@ -238,3 +238,17 @@ fn a_running_max_of_long_text_is_not_bounded() {
 
     assert_eq!(engine.execute(sql).unwrap().text_rows(), [["200"]]);
 }
+
+#[test]
+fn a_running_mode_prefers_the_value_seen_first() {
+    let store = DocumentStore::new();
+    let out = SqlEngine::new(&store)
+        .unwrap()
+        .execute(
+            "SELECT mode(v) OVER (ORDER BY i) FROM \
+             (VALUES (1, 'b'), (2, 'a'), (3, 'a'), (4, 'b'), (5, 'c')) t(i, v) ORDER BY i",
+        )
+        .unwrap();
+
+    assert_eq!(out.text_rows().concat(), ["b", "b", "a", "b", "b"]);
+}

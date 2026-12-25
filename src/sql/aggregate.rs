@@ -63,7 +63,7 @@ pub(super) fn projection_columns(
     names
 }
 
-fn wildcard_columns<'c>(
+pub(super) fn wildcard_columns<'c>(
     item: &'c SelectItem,
     columns: &'c [String],
 ) -> impl Iterator<Item = usize> + 'c {
@@ -84,27 +84,58 @@ fn wildcard_columns<'c>(
             Some(p) => c.to_lowercase().starts_with(p),
             None => !c.starts_with(HIDDEN_PREFIX) && in_wildcard(c),
         };
-        let name = c.rsplit('.').next().unwrap_or(c);
-        (shown && !excluded.iter().any(|e| e.eq_ignore_ascii_case(name))).then_some(i)
+        (shown && !excluded.iter().any(|e| names_column(e, c))).then_some(i)
     })
 }
 
-/// The names in `* EXCLUDE (..)`.
-pub(super) fn excluded_columns(item: &SelectItem) -> Vec<&str> {
+/// Whether `name`, qualified or not, refers to `column`.
+fn names_column(name: &str, column: &str) -> bool {
+    let (name, column) = (name.as_bytes(), column.as_bytes());
+    let Some(at) = column.len().checked_sub(name.len()) else {
+        return false;
+    };
+
+    column[at..].eq_ignore_ascii_case(name) && (at == 0 || column[at - 1] == b'.')
+}
+
+/// The names in `* EXCLUDE (..)`, with their qualifiers.
+fn excluded_columns(item: &SelectItem) -> Vec<String> {
     let (SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options)) = item else {
         return Vec::new();
     };
+    let names = match &options.opt_exclude {
+        Some(ExcludeSelectItem::Single(name)) => std::slice::from_ref(name),
+        Some(ExcludeSelectItem::Multiple(names)) => names,
+        None => &[],
+    };
 
-    match &options.opt_exclude {
-        Some(ExcludeSelectItem::Single(name)) => {
-            name.0.last().map(ident_value).into_iter().collect()
-        }
-        Some(ExcludeSelectItem::Multiple(names)) => names
-            .iter()
-            .filter_map(|name| name.0.last().map(ident_value))
-            .collect(),
-        None => Vec::new(),
+    names
+        .iter()
+        .map(|name| {
+            let parts: Vec<&str> = name.0.iter().map(ident_value).collect();
+            parts.join(".")
+        })
+        .collect()
+}
+
+/// A name in `item`'s `EXCLUDE` that none of the columns it expands to has.
+pub(super) fn unknown_exclusion(item: &SelectItem, columns: &[String]) -> Option<String> {
+    let excluded = excluded_columns(item);
+
+    if excluded.is_empty() {
+        return None;
     }
+
+    let mut all = item.clone();
+
+    if let SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options) = &mut all {
+        options.opt_exclude = None;
+    }
+
+    let shown: Vec<usize> = wildcard_columns(&all, columns).collect();
+    excluded
+        .into_iter()
+        .find(|name| !shown.iter().any(|&i| names_column(name, &columns[i])))
 }
 
 pub(super) fn projection_col_name(item: &SelectItem, idx: usize) -> String {
@@ -198,11 +229,17 @@ pub(super) fn group_keys(select: &Select, columns: &[String]) -> Vec<Expr> {
     group_by_of(select)
         .into_iter()
         .map(|key| {
-            if !matches!(key, Expr::Identifier(_)) || column_index(&key, columns).is_some() {
+            let name = unnested(&key);
+
+            if !matches!(name, Expr::Identifier(_)) {
                 return key;
             }
 
-            let aliased = resolve_order_expr_alias(&key, &select.projection);
+            if column_index(name, columns).is_some() {
+                return name.clone();
+            }
+
+            let aliased = resolve_order_expr_alias(name, &select.projection);
 
             // An aggregate cannot be a key, so its alias stays an unknown column.
             if contains_aggregate(&aliased) {
@@ -212,6 +249,14 @@ pub(super) fn group_keys(select: &Select, columns: &[String]) -> Vec<Expr> {
             }
         })
         .collect()
+}
+
+/// `expr` without the parentheses around it.
+fn unnested(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Nested(inner) => unnested(inner),
+        other => other,
+    }
 }
 
 /// The SELECT item an integer literal `n` names (1-based), as in `ORDER BY 2`.
@@ -433,7 +478,7 @@ pub(super) enum Acc {
     },
     AnyValue(Option<Value>),
     // Values with their counts, in order of first appearance.
-    Mode(FxHashMap<ValueKey, usize>, Vec<(Value, usize)>),
+    Mode(FxHashMap<ValueKey, usize>, Vec<(Value, usize)>, usize),
     // Welford's running count, mean and sum of squared deviations.
     Spread {
         n: usize,
@@ -504,7 +549,7 @@ impl Acc {
             AggKind::CountIf => Acc::CountIf(0),
             AggKind::Extreme { max } => Acc::Extreme { max, best: None },
             AggKind::AnyValue => Acc::AnyValue(None),
-            AggKind::Mode => Acc::Mode(FxHashMap::default(), Vec::new()),
+            AggKind::Mode => Acc::Mode(FxHashMap::default(), Vec::new(), 0),
             AggKind::Spread { sample, sqrt } => Acc::Spread {
                 n: 0,
                 mean: 0.0,
@@ -571,12 +616,19 @@ impl Acc {
                     *seen = Some(v);
                 }
             }
-            Acc::Mode(index, counts) => {
+            Acc::Mode(index, counts, leader) => {
                 if !v.is_null() {
                     let at = *index.entry(value_key(&v)).or_insert(counts.len());
                     match counts.get_mut(at) {
                         Some((_, n)) => *n += 1,
                         None => counts.push((v, 1)),
+                    }
+
+                    // Of equally frequent values, the one seen first leads.
+                    let (n, best) = (counts[at].1, counts[*leader].1);
+
+                    if n > best || (n == best && at < *leader) {
+                        *leader = at;
                     }
                 }
             }
@@ -707,11 +759,9 @@ impl Acc {
             Acc::CountIf(n) => Value::Int(*n),
             Acc::Extreme { best, .. } => best.as_ref().map_or(Value::Null, |(v, _)| v.clone()),
             Acc::AnyValue(seen) => seen.clone().unwrap_or(Value::Null),
-            // `min_by_key` keeps the first of the most frequent.
-            Acc::Mode(_, counts) => counts
-                .iter()
-                .min_by_key(|(_, n)| std::cmp::Reverse(*n))
-                .map_or(Value::Null, |(v, _)| v.clone()),
+            Acc::Mode(_, counts, leader) => {
+                counts.get(*leader).map_or(Value::Null, |(v, _)| v.clone())
+            }
             Acc::Spread {
                 n,
                 m2,

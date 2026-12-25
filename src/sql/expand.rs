@@ -1,13 +1,15 @@
 //! `UNNEST`, `json_each` and `generate_series`: table factors whose rows come from each row on their left.
 
+use super::analysis::expr_has_subquery;
 use super::compiled::CompiledExpr;
+use super::engine::SqlEngine;
 use super::join::{combine_rows, combined_columns};
 use super::limits;
 use super::series::generate_series;
 use super::table_function::TableFunction;
 use super::value::{Row, Value};
 use crate::MqdbError;
-use sqlparser::ast::{Expr, FunctionArg, FunctionArgExpr, TableAlias, TableFactor};
+use sqlparser::ast::{Expr, FunctionArg, FunctionArgExpr, TableAlias, TableFactor, TableWithJoins};
 use std::sync::Arc;
 
 enum Source {
@@ -17,6 +19,15 @@ enum Source {
     },
     JsonEach,
     Series,
+}
+
+/// An argument, ready to read from each row on the left.
+enum Argument<'f> {
+    Compiled(CompiledExpr<'f>),
+    /// Holds a subquery already run, as it reads nothing from the left.
+    Constant(Value),
+    /// Holds a subquery to run for each row.
+    Correlated(&'f Expr),
 }
 
 struct Expansion<'f> {
@@ -46,6 +57,8 @@ pub(super) fn expansion_columns(factor: &TableFactor) -> Result<Arc<[String]>, M
 /// Joins each of `rows` with what `factor` produces from it. `outer` keeps a row
 /// that produces nothing.
 pub(super) fn expand_lateral(
+    engine: &SqlEngine,
+    from: &[TableWithJoins],
     rows: Vec<Row>,
     factor: &TableFactor,
     outer: bool,
@@ -56,11 +69,20 @@ pub(super) fn expand_lateral(
         return Ok(rows);
     };
     let left_columns = Arc::clone(&first.columns);
-    let compiled: Vec<CompiledExpr> = expansion
+    let arguments = expansion
         .exprs
         .iter()
-        .map(|e| CompiledExpr::new(e, &left_columns))
-        .collect();
+        .map(|&e| {
+            Ok(if !expr_has_subquery(e) {
+                Argument::Compiled(CompiledExpr::new(e, &left_columns))
+            } else if engine.is_correlated(e, from) {
+                Argument::Correlated(e)
+            } else {
+                let resolved = engine.resolve_subqueries(e, None)?;
+                Argument::Constant(CompiledExpr::new(&resolved, &left_columns).eval(first))
+            })
+        })
+        .collect::<Result<Vec<_>, MqdbError>>()?;
     let predicate =
         on.map(|e| CompiledExpr::new(e, &combined_columns(&left_columns, &expansion.columns)));
     let mut out = Vec::new();
@@ -68,7 +90,19 @@ pub(super) fn expand_lateral(
     for row in &rows {
         limits::check()?;
         let before = out.len();
-        let inputs: Vec<Value> = compiled.iter().map(|e| e.eval(row)).collect();
+        let inputs = arguments
+            .iter()
+            .map(|argument| {
+                Ok(match argument {
+                    Argument::Compiled(e) => e.eval(row),
+                    Argument::Constant(value) => value.clone(),
+                    Argument::Correlated(e) => {
+                        let resolved = engine.resolve_subqueries(e, Some(row))?;
+                        CompiledExpr::new(&resolved, &left_columns).eval(row)
+                    }
+                })
+            })
+            .collect::<Result<Vec<_>, MqdbError>>()?;
 
         for values in expansion.rows(&inputs)? {
             let right = Row {

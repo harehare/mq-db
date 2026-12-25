@@ -1,7 +1,7 @@
 //! Static analysis of expressions (column validation, subquery detection).
 
-use super::aggregate::excluded_columns;
 use super::aggregate::projection_col_name;
+use super::aggregate::unknown_exclusion;
 use super::expand::is_expansion;
 use super::parsed::ParsedStatement;
 use super::value::Value;
@@ -216,10 +216,8 @@ pub(super) fn validate_projection_columns(
             | SelectItem::ExprWithAlias { expr: e, .. }
             | SelectItem::ExprWithAliases { expr: e, .. } => validate_expr_columns(e, known)?,
             SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => {
-                for name in excluded_columns(item) {
-                    if !column_known(known, name) {
-                        return Err(MqdbError::SqlExec(format!("unknown column: {name}")));
-                    }
+                if let Some(name) = unknown_exclusion(item, known) {
+                    return Err(MqdbError::SqlExec(format!("unknown column: {name}")));
                 }
             }
         }

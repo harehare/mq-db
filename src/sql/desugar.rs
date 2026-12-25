@@ -3,7 +3,7 @@
 use crate::MqdbError;
 use sqlparser::ast::{
     BinaryOperator, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList,
-    FunctionArguments, Ident, InTarget, Statement, UnaryOperator, visit_expressions_mut,
+    FunctionArguments, Ident, InTarget, Statement, UnaryOperator, Value, VisitMut, VisitorMut,
 };
 use std::ops::ControlFlow;
 
@@ -11,28 +11,40 @@ const JSON_ARRAY: &str = "json_array";
 
 /// Rewrites `ARRAY[..]`, `= ANY`, `<> ALL` and comparisons of rows in `stmt`.
 pub(super) fn desugar(stmt: &mut Statement) -> Result<(), MqdbError> {
-    // Inner expressions come first, so an array is a call by the time `ANY` sees it.
-    let flow = visit_expressions_mut(stmt, |expr| match rewrite(expr) {
-        Ok(()) => ControlFlow::Continue(()),
-        Err(e) => ControlFlow::Break(e),
-    });
-
-    match flow {
+    match stmt.visit(&mut Desugar) {
         ControlFlow::Continue(()) => Ok(()),
         ControlFlow::Break(e) => Err(e),
     }
 }
 
-fn rewrite(expr: &mut Expr) -> Result<(), MqdbError> {
-    match expr {
-        // An array is a JSON array here.
-        Expr::Array(array) => {
-            // An inner array has been rewritten by now, and would nest as text.
-            if array.elem.iter().any(|e| array_elements(e).is_some()) {
-                return Err(MqdbError::SqlExec("unsupported: nested ARRAY".into()));
-            }
+struct Desugar;
 
-            *expr = call(JSON_ARRAY, std::mem::take(&mut array.elem));
+impl VisitorMut for Desugar {
+    type Break = MqdbError;
+
+    // `ANY` and `ALL` go first: only here is `ARRAY[..]` still told apart from `json_array(..)`.
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<MqdbError> {
+        flow(rewrite_quantified(expr))
+    }
+
+    // Inner expressions come first.
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<MqdbError> {
+        flow(rewrite(expr))
+    }
+}
+
+fn flow(result: Result<(), MqdbError>) -> ControlFlow<MqdbError> {
+    match result {
+        Ok(()) => ControlFlow::Continue(()),
+        Err(e) => ControlFlow::Break(e),
+    }
+}
+
+fn rewrite_quantified(expr: &mut Expr) -> Result<(), MqdbError> {
+    match expr {
+        // An inner array would nest as text.
+        Expr::Array(array) if array.elem.iter().any(|e| array_elements(e).is_some()) => {
+            return Err(nested_array());
         }
         Expr::AnyOp {
             left,
@@ -45,6 +57,20 @@ fn rewrite(expr: &mut Expr) -> Result<(), MqdbError> {
             compare_op: BinaryOperator::NotEq,
             right,
         } => *expr = membership(left, right, true)?,
+        _ => {}
+    }
+
+    Ok(())
+}
+
+fn nested_array() -> MqdbError {
+    MqdbError::SqlExec("unsupported: nested ARRAY".into())
+}
+
+fn rewrite(expr: &mut Expr) -> Result<(), MqdbError> {
+    match expr {
+        // An array is a JSON array here.
+        Expr::Array(array) => *expr = call(JSON_ARRAY, std::mem::take(&mut array.elem)),
         Expr::BinaryOp { left, op, right }
             if matches!(op, BinaryOperator::Eq | BinaryOperator::NotEq) =>
         {
@@ -83,11 +109,15 @@ fn rewrite(expr: &mut Expr) -> Result<(), MqdbError> {
 
 /// `left = ANY(right)`, or with `negated`, `left <> ALL(right)`.
 fn membership(left: &Expr, right: &Expr, negated: bool) -> Result<Expr, MqdbError> {
-    let expr = Box::new(left.clone());
     let target = match right {
         Expr::Subquery(query) => InTarget::Subquery(query.clone()),
         other => match array_elements(other) {
-            Some(elements) => InTarget::List(elements),
+            Some([]) => return Ok(empty_membership(left, negated)),
+            // An array among the elements has not been visited yet.
+            Some(elements) if elements.iter().any(|e| array_elements(e).is_some()) => {
+                return Err(nested_array());
+            }
+            Some(elements) => InTarget::List(elements.to_vec()),
             // A stored array. `NOT array_contains` would be true of a `NULL` one.
             None if !negated => {
                 return Ok(call("array_contains", vec![other.clone(), left.clone()]));
@@ -101,29 +131,35 @@ fn membership(left: &Expr, right: &Expr, negated: bool) -> Result<Expr, MqdbErro
     };
 
     Ok(Expr::In {
-        expr,
+        expr: Box::new(left.clone()),
         target,
         negated,
         global: false,
     })
 }
 
-/// The elements of an `ARRAY[..]` already rewritten.
-fn array_elements(expr: &Expr) -> Option<Vec<Expr>> {
+/// `false` for `ANY` of no elements and `true` for `ALL`, still reading `left`.
+/// A view is saved as text, and `IN ()` does not parse.
+fn empty_membership(left: &Expr, negated: bool) -> Expr {
+    let is_null = Expr::IsNull(Box::new(Expr::Nested(Box::new(left.clone()))));
+    let (op, constant) = if negated {
+        (BinaryOperator::Or, true)
+    } else {
+        (BinaryOperator::And, false)
+    };
+
+    Expr::Nested(Box::new(Expr::BinaryOp {
+        left: Box::new(is_null),
+        op,
+        right: Box::new(Expr::value(Value::Boolean(constant))),
+    }))
+}
+
+/// The elements of an `ARRAY[..]`.
+fn array_elements(expr: &Expr) -> Option<&[Expr]> {
     match expr {
         Expr::Nested(inner) => array_elements(inner),
-        Expr::Function(Function {
-            name,
-            args: FunctionArguments::List(list),
-            ..
-        }) if name.to_string() == JSON_ARRAY => list
-            .args
-            .iter()
-            .map(|arg| match arg {
-                FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e.clone()),
-                _ => None,
-            })
-            .collect(),
+        Expr::Array(array) => Some(&array.elem),
         _ => None,
     }
 }

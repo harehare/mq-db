@@ -255,3 +255,24 @@ fn a_view_keeps_an_array_literal() {
         [["[1]"]]
     );
 }
+
+#[rstest::rstest]
+#[case("SELECT value FROM generate_series(1, (SELECT 3))", &[1, 2, 3])]
+#[case("SELECT value FROM generate_series((SELECT 2), abs((SELECT -3)))", &[2, 3])]
+#[case(
+    "SELECT g.value FROM (VALUES (1), (2)) t(n), \
+     generate_series(1, (SELECT t.n)) g",
+    &[1, 1, 2]
+)]
+#[case(
+    "SELECT g.value FROM (VALUES (1), (2)) t(n), generate_series(t.n, (SELECT 2)) g",
+    &[1, 2, 2]
+)]
+#[case("SELECT unnest FROM UNNEST(json_array((SELECT 7)))", &[7])]
+fn table_function_arguments_may_be_subqueries(#[case] sql: &str, #[case] expected: &[i64]) {
+    let store = DocumentStore::new();
+    let out = SqlEngine::new(&store).unwrap().execute(sql).unwrap();
+    let got: Vec<i64> = out.rows.concat().iter().filter_map(Value::as_i64).collect();
+
+    assert_eq!(got, expected, "{sql}");
+}
