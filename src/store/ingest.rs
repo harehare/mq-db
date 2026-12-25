@@ -147,14 +147,14 @@ impl DocumentStore {
             let mut storage_guard = self.storage.lock().unwrap();
 
             if let Some(storage) = storage_guard.as_mut() {
-                let first_block_page = storage.write_document(&doc)?;
+                let blocks_at = storage.write_document(&doc)?;
 
-                doc.first_block_page = Some(first_block_page);
+                doc.blocks_at = Some(blocks_at);
 
                 let idx = DocumentIndex::build(&doc.blocks, self.tokenizer);
-                let index_start_page = storage.write_index(&idx.to_bytes())?;
+                let index_at = storage.write_document_index(&idx.to_bytes())?;
 
-                doc.index_start_page = Some(index_start_page);
+                doc.index_at = Some(index_at);
                 Some(idx)
             } else {
                 None
@@ -295,13 +295,13 @@ impl DocumentStore {
             let mut storage_guard = self.storage.lock().unwrap();
 
             if let Some(storage) = storage_guard.as_mut() {
-                let first_block_page = storage.write_document(&doc)?;
-                doc.first_block_page = Some(first_block_page);
+                let blocks_at = storage.write_document(&doc)?;
+                doc.blocks_at = Some(blocks_at);
 
                 let idx = DocumentIndex::build(&doc.blocks, self.tokenizer);
-                let index_start_page = storage.write_index(&idx.to_bytes())?;
+                let index_at = storage.write_document_index(&idx.to_bytes())?;
 
-                doc.index_start_page = Some(index_start_page);
+                doc.index_at = Some(index_at);
                 Some(idx)
             } else {
                 None

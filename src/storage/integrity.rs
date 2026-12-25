@@ -2,6 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    ops::Range,
     path::Path,
 };
 
@@ -12,7 +13,8 @@ use crate::{
     sql::limits,
     storage::{
         codec::{check_zone_map_encodable, decode_zone_map, encode_zone_map},
-        page::PAGE_SIZE,
+        page::{PAGE_BODY_SIZE, PAGE_SIZE},
+        record::BlobRef,
     },
     wal,
 };
@@ -31,6 +33,8 @@ pub(crate) struct Inspection {
 
 struct Owners {
     pages: HashMap<PageId, String>,
+    /// The byte ranges of each shared page that a record covers, and whose they are.
+    records: HashMap<PageId, Vec<(Range<usize>, String)>>,
     committed: u32,
 }
 
@@ -48,9 +52,11 @@ impl Owners {
         ids.sort_unstable();
 
         for id in ids {
-            if id.get() >= self.committed {
+            self.check_committed(id, name, out);
+
+            if let Some((_, other)) = self.records.get(&id).and_then(|r| r.first()) {
                 out.problems
-                    .push(format!("{name}: page {id} is past the committed end"));
+                    .push(format!("page {id} is used by both {other} and {name}"));
             }
 
             if let Some(other) = self.pages.insert(id, name.to_string()) {
@@ -65,6 +71,65 @@ impl Owners {
         result
             .map_err(|e| out.problems.push(format!("{name}: {e}")))
             .ok()
+    }
+
+    /// Like [`Self::track`] for bytes that may share their pages with others.
+    fn track_record<T>(
+        &mut self,
+        storage: &mut Storage,
+        name: &str,
+        out: &mut Inspection,
+        at: BlobRef,
+        read: impl FnOnce(&mut Storage) -> Result<T, MqdbError>,
+    ) -> Option<T> {
+        let BlobRef::Packed { offset, len, .. } = at else {
+            return self.track(storage, name, out, read);
+        };
+
+        storage.page_file.read_log = Some(Vec::new());
+        let result = read(storage);
+        let ids = storage.page_file.read_log.take().unwrap_or_default();
+        let (mut start, mut left) = (usize::from(offset), len as usize);
+
+        // The log is in chain order, which gives each page its part of the record.
+        for id in ids {
+            let range = start..start + left.min(PAGE_BODY_SIZE.saturating_sub(start));
+            left -= range.len();
+            start = 0;
+            self.check_committed(id, name, out);
+
+            if let Some(other) = self.pages.get(&id) {
+                out.problems
+                    .push(format!("page {id} is used by both {other} and {name}"));
+            }
+
+            let ranges = self.records.entry(id).or_default();
+
+            if let Some((_, other)) = ranges
+                .iter()
+                .find(|(r, _)| r.start < range.end && range.start < r.end)
+            {
+                out.problems
+                    .push(format!("page {id}: {name} overlaps {other}"));
+            }
+
+            ranges.push((range, name.to_string()));
+        }
+
+        result
+            .map_err(|e| out.problems.push(format!("{name}: {e}")))
+            .ok()
+    }
+
+    fn check_committed(&self, id: PageId, name: &str, out: &mut Inspection) {
+        if id.get() >= self.committed {
+            out.problems
+                .push(format!("{name}: page {id} is past the committed end"));
+        }
+    }
+
+    fn reaches(&self, id: PageId) -> bool {
+        self.pages.contains_key(&id) || self.records.contains_key(&id)
     }
 }
 
@@ -164,6 +229,7 @@ pub(crate) fn inspect(path: &Path) -> Result<Inspection, MqdbError> {
 
     let mut owners = Owners {
         pages: HashMap::new(),
+        records: HashMap::new(),
         committed,
     };
     if let Some(catalog) = owners.track(&mut storage, "the catalog", &mut out, |s| s.load_catalog())
@@ -186,30 +252,35 @@ pub(crate) fn inspect(path: &Path) -> Result<Inspection, MqdbError> {
                 out.problems.push(format!("{name} is catalogued twice"));
             }
 
-            let blocks = owners.track(&mut storage, &name, &mut out, |s| {
+            let read = |s: &mut Storage| {
                 // An empty document still owns a page, which `read_blocks` skips.
                 if entry.num_blocks == 0
-                    && let Some(first) = entry.first_block_page
+                    && let Some(first) = entry.blocks_at
                 {
-                    s.read_block_chain(Some(first))?;
+                    s.read_block_bytes(Some(first))?;
                 }
-                s.read_blocks(entry.first_block_page, entry.num_blocks)
-            });
+                s.read_blocks(entry.blocks_at, entry.num_blocks)
+            };
+            let blocks = match entry.blocks_at {
+                Some(at) => owners.track_record(&mut storage, &name, &mut out, at, read),
+                None => owners.track(&mut storage, &name, &mut out, read),
+            };
             let zone_map = decode_zone_map(&entry.zone_map_bytes)
                 .map_err(|e| out.problems.push(format!("{name}: zone map: {e}")))
                 .ok();
             let index = entry
-                .index_start_page
-                .and_then(|index_start_page| {
-                    owners.track(
+                .index_at
+                .and_then(|index_at| {
+                    owners.track_record(
                         &mut storage,
                         &format!("the index of {name}"),
                         &mut out,
+                        index_at,
                         |s| {
-                            let bytes = s.read_index_bytes(index_start_page)?;
+                            let bytes = s.read_document_index(index_at)?;
                             // Older layouts are never used: indexes are rebuilt from blocks.
                             version
-                                .is_current()
+                                .has_current_index()
                                 .then(|| DocumentIndex::from_bytes(&bytes))
                                 .transpose()
                         },
@@ -284,7 +355,7 @@ pub(crate) fn inspect(path: &Path) -> Result<Inspection, MqdbError> {
     let mut damaged = Vec::new();
 
     for id in (first_data_page.get()..storage.page_file.num_pages).map(PageId::new) {
-        if owners.pages.contains_key(&id) {
+        if owners.reaches(id) {
             continue;
         }
 
@@ -422,6 +493,7 @@ pub(crate) fn inspect_wal(path: &Path, wal_path: &Path) -> Result<WalInspection,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::catalog::CatalogEntry;
     use crate::storage::catalog::CustomTableEntry;
 
     #[test]
@@ -521,8 +593,9 @@ mod tests {
             .unwrap();
         assert_eq!(entries[0].num_blocks, 0);
         let page = entries[0]
-            .first_block_page
-            .expect("an empty document owns a page");
+            .blocks_at
+            .expect("an empty document owns a page")
+            .first_page();
         let healthy = inspect(&db).unwrap();
         assert!(healthy.problems.is_empty(), "{:?}", healthy.problems);
         // Only the catalog `Storage::create` wrote.
@@ -531,13 +604,44 @@ mod tests {
         let mut bytes = std::fs::read(&db).unwrap();
         bytes[page.get() as usize * PAGE_SIZE + 100] ^= 0xff;
         std::fs::write(&db, bytes).unwrap();
+        // Its index is in the same page.
+        let id = entries[0].document_id;
+        let damage = format!("Storage error: checksum mismatch for page {page}");
         assert_eq!(
             inspect(&db).unwrap().problems,
-            [format!(
-                "document {}: Storage error: checksum mismatch for page {page}",
-                entries[0].document_id
-            )]
+            [
+                format!("document {id}: {damage}"),
+                format!("the index of document {id}: {damage}")
+            ]
         );
+    }
+
+    #[test]
+    fn records_that_overlap_are_a_problem() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("s.mq-db");
+        let mut storage = Storage::create(&db).unwrap();
+        let at = storage.write_packed(&[0; 40]).unwrap();
+        let entry = |id, at| CatalogEntry {
+            document_id: crate::block::DocumentId::new(id),
+            path: None,
+            blocks_at: None,
+            num_blocks: 0,
+            zone_map_bytes: encode_zone_map(&ZoneMaps::default()),
+            index_at: Some(at),
+        };
+        storage
+            .flush_catalog(&CatalogRef {
+                entries: &[entry(0, at), entry(1, at)],
+                ..Default::default()
+            })
+            .unwrap();
+        drop(storage);
+
+        let page = at.first_page();
+        let problems = inspect(&db).unwrap().problems;
+        let want = format!("page {page}: the index of document 1 overlaps the index of document 0");
+        assert!(problems.contains(&want), "{problems:?}");
     }
 
     /// A file at generation 3: superblock A holds it, B holds generation 2.

@@ -21,10 +21,10 @@ fn storage_round_trip_multi_page_document() {
     let catalog_entry = CatalogEntry {
         document_id: document.id,
         path: None,
-        first_block_page: Some(first_page),
+        blocks_at: Some(first_page),
         num_blocks: document.blocks.len() as u32,
         zone_map_bytes: encode_zone_map(&document.zone_maps),
-        index_start_page: None,
+        index_at: None,
     };
     storage
         .flush_catalog(&CatalogRef {
@@ -70,7 +70,7 @@ fn document_store_save_load_round_trip() {
     let loaded = DocumentStore::load(&path).unwrap();
 
     assert_eq!(loaded.len(), store.len());
-    // Compare blocks and zone_maps only; first_block_page / index_start_page
+    // Compare blocks and zone_maps only; blocks_at / index_at
     // are storage-layer fields set after writing to disk.
     for (l, s) in loaded.documents().iter().zip(store.documents().iter()) {
         assert_eq!(l.id, s.id);

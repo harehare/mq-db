@@ -209,13 +209,18 @@ fn threads_racing_on_cold_documents_agree() {
 #[test]
 fn a_legacy_file_rebuilds_indexes_instead_of_trusting_stored_ones() {
     let dir = tempfile::tempdir().unwrap();
-    let path = saved_store(&dir, 3);
+    let path = dir.path().join("v9.mq-db");
+    DocumentStore::load(saved_store(&dir, 3))
+        .unwrap()
+        .save_as_v9(&path)
+        .unwrap();
     // Only `match()` always reads the index.
     let sql = "SELECT id, content FROM blocks WHERE match(content, 'doc')";
     let want = run(&DocumentStore::load(&path).unwrap(), sql);
     let index_page = DocumentStore::open_lazy(&path).unwrap().documents()[1]
-        .index_start_page
+        .index_at
         .expect("the index is stored")
+        .first_page()
         .get() as usize;
     let zap = |bytes: &mut Vec<u8>| {
         let at = index_page * crate::storage::page::PAGE_SIZE;
@@ -223,7 +228,7 @@ fn a_legacy_file_rebuilds_indexes_instead_of_trusting_stored_ones() {
     };
     let original = std::fs::read(&path).unwrap();
 
-    // Current format: the damaged stored index is read, so the query fails.
+    // v9: the damaged stored index is read, so the query fails.
     let mut bytes = original.clone();
     zap(&mut bytes);
     std::fs::write(&path, &bytes).unwrap();
@@ -248,7 +253,7 @@ fn a_damaged_block_page_is_an_error_not_wrong_rows() {
     let dir = tempfile::tempdir().unwrap();
     let path = saved_store(&dir, 3);
     let lazy = DocumentStore::open_lazy(&path).unwrap();
-    let page = lazy.documents()[1].first_block_page.unwrap().get() as usize;
+    let page = lazy.documents()[1].blocks_at.unwrap().first_page().get() as usize;
     let mut bytes = std::fs::read(&path).unwrap();
     let start = page * crate::storage::page::PAGE_SIZE;
     bytes[start..start + 64].fill(0xAB);

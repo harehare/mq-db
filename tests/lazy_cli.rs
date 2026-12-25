@@ -75,6 +75,11 @@ fn open_lazy_reads_an_older_file_version() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("s.mq-db");
     build(&db, 5);
+    DocumentStore::load(&db)
+        .unwrap()
+        .save_as_v9(dir.path().join("v9.mq-db"))
+        .unwrap();
+    let db = dir.path().join("v9.mq-db");
     let mut bytes = std::fs::read(&db).unwrap();
     let at = PAGE_HEADER_SIZE + 4;
     bytes[at..at + 4].copy_from_slice(&8u32.to_le_bytes());

@@ -7,7 +7,7 @@ fn opening_unrecognised_version_file_fails_with_clear_error() {
 
     let mut store = DocumentStore::new();
     store.add_str("# Hello\n\nBody\n").unwrap();
-    store.save(&path).unwrap();
+    store.save_as_v9(&path).unwrap();
     // Not in `page::LEGACY_VERSIONS`: neither the strict `open` path nor
     // the tolerant `load` path should accept it.
     patch_version(&path, 2);
@@ -27,7 +27,7 @@ fn open_rejects_legacy_version_and_points_to_migrate() {
 
     let mut store = DocumentStore::new();
     store.add_str("# Hello\n\nBody\n").unwrap();
-    store.save(&path).unwrap();
+    store.save_as_v9(&path).unwrap();
     patch_version(&path, 4);
 
     let err = DocumentStore::open(&path)
@@ -49,7 +49,7 @@ fn load_reads_legacy_version_file_and_rebuilds_term_index() {
     store
         .add_str("# Doc\n\nThe quick brown fox jumps over the lazy dog\n")
         .unwrap();
-    store.save(&path).unwrap();
+    store.save_as_v9(&path).unwrap();
     patch_version(&path, 4);
 
     assert_eq!(DocumentStore::file_version(&path).unwrap(), 4);
@@ -79,7 +79,7 @@ fn load_reads_v5_file_and_rebuilds_bm25_corpus_stats() {
     store
         .add_str("# Doc\n\nThe quick brown fox jumps over the lazy dog\n")
         .unwrap();
-    store.save(&path).unwrap();
+    store.save_as_v9(&path).unwrap();
     patch_version(&path, 5);
 
     let mut opened = DocumentStore::load(&path).unwrap();
@@ -105,7 +105,7 @@ fn inline_v8_store_reads_then_migrates_before_segmented_writes() {
     cleanup(&path);
     let mut store = DocumentStore::new();
     store.add_str("# A\n").unwrap();
-    store.save(&path).unwrap();
+    store.save_as_v9(&path).unwrap();
     patch_version(&path, 8);
 
     assert_eq!(DocumentStore::file_version(&path).unwrap(), 8);
@@ -135,8 +135,8 @@ fn migrating_folds_in_a_commit_that_only_reached_the_log(#[case] version: u32) {
     cleanup(&path);
     let mut store = DocumentStore::new();
     store.add_str("# A\n").unwrap();
-    store.save(&path).unwrap();
-    let mut live = DocumentStore::open(&path).unwrap();
+    store.save_as_v9(&path).unwrap();
+    let mut live = DocumentStore::open_as_v9(&path).unwrap();
     live.enable_wal().unwrap();
     live.upsert_document(Path::new("one.md"), "# One\n")
         .unwrap();
@@ -207,8 +207,8 @@ fn migrating_a_logged_v8_store_keeps_logging_on_a_new_timeline() {
     cleanup(&path);
     let mut store = DocumentStore::new();
     store.upsert_document(Path::new("a.md"), "# A\n").unwrap();
-    store.save(&path).unwrap();
-    let live = DocumentStore::open(&path).unwrap();
+    store.save_as_v9(&path).unwrap();
+    let live = DocumentStore::open_as_v9(&path).unwrap();
     let old = live.enable_wal().unwrap();
     drop(live);
     patch_version(&path, 8);
@@ -236,8 +236,11 @@ fn migrating_through_a_symlink_keeps_the_link_and_the_log() {
     let alias = dir.path().join("alias.mq-db");
     let mut store = DocumentStore::new();
     store.upsert_document(Path::new("a.md"), "# A\n").unwrap();
-    store.save(&path).unwrap();
-    DocumentStore::open(&path).unwrap().enable_wal().unwrap();
+    store.save_as_v9(&path).unwrap();
+    DocumentStore::open_as_v9(&path)
+        .unwrap()
+        .enable_wal()
+        .unwrap();
     patch_version(&path, 8);
     #[cfg(unix)]
     std::os::unix::fs::symlink(&path, &alias).unwrap();
@@ -266,7 +269,7 @@ fn migrating_an_unlogged_v8_store_stays_unlogged() {
     cleanup(&path);
     let mut store = DocumentStore::new();
     store.upsert_document(Path::new("a.md"), "# A\n").unwrap();
-    store.save(&path).unwrap();
+    store.save_as_v9(&path).unwrap();
     patch_version(&path, 8);
     DocumentStore::migrate(&path).unwrap();
     assert!(!crate::wal::path_for(&path).exists());
@@ -346,7 +349,7 @@ fn older_store_reads_but_is_not_written_until_migrated(#[case] version: u32) {
     cleanup(&path);
     let mut store = DocumentStore::new();
     store.add_str("# A\n").unwrap();
-    store.save(&path).unwrap();
+    store.save_as_v9(&path).unwrap();
     patch_version(&path, version);
 
     assert!(DocumentStore::open(&path).is_err());
@@ -383,7 +386,7 @@ fn migrate_rewrites_legacy_file_to_current_version() {
     store
         .add_str("# Doc\n\nThe quick brown fox jumps over the lazy dog\n")
         .unwrap();
-    store.save(&path).unwrap();
+    store.save_as_v9(&path).unwrap();
     patch_version(&path, 4);
 
     let old_version = DocumentStore::migrate(&path).unwrap();
@@ -441,7 +444,7 @@ fn open_rejects_unaligned_legacy_file() {
 
     let mut store = DocumentStore::new();
     store.add_str("# Hello\n\nBody\n").unwrap();
-    store.save(&path).unwrap();
+    store.save_as_v9(&path).unwrap();
     patch_version(&path, 4);
 
     let mut file = OpenOptions::new().write(true).open(&path).unwrap();
@@ -466,7 +469,8 @@ fn only_the_current_version_opens_for_writing(
         FormatVersion::V6,
         FormatVersion::V7,
         FormatVersion::V8,
-        FormatVersion::V9
+        FormatVersion::V9,
+        FormatVersion::V10
     )]
     version: FormatVersion,
 ) {
@@ -474,8 +478,12 @@ fn only_the_current_version_opens_for_writing(
     cleanup(&path);
     let mut store = DocumentStore::new();
     store.add_str("# A\n").unwrap();
-    store.save(&path).unwrap();
-    patch_version(&path, version.get());
+    if version.is_current() {
+        store.save(&path).unwrap();
+    } else {
+        store.save_as_v9(&path).unwrap();
+        patch_version(&path, version.get());
+    }
 
     assert_eq!(DocumentStore::file_version(&path).unwrap(), version.get());
     assert_eq!(DocumentStore::load(&path).unwrap().documents().len(), 1);
@@ -495,5 +503,5 @@ fn only_the_current_version_opens_for_writing(
 /// silently left untested.
 #[test]
 fn the_version_sweep_covers_every_readable_version() {
-    assert_eq!(FormatVersion::readable().len(), 6);
+    assert_eq!(FormatVersion::readable().len(), 7);
 }

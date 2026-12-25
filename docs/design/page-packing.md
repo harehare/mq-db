@@ -1,6 +1,6 @@
 # Design: packing documents into shared pages
 
-Status: proposal. Nothing is implemented.
+Status: option B is implemented as format v10. The [storage format reference](../books/src/reference/storage-format.md) describes it.
 
 ## Problem
 
@@ -42,25 +42,22 @@ What changes beyond the reader and writer:
 | Area | Change |
 | --- | --- |
 | Integrity check | It reports a page referenced twice. Shared pages need a check that record ranges do not overlap instead |
-| Vacuum and auto-vacuum | A replaced document leaves dead bytes inside a live page, which counting unreachable pages misses. The policy needs the live bytes from the catalog |
+| Vacuum and auto-vacuum | None: auto-vacuum is triggered by file growth, and `vacuum` rewrites the records |
 | Corruption | One damaged page can lose about 13 small documents instead of one |
 | Format | A new version. Older stores stay readable and are migrated before writing |
 | Branch and merge | They read documents through catalog entries; to be confirmed by their tests |
 
 Custom tables, vector indexes and the catalog keep their own chains.
 
-## Steps for option B
+## Result
 
-1. `BlobRef` in the catalog and the read path, with golden files for both versions.
-2. The packing writer for `save`, `vacuum`, ingest and reindex.
-3. Integrity check and vacuum accounting.
-4. Migration, format reference, and the crash and fuzz tests run against the new layout.
+Measured with the implementation on the same data and machine:
 
-Stop after step 2 if the measured sizes are far from the table above.
-
-## Recommendation
-
-Do B if stores of many small notes matter. Otherwise leave the format alone: A saves half as much on small notes and costs a version bump all the same.
+| | Small notes, v9 | v10 | Medium documents, v9 | v10 |
+| --- | --- | --- | --- | --- |
+| Store size | 78.8 MB | 3.6 MB | 158.7 MB | 92.4 MB |
+| First index | 0.21 s | 0.14 s | 1.5 s | 1.5 s |
+| Query reading every block | 34 ms | 28 ms | 199 ms | 175 ms |
 
 ## Also observed
 

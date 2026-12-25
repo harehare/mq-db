@@ -3,6 +3,7 @@ pub mod codec;
 pub(crate) mod integrity;
 pub mod page;
 mod read_ahead;
+pub mod record;
 #[cfg(test)]
 pub(crate) mod testutil;
 pub(crate) mod wire;
@@ -21,6 +22,7 @@ use crate::{
             BranchRecord, CatalogDigest, FormatVersion, Generation, PAGE_BODY_SIZE,
             PAGE_HEADER_SIZE, PageFile, PageHeader, PageId, PageType, make_page, parse_page_header,
         },
+        record::BlobRef,
         wire::{Decoder, PutBytes},
     },
 };
@@ -87,6 +89,9 @@ pub struct Storage {
     /// A write whose fate is unknown closed this handle: a commit that may or may
     /// not be durable, or pages a failed sync may have lost.
     must_reopen: bool,
+    /// Records not yet committed; see [`record`].
+    open_page: Option<record::OpenPage>,
+    writes_v9: bool,
     #[cfg(test)]
     fail_superblock_write: bool,
     #[cfg(test)]
@@ -968,7 +973,9 @@ impl Storage {
             ));
         }
 
-        if self.generation == Generation::ZERO || !self.page_file.version.is_current() {
+        if self.generation == Generation::ZERO
+            || !(self.page_file.version.is_current() || self.writes_v9)
+        {
             return Err(invalid_data(
                 "the write-ahead log needs the current file format; run any command on it with `--yes` to migrate it first",
             ));
@@ -1045,6 +1052,8 @@ impl Storage {
             generation,
             catalog_segments: Vec::new(),
             must_reopen: false,
+            open_page: None,
+            writes_v9: false,
             #[cfg(test)]
             fail_superblock_write: false,
             #[cfg(test)]
@@ -1086,6 +1095,8 @@ impl Storage {
             generation: Generation::FIRST,
             catalog_segments: Vec::new(),
             must_reopen: false,
+            open_page: None,
+            writes_v9: false,
             #[cfg(test)]
             fail_superblock_write: false,
             #[cfg(test)]
@@ -1201,6 +1212,8 @@ impl Storage {
             generation,
             catalog_segments: Vec::new(),
             must_reopen: false,
+            open_page: None,
+            writes_v9: false,
             #[cfg(test)]
             fail_superblock_write: false,
             #[cfg(test)]
@@ -1569,13 +1582,24 @@ impl Storage {
         replacement.rotate_wal()
     }
 
-    /// Write one document's blocks to the page file. Returns the first_block_page.
-    pub fn write_document(&mut self, doc: &Document) -> Result<PageId, MqdbError> {
+    /// Writes documents the way format v9 did from here on, so that tests can
+    /// make stores for this build to read and migrate.
+    pub(crate) fn write_as_v9(&mut self) -> Result<(), MqdbError> {
+        self.writes_v9 = true;
+        self.page_file.set_version(FormatVersion::V9)
+    }
+
+    /// Write one document's blocks to the page file and return where they are.
+    pub fn write_document(&mut self, doc: &Document) -> Result<BlobRef, MqdbError> {
         self.check_commit_certain()?;
         let mut bytes = Vec::new();
 
         for block in &doc.blocks {
             bytes.extend_from_slice(&encode_block(block));
+        }
+
+        if self.page_file.version.has_packed_records() {
+            return self.write_packed(&bytes);
         }
 
         let chunks: Vec<&[u8]> = if bytes.is_empty() {
@@ -1601,29 +1625,32 @@ impl Storage {
         page_ids
             .first()
             .copied()
+            .map(BlobRef::Chain)
             .ok_or_else(|| invalid_data("document page chain is empty"))
     }
 
-    /// Read all blocks for a document given its first_block_page and num_blocks.
+    /// Read all blocks for a document given where they are and how many there are.
     pub fn read_blocks(
         &mut self,
-        first_page: Option<PageId>,
+        at: Option<BlobRef>,
         num_blocks: u32,
     ) -> Result<Vec<Block>, MqdbError> {
         if num_blocks == 0 {
             return Ok(Vec::new());
         }
 
-        decode_blocks(&self.read_block_chain(first_page)?, num_blocks)
+        decode_blocks(&self.read_block_bytes(at)?, num_blocks)
     }
 
     /// The undecoded blocks starting at `first_page`, for [`decode_blocks`].
-    pub(crate) fn read_block_chain(
-        &mut self,
-        first_page: Option<PageId>,
-    ) -> Result<Vec<u8>, MqdbError> {
-        let first_page =
-            first_page.ok_or_else(|| invalid_data("a document with blocks has no block page"))?;
+    pub(crate) fn read_block_bytes(&mut self, at: Option<BlobRef>) -> Result<Vec<u8>, MqdbError> {
+        match at.ok_or_else(|| invalid_data("a document with blocks has no block page"))? {
+            BlobRef::Chain(first_page) => self.read_block_chain(first_page),
+            BlobRef::Packed { page, offset, len } => self.read_packed(page, offset, len),
+        }
+    }
+
+    fn read_block_chain(&mut self, first_page: PageId) -> Result<Vec<u8>, MqdbError> {
         let mut bytes = Vec::new();
         let mut page_id = first_page;
         let mut visited = HashSet::new();
@@ -1675,13 +1702,15 @@ impl Storage {
         self.check_commit_certain()?;
         let version = self.page_file.version;
 
-        if version.has_superblocks() && !version.is_current() {
+        if version.has_superblocks() && !version.is_current() && !self.writes_v9 {
             return Err(invalid_data(format!(
                 "store file is format v{version}; migrate it before writing"
             )));
         }
 
-        if !version.is_current() {
+        self.flush_records()?;
+
+        if !version.has_superblocks() {
             write_catalog(&mut self.page_file, catalog)?;
             return self.page_file.sync_header();
         }
@@ -1801,6 +1830,24 @@ impl Storage {
             .first()
             .copied()
             .ok_or_else(|| invalid_data("empty index page chain"))
+    }
+
+    /// Writes a document's secondary index, packed with other records.
+    pub(crate) fn write_document_index(&mut self, bytes: &[u8]) -> Result<BlobRef, MqdbError> {
+        self.check_commit_certain()?;
+
+        if self.page_file.version.has_packed_records() {
+            self.write_packed(bytes)
+        } else {
+            self.write_index(bytes).map(BlobRef::Chain)
+        }
+    }
+
+    pub(crate) fn read_document_index(&mut self, at: BlobRef) -> Result<Vec<u8>, MqdbError> {
+        match at {
+            BlobRef::Chain(first_page) => self.read_index_bytes(first_page),
+            BlobRef::Packed { page, offset, len } => self.read_packed(page, offset, len),
+        }
     }
 
     /// Read all bytes from an index page chain starting at `first_page`.

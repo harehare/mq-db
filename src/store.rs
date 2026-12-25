@@ -1,3 +1,4 @@
+use crate::storage::record::BlobRef;
 use std::{
     collections::HashSet,
     hash::{Hash, Hasher},
@@ -519,14 +520,14 @@ impl DocumentStore {
     /// [`load_all_blocks`](DocumentStore::load_all_blocks).
     pub fn load_all_indexes(&mut self) -> Result<(), MqdbError> {
         if let Some(storage) = self.storage.get_mut().unwrap()
-            && storage.file_version().is_current()
+            && storage.file_version().has_current_index()
         {
-            let (positions, pages): (Vec<usize>, Vec<PageId>) = self
+            let (positions, pages): (Vec<usize>, Vec<BlobRef>) = self
                 .documents
                 .iter()
                 .enumerate()
                 .filter(|&(i, _)| self.doc_indexes[i].is_none())
-                .filter_map(|(i, doc)| Some((i, doc.index_start_page?)))
+                .filter_map(|(i, doc)| Some((i, doc.index_at?)))
                 .unzip();
 
             for (i, index) in positions
@@ -561,10 +562,10 @@ impl DocumentStore {
             .map(|d| CatalogEntry {
                 document_id: d.id,
                 path: d.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
-                first_block_page: d.first_block_page,
+                blocks_at: d.blocks_at,
                 num_blocks: d.block_count,
                 zone_map_bytes: encode_zone_map(&d.zone_maps),
-                index_start_page: d.index_start_page,
+                index_at: d.index_at,
             })
             .collect()
     }

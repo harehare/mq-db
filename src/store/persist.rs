@@ -1,11 +1,14 @@
 use super::vector_indexes::states_from_entries;
 use super::*;
-use crate::{fsio, parallel, storage, storage::codec::decode_blocks, wal};
+use crate::{
+    fsio, parallel, storage, storage::codec::decode_blocks, storage::page::FormatVersion,
+    storage::record::BlobRef, wal,
+};
 
 /// A fully written replacement file, already renamed into place.
 struct Replacement {
     storage: Storage,
-    documents: FxHashMap<DocumentId, (Option<PageId>, Option<PageId>)>,
+    documents: FxHashMap<DocumentId, (Option<BlobRef>, Option<BlobRef>)>,
     tables: Vec<(String, Option<PageId>, Vec<crate::storage::RowSegment>)>,
     vectors: Vec<(String, PageId)>,
     /// The directory sync after the rename failed.
@@ -29,10 +32,17 @@ impl DocumentStore {
         self.save_inner(path, false).map(|_| ())
     }
 
+    /// [`Self::save`] in format v9, for tests of reading and migrating it.
+    #[doc(hidden)]
+    pub fn save_as_v9(&self, path: impl AsRef<Path>) -> Result<(), MqdbError> {
+        let replacement = self.build_and_publish(path.as_ref(), false, FormatVersion::V9)?;
+        replacement.sync_error.map_or(Ok(()), Err)
+    }
+
     /// `write_lock_held` is for migration, which holds one lock throughout.
     /// Returns the new file's storage, still holding its inode lock.
     fn save_inner(&self, path: &Path, write_lock_held: bool) -> Result<Storage, MqdbError> {
-        let replacement = self.build_and_publish(path, write_lock_held)?;
+        let replacement = self.build_and_publish(path, write_lock_held, FormatVersion::CURRENT)?;
 
         match replacement.sync_error {
             Some(err) => Err(err),
@@ -46,6 +56,7 @@ impl DocumentStore {
         &self,
         path: &Path,
         write_lock_held: bool,
+        version: FormatVersion,
     ) -> Result<Replacement, MqdbError> {
         // `add_str` accepts documents too large to encode.
         for doc in &self.documents {
@@ -83,6 +94,10 @@ impl DocumentStore {
             fsio::create_like(&tmp_path, path)?;
 
             let mut storage = Storage::create(&tmp_path)?;
+
+            if version == FormatVersion::V9 {
+                storage.write_as_v9()?;
+            }
             let mut entries = Vec::with_capacity(self.documents.len());
 
             // Phase 1: write block data
@@ -96,20 +111,20 @@ impl DocumentStore {
                     let source = guard.as_mut().ok_or_else(|| {
                         MqdbError::Storage(format!("document {} is not loaded", doc.id))
                     })?;
-                    full.blocks = source.read_blocks(doc.first_block_page, doc.block_count)?;
+                    full.blocks = source.read_blocks(doc.blocks_at, doc.block_count)?;
                     std::borrow::Cow::Owned(full)
                 } else {
                     std::borrow::Cow::Borrowed(doc)
                 };
-                let first_block_page = storage.write_document(&doc)?;
+                let blocks_at = storage.write_document(&doc)?;
 
                 entries.push(CatalogEntry {
                     document_id: doc.id,
                     path: doc.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
-                    first_block_page: Some(first_block_page),
+                    blocks_at: Some(blocks_at),
                     num_blocks: doc.block_count,
                     zone_map_bytes: encode_zone_map(&doc.zone_maps),
-                    index_start_page: None,
+                    index_at: None,
                 });
 
                 if let std::borrow::Cow::Owned(full) = doc {
@@ -128,7 +143,7 @@ impl DocumentStore {
 
                 let bytes = idx.to_bytes();
 
-                entries[i].index_start_page = Some(storage.write_index(&bytes)?);
+                entries[i].index_at = Some(storage.write_document_index(&bytes)?);
             }
 
             // Rows are written fresh: `first_row_page` points into the old file.
@@ -198,7 +213,7 @@ impl DocumentStore {
             } = storage.load_catalog()?;
             let documents = written
                 .into_iter()
-                .map(|e| (e.document_id, (e.first_block_page, e.index_start_page)))
+                .map(|e| (e.document_id, (e.blocks_at, e.index_at)))
                 .collect();
 
             Ok(Replacement {
@@ -302,7 +317,7 @@ impl DocumentStore {
 
         // Resolve symlinks so the link stays a link.
         let target = std::fs::canonicalize(path)?;
-        let replacement = self.build_and_publish(&target, false)?;
+        let replacement = self.build_and_publish(&target, false, FormatVersion::CURRENT)?;
         let Replacement {
             storage,
             documents,
@@ -324,8 +339,8 @@ impl DocumentStore {
 
         for doc in &mut self.documents {
             if let Some((blocks, index)) = documents.get(&doc.id) {
-                doc.first_block_page = *blocks;
-                doc.index_start_page = *index;
+                doc.blocks_at = *blocks;
+                doc.index_at = *index;
             }
         }
 
@@ -431,7 +446,7 @@ impl DocumentStore {
     /// [`load_all_blocks`](DocumentStore::load_all_blocks) and
     /// [`load_all_indexes`](DocumentStore::load_all_indexes).
     pub fn open(path: impl AsRef<Path>) -> Result<Self, MqdbError> {
-        let mut storage = Storage::open(path.as_ref())?;
+        let storage = Storage::open(path.as_ref())?;
 
         if !storage.file_version().is_current() {
             return Err(MqdbError::Storage(format!(
@@ -441,6 +456,18 @@ impl DocumentStore {
             )));
         }
 
+        Self::from_storage(storage, path.as_ref())
+    }
+
+    /// Opens a v9 store and goes on writing it as v9 did, for tests of migration.
+    #[doc(hidden)]
+    pub fn open_as_v9(path: impl AsRef<Path>) -> Result<Self, MqdbError> {
+        let mut storage = Storage::open(path.as_ref())?;
+        storage.write_as_v9()?;
+        Self::from_storage(storage, path.as_ref())
+    }
+
+    fn from_storage(mut storage: Storage, path: &Path) -> Result<Self, MqdbError> {
         let CatalogData {
             entries,
             custom_tables: custom_table_entries,
@@ -465,8 +492,8 @@ impl DocumentStore {
                 path,
                 entry.num_blocks,
                 zone_maps,
-                entry.first_block_page,
-                entry.index_start_page,
+                entry.blocks_at,
+                entry.index_at,
             ));
             max_doc_id =
                 Some(max_doc_id.map_or(document_id, |cur: DocumentId| cur.max(document_id)));
@@ -506,7 +533,7 @@ impl DocumentStore {
             store_spans: true,
             tokenizer,
             storage: Mutex::new(Some(storage)),
-            source: Some(path.as_ref().to_path_buf()),
+            source: Some(path.to_path_buf()),
             doc_indexes: vec![None; cap],
             lazy: None,
             custom_tables: RwLock::new(custom_tables),
@@ -567,8 +594,8 @@ impl DocumentStore {
                 path,
                 entry.num_blocks,
                 zone_maps,
-                entry.first_block_page,
-                entry.index_start_page,
+                entry.blocks_at,
+                entry.index_at,
             ));
             max_doc_id =
                 Some(max_doc_id.map_or(document_id, |cur: DocumentId| cur.max(document_id)));
@@ -578,7 +605,7 @@ impl DocumentStore {
             load_missing_blocks(&mut storage, &mut documents)?;
 
             for doc in &mut documents {
-                doc.first_block_page = None;
+                doc.blocks_at = None;
             }
         }
 
@@ -816,10 +843,7 @@ pub(super) fn load_missing_blocks(
         LOAD_BATCH_BYTES,
         |i| {
             let doc = &missing[i];
-            Ok((
-                storage.read_block_chain(doc.first_block_page)?,
-                doc.block_count,
-            ))
+            Ok((storage.read_block_bytes(doc.blocks_at)?, doc.block_count))
         },
         |bytes, count| decode_blocks(&bytes, count),
     )?;
@@ -834,12 +858,12 @@ pub(super) fn load_missing_blocks(
 /// Reads the persisted indexes at `pages`, in order.
 pub(super) fn load_indexes(
     storage: &mut Storage,
-    pages: &[PageId],
+    pages: &[BlobRef],
 ) -> Result<Vec<DocumentIndex>, MqdbError> {
     decode_in_batches(
         pages.len(),
         LOAD_BATCH_BYTES,
-        |i| Ok((storage.read_index_bytes(pages[i])?, ())),
+        |i| Ok((storage.read_document_index(pages[i])?, ())),
         |bytes, ()| DocumentIndex::from_bytes(&bytes),
     )
 }

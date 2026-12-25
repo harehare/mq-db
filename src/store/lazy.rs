@@ -83,7 +83,7 @@ pub(crate) struct LazySource {
 impl LazySource {
     pub(super) fn new(storage: Storage) -> Self {
         Self {
-            persisted_index: storage.file_version().is_current(),
+            persisted_index: storage.file_version().has_current_index(),
             storage: Mutex::new(storage),
             cache: Mutex::new(DocCache {
                 capacity: usize::MAX,
@@ -105,7 +105,7 @@ impl LazySource {
             .storage
             .lock()
             .unwrap()
-            .read_blocks(doc.first_block_page, doc.block_count)?;
+            .read_blocks(doc.blocks_at, doc.block_count)?;
         Ok(data.blocks.get_or_init(|| blocks))
     }
 
@@ -119,9 +119,9 @@ impl LazySource {
             return Ok(index);
         }
 
-        let index = match doc.index_start_page.filter(|_| self.persisted_index) {
+        let index = match doc.index_at.filter(|_| self.persisted_index) {
             Some(page) => {
-                let bytes = self.storage.lock().unwrap().read_index_bytes(page)?;
+                let bytes = self.storage.lock().unwrap().read_document_index(page)?;
                 DocumentIndex::from_bytes(&bytes)?
             }
             None => DocumentIndex::build(self.blocks(doc, data)?, tokenizer),

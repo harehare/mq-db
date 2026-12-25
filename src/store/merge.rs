@@ -5,13 +5,14 @@ use super::*;
 use crate::block::Block;
 use crate::storage::Storage;
 use crate::storage::catalog::CatalogData;
+use crate::storage::record::BlobRef;
 use rustc_hash::FxHashMap as Map;
 
 /// What a document looks like in one of the three states.
 #[derive(Clone, Copy)]
 struct View {
     hash: Option<u64>,
-    first_page: Option<PageId>,
+    at: Option<BlobRef>,
     blocks: u32,
 }
 
@@ -60,7 +61,7 @@ fn views(catalog: &CatalogData) -> Map<PathBuf, View> {
         .filter_map(|e| {
             let view = View {
                 hash: hashes.get(&e.document_id).copied(),
-                first_page: e.first_block_page,
+                at: e.blocks_at,
                 blocks: e.num_blocks,
             };
             Some((PathBuf::from(e.path.as_ref()?), view))
@@ -76,13 +77,13 @@ struct Merge<'a> {
 impl Merge<'_> {
     fn blocks(&mut self, side: Side, v: View) -> Result<Vec<Block>, MqdbError> {
         let mut blocks = match side {
-            Side::Fork | Side::Head => self.branch.read_blocks(v.first_page, v.blocks)?,
+            Side::Fork | Side::Head => self.branch.read_blocks(v.at, v.blocks)?,
             Side::Base => {
                 let mut guard = self.base.storage.lock().unwrap();
                 let storage = guard.as_mut().ok_or_else(|| {
                     MqdbError::Storage("the base store has no backing file".into())
                 })?;
-                storage.read_blocks(v.first_page, v.blocks)?
+                storage.read_blocks(v.at, v.blocks)?
             }
         };
         for b in &mut blocks {
@@ -147,7 +148,7 @@ impl DocumentStore {
             .filter_map(|d| {
                 let view = View {
                     hash: base.content_hashes.get(&d.id).copied(),
-                    first_page: d.first_block_page,
+                    at: d.blocks_at,
                     blocks: d.block_count,
                 };
                 Some((d.path.clone()?, view))
@@ -289,7 +290,7 @@ impl DocumentStore {
             .filter_map(|d| {
                 let view = View {
                     hash: self.content_hashes.get(&d.id).copied(),
-                    first_page: d.first_block_page,
+                    at: d.blocks_at,
                     blocks: d.block_count,
                 };
                 Some((d.path.clone()?, view))
@@ -382,7 +383,7 @@ impl DocumentStore {
         let storage = guard
             .as_mut()
             .ok_or_else(|| MqdbError::Storage("the base store has no backing file".into()))?;
-        let mut blocks = storage.read_blocks(v.first_page, v.blocks)?;
+        let mut blocks = storage.read_blocks(v.at, v.blocks)?;
 
         for b in &mut blocks {
             b.document_id = DocumentId::new(0);
