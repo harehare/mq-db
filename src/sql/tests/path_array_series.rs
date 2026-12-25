@@ -52,6 +52,64 @@ fn run(sql: &str) -> Result<Vec<String>, String> {
 #[case("last_day('2026-02-03 10:00')", "2026-02-28")]
 #[case("last_day('2026-12-31')", "2026-12-31")]
 #[case("last_day('nope')", "NULL")]
+#[case("regexp_substr('v1.20', '[0-9]+')", "1")]
+#[case("regexp_substr('v', '[0-9]+')", "NULL")]
+#[case("regexp_substr(NULL, 'a')", "NULL")]
+#[case("md5('')", "d41d8cd98f00b204e9800998ecf8427e")]
+#[case("md5('abc')", "900150983cd24fb0d6963f7d28e17f72")]
+#[case("md5(NULL)", "NULL")]
+#[case("array_position('[\"a\",\"b\",\"b\"]', 'b')", "2")]
+#[case("array_position('[1,2]', 2)", "2")]
+#[case("array_position('[\"a\"]', 'z')", "NULL")]
+#[case("array_position('[\"a\",null]', NULL)", "2")]
+#[case("array_position('[\"a\"]', NULL)", "NULL")]
+#[case("array_position('{}', 'a')", "NULL")]
+#[case("array_append('[\"a\"]', 'b')", "[\"a\",\"b\"]")]
+#[case("array_append('[]', 1)", "[1]")]
+#[case("array_append('[1]', NULL)", "[1,null]")]
+#[case("array_append(NULL, 1)", "NULL")]
+#[case("array_slice('[1,2,3,4]', 2, 3)", "[2,3]")]
+#[case("array_slice('[1,2,3,4]', -2, -1)", "[3,4]")]
+#[case("array_slice('[1,2,3,4]', 0, 99)", "[1,2,3,4]")]
+#[case("array_slice('[1,2,3,4]', -99, 1)", "[1]")]
+#[case("array_slice('[1,2,3,4]', 3, 2)", "[]")]
+#[case("array_slice('[1,2,3,4]', 9, 10)", "[]")]
+#[case("array_slice('[1,2]', 1, -9223372036854775807)", "[]")]
+#[case("array_slice('[]', 1, 1)", "[]")]
+#[case("array_slice('[1]', 1, NULL)", "NULL")]
+#[case("array_slice('x', 1, 1)", "NULL")]
+#[case("make_date(2024, 2, 29)", "2024-02-29")]
+#[case("make_date(2026, 2, 29)", "NULL")]
+#[case("make_date(2026, 13, 1)", "NULL")]
+#[case("make_date(2026, 1, 0)", "NULL")]
+#[case("make_date(0, 1, 1)", "NULL")]
+#[case("make_date(2026, 4294967297, 1)", "NULL")]
+#[case("make_date(2026, NULL, 1)", "NULL")]
+#[case("to_timestamp(0)", "1970-01-01 00:00:00")]
+#[case("to_timestamp(NULL)", "NULL")]
+#[case(
+    "to_char('2026-03-05 14:07:09', 'YYYY/MM/DD HH24:MI:SS')",
+    "2026/03/05 14:07:09"
+)]
+#[case(
+    "to_char('2026-03-05 14:07:09', 'yy-mm-dd hh12:mi am')",
+    "26-03-05 02:07 pm"
+)]
+#[case(
+    "to_char('2026-03-05', 'YYYY\"年\"FMMM\"月\"FMDD\"日\"')",
+    "2026年3月5日"
+)]
+#[case("to_char('2026-03-05', 'Dy, DD Mon YYYY')", "Thu, 05 Mar 2026")]
+#[case("to_char('2026-03-05', 'MONTH.')", "MARCH    .")]
+#[case("to_char('2026-03-05', 'FMMonth FMday')", "March thursday")]
+#[case("to_char('2026-03-05', 'IYYY-\"W\"IW-ID')", "2026-W10-4")]
+#[case("to_char('2026-03-05', 'DDD')", "064")]
+#[case("to_char('2026-03-05 00:00', 'FMHH24')", "0")]
+#[case("to_char('2026-03-05', 'YYYY-MM-DDTHH24')", "NULL")]
+#[case("to_char('2026-03-05', 'FM')", "NULL")]
+#[case("to_char('2026-03-05', '日YYYY')", "日2026")]
+#[case("to_char('nope', 'YYYY')", "NULL")]
+#[case("to_char(NULL, 'YYYY')", "NULL")]
 fn scalar_functions(#[case] expr: &str, #[case] expected: &str) {
     assert_eq!(
         run(&format!("SELECT {expr}")).unwrap(),

@@ -2,7 +2,8 @@
 
 use crate::sql::datetime::{
     current_datetime_utc, eval_date, eval_date_add, eval_date_diff, eval_date_trunc, eval_datetime,
-    eval_from_unixtime, eval_last_day, eval_strftime, eval_unixepoch, extract_value,
+    eval_from_unixtime, eval_last_day, eval_make_date, eval_strftime, eval_to_char, eval_unixepoch,
+    extract_value,
 };
 use crate::sql::value::Value;
 use sqlparser::ast::DateTimeField;
@@ -70,6 +71,22 @@ pub(super) fn strftime(args: &[Value]) -> Value {
         args.get(1).and_then(Value::as_str),
     ) {
         (Some(fmt), Some(date)) => eval_strftime(fmt, date),
+        _ => Value::Null,
+    }
+}
+
+/// `to_char(date, 'YYYY-MM-DD')`, with the patterns of PostgreSQL.
+pub(super) fn to_char(args: &[Value]) -> Value {
+    match args {
+        [Value::Str(date), Value::Str(format)] => eval_to_char(date, format),
+        _ => Value::Null,
+    }
+}
+
+/// The date of a year, month and day; `NULL` if there is no such day.
+pub(super) fn make_date(args: &[Value]) -> Value {
+    match args {
+        [Value::Int(y), Value::Int(m), Value::Int(d)] => eval_make_date(*y, *m, *d),
         _ => Value::Null,
     }
 }

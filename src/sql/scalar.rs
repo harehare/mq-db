@@ -43,7 +43,7 @@ pub(super) fn scalar_function(name: &str) -> Option<ScalarFn> {
         "replace" => string::replace,
         "regexp_like" => string::regexp_like,
         "regexp_replace" => string::regexp_replace,
-        "regexp_extract" => string::regexp_extract,
+        "regexp_extract" | "regexp_substr" => string::regexp_extract,
         "left" => string::left,
         "right" => string::right,
         "lpad" => string::lpad,
@@ -62,12 +62,16 @@ pub(super) fn scalar_function(name: &str) -> Option<ScalarFn> {
         "contains" => string::contains,
         "levenshtein" => string::levenshtein,
         "sha256" => string::sha256,
+        "md5" => string::md5,
         "regexp_split_to_array" => string::regexp_split_to_array,
         "array_to_string" => json::array_to_string,
         "array_contains" => json::array_contains,
         "array_distinct" => json::array_distinct,
         "array_sort" => json::array_sort,
         "array_overlaps" => json::array_overlaps,
+        "array_position" => json::array_position,
+        "array_append" => json::array_append,
+        "array_slice" => json::array_slice,
         "json_remove" => json::json_remove,
         "slugify" => string::slugify,
         "basename" => path::basename,
@@ -102,6 +106,8 @@ pub(super) fn scalar_function(name: &str) -> Option<ScalarFn> {
         "date_add" => datetime::date_add,
         "date_sub" => datetime::date_sub,
         "strftime" => datetime::strftime,
+        "to_char" => datetime::to_char,
+        "make_date" => datetime::make_date,
         "json" => json::minify,
         "json_array" => json::json_array,
         "json_object" => json::json_object,
@@ -115,7 +121,7 @@ pub(super) fn scalar_function(name: &str) -> Option<ScalarFn> {
         "datetime" => datetime::datetime,
         "date_part" => datetime::date_part,
         "last_day" => datetime::last_day,
-        "from_unixtime" => datetime::from_unixtime,
+        "from_unixtime" | "to_timestamp" => datetime::from_unixtime,
         "unixepoch" => datetime::unixepoch,
         "json_keys" => json::json_keys,
         "json_set" => json::json_set,
@@ -176,6 +182,10 @@ pub(super) fn arity(name: &str) -> (usize, usize) {
         | "array_to_string"
         | "array_contains"
         | "array_overlaps"
+        | "array_position"
+        | "array_append"
+        | "regexp_substr"
+        | "to_char"
         | "mod"
         | "power"
         | "pow"
@@ -190,7 +200,8 @@ pub(super) fn arity(name: &str) -> (usize, usize) {
         "highlight" => (2, 4),
         "snippet" => (2, 5),
         "json_remove" => (2, ANY),
-        "replace" | "translate" | "split_part" | "date_diff" | "iif" => (3, 3),
+        "replace" | "translate" | "split_part" | "date_diff" | "iif" | "array_slice"
+        | "make_date" => (3, 3),
         "regexp_replace" => (3, 4),
         "json_set" => (3, ANY),
         "under" => (4, 4),

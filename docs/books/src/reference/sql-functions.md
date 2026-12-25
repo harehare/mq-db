@@ -48,6 +48,9 @@ FROM blocks WHERE block_type = 'code' AND lang = 'markdown';
 | `array_overlaps(a, b)` | Whether two JSON arrays share an element other than `null`: `array_overlaps(tags, '["api", "ops"]')` |
 | `array_distinct(json)` | A JSON array without repeated elements, keeping the first of each |
 | `array_sort(json)` | A JSON array in `ORDER BY` order: `null`, booleans, numbers, then text |
+| `array_position(json, value)` | The place of the first element equal to `value`, counting from 1; `NULL` if none is |
+| `array_append(json, value)` | A JSON array with `value` added at the end |
+| `array_slice(json, first, last)` | The elements from one place to another, both included; places count from 1, or from -1 at the end |
 | `array_to_string(json, sep)` | The elements of a JSON array joined by `sep`, without `null`s |
 | `json_each(json)` | Table function: one `key`, `value`, `type` row per member of an object or array, see [`json_each`](select.md#json_each) |
 
@@ -70,6 +73,7 @@ FROM blocks WHERE block_type = 'code' AND lang = 'markdown';
 | `ascii` / `chr` | Char ↔ code point |
 | `split_part` | Extract the nth delimiter-separated field |
 | `string_to_array(s, delim)` | Split into a JSON array; expand it with `UNNEST` |
+| `regexp_substr(s, pattern)` | The first match; `NULL` if there is none |
 | `regexp_count(s, pattern)` | Number of matches |
 | `regexp_extract_all(s, pattern[, group])` | Every match, or its capture group, as a JSON array |
 | `word_count(s)` | Words separated by spaces, plus each CJK character; punctuation on its own is not counted |
@@ -77,7 +81,7 @@ FROM blocks WHERE block_type = 'code' AND lang = 'markdown';
 | `regexp_split_to_array(s, pattern)` | The text between the matches, as a JSON array |
 | `starts_with` / `ends_with` / `contains` | Whether a string begins / ends with / contains another; case-sensitive, unlike `LIKE` |
 | `levenshtein(a, b)` | Edit distance, for finding near-duplicates and typos; `NULL` above 10,000 characters |
-| `sha256(s)` | SHA-256 in hexadecimal |
+| `sha256(s)` / `md5(s)` | SHA-256 or MD5 in hexadecimal; MD5 is for comparing, not for security |
 | `octet_length` | Length in bytes |
 | `overlay(s PLACING new FROM n [FOR len])` | Replace `len` characters from the `n`th; as many as `new` has by default |
 | `regexp_replace(s, pattern, new[, flags])` | Replace every match; `$1` is a capture group and the flag `i` ignores case |
@@ -151,7 +155,9 @@ Integer `+`, `-`, `*` and `/` give a float when the result does not fit in an in
 | `generate_series(start, stop[, unit])` | Table function: one row per date, see [`generate_series`](select.md#generate_series) |
 | `EXTRACT(field FROM s)` / `date_part('field', s)` | `year`, `quarter`, `month`, `week` (ISO), `day`, `hour`, `minute`, `second`, `dow`, `isodow`, `isoyear`, `doy` or `epoch` |
 | `strftime(format, s)` | `%Y %y %m %B %b %d %e %H %I %M %S %p %j %w %u %A %a %V %G %F %T %s %%` |
-| `from_unixtime(n)` | The UTC date and time `n` seconds after 1970-01-01 |
+| `to_char(s, format)` | PostgreSQL patterns: `YYYY YY IYYY MM MON MONTH DD DDD DY DAY ID IW HH24 HH12 HH MI SS AM PM`. Letters are matched in any case, and names follow it. `FM` before a pattern drops its padding. Put other letters in double quotes: `to_char(s, 'YYYY-MM-DD"T"HH24:MI')`; otherwise the result is `NULL` |
+| `make_date(year, month, day)` | A date; `NULL` if there is no such day |
+| `from_unixtime(n)` / `to_timestamp(n)` | The UTC date and time `n` seconds after 1970-01-01 |
 | `unixepoch()` / `unixepoch(s)` | Seconds since 1970-01-01; the string is read as UTC, ignoring any offset |
 
 ### `INTERVAL`

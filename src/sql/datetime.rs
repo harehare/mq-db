@@ -489,3 +489,101 @@ pub(super) fn eval_strftime(format: &str, date: &str) -> Value {
 
     Value::str(out)
 }
+
+const TO_CHAR_PATTERNS: [(&str, &str); 19] = [
+    ("MONTH", "%B"),
+    ("YYYY", "%Y"),
+    ("IYYY", "%G"),
+    ("HH24", "%H"),
+    ("HH12", "%I"),
+    ("MON", "%b"),
+    ("DAY", "%A"),
+    ("DDD", "%j"),
+    ("YY", "%y"),
+    ("MM", "%m"),
+    ("DY", "%a"),
+    ("DD", "%d"),
+    ("HH", "%I"),
+    ("MI", "%M"),
+    ("SS", "%S"),
+    ("IW", "%V"),
+    ("ID", "%u"),
+    ("AM", "%p"),
+    ("PM", "%p"),
+];
+
+/// `date` written as `format`; `NULL` for a letter that is no pattern and not
+/// in double quotes. `FM` drops the padding of the pattern after it.
+pub(super) fn eval_to_char(date: &str, format: &str) -> Value {
+    let mut out = String::new();
+    let mut rest = format;
+
+    while let Some(c) = rest.chars().next() {
+        if let Some(quoted) = rest.strip_prefix('"') {
+            let (text, tail) = quoted.split_once('"').unwrap_or((quoted, ""));
+            out.push_str(text);
+            rest = tail;
+            continue;
+        }
+
+        if !c.is_ascii_alphabetic() {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+            continue;
+        }
+
+        let unpadded = strip_prefix_ignore_case(rest, "FM");
+        rest = unpadded.unwrap_or(rest);
+        let found = TO_CHAR_PATTERNS.iter().find_map(|(pattern, strftime)| {
+            let tail = strip_prefix_ignore_case(rest, pattern)?;
+            Some((&rest[..pattern.len()], *strftime, tail))
+        });
+        let Some((pattern, strftime, tail)) = found else {
+            return Value::Null;
+        };
+        let Value::Str(text) = eval_strftime(strftime, date) else {
+            return Value::Null;
+        };
+        let text = match_case(&text, pattern);
+
+        if unpadded.is_some() {
+            let trimmed = text.trim_start_matches('0');
+            out.push_str(if trimmed.is_empty() { "0" } else { trimmed });
+        } else if matches!(strftime, "%A" | "%B") {
+            out.push_str(&format!("{text:<9}"));
+        } else {
+            out.push_str(&text);
+        }
+
+        rest = tail;
+    }
+
+    Value::str(out)
+}
+
+fn strip_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let (head, tail) = s.split_at_checked(prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then_some(tail)
+}
+
+fn match_case(text: &str, pattern: &str) -> String {
+    if pattern.chars().all(|c| !c.is_ascii_lowercase()) {
+        text.to_ascii_uppercase()
+    } else if pattern.starts_with(|c: char| c.is_ascii_lowercase()) {
+        text.to_ascii_lowercase()
+    } else {
+        text.to_string()
+    }
+}
+
+pub(super) fn eval_make_date(y: i64, m: i64, d: i64) -> Value {
+    let (Ok(month @ 1..=12), Ok(day @ 1..)) = (u32::try_from(m), u32::try_from(d)) else {
+        return Value::Null;
+    };
+
+    if !(1..=9999).contains(&y) || day > days_in_month(y, month) {
+        return Value::Null;
+    }
+
+    Value::str(format_date(days_from_civil(y, month, day)))
+}
