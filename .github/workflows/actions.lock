@@ -18,6 +18,12 @@ workflows:
     '.github/workflows/codeql.yml':
         - 'actions/checkout@v7.0.1'
         - 'github/codeql-action@v4.39.7'
+    '.github/workflows/fuzz.yml':
+        - 'actions-rust-lang/setup-rust-toolchain@v2.0.2'
+        - 'actions/checkout@v7.0.1'
+        - 'actions/upload-artifact@v7.0.2'
+        - 'swatinem/rust-cache@v2.9.3'
+        - 'taiki-e/install-action@v2.91.3'
     '.github/workflows/pages.yml':
         - 'actions/checkout@v7.0.1'
         - 'cloudflare/wrangler-action@v4.1.3'

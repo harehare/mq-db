@@ -1,0 +1,64 @@
+name: Fuzz
+
+on:
+  schedule:
+    - cron: "0 18 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [sql, markdown, db_file, reads]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@v2.0.2
+        with:
+          toolchain: nightly
+      - name: Install tools
+        uses: taiki-e/install-action@v2.91.3
+        with:
+          tool: cargo-fuzz
+      - name: Fuzz
+        # `-len_control=0` allows long inputs from the start. `/dev/shm` keeps the
+        # store files the targets write off the disk.
+        run: cargo +nightly fuzz run "$TARGET" -- -max_total_time=900 -timeout=30 -len_control=0 -max_len=1024
+        env:
+          TARGET: ${{ matrix.target }}
+          TMPDIR: /dev/shm
+      - name: Keep the failing input
+        if: failure()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
+
+  properties:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@v2.0.2
+      - uses: Swatinem/rust-cache@v2.9.3
+      - name: Install tools
+        uses: taiki-e/install-action@v2.91.3
+        with:
+          tool: nextest
+      - name: Run property tests with more cases
+        run: cargo nextest run -E 'test(/sql::tests::properties::/)'
+        env:
+          PROPTEST_CASES: 5000
