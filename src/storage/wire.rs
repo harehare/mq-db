@@ -258,22 +258,26 @@ impl<'a> Decoder<'a> {
         usize_from_u32(self.read_u32()?, field)
     }
 
-    fn utf8(bytes: &[u8]) -> Result<String, MqdbError> {
-        String::from_utf8(bytes.to_vec())
-            .map_err(|e| invalid_data(format!("invalid UTF-8 string: {e}")))
+    fn utf8(bytes: &[u8]) -> Result<&str, MqdbError> {
+        std::str::from_utf8(bytes).map_err(|e| invalid_data(format!("invalid UTF-8 string: {e}")))
     }
 
     pub(crate) fn read_str_u8(&mut self) -> Result<String, MqdbError> {
         let len = usize::from(self.read_u8()?);
-        Self::utf8(self.read_bytes(len)?)
+        Self::utf8(self.read_bytes(len)?).map(str::to_string)
     }
 
     pub(crate) fn read_str_u16(&mut self) -> Result<String, MqdbError> {
         let len = usize::from(self.read_u16()?);
-        Self::utf8(self.read_bytes(len)?)
+        Self::utf8(self.read_bytes(len)?).map(str::to_string)
     }
 
     pub(crate) fn read_str_u32(&mut self) -> Result<String, MqdbError> {
+        self.read_text_u32().map(str::to_string)
+    }
+
+    /// [`read_str_u32`](Self::read_str_u32) without copying the text.
+    pub(crate) fn read_text_u32(&mut self) -> Result<&'a str, MqdbError> {
         let len = self.read_count_u32("string length")?;
         Self::utf8(self.read_bytes(len)?)
     }
