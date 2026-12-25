@@ -3,13 +3,14 @@
 use super::compiled::CompiledExpr;
 use super::limits;
 use super::output::QueryOutput;
-use super::plan::find_equi_join_exprs;
+use super::plan::equi_join_keys;
 use super::rows::qualify_row;
-use super::value::{JoinKey, Row, Value, resolve_column, value_join_key};
+use super::value::{Row, Value, resolve_column, value_join_key};
 use crate::MqdbError;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHasher};
 use sqlparser::ast::{BinaryOperator, Expr};
 use std::cell::RefCell;
+use std::hash::{Hash, Hasher};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -127,12 +128,12 @@ pub(super) fn cross_join(left: Vec<Row>, right: Vec<Row>) -> Result<Vec<Row>, Mq
 }
 
 /// Hashed right side of an equi-join. `full_predicate` is still checked per
-/// pair; `outer` emits unmatched left rows NULL-extended.
+/// pair, so buckets may share a hash; `outer` emits unmatched left rows NULL-extended.
 pub(super) struct HashProbe<'e> {
-    left_key: CompiledExpr<'e>,
+    left_keys: Vec<CompiledExpr<'e>>,
     predicate: CompiledExpr<'e>,
     right: Vec<Row>,
-    buckets: FxHashMap<JoinKey, Vec<usize>>,
+    buckets: FxHashMap<u64, Vec<usize>>,
     ext: Arc<[String]>,
     scratch: Row,
     outer: bool,
@@ -145,23 +146,23 @@ impl<'e> HashProbe<'e> {
         left_cols: &Arc<[String]>,
         right: Vec<Row>,
         right_cols: &Arc<[String]>,
-        left_key_expr: &'e Expr,
-        right_key_expr: &'e Expr,
+        keys: &[(&'e Expr, &'e Expr)],
         full_predicate: &'e Expr,
         outer: bool,
     ) -> Self {
-        let right_key = CompiledExpr::new(right_key_expr, right_cols);
-        let mut buckets: FxHashMap<JoinKey, Vec<usize>> = FxHashMap::default();
+        let compile = |expr, columns| CompiledExpr::new(expr, columns);
+        let right_keys: Vec<_> = keys.iter().map(|(_, r)| compile(r, right_cols)).collect();
+        let mut buckets: FxHashMap<u64, Vec<usize>> = FxHashMap::default();
 
         for (i, r) in right.iter().enumerate() {
-            if let Some(key) = value_join_key(&right_key.eval(r)) {
+            if let Some(key) = hash_keys(&right_keys, r) {
                 buckets.entry(key).or_default().push(i);
             }
         }
 
         let columns = combined_columns(left_cols, right_cols);
         Self {
-            left_key: CompiledExpr::new(left_key_expr, left_cols),
+            left_keys: keys.iter().map(|(l, _)| compile(l, left_cols)).collect(),
             predicate: CompiledExpr::new(full_predicate, &columns),
             ext: left_cols.iter().chain(right_cols.iter()).cloned().collect(),
             matched_right: vec![false; right.len()],
@@ -186,7 +187,7 @@ impl<'e> HashProbe<'e> {
         emit: &mut dyn FnMut(&Row) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
         let mut matched = false;
-        if let Some(key) = value_join_key(&self.left_key.eval(l))
+        if let Some(key) = hash_keys(&self.left_keys, l)
             && let Some(candidates) = self.buckets.get(&key)
         {
             for &i in candidates {
@@ -210,6 +211,16 @@ impl<'e> HashProbe<'e> {
 
         ControlFlow::Continue(())
     }
+}
+
+fn hash_keys(keys: &[CompiledExpr], row: &Row) -> Option<u64> {
+    let mut hasher = FxHasher::default();
+
+    for key in keys {
+        value_join_key(&key.eval(row))?.hash(&mut hasher);
+    }
+
+    Some(hasher.finish())
 }
 
 thread_local! {
@@ -388,11 +399,10 @@ pub(super) fn predicate_join(
         limits::check_rows(out.len())
     };
 
-    let (right, matched_right) = match find_equi_join_exprs(predicate, left_cols, right_cols) {
-        Some((left_key, right_key)) => {
-            let mut probe = HashProbe::new(
-                left_cols, right, right_cols, left_key, right_key, predicate, keep.left,
-            );
+    let (right, matched_right) = match equi_join_keys(predicate, left_cols, right_cols) {
+        keys if !keys.is_empty() => {
+            let mut probe =
+                HashProbe::new(left_cols, right, right_cols, &keys, predicate, keep.left);
 
             for l in &left {
                 let mut capped = Ok(());
@@ -411,7 +421,7 @@ pub(super) fn predicate_join(
 
             (probe.right, probe.matched_right)
         }
-        None => {
+        _ => {
             let compiled = CompiledExpr::new(predicate, &columns);
             let mut matched_right = vec![false; right.len()];
             let mut scratch = Row {

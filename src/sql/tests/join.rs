@@ -61,6 +61,16 @@ const PAIRS: &str = "WITH t(k, x, y) AS (VALUES (1, 1, 1), (2, 1, 2), (3, 2, 2),
 #[case("a.y = a.k AND b.x = a.x")]
 #[case("a.x = b.y")]
 #[case("b.k = a.x")]
+#[case("b.k = a.k + 1")]
+#[case("a.x = b.x AND b.k = a.k + 1")]
+#[case("a.x = b.x AND b.k - 1 = a.k AND a.y < 3")]
+#[case("a.k + b.k = 4")]
+#[case("a.x = b.x OR a.y = b.y")]
+#[case("abs(a.k - 4) = b.k")]
+#[case("a.k || '' = b.y || ''")]
+#[case("a.x * 1.0 = b.k AND 1 = 1")]
+#[case("coalesce(a.x, 4) = b.y")]
+#[case("a.k = (SELECT 2) AND b.k = a.x")]
 fn on_conditions_match_sqlite(
     #[case] on: &str,
     #[values("JOIN", "LEFT JOIN", "FULL JOIN")] join: &str,

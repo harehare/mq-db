@@ -200,7 +200,7 @@ impl<'a> SqlEngine<'a> {
         Ok(rows)
     }
 
-    fn schema(&self, factor: &TableFactor) -> Arc<[String]> {
+    pub(super) fn schema(&self, factor: &TableFactor) -> Arc<[String]> {
         if let TableFactor::Table {
             name,
             alias,

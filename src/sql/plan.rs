@@ -1,9 +1,11 @@
 //! Index-hint selection, zone-map skipping and join planning.
 
+use super::analysis::expr_has_subquery;
 use super::analysis::ident_value;
 use super::compiled::column_index;
 use super::engine::SqlEngine;
 use super::fts::query_tokenizer;
+use super::function::function_name;
 use super::join::combined_columns;
 use super::limits;
 use super::output::QueryOutput;
@@ -14,8 +16,9 @@ use crate::indexes::{IndexHint, tokenize};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sqlparser::ast::{
     BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, InTarget, TableFactor,
-    TableWithJoins, Value as SqlValue,
+    TableWithJoins, Value as SqlValue, visit_expressions,
 };
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 /// Conjuncts of a top-level AND chain; `OR` stays a single leaf.
@@ -41,39 +44,71 @@ enum JoinSide {
     Right,
 }
 
-/// First `column = column` conjunct of `on` spanning both sides, as
-/// `(left_key, right_key)`. `None` falls back to a cross join.
-pub(super) fn find_equi_join_exprs<'a>(
+/// The `(left_key, right_key)` pairs of the conjuncts of `on` that set an
+/// expression over one side equal to one over the other. None means a nested loop.
+pub(super) fn equi_join_keys<'a>(
     on: &'a Expr,
     left_cols: &Arc<[String]>,
     right_cols: &Arc<[String]>,
-) -> Option<(&'a Expr, &'a Expr)> {
+) -> Vec<(&'a Expr, &'a Expr)> {
     let columns = combined_columns(left_cols, right_cols);
+    let side = |expr: &Expr| join_side(expr, &columns, left_cols, right_cols);
+
+    flatten_and_conjuncts(on)
+        .into_iter()
+        .filter_map(|conjunct| {
+            let Expr::BinaryOp {
+                left,
+                op: BinaryOperator::Eq,
+                right,
+            } = conjunct
+            else {
+                return None;
+            };
+
+            match (side(left)?, side(right)?) {
+                (JoinSide::Left, JoinSide::Right) => Some((&**left, &**right)),
+                (JoinSide::Right, JoinSide::Left) => Some((&**right, &**left)),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+fn join_side(
+    expr: &Expr,
+    columns: &[String],
+    left_cols: &[String],
+    right_cols: &[String],
+) -> Option<JoinSide> {
     // The key must read the column that the predicate reads from the joined row.
-    let side = |expr: &Expr| {
-        let at = column_index(expr, &columns)?;
+    let column_side = |expr: &Expr| {
+        let at = column_index(expr, columns)?;
         match at.checked_sub(left_cols.len()) {
             None => (column_index(expr, left_cols) == Some(at)).then_some(JoinSide::Left),
             Some(at) => (column_index(expr, right_cols) == Some(at)).then_some(JoinSide::Right),
         }
     };
-
-    flatten_and_conjuncts(on).into_iter().find_map(|conjunct| {
-        let Expr::BinaryOp {
-            left,
-            op: BinaryOperator::Eq,
-            right,
-        } = conjunct
-        else {
-            return None;
+    let mut side = None;
+    let mixed = visit_expressions(expr, |e| {
+        let fits = match e {
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
+                let found = column_side(e);
+                found.is_some() && *side.get_or_insert(found) == found
+            }
+            Expr::Function(f) => !function_name(f).eq_ignore_ascii_case("random"),
+            _ => true,
         };
 
-        match (side(left)?, side(right)?) {
-            (JoinSide::Left, JoinSide::Right) => Some((&**left, &**right)),
-            (JoinSide::Right, JoinSide::Left) => Some((&**right, &**left)),
-            _ => None,
+        if fits {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
         }
-    })
+    });
+
+    side.flatten()
+        .filter(|_| mixed.is_continue() && !expr_has_subquery(expr))
 }
 
 /// The conjuncts of a `WHERE` that can rule out a document without reading its

@@ -36,4 +36,4 @@ mq-db sql "EXPLAIN ANALYZE SELECT * FROM blocks WHERE match(content, 'error hand
 
 Streaming plans fuse filter and projection into the scan, so they report only `scan` and `select`.
 
-`WITH` CTEs are described separately (`cte:<name>:...` steps) before the outer query; `JOIN`s report whether they resolve to a hash join (equi-join `ON`) or a nested loop. A `query:pushdown` step shows each condition applied to a table [before the join](index-layers.md#joins), and the index it uses. Only `SELECT` queries are supported; `EXPLAIN` on other statements is rejected.
+`WITH` CTEs are described separately (`cte:<name>:...` steps) before the outer query; `JOIN`s report whether they resolve to a hash join or a nested loop. A hash join uses every `=` in `ON` whose sides each read one table, such as `b.pre = a.pre + 1`. A `query:pushdown` step shows each condition applied to a table [before the join](index-layers.md#joins), and the index it uses. Only `SELECT` queries are supported; `EXPLAIN` on other statements is rejected.

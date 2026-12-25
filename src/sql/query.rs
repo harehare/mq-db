@@ -21,7 +21,7 @@ use super::fts::{
 use super::join::{EMPTY_SCHEMA, HashProbe, USING_HIDDEN};
 use super::limits;
 use super::output::QueryOutput;
-use super::plan::{candidate_hints_for_where, find_equi_join_exprs, from_names_unshadowed_blocks};
+use super::plan::{candidate_hints_for_where, equi_join_keys, from_names_unshadowed_blocks};
 use super::profile;
 use super::pushdown::Pushdown;
 use super::result_ops::{
@@ -1645,19 +1645,13 @@ impl<'a> SqlEngine<'a> {
             else {
                 return Ok(None);
             };
-            let Some((left_key, right_key)) = find_equi_join_exprs(on, &columns, &right_cols)
-            else {
+            let keys = equi_join_keys(on, &columns, &right_cols);
+
+            if keys.is_empty() {
                 return Ok(None);
-            };
-            let probe = HashProbe::new(
-                &columns,
-                right,
-                &right_cols,
-                left_key,
-                right_key,
-                on,
-                *outer,
-            );
+            }
+
+            let probe = HashProbe::new(&columns, right, &right_cols, &keys, on, *outer);
             columns = Arc::clone(probe.columns());
             probes.push(probe);
         }
