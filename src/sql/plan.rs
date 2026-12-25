@@ -1,8 +1,10 @@
 //! Index-hint selection, zone-map skipping and join planning.
 
 use super::analysis::ident_value;
+use super::compiled::column_index;
 use super::engine::SqlEngine;
 use super::fts::query_tokenizer;
+use super::join::combined_columns;
 use super::limits;
 use super::output::QueryOutput;
 use crate::MqdbError;
@@ -14,6 +16,7 @@ use sqlparser::ast::{
     BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, InTarget, TableFactor,
     TableWithJoins, Value as SqlValue,
 };
+use std::sync::Arc;
 
 /// Conjuncts of a top-level AND chain; `OR` stays a single leaf.
 pub(super) fn flatten_and_conjuncts(expr: &Expr) -> Vec<&Expr> {
@@ -32,43 +35,45 @@ pub(super) fn flatten_and_conjuncts(expr: &Expr) -> Vec<&Expr> {
     }
 }
 
-/// Whether `schema` has a column named `short` (lowercased, unqualified).
-fn schema_has_short_col(schema: &[String], short: &str) -> bool {
-    schema.iter().any(|c| {
-        let cl = c.to_lowercase();
-        cl == short || cl.split('.').next_back().unwrap_or(&cl) == short
-    })
+#[derive(Clone, Copy, PartialEq)]
+enum JoinSide {
+    Left,
+    Right,
 }
 
 /// First `column = column` conjunct of `on` spanning both sides, as
 /// `(left_key, right_key)`. `None` falls back to a cross join.
 pub(super) fn find_equi_join_exprs<'a>(
     on: &'a Expr,
-    left_cols: &[String],
-    right_cols: &[String],
+    left_cols: &Arc<[String]>,
+    right_cols: &Arc<[String]>,
 ) -> Option<(&'a Expr, &'a Expr)> {
-    for conjunct in flatten_and_conjuncts(on) {
+    let columns = combined_columns(left_cols, right_cols);
+    // The key must read the column that the predicate reads from the joined row.
+    let side = |expr: &Expr| {
+        let at = column_index(expr, &columns)?;
+        match at.checked_sub(left_cols.len()) {
+            None => (column_index(expr, left_cols) == Some(at)).then_some(JoinSide::Left),
+            Some(at) => (column_index(expr, right_cols) == Some(at)).then_some(JoinSide::Right),
+        }
+    };
+
+    flatten_and_conjuncts(on).into_iter().find_map(|conjunct| {
         let Expr::BinaryOp {
             left,
             op: BinaryOperator::Eq,
             right,
         } = conjunct
         else {
-            continue;
+            return None;
         };
-        let (Some(lname), Some(rname)) = (expr_col_name(left), expr_col_name(right)) else {
-            continue;
-        };
-        if schema_has_short_col(left_cols, &lname) && schema_has_short_col(right_cols, &rname) {
-            return Some((left, right));
-        }
 
-        if schema_has_short_col(right_cols, &lname) && schema_has_short_col(left_cols, &rname) {
-            return Some((right, left));
+        match (side(left)?, side(right)?) {
+            (JoinSide::Left, JoinSide::Right) => Some((&**left, &**right)),
+            (JoinSide::Right, JoinSide::Left) => Some((&**right, &**left)),
+            _ => None,
         }
-    }
-
-    None
+    })
 }
 
 /// The conjuncts of a `WHERE` that can rule out a document without reading its

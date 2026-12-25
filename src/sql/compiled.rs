@@ -204,22 +204,30 @@ fn unnested(mut e: &Expr) -> &Expr {
     e
 }
 
-fn compile<'e>(expr: &'e Expr, columns: &[String]) -> Node<'e> {
-    let sub = |e: &'e Expr| Box::new(compile(e, columns));
-    let col = |found: Option<usize>| found.map_or(Node::Lit(Value::Null), Node::Col);
-
+/// The place in `columns` of the column that `expr` names, if it is one.
+pub(super) fn column_index(expr: &Expr, columns: &[String]) -> Option<usize> {
     match expr {
-        Expr::Value(v) => Node::Lit(eval_sql_value(&v.value)),
-        Expr::Identifier(i) => col(resolve_column(columns, &i.value)),
+        Expr::Identifier(i) => resolve_column(columns, &i.value),
         Expr::CompoundIdentifier(parts) => {
             let full = parts
                 .iter()
                 .map(|i| i.value.as_str())
                 .collect::<Vec<_>>()
                 .join(".");
-            let short = parts.last().map(|i| i.value.as_str()).unwrap_or("");
-            col(resolve_column(columns, &full).or_else(|| resolve_column(columns, short)))
+            let short = parts.last().map_or("", |i| i.value.as_str());
+            resolve_column(columns, &full).or_else(|| resolve_column(columns, short))
         }
+        _ => None,
+    }
+}
+
+fn compile<'e>(expr: &'e Expr, columns: &[String]) -> Node<'e> {
+    let sub = |e: &'e Expr| Box::new(compile(e, columns));
+    let col = |found: Option<usize>| found.map_or(Node::Lit(Value::Null), Node::Col);
+
+    match expr {
+        Expr::Value(v) => Node::Lit(eval_sql_value(&v.value)),
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => col(column_index(expr, columns)),
         Expr::Nested(inner) => compile(inner, columns),
         Expr::BinaryOp { left, op, right } if interval_shift(left, op, right).is_some() => {
             match interval_shift(left, op, right) {

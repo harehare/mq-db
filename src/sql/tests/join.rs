@@ -51,3 +51,21 @@ fn a_limited_equijoin_with_a_scalar_subquery_stays_under_the_row_cap() {
 
     assert_eq!(out.rows, [[Value::Int(1), Value::Int(2)]]);
 }
+
+const PAIRS: &str = "WITH t(k, x, y) AS (VALUES (1, 1, 1), (2, 1, 2), (3, 2, 2), (4, NULL, 4))";
+
+#[rstest::rstest]
+#[case("a.x = a.y")]
+#[case("b.x = b.y")]
+#[case("a.x = b.x AND a.y = a.k")]
+#[case("a.y = a.k AND b.x = a.x")]
+#[case("a.x = b.y")]
+#[case("b.k = a.x")]
+fn on_conditions_match_sqlite(
+    #[case] on: &str,
+    #[values("JOIN", "LEFT JOIN", "FULL JOIN")] join: &str,
+) {
+    assert_same_as_sqlite(&format!(
+        "{PAIRS} SELECT a.k, b.k FROM t a {join} t b ON {on} ORDER BY a.k, b.k"
+    ));
+}
