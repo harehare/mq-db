@@ -1,6 +1,6 @@
 //! `generate_series(start, stop [, step])`.
 
-use super::datetime::{eval_date, eval_date_add};
+use super::datetime::{DateUnit, eval_date, eval_date_add};
 use super::limits;
 use super::value::Value;
 use crate::MqdbError;
@@ -25,8 +25,11 @@ pub(super) fn generate_series(args: &[Value]) -> Result<Vec<Value>, MqdbError> {
     match args {
         [Value::Int(start), Value::Int(stop)] => integers(*start, *stop, 1),
         [Value::Int(start), Value::Int(stop), Value::Int(step)] => integers(*start, *stop, *step),
-        [Value::Str(start), Value::Str(stop)] => dates(start, stop, "day"),
-        [Value::Str(start), Value::Str(stop), Value::Str(unit)] => dates(start, stop, unit),
+        [Value::Str(start), Value::Str(stop)] => dates(start, stop, DateUnit::Day),
+        [Value::Str(start), Value::Str(stop), Value::Str(unit)] => {
+            let unit = DateUnit::parse(unit).filter(|unit| !unit.is_time());
+            dates(start, stop, unit.ok_or_else(usage)?)
+        }
         _ => Err(usage()),
     }
 }
@@ -48,16 +51,12 @@ fn integers(start: i64, stop: i64, step: i64) -> Result<Vec<Value>, MqdbError> {
     collect(values)
 }
 
-fn dates(start: &str, stop: &str, unit: &str) -> Result<Vec<Value>, MqdbError> {
-    let unit = unit.to_ascii_lowercase();
-    let known_unit = matches!(unit.as_str(), "day" | "week" | "month" | "quarter" | "year");
-    let (Value::Str(start), Value::Str(stop), true) =
-        (eval_date(start), eval_date(stop), known_unit)
-    else {
+fn dates(start: &str, stop: &str, unit: DateUnit) -> Result<Vec<Value>, MqdbError> {
+    let (Value::Str(start), Value::Str(stop)) = (eval_date(start), eval_date(stop)) else {
         return Err(usage());
     };
     let values = (0..)
-        .map(|n| eval_date_add(&start, n, &unit))
+        .map(|n| eval_date_add(&start, n, unit))
         .take_while(|date| date.as_str().is_some_and(|date| *date <= *stop));
 
     collect(values)

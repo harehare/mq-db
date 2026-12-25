@@ -1,9 +1,9 @@
 //! Date and time functions over [`crate::sql::datetime`].
 
 use crate::sql::datetime::{
-    current_datetime_utc, eval_date, eval_date_add, eval_date_diff, eval_date_trunc, eval_datetime,
-    eval_from_unixtime, eval_last_day, eval_make_date, eval_strftime, eval_to_char, eval_unixepoch,
-    extract_value,
+    DateUnit, current_datetime_utc, eval_date, eval_date_add, eval_date_diff, eval_date_trunc,
+    eval_datetime, eval_from_unixtime, eval_last_day, eval_make_date, eval_strftime, eval_to_char,
+    eval_unixepoch, extract_value,
 };
 use crate::sql::value::Value;
 use sqlparser::ast::DateTimeField;
@@ -20,11 +20,12 @@ pub(super) fn current_time(_: &[Value]) -> Value {
     Value::str(current_datetime_utc(false, true))
 }
 
+fn unit_arg(args: &[Value], at: usize) -> Option<DateUnit> {
+    DateUnit::parse(args.get(at)?.as_str()?)
+}
+
 pub(super) fn date_trunc(args: &[Value]) -> Value {
-    match (
-        args.first().and_then(Value::as_str),
-        args.get(1).and_then(Value::as_str),
-    ) {
+    match (unit_arg(args, 0), args.get(1).and_then(Value::as_str)) {
         (Some(unit), Some(date)) => eval_date_trunc(unit, date),
         _ => Value::Null,
     }
@@ -32,7 +33,7 @@ pub(super) fn date_trunc(args: &[Value]) -> Value {
 
 pub(super) fn date_diff(args: &[Value]) -> Value {
     match (
-        args.first().and_then(Value::as_str),
+        unit_arg(args, 0),
         args.get(1).and_then(Value::as_str),
         args.get(2).and_then(Value::as_str),
     ) {
@@ -42,25 +43,24 @@ pub(super) fn date_diff(args: &[Value]) -> Value {
 }
 
 pub(super) fn date_add(args: &[Value]) -> Value {
-    match (
-        args.first().and_then(Value::as_str),
-        args.get(1).and_then(Value::as_i64),
-        args.get(2).and_then(Value::as_str),
-    ) {
-        (Some(date), Some(n), Some(unit)) => eval_date_add(date, n, unit),
-        (Some(date), Some(n), None) => eval_date_add(date, n, "day"),
-        _ => Value::Null,
-    }
+    move_date(args, |n| n)
 }
 
 pub(super) fn date_sub(args: &[Value]) -> Value {
+    move_date(args, i64::saturating_neg)
+}
+
+fn move_date(args: &[Value], signed: impl Fn(i64) -> i64) -> Value {
+    let unit = match args.get(2) {
+        Some(Value::Str(_)) => unit_arg(args, 2),
+        _ => Some(DateUnit::Day),
+    };
     match (
         args.first().and_then(Value::as_str),
         args.get(1).and_then(Value::as_i64),
-        args.get(2).and_then(Value::as_str),
+        unit,
     ) {
-        (Some(date), Some(n), Some(unit)) => eval_date_add(date, n.saturating_neg(), unit),
-        (Some(date), Some(n), None) => eval_date_add(date, n.saturating_neg(), "day"),
+        (Some(date), Some(n), Some(unit)) => eval_date_add(date, signed(n), unit),
         _ => Value::Null,
     }
 }
