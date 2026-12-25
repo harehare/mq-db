@@ -364,13 +364,6 @@ fn empty_f64_sum() -> f64 {
     std::iter::empty::<f64>().sum()
 }
 
-fn cmp_or_equal(a: &Value, b: &Value) -> std::cmp::Ordering {
-    match (a, b) {
-        (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
-        _ => a.cmp_val(b).unwrap_or(std::cmp::Ordering::Equal),
-    }
-}
-
 /// The running state of one aggregate over one group or window frame.
 #[derive(Clone)]
 pub(super) enum Acc {
@@ -587,14 +580,14 @@ impl Acc {
             }
             Acc::Min(_) | Acc::Max(_) if v.is_null() => {}
             Acc::Min(cur) => {
-                let keep = cur.as_ref().is_some_and(|c| cmp_or_equal(c, &v).is_le());
+                let keep = cur.as_ref().is_some_and(|c| c.sort_cmp(&v).is_le());
 
                 if !keep {
                     *cur = Some(v);
                 }
             }
             Acc::Max(cur) => {
-                let keep = cur.as_ref().is_some_and(|c| cmp_or_equal(c, &v).is_gt());
+                let keep = cur.as_ref().is_some_and(|c| c.sort_cmp(&v).is_gt());
 
                 if !keep {
                     *cur = Some(v);
@@ -620,7 +613,7 @@ impl Acc {
                 let (value, key) = (first, second);
                 let wins = !key.is_null()
                     && best.as_ref().is_none_or(|(_, held)| {
-                        let order = cmp_or_equal(&key, held);
+                        let order = key.sort_cmp(held);
                         if *max { order.is_gt() } else { order.is_lt() }
                     });
                 if wins {

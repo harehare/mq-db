@@ -174,3 +174,35 @@ fn bad_aggregates_are_errors(#[case] expr: &str) {
 
     assert!(engine.execute(&format!("SELECT {expr}")).is_err(), "{expr}");
 }
+
+#[rstest]
+#[case("('b'), (5), ('a')")]
+#[case("('a'), (5), ('b')")]
+#[case("(5), ('b'), ('a')")]
+#[case("('10'), ('9')")]
+#[case("('9'), ('10')")]
+#[case("(true), (2), (NULL)")]
+fn min_and_max_are_the_ends_of_the_order_by(#[case] values: &str) {
+    let store = DocumentStore::new();
+    let run = |select: &str| {
+        SqlEngine::new(&store)
+            .unwrap()
+            .execute(&format!("WITH t(x) AS (VALUES {values}) {select}"))
+            .unwrap()
+            .rows
+    };
+    let sorted = run("SELECT x FROM t WHERE x IS NOT NULL ORDER BY x").concat();
+    let (first, last) = (sorted[0].clone(), sorted[sorted.len() - 1].clone());
+    let expected = vec![vec![first.clone(), last.clone(), first, last]];
+
+    assert_eq!(
+        run("SELECT min(x), max(x), min_by(x, x), max_by(x, x) FROM t"),
+        expected
+    );
+    assert_eq!(
+        run(
+            "SELECT DISTINCT min(x) OVER (), max(x) OVER (), min_by(x, x) OVER (), max_by(x, x) OVER () FROM t"
+        ),
+        expected
+    );
+}
