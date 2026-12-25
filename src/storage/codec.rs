@@ -344,6 +344,20 @@ pub fn decode_block(data: &[u8]) -> Result<(Block, usize), MqdbError> {
     ))
 }
 
+/// Decodes `count` blocks stored back to back.
+pub fn decode_blocks(data: &[u8], count: u32) -> Result<Vec<Block>, MqdbError> {
+    let mut blocks = Vec::with_capacity((count as usize).min(data.len()));
+    let mut rest = data;
+
+    for _ in 0..count {
+        let (block, consumed) = decode_block(rest)?;
+        rest = &rest[consumed..];
+        blocks.push(block);
+    }
+
+    Ok(blocks)
+}
+
 /// A stored table cell; `None` is SQL NULL.
 pub type Cell = Option<String>;
 

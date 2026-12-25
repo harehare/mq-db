@@ -16,7 +16,7 @@ use crate::{
             CatalogData, CatalogRef, CatalogSegment, append_catalog, catalog_fingerprint,
             read_catalog, read_catalog_segments, write_catalog,
         },
-        codec::{Cell, decode_block, decode_table_rows, encode_block, encode_table_rows},
+        codec::{Cell, decode_blocks, decode_table_rows, encode_block, encode_table_rows},
         page::{
             BranchRecord, CatalogDigest, FormatVersion, Generation, PAGE_BODY_SIZE,
             PAGE_HEADER_SIZE, PageFile, PageHeader, PageId, PageType, make_page, parse_page_header,
@@ -1608,24 +1608,16 @@ impl Storage {
             return Ok(Vec::new());
         }
 
-        let first_page =
-            first_page.ok_or_else(|| invalid_data("a document with blocks has no block page"))?;
-        let bytes = self.read_block_chain(first_page)?;
-        let mut blocks = Vec::with_capacity((num_blocks as usize).min(bytes.len()));
-        let mut offset = 0usize;
-
-        for _ in 0..num_blocks {
-            let (block, consumed) = decode_block(&bytes[offset..])?;
-            offset = offset
-                .checked_add(consumed)
-                .ok_or_else(|| invalid_data("block byte offset overflow"))?;
-            blocks.push(block);
-        }
-
-        Ok(blocks)
+        decode_blocks(&self.read_block_chain(first_page)?, num_blocks)
     }
 
-    fn read_block_chain(&mut self, first_page: PageId) -> Result<Vec<u8>, MqdbError> {
+    /// The undecoded blocks starting at `first_page`, for [`decode_blocks`].
+    pub(crate) fn read_block_chain(
+        &mut self,
+        first_page: Option<PageId>,
+    ) -> Result<Vec<u8>, MqdbError> {
+        let first_page =
+            first_page.ok_or_else(|| invalid_data("a document with blocks has no block page"))?;
         let mut bytes = Vec::new();
         let mut page_id = first_page;
         let mut visited = HashSet::new();

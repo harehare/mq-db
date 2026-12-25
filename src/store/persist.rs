@@ -1,6 +1,6 @@
 use super::vector_indexes::states_from_entries;
 use super::*;
-use crate::{fsio, storage, wal};
+use crate::{fsio, storage, storage::codec::decode_blocks, wal};
 
 /// A fully written replacement file, already renamed into place.
 struct Replacement {
@@ -562,24 +562,24 @@ impl DocumentStore {
             let zone_maps = zone_maps.next().expect("one zone map per entry");
             let document_id = entry.document_id;
             let path = entry.path.map(PathBuf::from);
-            let doc = if lazy {
-                Document::from_catalog_lazy(
-                    document_id,
-                    path,
-                    entry.num_blocks,
-                    zone_maps,
-                    entry.first_block_page,
-                    entry.index_start_page,
-                )
-            } else {
-                let blocks = storage.read_blocks(entry.first_block_page, entry.num_blocks)?;
-                let mut doc = Document::from_parts(document_id, path, blocks, zone_maps);
-                doc.index_start_page = entry.index_start_page;
-                doc
-            };
-            documents.push(doc);
+            documents.push(Document::from_catalog_lazy(
+                document_id,
+                path,
+                entry.num_blocks,
+                zone_maps,
+                entry.first_block_page,
+                entry.index_start_page,
+            ));
             max_doc_id =
                 Some(max_doc_id.map_or(document_id, |cur: DocumentId| cur.max(document_id)));
+        }
+
+        if !lazy {
+            load_missing_blocks(&mut storage, &mut documents)?;
+
+            for doc in &mut documents {
+                doc.first_block_page = None;
+            }
         }
 
         let mut custom_tables = FxHashMap::default();
@@ -742,41 +742,68 @@ impl DocumentStore {
     }
 }
 
-/// Decodes every entry's zone map, spread over threads once there are many, as
-/// this dominates opening a store with thousands of documents.
+/// Decodes every entry's zone map, on threads because this dominates opening a
+/// store with thousands of documents.
 fn decode_zone_maps(entries: &[CatalogEntry]) -> Result<Vec<crate::document::ZoneMaps>, MqdbError> {
-    const PER_THREAD_MIN: usize = 1024;
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(entries.len() / PER_THREAD_MIN);
+    parallel::map(entries, 1024, |e| decode_zone_map(&e.zone_map_bytes))
+        .into_iter()
+        .collect()
+}
 
-    if threads <= 1 {
-        return entries
+const LOAD_BATCH: usize = 1024;
+pub(super) const MIN_DOCS_PER_THREAD: usize = 64;
+
+/// Reads the blocks of every document that has none in memory yet.
+pub(super) fn load_missing_blocks(
+    storage: &mut Storage,
+    documents: &mut [Document],
+) -> Result<(), MqdbError> {
+    let mut missing: Vec<&mut Document> = documents
+        .iter_mut()
+        .filter(|d| d.blocks.is_empty() && d.block_count > 0)
+        .collect();
+
+    for batch in missing.chunks_mut(LOAD_BATCH) {
+        let encoded = batch
             .iter()
-            .map(|e| decode_zone_map(&e.zone_map_bytes))
-            .collect();
+            .map(|doc| {
+                Ok((
+                    storage.read_block_chain(doc.first_block_page)?,
+                    doc.block_count,
+                ))
+            })
+            .collect::<Result<Vec<_>, MqdbError>>()?;
+        let decoded = parallel::map(&encoded, MIN_DOCS_PER_THREAD, |(bytes, count)| {
+            decode_blocks(bytes, *count)
+        });
+
+        for (doc, blocks) in batch.iter_mut().zip(decoded) {
+            doc.blocks = blocks?;
+        }
     }
 
-    let chunk = entries.len().div_ceil(threads);
+    Ok(())
+}
 
-    std::thread::scope(|scope| {
-        let workers: Vec<_> = entries
-            .chunks(chunk)
-            .map(|part| {
-                scope.spawn(|| {
-                    part.iter()
-                        .map(|e| decode_zone_map(&e.zone_map_bytes))
-                        .collect::<Result<Vec<_>, _>>()
-                })
-            })
-            .collect();
+/// Reads the persisted indexes at `pages`, in order.
+pub(super) fn load_indexes(
+    storage: &mut Storage,
+    pages: &[PageId],
+) -> Result<Vec<DocumentIndex>, MqdbError> {
+    let mut indexes = Vec::with_capacity(pages.len());
 
-        let mut all = Vec::with_capacity(entries.len());
+    for batch in pages.chunks(LOAD_BATCH) {
+        let encoded = batch
+            .iter()
+            .map(|page| storage.read_index_bytes(*page))
+            .collect::<Result<Vec<_>, _>>()?;
 
-        for w in workers {
-            all.extend(w.join().expect("zone map decoder panicked")?);
+        for index in parallel::map(&encoded, MIN_DOCS_PER_THREAD, |bytes| {
+            DocumentIndex::from_bytes(bytes)
+        }) {
+            indexes.push(index?);
         }
+    }
 
-        Ok(all)
-    })
+    Ok(indexes)
 }

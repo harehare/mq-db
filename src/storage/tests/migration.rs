@@ -54,7 +54,7 @@ fn load_reads_legacy_version_file_and_rebuilds_term_index() {
 
     assert_eq!(DocumentStore::file_version(&path).unwrap(), 4);
 
-    // `load` never trusts persisted index bytes (see `build_or_load_index_at`),
+    // `load` never trusts persisted index bytes (see `load_all_indexes`),
     // so it can read a legacy file straight away, including full-text
     // search, which requires the TermIndex that v4 files don't have on disk.
     let mut opened = DocumentStore::load(&path).unwrap();
