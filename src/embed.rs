@@ -659,11 +659,69 @@ pub fn semantic_hits(
     query: &str,
     limit: usize,
 ) -> Result<Vec<crate::search::FindHit>, MqdbError> {
+    let engine = SqlEngine::new(store)?;
+    let vector = embed_query(&engine, cfg, table, query)?;
+
+    // Blocks can share an embedding, so widen until `limit` blocks come back.
+    let total = engine
+        .execute(&format!("SELECT count(*) FROM {table}"))?
+        .text_rows()[0][0]
+        .parse::<usize>()
+        .unwrap_or(0);
+    let max_k = total.clamp(1, 100_000);
+    let mut k = limit.clamp(1, max_k);
+    let rows = loop {
+        let out = engine.execute(&format!(
+            "SELECT d.path, b.block_type, b.content, v.score \
+             FROM vector_search('{table}', 'embedding', {}, {k}) v \
+             JOIN blocks b ON b.content_hash = v.content_hash \
+             JOIN documents d ON d.id = b.document_id \
+             ORDER BY v.score DESC, d.path ASC LIMIT {limit}",
+            sql_quote(&vector_json(&vector))
+        ))?;
+        if out.text_rows().len() >= limit || k >= max_k {
+            break out.text_rows();
+        }
+
+        k = k.saturating_mul(4).min(max_k);
+    };
+    Ok(crate::search::hits_from(rows))
+}
+
+/// Like [`semantic_hits`], but merged with the BM25 ranking by `hybrid_search()`.
+pub fn hybrid_hits(
+    store: &DocumentStore,
+    cfg: &EmbedConfig,
+    table: &str,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<crate::search::FindHit>, MqdbError> {
+    let engine = SqlEngine::new(store)?;
+    let vector = embed_query(&engine, cfg, table, query)?;
+    let out = engine.execute(&format!(
+        "SELECT d.path, h.block_type, h.content, h.score \
+         FROM hybrid_search('{table}', {}, {}, {}) h \
+         JOIN documents d ON d.id = h.document_id \
+         ORDER BY h.score DESC, d.path ASC LIMIT {limit}",
+        sql_quote(query),
+        sql_quote(&vector_json(&vector)),
+        limit.clamp(1, 100_000)
+    ))?;
+
+    Ok(crate::search::hits_from(out.text_rows()))
+}
+
+/// The embedding of `query` under the model that filled `table`.
+fn embed_query(
+    engine: &SqlEngine,
+    cfg: &EmbedConfig,
+    table: &str,
+    query: &str,
+) -> Result<Vec<f32>, MqdbError> {
     if !valid_identifier(table) {
         return Err(MqdbError::Embed(format!("invalid table name '{table}'")));
     }
 
-    let engine = SqlEngine::new(store)?;
     let models = engine
         .execute(&format!("SELECT DISTINCT model FROM {table}"))
         .map_err(|_| {
@@ -709,41 +767,7 @@ pub fn semantic_hits(
         )));
     }
 
-    // Blocks can share an embedding, so widen until `limit` blocks come back.
-    let total = engine
-        .execute(&format!("SELECT count(*) FROM {table}"))?
-        .text_rows()[0][0]
-        .parse::<usize>()
-        .unwrap_or(0);
-    let max_k = total.clamp(1, 100_000);
-    let mut k = limit.clamp(1, max_k);
-    let rows = loop {
-        let out = engine.execute(&format!(
-            "SELECT d.path, b.block_type, b.content, v.score \
-             FROM vector_search('{table}', 'embedding', {}, {k}) v \
-             JOIN blocks b ON b.content_hash = v.content_hash \
-             JOIN documents d ON d.id = b.document_id \
-             ORDER BY v.score DESC, d.path ASC LIMIT {limit}",
-            sql_quote(&vector_json(&vector))
-        ))?;
-        if out.text_rows().len() >= limit || k >= max_k {
-            break out.text_rows();
-        }
-
-        k = k.saturating_mul(4).min(max_k);
-    };
-    Ok(rows
-        .into_iter()
-        .filter_map(|row| {
-            let [path, block_type, content, score] = <[String; 4]>::try_from(row).ok()?;
-            Some(crate::search::FindHit {
-                path,
-                block_type,
-                content,
-                score: score.parse().unwrap_or(0.0),
-            })
-        })
-        .collect())
+    Ok(vector)
 }
 
 #[cfg(test)]
@@ -1177,6 +1201,24 @@ mod tests {
         let mut rebuild = c;
         rebuild.rebuild = true;
         sync_embeddings(&store, &rebuild, "emb", |_, _| {}).unwrap();
+    }
+
+    #[test]
+    fn hybrid_hits_put_a_keyword_match_first() {
+        let (endpoint, _) = mock_server();
+        let store = store_with(&["# a\n\nabcde\n\nabcdefghijklmnopqrstuvwxyz\n"]);
+        let c = cfg(endpoint);
+        sync_embeddings(&store, &c, "emb", |_, _| {}).unwrap();
+
+        // By length alone `abcde` is nearest; only the keyword picks the long block.
+        let hits = hybrid_hits(&store, &c, "emb", "abcdefghijklmnopqrstuvwxyz", 1).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].content, "abcdefghijklmnopqrstuvwxyz");
+        assert!(
+            hybrid_hits(&store, &c, "emb", "abcde", 0)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

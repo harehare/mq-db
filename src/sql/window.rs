@@ -11,13 +11,71 @@ use crate::MqdbError;
 use rustc_hash::FxHashMap;
 use sqlparser::ast::{
     Expr, Function, FunctionArg, FunctionArgExpr, Ident, NamedWindowExpr, OrderBy, OrderByExpr,
-    Select, SelectItem, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowSpec, WindowType,
-    visit_expressions, visit_expressions_mut,
+    Query, Select, SelectItem, Visit, Visitor, WindowFrame, WindowFrameBound, WindowFrameUnits,
+    WindowSpec, WindowType, visit_expressions_mut,
 };
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
+/// Functions that only exist with `OVER`.
+pub(super) fn is_window_only_name(name: &str) -> bool {
+    matches!(
+        name,
+        "row_number"
+            | "rank"
+            | "dense_rank"
+            | "percent_rank"
+            | "cume_dist"
+            | "ntile"
+            | "lag"
+            | "lead"
+            | "first_value"
+            | "last_value"
+            | "nth_value"
+    )
+}
+
+/// Aggregates that also accept `OVER`.
+pub(super) fn is_window_aggregate_name(name: &str) -> bool {
+    matches!(name, "count" | "sum" | "avg" | "min" | "max")
+}
+
 pub(super) const HIDDEN_PREFIX: &str = "__window_";
+
+/// Calls `f` on every expression of `node`, leaving nested queries to their own SELECT.
+pub(super) fn visit_own_expressions<N: Visit>(
+    node: &N,
+    f: impl FnMut(&Expr) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    struct Own<F> {
+        depth: usize,
+        f: F,
+    }
+
+    impl<F: FnMut(&Expr) -> ControlFlow<()>> Visitor for Own<F> {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            self.depth += 1;
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            self.depth -= 1;
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+            if self.depth == 0 {
+                (self.f)(e)
+            } else {
+                ControlFlow::Continue(())
+            }
+        }
+    }
+
+    node.visit(&mut Own { depth: 0, f })
+}
 
 pub(super) fn has_window_or_qualify(select: &Select, order_by: &Option<OrderBy>) -> bool {
     if select.qualify.is_some() {
@@ -31,8 +89,8 @@ pub(super) fn has_window_or_qualify(select: &Select, order_by: &Option<OrderBy>)
             ControlFlow::Continue(())
         }
     };
-    visit_expressions(&select.projection, is_window).is_break()
-        || visit_expressions(order_by, is_window).is_break()
+    visit_own_expressions(&select.projection, is_window).is_break()
+        || visit_own_expressions(order_by, is_window).is_break()
 }
 
 /// Rewritten SELECT, ORDER BY, rows and the schema they resolve against.
@@ -433,9 +491,9 @@ fn compute(
 
                 for (pos, &i) in part.order.iter().enumerate() {
                     let target = if name == "lag" {
-                        pos as i64 - offset
+                        (pos as i64).saturating_sub(offset)
                     } else {
-                        pos as i64 + offset
+                        (pos as i64).saturating_add(offset)
                     };
                     out[i] = match usize::try_from(target).ok().filter(|&t| t < n) {
                         Some(t) => eval0(part.order[t]),

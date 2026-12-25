@@ -214,7 +214,7 @@ impl TokenizerKind {
 }
 
 /// Scripts that need n-gram tokenization.
-fn is_cjk(c: char) -> bool {
+pub(crate) fn is_cjk(c: char) -> bool {
     matches!(c as u32,
         0x1100..=0x11FF     // Hangul Jamo (decomposed Korean)
         | 0x3040..=0x30FF     // Hiragana, Katakana
@@ -341,6 +341,62 @@ pub fn for_each_token(text: &str, kind: TokenizerKind, mut f: impl FnMut(&str)) 
             }
         }
     }
+}
+
+/// Char ranges of `text` whose tokens are in `terms`, sorted and merged.
+pub(crate) fn match_ranges(
+    text: &str,
+    terms: &[String],
+    kind: TokenizerKind,
+) -> Vec<(usize, usize)> {
+    let chars: Vec<char> = text.chars().collect();
+    let ngram = kind.ngram_size();
+    let class_of = |c: char| match ngram {
+        Some(_) => classify(c),
+        None if c.is_alphanumeric() => Class::Other,
+        None => Class::Skip,
+    };
+    let is_term = |from: usize, to: usize| {
+        let token: String = chars[from..to]
+            .iter()
+            .flat_map(|c| c.to_lowercase())
+            .collect();
+        terms.contains(&token)
+    };
+    let mut ranges = Vec::new();
+    let mut start = 0;
+
+    while start < chars.len() {
+        let class = class_of(chars[start]);
+        let end = chars[start..]
+            .iter()
+            .position(|&c| class_of(c) != class)
+            .map_or(chars.len(), |len| start + len);
+
+        match (class, ngram) {
+            (Class::Skip, _) => {}
+            (Class::Cjk, Some(n)) => {
+                for from in start..end {
+                    for to in from + 1..=(from + n).min(end) {
+                        if is_term(from, to) {
+                            ranges.push((from, to));
+                        }
+                    }
+                }
+            }
+            _ => {
+                if is_term(start, end) {
+                    ranges.push((start, end));
+                }
+            }
+        }
+
+        start = end;
+    }
+
+    ranges.sort_unstable();
+    crate::search::merge_overlapping(&mut ranges);
+    ranges
 }
 
 /// Inverted index: term → sorted, deduped block indices.

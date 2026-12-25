@@ -3,19 +3,23 @@
 
 use super::aggregate::is_aggregate_name;
 use super::analysis::collect_column_names;
-use super::datetime::extract_value;
+use super::datetime::IntervalSpan;
+use super::datetime::{cast_datetime, eval_date, extract_value};
 use super::fts::{Bm25CorpusScope, QUERY_TABLE_BM25, QUERY_TABLE_TOKENIZERS, TokenizerScope};
 use super::function::{function_arg_exprs, function_name};
 use super::limits;
-use super::pattern::{compile_regex, like_match_str};
-use super::scalar::{eval_scalar_function, json_arrow};
-use super::value::eval_sql_value;
-use super::value::{Row, Value, canonical_int, numeric, resolve_column};
+use super::limits::join_within_limit;
+use super::pattern::{LikePattern, compile_regex, similar_to_regex};
+use super::scalar::{ScalarFn, json_arrow, round_to_scale, scalar_function};
+use super::value::{JoinKey, Row, Value, numeric, resolve_column, value_join_key};
+use super::value::{cast_decimal, eval_sql_value, float_to_i64};
 use rustc_hash::FxHashSet;
 use sqlparser::ast::{
-    BinaryOperator, CeilFloorKind, DataType, DateTimeField, Expr, Function, FunctionArg,
-    FunctionArgExpr, FunctionArguments, InTarget, TrimWhereField, UnaryOperator, Value as SqlValue,
+    BinaryOperator, CeilFloorKind, DataType, DateTimeField, ExactNumberInfo, Expr, Function,
+    FunctionArg, FunctionArgExpr, FunctionArguments, InTarget, TrimWhereField, UnaryOperator,
+    Value as SqlValue,
 };
+use std::borrow::Cow;
 use std::sync::Arc;
 
 /// An [`Expr`] bound to one schema; rows of another schema are compiled on the fly.
@@ -63,27 +67,19 @@ pub(super) fn eval_once(expr: &Expr, row: &Row) -> Value {
     CompiledExpr::new(expr, &row.columns).eval(row)
 }
 
-#[derive(PartialEq, Eq, Hash)]
-enum SetKey {
-    Str(Arc<str>),
-    Int(i64),
-    Float(u64),
-    Bool(bool),
-    Null,
+/// The key of an item of a long `IN` list, matching [`Value::sql_eq`]; `NULL`
+/// is kept as `None`, and `NaN`, which equals nothing, has no entry.
+fn set_key(v: &Value) -> Option<Option<JoinKey>> {
+    match value_join_key(v) {
+        Some(key) => Some(Some(key)),
+        None => v.is_null().then_some(None),
+    }
 }
 
-fn set_key(v: &Value) -> Option<SetKey> {
-    Some(match v {
-        Value::Str(s) => match canonical_int(s) {
-            Some(i) => SetKey::Int(i),
-            None => SetKey::Str(Arc::clone(s)),
-        },
-        Value::Int(i) => SetKey::Int(*i),
-        Value::Float(f) if f.is_nan() => return None,
-        Value::Float(f) => SetKey::Float(if *f == 0.0 { 0 } else { f.to_bits() }),
-        Value::Bool(b) => SetKey::Bool(*b),
-        Value::Null => SetKey::Null,
-    })
+enum FuncScope {
+    None,
+    Tokenizer(String),
+    Bm25(String),
 }
 
 enum Node<'e> {
@@ -94,13 +90,27 @@ enum Node<'e> {
     And(Box<Node<'e>>, Box<Node<'e>>),
     Or(Box<Node<'e>>, Box<Node<'e>>),
     Binary(&'e BinaryOperator, Box<Node<'e>>, Box<Node<'e>>),
+    Compare(Cmp, Box<Node<'e>>, Box<Node<'e>>),
     IsNull(Box<Node<'e>>, bool),
     InList(Box<Node<'e>>, Vec<Node<'e>>, bool),
-    InSet(Box<Node<'e>>, FxHashSet<SetKey>, bool),
+    InSet(Box<Node<'e>>, FxHashSet<Option<JoinKey>>, bool),
     Between(Box<Node<'e>>, Box<Node<'e>>, Box<Node<'e>>, bool),
-    Like(Box<Node<'e>>, Box<Node<'e>>, bool, Option<char>),
+    /// The last operand is the `ESCAPE` clause, if there is one.
+    Like(Box<Node<'e>>, Box<Node<'e>>, bool, Option<Box<Node<'e>>>),
+    /// `LIKE` a constant pattern.
+    LikeConst(Box<Node<'e>>, LikePattern, bool),
     RLike(Box<Node<'e>>, Box<Node<'e>>, bool),
-    Func(&'e Function, Option<String>, Vec<Node<'e>>),
+    Similar(Box<Node<'e>>, Box<Node<'e>>, bool, Option<Box<Node<'e>>>),
+    BitNot(Box<Node<'e>>),
+    /// The text, what replaces part of it, from where and for how long.
+    Overlay(
+        Box<Node<'e>>,
+        Box<Node<'e>>,
+        Box<Node<'e>>,
+        Option<Box<Node<'e>>>,
+    ),
+    Func(ScalarFn, FuncScope, Vec<Node<'e>>),
+    Shift(Box<Node<'e>>, IntervalSpan),
     Cast(Box<Node<'e>>, &'e DataType),
     Case(
         Option<Box<Node<'e>>>,
@@ -109,7 +119,6 @@ enum Node<'e> {
     ),
     IsTruth(Box<Node<'e>>, Option<bool>, bool),
     NullSafeEq(Box<Node<'e>>, Box<Node<'e>>, bool),
-    ILike(Box<Node<'e>>, Box<Node<'e>>, bool, Option<char>),
     Trim {
         expr: Box<Node<'e>>,
         trim_where: &'e Option<TrimWhereField>,
@@ -122,7 +131,78 @@ enum Node<'e> {
     Extract(&'e DateTimeField, Box<Node<'e>>),
 }
 
+#[derive(Clone, Copy)]
+enum Cmp {
+    Eq,
+    NotEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+}
+
+impl Cmp {
+    fn of(op: &BinaryOperator) -> Option<Cmp> {
+        Some(match op {
+            BinaryOperator::Eq => Cmp::Eq,
+            BinaryOperator::NotEq => Cmp::NotEq,
+            BinaryOperator::Lt => Cmp::Lt,
+            BinaryOperator::LtEq => Cmp::LtEq,
+            BinaryOperator::Gt => Cmp::Gt,
+            BinaryOperator::GtEq => Cmp::GtEq,
+            _ => return None,
+        })
+    }
+
+    fn apply(self, l: &Value, r: &Value) -> Value {
+        if l.is_null() || r.is_null() {
+            return Value::Null;
+        }
+
+        let ordered = |f: fn(std::cmp::Ordering) -> bool| l.cmp_val(r).is_some_and(f);
+        Value::Bool(match self {
+            Cmp::Eq => l.sql_eq(r),
+            Cmp::NotEq => !l.sql_eq(r),
+            Cmp::Lt => ordered(std::cmp::Ordering::is_lt),
+            Cmp::LtEq => ordered(std::cmp::Ordering::is_le),
+            Cmp::Gt => ordered(std::cmp::Ordering::is_gt),
+            Cmp::GtEq => ordered(std::cmp::Ordering::is_ge),
+        })
+    }
+}
+
 const MIN_SET_SIZE: usize = 32;
+
+/// The date and signed span of `date ± INTERVAL` or `INTERVAL + date`.
+fn interval_shift<'e>(
+    left: &'e Expr,
+    op: &BinaryOperator,
+    right: &'e Expr,
+) -> Option<(&'e Expr, Option<IntervalSpan>)> {
+    let interval = |e: &'e Expr| match unnested(e) {
+        Expr::Interval(i) => Some(IntervalSpan::parse(i)),
+        _ => None,
+    };
+
+    match op {
+        BinaryOperator::Plus => match interval(right) {
+            Some(span) => Some((left, span)),
+            None => interval(left).map(|span| (right, span)),
+        },
+        BinaryOperator::Minus => {
+            interval(right).map(|span| (left, span.map(IntervalSpan::negated)))
+        }
+        _ => None,
+    }
+}
+
+fn unnested(mut e: &Expr) -> &Expr {
+    while let Expr::Nested(inner) = e {
+        e = inner;
+    }
+
+    e
+}
 
 fn compile<'e>(expr: &'e Expr, columns: &[String]) -> Node<'e> {
     let sub = |e: &'e Expr| Box::new(compile(e, columns));
@@ -141,10 +221,19 @@ fn compile<'e>(expr: &'e Expr, columns: &[String]) -> Node<'e> {
             col(resolve_column(columns, &full).or_else(|| resolve_column(columns, short)))
         }
         Expr::Nested(inner) => compile(inner, columns),
+        Expr::BinaryOp { left, op, right } if interval_shift(left, op, right).is_some() => {
+            match interval_shift(left, op, right) {
+                Some((date, Some(span))) => Node::Shift(sub(date), span),
+                _ => Node::Lit(Value::Null),
+            }
+        }
         Expr::BinaryOp { left, op, right } => match op {
             BinaryOperator::And => Node::And(sub(left), sub(right)),
             BinaryOperator::Or => Node::Or(sub(left), sub(right)),
-            _ => Node::Binary(op, sub(left), sub(right)),
+            _ => match Cmp::of(op) {
+                Some(cmp) => Node::Compare(cmp, sub(left), sub(right)),
+                None => Node::Binary(op, sub(left), sub(right)),
+            },
         },
         Expr::UnaryOp {
             op: UnaryOperator::Not,
@@ -153,8 +242,39 @@ fn compile<'e>(expr: &'e Expr, columns: &[String]) -> Node<'e> {
         Expr::UnaryOp {
             op: UnaryOperator::Minus,
             expr,
-        } => Node::Neg(sub(expr)),
+        } => match &**expr {
+            // The smallest integer does not fit before its sign is applied.
+            Expr::Value(v) if matches!(&v.value, SqlValue::Number(n, _) if n == "9223372036854775808") => {
+                Node::Lit(Value::Int(i64::MIN))
+            }
+            _ => Node::Neg(sub(expr)),
+        },
+        Expr::UnaryOp {
+            op: UnaryOperator::Plus,
+            expr,
+        } => compile(expr, columns),
+        Expr::UnaryOp {
+            op: UnaryOperator::BitwiseNot,
+            expr,
+        } => Node::BitNot(sub(expr)),
         Expr::UnaryOp { .. } => Node::Lit(Value::Null),
+        Expr::SimilarTo {
+            expr,
+            negated,
+            pattern,
+            escape_char: esc,
+        } => Node::Similar(sub(expr), sub(pattern), *negated, esc.as_deref().map(sub)),
+        Expr::Overlay {
+            expr,
+            overlay_what,
+            overlay_from,
+            overlay_for,
+        } => Node::Overlay(
+            sub(expr),
+            sub(overlay_what),
+            sub(overlay_from),
+            overlay_for.as_deref().map(sub),
+        ),
         Expr::IsTrue(e) => Node::IsTruth(sub(e), Some(true), false),
         Expr::IsNotTrue(e) => Node::IsTruth(sub(e), Some(true), true),
         Expr::IsFalse(e) => Node::IsTruth(sub(e), Some(false), false),
@@ -163,13 +283,6 @@ fn compile<'e>(expr: &'e Expr, columns: &[String]) -> Node<'e> {
         Expr::IsNotUnknown(e) => Node::IsTruth(sub(e), None, true),
         Expr::IsDistinctFrom(a, b) => Node::NullSafeEq(sub(a), sub(b), true),
         Expr::IsNotDistinctFrom(a, b) => Node::NullSafeEq(sub(a), sub(b), false),
-        Expr::ILike {
-            expr,
-            negated,
-            pattern,
-            escape_char: esc,
-            ..
-        } => Node::ILike(sub(expr), sub(pattern), *negated, escape_char(esc)),
         Expr::Trim {
             expr,
             trim_where,
@@ -225,13 +338,38 @@ fn compile<'e>(expr: &'e Expr, columns: &[String]) -> Node<'e> {
             low,
             high,
         } => Node::Between(sub(expr), sub(low), sub(high), *negated),
+        // `LIKE` ignores case too.
         Expr::Like {
             expr,
             negated,
             pattern,
             escape_char: esc,
             ..
-        } => Node::Like(sub(expr), sub(pattern), *negated, escape_char(esc)),
+        }
+        | Expr::ILike {
+            expr,
+            negated,
+            pattern,
+            escape_char: esc,
+            ..
+        } => {
+            let escape = esc.as_deref().map(sub);
+            let pattern = sub(pattern);
+            let constant_escape = match escape.as_deref() {
+                None => Some(None),
+                Some(Node::Lit(v)) if !v.is_null() => Some(escape_char(v)),
+                Some(_) => None,
+            };
+            let constant = match (&*pattern, constant_escape) {
+                (Node::Lit(v), Some(escape)) => v.as_text().map(|p| LikePattern::new(&p, escape)),
+                _ => None,
+            };
+
+            match constant {
+                Some(constant) => Node::LikeConst(sub(expr), constant, *negated),
+                None => Node::Like(sub(expr), pattern, *negated, escape),
+            }
+        }
         Expr::RLike {
             expr,
             negated,
@@ -245,11 +383,19 @@ fn compile<'e>(expr: &'e Expr, columns: &[String]) -> Node<'e> {
                 return Node::Lit(Value::Int(1));
             }
 
-            let alias = matches!(name.as_str(), "match" | "score" | "bm25")
-                .then(|| first_arg_alias(f))
-                .flatten();
+            // Only a view saved by an older version can name an unknown function.
+            let Some(function) = scalar_function(&name) else {
+                return Node::Lit(Value::Null);
+            };
+            let scope = match name.as_str() {
+                "match" | "score" | "highlight" | "snippet" => {
+                    first_arg_alias(f).map_or(FuncScope::None, FuncScope::Tokenizer)
+                }
+                "bm25" => first_arg_alias(f).map_or(FuncScope::None, FuncScope::Bm25),
+                _ => FuncScope::None,
+            };
             let args = function_arg_exprs(f).map(|e| compile(e, columns)).collect();
-            Node::Func(f, alias, args)
+            Node::Func(function, scope, args)
         }
         Expr::Cast {
             expr, data_type, ..
@@ -273,27 +419,40 @@ fn compile<'e>(expr: &'e Expr, columns: &[String]) -> Node<'e> {
 }
 
 impl Node<'_> {
+    /// [`eval`](Self::eval) without cloning a column or literal.
+    fn eval_ref<'a>(&'a self, row: &'a Row) -> Cow<'a, Value> {
+        match self {
+            Node::Col(i) => row
+                .values
+                .get(*i)
+                .map_or(Cow::Owned(Value::Null), Cow::Borrowed),
+            Node::Lit(v) => Cow::Borrowed(v),
+            _ => Cow::Owned(self.eval(row)),
+        }
+    }
+
     fn eval(&self, row: &Row) -> Value {
         match self {
             Node::Col(i) => row.values.get(*i).cloned().unwrap_or(Value::Null),
             Node::Lit(v) => v.clone(),
-            Node::Not(e) => not_value(&e.eval(row)),
+            Node::Not(e) => not_value(&e.eval_ref(row)),
             Node::Neg(e) => negate(e.eval(row)),
-            Node::And(l, r) => and_values(&l.eval(row), || r.eval(row)),
-            Node::Or(l, r) => or_values(&l.eval(row), || r.eval(row)),
+            Node::And(l, r) => and_values(&l.eval_ref(row), || r.eval(row)),
+            Node::Or(l, r) => or_values(&l.eval_ref(row), || r.eval(row)),
+            Node::Compare(cmp, l, r) => cmp.apply(&l.eval_ref(row), &r.eval_ref(row)),
             Node::Binary(op, l, r) => binary_values(op, l.eval(row), r.eval(row)),
-            Node::IsNull(e, negated) => Value::Bool(matches!(e.eval(row), Value::Null) != *negated),
+            Node::IsNull(e, negated) => Value::Bool(e.eval_ref(row).is_null() != *negated),
             Node::InList(e, list, negated) => {
                 let val = e.eval(row);
                 in_values(&val, list.iter().map(|item| item.eval(row)), *negated)
             }
             Node::InSet(e, set, negated) => {
                 let val = e.eval(row);
-                let found = !val.is_null() && set_key(&val).is_some_and(|k| set.contains(&k));
+                let found = value_join_key(&val).is_some_and(|k| set.contains(&Some(k)));
 
                 if found {
                     Value::Bool(!*negated)
-                } else if val.is_null() || set.contains(&SetKey::Null) {
+                } else if val.is_null() || set.contains(&None) {
                     Value::Null
                 } else {
                     Value::Bool(*negated)
@@ -303,13 +462,52 @@ impl Node<'_> {
                 between_values(&e.eval(row), &lo.eval(row), &hi.eval(row), *negated)
             }
             Node::Like(e, p, negated, esc) => {
-                like_values(&e.eval(row), &p.eval(row), *negated, *esc)
+                let escape = match esc.as_ref().map(|e| e.eval(row)) {
+                    Some(v) if v.is_null() => return Value::Null,
+                    Some(v) => escape_char(&v),
+                    None => None,
+                };
+                like_values(&e.eval(row), &p.eval(row), *negated, escape)
+            }
+            Node::LikeConst(e, pattern, negated) => {
+                let value = e.eval_ref(row);
+
+                match value.as_text() {
+                    Some(s) => Value::Bool(pattern.matches(&s) != *negated),
+                    None if value.is_null() => Value::Null,
+                    None => Value::Bool(false),
+                }
             }
             Node::RLike(e, p, negated) => rlike_values(&e.eval(row), &p.eval(row), *negated),
-            Node::Func(f, alias, args) => {
-                let args: Vec<Value> = args.iter().map(|a| a.eval(row)).collect();
-                call_function_aliased(f, alias.as_deref(), &args)
+            Node::Similar(e, p, negated, esc) => {
+                let escape = match esc.as_ref().map(|e| e.eval(row)) {
+                    Some(v) if v.is_null() => return Value::Null,
+                    Some(v) => escape_char(&v),
+                    None => Some('\\'),
+                };
+                match (e.eval_ref(row).as_text(), p.eval_ref(row).as_text()) {
+                    (Some(s), Some(p)) => match compile_regex(&similar_to_regex(&p, escape)) {
+                        Some(re) => Value::Bool(re.is_match(&s) != *negated),
+                        None => Value::Null,
+                    },
+                    _ => Value::Null,
+                }
             }
+            Node::BitNot(e) => match numeric(e.eval(row)) {
+                Value::Int(n) => Value::Int(!n),
+                _ => Value::Null,
+            },
+            Node::Overlay(e, what, from, take) => overlay_value(
+                &e.eval_ref(row),
+                &what.eval_ref(row),
+                &from.eval_ref(row),
+                take.as_ref().map(|t| t.eval(row)),
+            ),
+            Node::Func(function, scope, args) => {
+                let args: Vec<Value> = args.iter().map(|a| a.eval(row)).collect();
+                call_scoped(*function, scope, &args)
+            }
+            Node::Shift(date, span) => span.shift(&date.eval(row)),
             Node::Cast(e, ty) => eval_cast(e.eval(row), ty),
             Node::Case(operand, whens, else_result) => {
                 let operand = operand.as_ref().map(|o| o.eval(row));
@@ -331,12 +529,6 @@ impl Node<'_> {
             Node::NullSafeEq(a, b, negated) => {
                 Value::Bool(null_safe_eq(&a.eval(row), &b.eval(row)) != *negated)
             }
-            Node::ILike(e, p, negated, esc) => like_values(
-                &lowercase(e.eval(row)),
-                &lowercase(p.eval(row)),
-                *negated,
-                *esc,
-            ),
             Node::Trim {
                 expr,
                 trim_where,
@@ -345,7 +537,7 @@ impl Node<'_> {
             } => {
                 let value = expr.eval(row);
 
-                if value.as_str().is_none() {
+                if value.as_text().is_none() {
                     return Value::Null;
                 }
 
@@ -362,7 +554,7 @@ impl Node<'_> {
             Node::Substring(e, from, take) => {
                 let value = e.eval(row);
 
-                if value.as_str().is_none() {
+                if value.as_text().is_none() {
                     return Value::Null;
                 }
 
@@ -439,8 +631,8 @@ fn like_values(val: &Value, pat: &Value, negated: bool, escape: Option<char>) ->
         return Value::Null;
     }
 
-    match (val, pat) {
-        (Value::Str(s), Value::Str(p)) => Value::Bool(like_match_str(s, p, escape) != negated),
+    match (val.as_text(), pat.as_text()) {
+        (Some(s), Some(p)) => Value::Bool(LikePattern::new(&p, escape).matches(&s) != negated),
         _ => Value::Bool(false),
     }
 }
@@ -450,9 +642,9 @@ fn rlike_values(val: &Value, pat: &Value, negated: bool) -> Value {
         return Value::Null;
     }
 
-    match (val, pat) {
-        (Value::Str(s), Value::Str(p)) => {
-            Value::Bool(compile_regex(p).is_some_and(|re| re.is_match(s)) != negated)
+    match (val.as_text(), pat.as_text()) {
+        (Some(s), Some(p)) => {
+            Value::Bool(compile_regex(&p).is_some_and(|re| re.is_match(&s)) != negated)
         }
         _ => Value::Bool(false),
     }
@@ -475,15 +667,15 @@ fn trim_value(
     what: Option<Value>,
     characters: Option<Vec<Value>>,
 ) -> Value {
-    let Some(s) = v.as_str() else {
+    let Some(s) = v.as_text() else {
         return Value::Null;
     };
     let chars: Vec<char> = if let Some(w) = what {
-        w.as_str().map(|s| s.chars().collect()).unwrap_or_default()
+        w.as_text().map(|s| s.chars().collect()).unwrap_or_default()
     } else if let Some(cs) = characters {
         cs.iter()
-            .filter_map(Value::as_str)
-            .flat_map(str::chars)
+            .filter_map(Value::as_text)
+            .flat_map(|s| s.chars().collect::<Vec<_>>())
             .collect()
     } else {
         vec![' ', '\t', '\n', '\r']
@@ -498,52 +690,71 @@ fn trim_value(
 }
 
 fn substring_value(v: &Value, from: Option<Value>, take: Option<Value>) -> Value {
-    let Some(s) = v.as_str() else {
+    let Some(s) = v.as_text() else {
         return Value::Null;
     };
-    let chars: Vec<char> = s.chars().collect();
-    let len = chars.len() as i64;
-    let start_1based = from.map_or(1, |v| v.as_i64().unwrap_or(1));
-    let take = take.map(|v| v.as_i64().unwrap_or(len));
     // 1-based; a start before 1 consumes from the length.
-    let start_0based = (start_1based - 1).max(0) as usize;
-    let end_0based = match take {
-        Some(n) => {
-            let end = start_1based - 1 + n.max(0);
-            end.clamp(0, len) as usize
-        }
-        None => len as usize,
-    };
-    if start_0based >= chars.len() || end_0based <= start_0based {
-        return Value::str(String::new());
-    }
+    let start = from
+        .map_or(1, |v| v.as_i64().unwrap_or(1))
+        .saturating_sub(1);
+    let end = take
+        .and_then(|v| v.as_i64())
+        .map_or(i64::MAX, |n| start.saturating_add(n.max(0)));
+    let (start, end) = (start.max(0) as usize, end.max(0) as usize);
+    let tail = &s[char_offset(&s, start)..];
 
-    Value::str(chars[start_0based..end_0based].iter().collect::<String>())
+    Value::str(&tail[..char_offset(tail, end.saturating_sub(start))])
+}
+
+/// The byte offset of the `n`th character, or the length of `s` if shorter.
+fn char_offset(s: &str, n: usize) -> usize {
+    s.char_indices().nth(n).map_or(s.len(), |(at, _)| at)
+}
+
+/// `s` with `take` characters from `from` (1-based) replaced by `what`; as many
+/// as `what` has by default.
+fn overlay_value(s: &Value, what: &Value, from: &Value, take: Option<Value>) -> Value {
+    let (Some(text), Some(what), Some(from)) = (s.as_text(), what.as_text(), from.as_i64()) else {
+        return Value::Null;
+    };
+    let take = match take {
+        Some(take) => take.as_i64(),
+        None => Some(what.chars().count() as i64),
+    };
+    let Some(take) = take else {
+        return Value::Null;
+    };
+    let start = from.saturating_sub(1);
+    let end = start.saturating_add(take.max(0));
+    let offset = |n: i64| char_offset(&text, n.max(0) as usize);
+    let parts = [&text[..offset(start)], &what, &text[offset(end)..]];
+
+    join_within_limit(parts.map(str::to_string), "").map_or(Value::Null, Value::str)
+}
+
+/// `n` shifted left by `by` bits, or right if negative, as in SQLite.
+fn shift_left(n: i64, by: i64) -> i64 {
+    match by {
+        0..=63 => n << by,
+        64.. => 0,
+        -63..=-1 => n >> -by,
+        _ => n >> 63,
+    }
 }
 
 fn position_value(needle: &Value, haystack: &Value) -> Value {
-    match (needle.as_str(), haystack.as_str()) {
-        (Some(needle), Some(haystack)) => {
-            let hay_chars: Vec<char> = haystack.chars().collect();
-            let needle_chars: Vec<char> = needle.chars().collect();
-
-            if needle_chars.is_empty() || needle_chars.len() > hay_chars.len() {
-                return Value::Int(0);
-            }
-
-            hay_chars
-                .windows(needle_chars.len())
-                .position(|w| w == needle_chars.as_slice())
-                .map_or(Value::Int(0), |i| Value::Int(i as i64 + 1))
-        }
+    match (needle.as_text(), haystack.as_text()) {
+        (Some(needle), Some(haystack)) if !needle.is_empty() => Value::Int(
+            haystack
+                .find(&*needle)
+                .map_or(0, |at| haystack[..at].chars().count() as i64 + 1),
+        ),
+        (Some(_), Some(_)) => Value::Int(0),
         _ => Value::Null,
     }
 }
 
 fn ceil_floor_value(v: &Value, field: &CeilFloorKind, is_ceil: bool) -> Value {
-    let Some(n) = v.as_f64() else {
-        return Value::Null;
-    };
     let scale = match field {
         CeilFloorKind::Scale(v) => match &v.value {
             SqlValue::Number(s, _) => s.parse::<i32>().unwrap_or(0),
@@ -553,49 +764,19 @@ fn ceil_floor_value(v: &Value, field: &CeilFloorKind, is_ceil: bool) -> Value {
         // Date-truncation forms (`CEIL(x TO DAY)`) need calendar data we don't track.
         _ => return Value::Null,
     };
-    let factor = 10f64.powi(scale);
-    let scaled = n * factor;
-    let rounded = if is_ceil {
-        scaled.ceil()
-    } else {
-        scaled.floor()
-    };
-    let result = rounded / factor;
-
-    if scale <= 0 && result.fract() == 0.0 {
-        Value::Int(result as i64)
-    } else {
-        Value::Float(result)
-    }
+    round_to_scale(
+        v,
+        i64::from(scale),
+        if is_ceil { f64::ceil } else { f64::floor },
+    )
 }
 
 /// A non-short-circuiting binary operator applied to evaluated operands.
 fn binary_values(op: &BinaryOperator, l: Value, r: Value) -> Value {
-    if (l.is_null() || r.is_null())
-        && matches!(
-            op,
-            BinaryOperator::Eq
-                | BinaryOperator::NotEq
-                | BinaryOperator::Lt
-                | BinaryOperator::LtEq
-                | BinaryOperator::Gt
-                | BinaryOperator::GtEq
-        )
-    {
-        return Value::Null;
-    }
-    let cmp = |f: fn(std::cmp::Ordering) -> bool| Value::Bool(l.cmp_val(&r).is_some_and(f));
-
     match op {
-        BinaryOperator::Eq => Value::Bool(l.sql_eq(&r)),
-        BinaryOperator::NotEq => Value::Bool(!l.sql_eq(&r)),
-        BinaryOperator::Lt => cmp(std::cmp::Ordering::is_lt),
-        BinaryOperator::LtEq => cmp(std::cmp::Ordering::is_le),
-        BinaryOperator::Gt => cmp(std::cmp::Ordering::is_gt),
-        BinaryOperator::GtEq => cmp(std::cmp::Ordering::is_ge),
-        BinaryOperator::Plus => arith_op(l, r, |a, b| a + b, |a, b| a + b),
-        BinaryOperator::Minus => arith_op(l, r, |a, b| a - b, |a, b| a - b),
-        BinaryOperator::Multiply => arith_op(l, r, |a, b| a * b, |a, b| a * b),
+        BinaryOperator::Plus => arith_op(l, r, i64::checked_add, |a, b| a + b),
+        BinaryOperator::Minus => arith_op(l, r, i64::checked_sub, |a, b| a - b),
+        BinaryOperator::Multiply => arith_op(l, r, i64::checked_mul, |a, b| a * b),
         BinaryOperator::Modulo => match (numeric(l), numeric(r)) {
             (Value::Int(a), Value::Int(b)) if b != 0 => Value::Int(a.wrapping_rem(b)),
             (l, r) => match (l.as_f64(), r.as_f64()) {
@@ -607,17 +788,42 @@ fn binary_values(op: &BinaryOperator, l: Value, r: Value) -> Value {
             let (l, r) = (numeric(l), numeric(r));
 
             match (&l, &r) {
-                (Value::Int(a), Value::Int(b)) if *b != 0 => Value::Int(a / b),
+                (Value::Int(a), Value::Int(b)) if *b != 0 => a
+                    .checked_div(*b)
+                    .map_or(Value::Float(*a as f64 / *b as f64), Value::Int),
                 _ => match (l.as_f64(), r.as_f64()) {
                     (Some(a), Some(b)) if b != 0.0 => Value::Float(a / b),
                     _ => Value::Null,
                 },
             }
         }
+        BinaryOperator::PGRegexMatch => rlike_values(&l, &r, false),
+        BinaryOperator::PGRegexNotMatch => rlike_values(&l, &r, true),
+        BinaryOperator::PGRegexIMatch | BinaryOperator::PGRegexNotIMatch => {
+            let pattern = r
+                .as_text()
+                .map_or(Value::Null, |p| Value::str(format!("(?i){p}")));
+            rlike_values(&l, &pattern, matches!(op, BinaryOperator::PGRegexNotIMatch))
+        }
+        BinaryOperator::BitwiseAnd
+        | BinaryOperator::BitwiseOr
+        | BinaryOperator::PGBitwiseShiftLeft
+        | BinaryOperator::PGBitwiseShiftRight => match (numeric(l), numeric(r)) {
+            (Value::Int(a), Value::Int(b)) => Value::Int(match op {
+                BinaryOperator::BitwiseAnd => a & b,
+                BinaryOperator::BitwiseOr => a | b,
+                BinaryOperator::PGBitwiseShiftLeft => shift_left(a, b),
+                _ => shift_left(a, b.saturating_neg()),
+            }),
+            _ => Value::Null,
+        },
         BinaryOperator::Arrow | BinaryOperator::LongArrow => {
             json_arrow(&l, &r, matches!(op, BinaryOperator::LongArrow))
         }
-        BinaryOperator::StringConcat => Value::str(format!("{}{}", l.display(), r.display())),
+        BinaryOperator::StringConcat if l.is_null() || r.is_null() => Value::Null,
+        BinaryOperator::StringConcat => {
+            join_within_limit([l.display(), r.display()], "").map_or(Value::Null, Value::str)
+        }
         _ => Value::Null,
     }
 }
@@ -633,7 +839,16 @@ fn eval_cast(v: Value, ty: &DataType) -> Value {
         | DataType::Integer(_)
         | DataType::BigInt(_)
         | DataType::SmallInt(_)
-        | DataType::TinyInt(_) => match int_cast_operand(v) {
+        | DataType::TinyInt(_)
+        | DataType::MediumInt(_)
+        | DataType::Int2(_)
+        | DataType::Int4(_)
+        | DataType::Int8(_)
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::Signed
+        | DataType::SignedInteger => match int_cast_operand(v) {
             Value::Int(i) => Value::Int(i),
             Value::Float(f) => match float_to_i64(f) {
                 Some(i) => Value::Int(i),
@@ -642,21 +857,48 @@ fn eval_cast(v: Value, ty: &DataType) -> Value {
             Value::Bool(b) => Value::Int(i64::from(b)),
             _ => Value::Null,
         },
-        DataType::Float(_) | DataType::Real | DataType::Double(_) | DataType::DoublePrecision => {
-            match numeric(v) {
-                Value::Int(i) => Value::Float(i as f64),
-                f @ Value::Float(_) => f,
-                _ => Value::Null,
-            }
+        DataType::Float(_)
+        | DataType::Float4
+        | DataType::Float8
+        | DataType::Float32
+        | DataType::Float64
+        | DataType::Real
+        | DataType::Double(_)
+        | DataType::DoublePrecision => match numeric(v) {
+            Value::Int(i) => Value::Float(i as f64),
+            f @ Value::Float(_) => f,
+            _ => Value::Null,
+        },
+        DataType::Numeric(info) | DataType::Decimal(info) | DataType::Dec(info) => {
+            let (precision, scale) = match info {
+                ExactNumberInfo::None => {
+                    return match numeric(v) {
+                        n @ (Value::Int(_) | Value::Float(_)) => n,
+                        _ => Value::Null,
+                    };
+                }
+                ExactNumberInfo::Precision(precision) => (*precision, 0),
+                ExactNumberInfo::PrecisionAndScale(precision, scale) => (*precision, *scale),
+            };
+
+            cast_decimal(&v, precision, scale)
         }
+        DataType::Date => v.as_str().map_or(Value::Null, eval_date),
+        DataType::Timestamp(precision, _) | DataType::Datetime(precision) => v
+            .as_str()
+            .map_or(Value::Null, |s| cast_datetime(s, *precision)),
         DataType::Text
         | DataType::String(_)
         | DataType::Varchar(_)
         | DataType::Char(_)
+        | DataType::Character(_)
+        | DataType::CharacterVarying(_)
+        | DataType::Nvarchar(_)
         | DataType::CharVarying(_) => Value::str(v.display()),
         DataType::Boolean | DataType::Bool => match &v {
             Value::Bool(_) => v,
             Value::Int(i) => Value::Bool(*i != 0),
+            Value::Float(f) if !f.is_nan() => Value::Bool(*f != 0.0),
             Value::Str(s) => match s.trim().to_ascii_lowercase().as_str() {
                 "true" | "t" | "1" => Value::Bool(true),
                 "false" | "f" | "0" => Value::Bool(false),
@@ -668,19 +910,12 @@ fn eval_cast(v: Value, ty: &DataType) -> Value {
     }
 }
 
-/// Truncates toward zero; `None` for non-finite or outside `[-2^63, 2^63)`.
-fn float_to_i64(f: f64) -> Option<i64> {
-    let t = f.trunc();
-    (t.is_finite() && (-9223372036854775808.0..9223372036854775808.0).contains(&t))
-        .then_some(t as i64)
-}
-
 /// `-v`; `-i64::MIN` has no integer form, so it becomes a float.
 fn negate(v: Value) -> Value {
     match numeric(v) {
         Value::Int(n) => n
             .checked_neg()
-            .map_or_else(|| Value::Float(-(n as f64)), Value::Int),
+            .map_or(Value::Float(-(n as f64)), Value::Int),
         Value::Float(f) => Value::Float(-f),
         _ => Value::Null,
     }
@@ -704,13 +939,16 @@ fn is_integer_text(s: &str) -> bool {
 fn arith_op(
     lv: Value,
     rv: Value,
-    int_f: impl Fn(i64, i64) -> i64,
+    int_f: impl Fn(i64, i64) -> Option<i64>,
     flt_f: impl Fn(f64, f64) -> f64,
 ) -> Value {
     let (lv, rv) = (numeric(lv), numeric(rv));
 
     match (&lv, &rv) {
-        (Value::Int(a), Value::Int(b)) => Value::Int(int_f(*a, *b)),
+        // A result too big for an integer becomes a float, as in SQLite.
+        (Value::Int(a), Value::Int(b)) => {
+            int_f(*a, *b).map_or_else(|| Value::Float(flt_f(*a as f64, *b as f64)), Value::Int)
+        }
         _ => match (lv.as_f64(), rv.as_f64()) {
             (Some(a), Some(b)) => Value::Float(flt_f(a, b)),
             _ => Value::Null,
@@ -739,23 +977,22 @@ fn first_arg_alias(f: &Function) -> Option<String> {
         .then_some(first)
 }
 
-/// [`call_function`] with `first_arg_alias(f)` already computed (it is only
-/// read for `match`, `score` and `bm25`).
-fn call_function_aliased(f: &Function, alias: Option<&str>, args: &[Value]) -> Value {
-    let name = function_name(f);
-
-    if name.eq_ignore_ascii_case("match") || name.eq_ignore_ascii_case("score") {
-        let _scope = alias
-            .and_then(|alias| QUERY_TABLE_TOKENIZERS.with(|m| m.borrow().get(alias).copied()))
-            .map(TokenizerScope::set);
-        eval_scalar_function(name, args)
-    } else if name.eq_ignore_ascii_case("bm25") {
-        let _scope = alias
-            .and_then(|alias| QUERY_TABLE_BM25.with(|m| m.borrow().get(alias).cloned()))
-            .map(|corpus| Bm25CorpusScope::set(Some(corpus)));
-        eval_scalar_function(name, args)
-    } else {
-        eval_scalar_function(name, args)
+/// Calls `function` with the tokenizer or BM25 corpus of the table `scope` names.
+fn call_scoped(function: ScalarFn, scope: &FuncScope, args: &[Value]) -> Value {
+    match scope {
+        FuncScope::None => function(args),
+        FuncScope::Tokenizer(alias) => {
+            let _scope = QUERY_TABLE_TOKENIZERS
+                .with(|m| m.borrow().get(alias).copied())
+                .map(TokenizerScope::set);
+            function(args)
+        }
+        FuncScope::Bm25(alias) => {
+            let _scope = QUERY_TABLE_BM25
+                .with(|m| m.borrow().get(alias).cloned())
+                .map(|corpus| Bm25CorpusScope::set(Some(corpus)));
+            function(args)
+        }
     }
 }
 
@@ -795,15 +1032,7 @@ fn truth(v: &Value) -> Option<bool> {
     (!v.is_null()).then(|| v.is_truthy())
 }
 
-fn lowercase(v: Value) -> Value {
-    match v {
-        Value::Str(s) => Value::str(s.to_lowercase()),
-        other => other,
-    }
-}
-
-/// The `ESCAPE` character of a `LIKE`, if it names one.
-fn escape_char(escape: &Option<Box<Expr>>) -> Option<char> {
-    let e = escape.as_deref()?;
-    eval_const(e).as_str()?.chars().next()
+/// The character a non-null `ESCAPE` value names; an empty string names none.
+fn escape_char(escape: &Value) -> Option<char> {
+    escape.as_str()?.chars().next()
 }

@@ -6,7 +6,7 @@ use super::engine::SqlEngine;
 use super::limits;
 use super::output::QueryOutput;
 use super::plan::{expr_int_val, expr_str_val};
-use super::rows::{Cell, cell_value, qualify_row};
+use super::rows::{Cell, qualify_row, row_values};
 use super::value::{Row, Value};
 use crate::MqdbError;
 use crate::vector::{HnswParams, normalized, parse_vector_text};
@@ -220,11 +220,13 @@ impl SqlEngine<'_> {
                 ))
             })? as usize;
         let ef = match exprs.get(4) {
-            Some(e) => expr_int_val(e)
-                .filter(|v| (1..=1_000_000).contains(v))
-                .ok_or_else(|| err("vector_search: ef must be a positive integer"))?
-                as usize,
-            None => (k * 8).max(64),
+            Some(e) => Some(
+                expr_int_val(e)
+                    .filter(|v| (1..=1_000_000).contains(v))
+                    .ok_or_else(|| err("vector_search: ef must be a positive integer"))?
+                    as usize,
+            ),
+            None => None,
         };
         if normalized(&query).is_none() {
             return Err(err(
@@ -232,16 +234,31 @@ impl SqlEngine<'_> {
             ));
         }
 
+        self.nearest_rows(&table, &column, &query, k, ef, prefix)
+    }
+
+    /// The `k` rows of `table` nearest to `query` in `column`, plus `score`;
+    /// `ef` defaults to `max(8 * k, 64)`.
+    pub(super) fn nearest_rows(
+        &self,
+        table: &str,
+        column: &str,
+        query: &[f32],
+        k: usize,
+        ef: Option<usize>,
+        prefix: &str,
+    ) -> Result<Vec<Row>, MqdbError> {
+        let ef = ef.unwrap_or_else(|| (k * 8).max(64));
         // Load before the table lock: `INSERT` holds the storage lock while waiting
         // for it.
-        let index = match self.store.find_vector_index(&table, &column) {
+        let index = match self.store.find_vector_index(table, column) {
             Some(name) => self.store.get_vector_index(&name)?.map(|i| (name, i)),
             None => None,
         };
 
         let tables = self.store.custom_tables.read().unwrap();
         let state = tables
-            .get(&table)
+            .get(table)
             .ok_or_else(|| err(format!("vector_search: unknown table '{table}'")))?;
         if state
             .columns
@@ -255,7 +272,7 @@ impl SqlEngine<'_> {
         let col = state
             .columns
             .iter()
-            .position(|c| c.eq_ignore_ascii_case(&column))
+            .position(|c| c.eq_ignore_ascii_case(column))
             .ok_or_else(|| {
                 err(format!(
                     "vector_search: table '{table}' has no column '{column}'"
@@ -271,14 +288,14 @@ impl SqlEngine<'_> {
 
         let hits: Vec<(usize, f32)> = match index {
             Some(index) if index.dim() == query.len() => index
-                .search(&query, k, ef)
+                .search(query, k, ef)
                 .into_iter()
                 .map(|(row, score)| (row as usize, score))
                 .filter(|(row, _)| *row < state.rows.len())
                 .collect(),
             // A query of another length can never match this index.
             Some(_) => Vec::new(),
-            None => exact_search(&state.rows, col, &query, k),
+            None => exact_search(&state.rows, col, query, k),
         };
 
         let mut columns: Vec<String> = state.columns.clone();
@@ -287,7 +304,7 @@ impl SqlEngine<'_> {
         Ok(hits
             .into_iter()
             .map(|(row, score)| {
-                let mut values: Vec<Value> = state.rows[row].iter().map(cell_value).collect();
+                let mut values = row_values(&state.rows[row], &state.types);
                 values.push(Value::Float(f64::from(score)));
                 qualify_row(
                     Row {

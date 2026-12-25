@@ -286,3 +286,44 @@ fn streaming_top_k_matches_full_sort_with_ties_and_offset() {
         assert_eq!(top.rows, want, "limit {limit} offset {offset}");
     }
 }
+
+#[rstest::rstest]
+#[case(
+    "highlight('Error handling for errors', 'error')",
+    "**Error** handling for errors"
+)]
+#[case("highlight('a b a', 'a b', '<', '>')", "<a> <b> <a>")]
+#[case("highlight('x-y', 'y', '__')", "x-__y__")]
+#[case("highlight('nothing here', 'zzz')", "nothing here")]
+#[case("highlight('', 'a')", "")]
+#[case("highlight(NULL, 'a')", "NULL")]
+#[case("highlight('İstanbul city', 'city')", "İstanbul **city**")]
+#[case("snippet('one two three four five', 'four', 9)", "…ree **four** …")]
+#[case("snippet('short text', 'text')", "short **text**")]
+#[case("snippet('abcdefgh', 'zzz', 3)", "abc…")]
+#[case("snippet('abc', 'abc', -1)", "NULL")]
+fn highlight_and_snippet(#[case] expr: &str, #[case] expected: &str) {
+    let store = DocumentStore::new();
+    let out = SqlEngine::new(&store)
+        .unwrap()
+        .execute(&format!("SELECT {expr}"))
+        .unwrap();
+    assert_eq!(out.text_rows()[0][0], expected, "{expr}");
+}
+
+#[test]
+fn highlight_follows_the_store_tokenizer_for_cjk() {
+    let mut store = DocumentStore::new();
+    store
+        .set_tokenizer(crate::indexes::TokenizerKind::Bigram)
+        .unwrap();
+    store.add_str("全文検索の仕組み\n").unwrap();
+    let out = SqlEngine::new(&store)
+        .unwrap()
+        .execute("SELECT highlight(content, '検索') FROM blocks WHERE match(content, '検索')")
+        .unwrap();
+    assert_eq!(
+        out.text_rows(),
+        vec![vec!["全文**検索**の仕組み".to_string()]]
+    );
+}

@@ -1,25 +1,28 @@
 //! Projection, `GROUP BY`, aggregates and `HAVING`.
 
+use super::aggregate_kind::AggKind;
 use super::analysis::ident_value;
 use super::analysis::{validate_expr_columns, value_to_expr};
 use super::compiled::{CompiledExpr, eval_const};
 use super::engine::SqlEngine;
 use super::function::function_name;
+use super::join::in_wildcard;
 use super::limits;
 use super::output::QueryOutput;
 use super::result_ops::{
     SortDir, apply_limit_offset, apply_order_by_exprs, expr_structurally_eq, limit_offset_counts,
+    sorted_order,
 };
 use super::value::eval_sql_value;
 use super::value::numeric;
 use super::value::{Row, Value, ValueKey, row_key, value_key};
 use super::window::HIDDEN_PREFIX;
 use crate::MqdbError;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use sqlparser::ast::{
-    DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
-    GroupByExpr, OrderByExpr, OrderByKind, Query, Select, SelectItem, Visit, VisitMut, Visitor,
-    VisitorMut,
+    Distinct, DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr,
+    FunctionArgumentClause, FunctionArguments, GroupByExpr, OrderByExpr, OrderByKind, Query,
+    Select, SelectItem, SelectItemQualifiedWildcardKind, Visit, VisitMut, Visitor, VisitorMut,
 };
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -30,23 +33,59 @@ pub(super) fn projection_columns(
     first_row: Option<&Row>,
     known_columns: &[String],
 ) -> Vec<String> {
+    let columns: &[String] = first_row.map_or(known_columns, |r| &r.columns);
+    let short = |i: usize| {
+        columns[i]
+            .rsplit('.')
+            .next()
+            .unwrap_or(&columns[i])
+            .to_string()
+    };
+
     if projection.len() == 1 && matches!(projection[0], SelectItem::Wildcard(_)) {
-        let cols: &[String] = first_row.map_or(known_columns, |r| &r.columns);
-        return cols
-            .iter()
-            .filter(|c| !c.starts_with(HIDDEN_PREFIX))
-            .map(|c| c.split('.').next_back().unwrap_or(c).to_string())
+        return wildcard_columns(&projection[0], columns)
+            .map(short)
             .collect();
     }
 
-    projection
-        .iter()
-        .enumerate()
-        .map(|(i, item)| projection_col_name(item, i))
-        .collect()
+    let mut names = Vec::new();
+
+    for (i, item) in projection.iter().enumerate() {
+        match item {
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) if !columns.is_empty() => {
+                names.extend(wildcard_columns(item, columns).map(short));
+            }
+            _ => names.push(projection_col_name(item, i)),
+        }
+    }
+
+    names
 }
 
-fn projection_col_name(item: &SelectItem, idx: usize) -> String {
+fn wildcard_columns<'c>(
+    item: &'c SelectItem,
+    columns: &'c [String],
+) -> impl Iterator<Item = usize> + 'c {
+    let prefix = match item {
+        SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(name), _) => {
+            Some(format!(
+                "{}.",
+                name.0.last().map(ident_value).unwrap_or("").to_lowercase()
+            ))
+        }
+        _ => None,
+    };
+
+    columns.iter().enumerate().filter_map(move |(i, c)| {
+        let shown = match &prefix {
+            Some(p) => c.to_lowercase().starts_with(p),
+            None => !c.starts_with(HIDDEN_PREFIX) && in_wildcard(c),
+        };
+        shown.then_some(i)
+    })
+}
+
+pub(super) fn projection_col_name(item: &SelectItem, idx: usize) -> String {
     match item {
         SelectItem::UnnamedExpr(Expr::Identifier(i)) => i.value.clone(),
         SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => parts
@@ -58,80 +97,46 @@ fn projection_col_name(item: &SelectItem, idx: usize) -> String {
             f.name.0.last().map(ident_value).unwrap_or("").to_string()
         }
         SelectItem::ExprWithAlias { alias, .. } => alias.value.clone(),
-        SelectItem::Wildcard(_) => "*".to_string(),
+        SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => "*".to_string(),
         _ => format!("col{}", idx),
     }
 }
 
 enum ProjItem<'e> {
     Expr(CompiledExpr<'e>),
-    Other(&'e SelectItem),
+    Column(usize),
 }
 
 pub(super) struct Projector<'e> {
-    wildcard_only: bool,
-    // Window results computed for this SELECT live in trailing hidden columns.
-    visible: usize,
     items: Vec<ProjItem<'e>>,
 }
 
 impl<'e> Projector<'e> {
     pub(super) fn new(projection: &'e [SelectItem], columns: &Arc<[String]>) -> Self {
-        Self {
-            visible: columns
-                .iter()
-                .position(|c| c.starts_with(HIDDEN_PREFIX))
-                .unwrap_or(columns.len()),
-            wildcard_only: projection.len() == 1
-                && matches!(projection[0], SelectItem::Wildcard(_)),
-            items: projection
-                .iter()
-                .map(|item| match item {
-                    SelectItem::UnnamedExpr(e)
-                    | SelectItem::ExprWithAlias { expr: e, .. }
-                    | SelectItem::ExprWithAliases { expr: e, .. } => {
-                        ProjItem::Expr(CompiledExpr::new(e, columns))
-                    }
-                    other => ProjItem::Other(other),
-                })
-                .collect(),
+        let mut items = Vec::with_capacity(projection.len());
+
+        for item in projection {
+            match item {
+                SelectItem::UnnamedExpr(e)
+                | SelectItem::ExprWithAlias { expr: e, .. }
+                | SelectItem::ExprWithAliases { expr: e, .. } => {
+                    items.push(ProjItem::Expr(CompiledExpr::new(e, columns)));
+                }
+                SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => {
+                    items.extend(wildcard_columns(item, columns).map(ProjItem::Column));
+                }
+            }
         }
+
+        Self { items }
     }
 
     pub(super) fn project(&self, row: &Row) -> Vec<Value> {
-        if self.wildcard_only {
-            return row.values[..self.visible.min(row.values.len())].to_vec();
-        }
-
         self.items
             .iter()
             .map(|item| match item {
                 ProjItem::Expr(e) => e.eval(row),
-                ProjItem::Other(SelectItem::QualifiedWildcard(kind, _)) => {
-                    let prefix = match kind {
-                        sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(name) => {
-                            name.0.last().map(ident_value).unwrap_or("").to_string()
-                        }
-                        _ => String::new(),
-                    };
-                    let prefix = format!("{prefix}.");
-                    Value::str(
-                        row.columns
-                            .iter()
-                            .zip(row.values.iter())
-                            .filter(|(c, _)| c.starts_with(&prefix))
-                            .map(|(_, v)| v.display())
-                            .collect::<Vec<_>>()
-                            .join(","),
-                    )
-                }
-                ProjItem::Other(_) => Value::str(
-                    row.values
-                        .iter()
-                        .map(Value::display)
-                        .collect::<Vec<_>>()
-                        .join(","),
-                ),
+                ProjItem::Column(i) => row.values.get(*i).cloned().unwrap_or(Value::Null),
             })
             .collect()
     }
@@ -155,7 +160,7 @@ pub(super) fn group_by_of(select: &Select) -> Vec<Expr> {
                 .iter()
                 .filter_map(|item| match item {
                     SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }
-                        if !is_agg_expr(e) && !matches!(e, Expr::Value(_)) =>
+                        if !contains_aggregate(e) && !matches!(e, Expr::Value(_)) =>
                     {
                         Some(e.clone())
                     }
@@ -184,9 +189,17 @@ fn projection_ordinal(expr: &Expr, projection: &[SelectItem]) -> Option<Expr> {
 
 pub(super) fn has_aggregate(projection: &[SelectItem]) -> bool {
     projection.iter().any(|item| match item {
-        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => is_agg_expr(e),
+        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+            contains_aggregate(e)
+        }
         _ => false,
     })
+}
+
+fn contains_aggregate(expr: &Expr) -> bool {
+    let mut calls = Vec::new();
+    collect_aggregates(expr, &mut calls);
+    !calls.is_empty()
 }
 
 fn is_agg_expr(expr: &Expr) -> bool {
@@ -197,10 +210,7 @@ fn is_agg_expr(expr: &Expr) -> bool {
 }
 
 pub(super) fn is_aggregate_name(name: &str) -> bool {
-    matches!(
-        name,
-        "count" | "sum" | "min" | "max" | "avg" | "group_concat" | "string_agg"
-    )
+    AggKind::from_name(name).is_some()
 }
 
 /// Rejects non-aggregate columns not covered by GROUP BY (PostgreSQL-style), instead of silently picking a row.
@@ -244,15 +254,33 @@ fn eval_agg_row(
 
 enum AggArg<'e> {
     Expr(CompiledExpr<'e>),
+    Pair(CompiledExpr<'e>, CompiledExpr<'e>),
     Star,
     Missing,
 }
 
 impl<'e> AggArg<'e> {
     fn new(f: &'e Function, columns: &Arc<[String]>) -> Self {
+        // The values are those of `ORDER BY`; the argument is the fraction.
+        if let [key] = f.within_group.as_slice() {
+            return AggArg::Expr(CompiledExpr::new(&key.expr, columns));
+        }
+
         let FunctionArguments::List(al) = &f.args else {
             return AggArg::Missing;
         };
+        if matches!(agg_kind(f), Some(AggKind::Object | AggKind::Extreme { .. }))
+            && let [
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(key)),
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(value)),
+            ] = al.args.as_slice()
+        {
+            return AggArg::Pair(
+                CompiledExpr::new(key, columns),
+                CompiledExpr::new(value, columns),
+            );
+        }
+
         al.args
             .iter()
             .find_map(|a| match a {
@@ -269,8 +297,77 @@ impl<'e> AggArg<'e> {
         match self {
             AggArg::Expr(e) => e.eval(row),
             AggArg::Star => Value::Int(1),
-            AggArg::Missing => Value::Null,
+            AggArg::Pair(..) | AggArg::Missing => Value::Null,
         }
+    }
+}
+
+pub(super) const PERCENTILE_FRACTION: &str =
+    "percentile_cont() or percentile_disc() needs one constant fraction between 0 and 1";
+
+/// The constant fraction of `percentile_cont(p)`, if within 0 to 1.
+pub(super) fn percentile_fraction(f: &Function) -> Option<f64> {
+    let FunctionArguments::List(list) = &f.args else {
+        return None;
+    };
+    let [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(v)))] = list.args.as_slice() else {
+        return None;
+    };
+    match &v.value {
+        sqlparser::ast::Value::Number(n, _) => n.parse().ok().filter(|p| (0.0..=1.0).contains(p)),
+        _ => None,
+    }
+}
+
+/// The position in `len` sorted values of the first one that reaches `fraction`.
+fn discrete_index(len: usize, fraction: f64) -> usize {
+    ((fraction * len as f64).ceil() as usize)
+        .saturating_sub(1)
+        .min(len - 1)
+}
+
+/// The value at `fraction` of the sorted values, interpolated between two.
+fn percentile_cont(values: &[f64], fraction: f64, desc: bool) -> Value {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+
+    if desc {
+        sorted.reverse();
+    }
+
+    let Some(last) = sorted.len().checked_sub(1) else {
+        return Value::Null;
+    };
+    let at = fraction * last as f64;
+    let (low, high) = (sorted[at.floor() as usize], sorted[at.ceil() as usize]);
+
+    Value::Float(low + (high - low) * at.fract())
+}
+
+/// The first of the sorted values that reaches `fraction`, unchanged.
+fn percentile_disc(values: &[Value], fraction: f64, desc: bool) -> Value {
+    if values.is_empty() {
+        return Value::Null;
+    }
+
+    let mut sorted: Vec<&Value> = values.iter().collect();
+    sorted.sort_by(|a, b| {
+        let order = a.sort_cmp(b);
+        if desc { order.reverse() } else { order }
+    });
+
+    sorted[discrete_index(sorted.len(), fraction)].clone()
+}
+
+fn median(values: &[f64]) -> Value {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let mid = sorted.len() / 2;
+
+    match sorted.len() {
+        0 => Value::Null,
+        n if n % 2 == 1 => Value::Float(sorted[mid]),
+        _ => Value::Float((sorted[mid - 1] + sorted[mid]) / 2.0),
     }
 }
 
@@ -279,46 +376,196 @@ fn empty_f64_sum() -> f64 {
 }
 
 fn cmp_or_equal(a: &Value, b: &Value) -> std::cmp::Ordering {
-    a.cmp_val(b).unwrap_or(std::cmp::Ordering::Equal)
+    match (a, b) {
+        (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
+        _ => a.cmp_val(b).unwrap_or(std::cmp::Ordering::Equal),
+    }
 }
 
 #[derive(Clone)]
 enum Acc {
     Count(i64),
-    CountDistinct(Vec<Value>),
+    // Passes each value to the inner accumulator once.
+    Distinct(FxHashSet<ValueKey>, Box<Acc>),
+    Array(Vec<serde_json::Value>),
+    Object(serde_json::Map<String, serde_json::Value>),
+    Median(Vec<f64>),
+    Percentile {
+        values: Vec<f64>,
+        fraction: f64,
+        desc: bool,
+    },
+    DiscretePercentile {
+        values: Vec<Value>,
+        fraction: f64,
+        desc: bool,
+    },
+    CountIf(i64),
+    // The value of the greatest or least non-`NULL` key so far.
+    Extreme {
+        max: bool,
+        best: Option<(Value, Value)>,
+    },
+    AnyValue(Option<Value>),
+    // Values with their counts, in order of first appearance.
+    Mode(FxHashMap<ValueKey, usize>, Vec<(Value, usize)>),
+    // Welford's running count, mean and sum of squared deviations.
+    Spread {
+        n: usize,
+        mean: f64,
+        m2: f64,
+        sample: bool,
+        sqrt: bool,
+    },
+    Bool {
+        all: bool,
+        value: Option<bool>,
+    },
     Concat(String, String, bool),
     // Float total, plus the exact integer total while every input is an integer.
     Sum(f64, Option<i64>, bool),
     Min(Option<Value>),
     Max(Option<Value>),
     Avg(f64, usize),
-    Null,
+    // Holds back `(ORDER BY keys, argument, second argument)` until all are in.
+    Ordered {
+        dirs: Vec<SortDir>,
+        keys: Vec<Value>,
+        args: Vec<(Value, Option<Value>)>,
+        inner: Box<Acc>,
+    },
+}
+
+/// The `ORDER BY` written inside an aggregate's parentheses.
+fn agg_order_by(f: &Function) -> &[OrderByExpr] {
+    let FunctionArguments::List(list) = &f.args else {
+        return &[];
+    };
+    list.clauses
+        .iter()
+        .find_map(|c| match c {
+            FunctionArgumentClause::OrderBy(exprs) => Some(exprs.as_slice()),
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 impl Acc {
     fn new(f: &Function) -> Self {
-        match function_name(f).to_ascii_lowercase().as_str() {
-            "count" if is_distinct(f) => Acc::CountDistinct(Vec::new()),
-            "count" => Acc::Count(0),
-            "group_concat" | "string_agg" => Acc::Concat(String::new(), agg_separator(f), false),
-            "sum" => Acc::Sum(empty_f64_sum(), Some(0), false),
-            "min" => Acc::Min(None),
-            "max" => Acc::Max(None),
-            "avg" => Acc::Avg(empty_f64_sum(), 0),
-            _ => Acc::Null,
-        }
-    }
+        let kind = agg_kind(f).expect("only aggregate calls get an accumulator");
+        let acc = match kind {
+            AggKind::Count => Acc::Count(0),
+            AggKind::Array => Acc::Array(Vec::new()),
+            AggKind::Object => Acc::Object(serde_json::Map::new()),
+            AggKind::Median => Acc::Median(Vec::new()),
+            AggKind::Percentile { disc } => {
+                let fraction = percentile_fraction(f).expect("checked before execution");
+                let desc = f.within_group.iter().any(|k| SortDir::new(k).is_desc());
 
-    fn needs_arg(&self) -> bool {
-        !matches!(self, Acc::Null)
+                if disc {
+                    Acc::DiscretePercentile {
+                        values: Vec::new(),
+                        fraction,
+                        desc,
+                    }
+                } else {
+                    Acc::Percentile {
+                        values: Vec::new(),
+                        fraction,
+                        desc,
+                    }
+                }
+            }
+            AggKind::CountIf => Acc::CountIf(0),
+            AggKind::Extreme { max } => Acc::Extreme { max, best: None },
+            AggKind::AnyValue => Acc::AnyValue(None),
+            AggKind::Mode => Acc::Mode(FxHashMap::default(), Vec::new()),
+            AggKind::Spread { sample, sqrt } => Acc::Spread {
+                n: 0,
+                mean: 0.0,
+                m2: 0.0,
+                sample,
+                sqrt,
+            },
+            AggKind::Bool { all } => Acc::Bool { all, value: None },
+            AggKind::Concat => Acc::Concat(String::new(), agg_separator(f), false),
+            AggKind::Sum => Acc::Sum(empty_f64_sum(), Some(0), false),
+            AggKind::Min => Acc::Min(None),
+            AggKind::Max => Acc::Max(None),
+            AggKind::Avg => Acc::Avg(empty_f64_sum(), 0),
+        };
+
+        let acc = if is_distinct(f) {
+            Acc::Distinct(FxHashSet::default(), Box::new(acc))
+        } else {
+            acc
+        };
+        let order_by = agg_order_by(f);
+
+        if order_by.is_empty() {
+            acc
+        } else {
+            Acc::Ordered {
+                dirs: order_by.iter().map(SortDir::new).collect(),
+                keys: Vec::new(),
+                args: Vec::new(),
+                inner: Box::new(acc),
+            }
+        }
     }
 
     fn push(&mut self, v: Value) {
         match self {
             Acc::Count(n) => *n += i64::from(!v.is_null()),
-            Acc::CountDistinct(seen) => {
-                if !matches!(v, Value::Null) && !seen.contains(&v) {
-                    seen.push(v);
+            Acc::CountIf(n) => *n += i64::from(v.is_truthy()),
+            Acc::Distinct(seen, inner) => {
+                if seen.insert(value_key(&v)) {
+                    inner.push(v);
+                }
+            }
+            Acc::Array(items) => items.push(v.to_json()),
+            // Takes two arguments, through `push_pair`.
+            Acc::Object(_) => {}
+            Acc::Median(values) | Acc::Percentile { values, .. } => {
+                values.extend(numeric(v).as_f64());
+            }
+            Acc::DiscretePercentile { values, .. } => {
+                if !v.is_null() {
+                    values.push(v);
+                }
+            }
+            // Takes two arguments, through `push_pair`.
+            Acc::Extreme { .. } => {}
+            Acc::AnyValue(seen) => {
+                if seen.is_none() && !v.is_null() {
+                    *seen = Some(v);
+                }
+            }
+            Acc::Mode(index, counts) => {
+                if !v.is_null() {
+                    let at = *index.entry(value_key(&v)).or_insert(counts.len());
+                    match counts.get_mut(at) {
+                        Some((_, n)) => *n += 1,
+                        None => counts.push((v, 1)),
+                    }
+                }
+            }
+            Acc::Spread { n, mean, m2, .. } => {
+                if let Some(x) = numeric(v).as_f64() {
+                    *n += 1;
+                    let delta = x - *mean;
+                    *mean += delta / *n as f64;
+                    *m2 += delta * (x - *mean);
+                }
+            }
+            Acc::Bool { all, value } => {
+                if !v.is_null() {
+                    let truthy = v.is_truthy();
+                    *value = Some(match *value {
+                        Some(seen) if *all => seen && truthy,
+                        Some(seen) => seen || truthy,
+                        None => truthy,
+                    });
                 }
             }
             Acc::Concat(out, sep, any) => {
@@ -364,14 +611,83 @@ impl Acc {
                     *n += 1;
                 }
             }
-            Acc::Null => {}
+            // Fed through `push_ordered`.
+            Acc::Ordered { .. } => {}
+        }
+    }
+
+    /// The two arguments of `json_object_agg(key, value)` or `max_by(value, key)`.
+    /// `NULL` keys are skipped. In an object a later value replaces an earlier one
+    /// of the same key; for `max_by` and `min_by` the first of a tie stays.
+    fn push_pair(&mut self, first: Value, second: Value) {
+        match self {
+            Acc::Extreme { max, best } => {
+                let (value, key) = (first, second);
+                let wins = !key.is_null()
+                    && best.as_ref().is_none_or(|(_, held)| {
+                        let order = cmp_or_equal(&key, held);
+                        if *max { order.is_gt() } else { order.is_lt() }
+                    });
+                if wins {
+                    *best = Some((value, key));
+                }
+            }
+            Acc::Object(map) if !first.is_null() => {
+                map.insert(first.display(), second.to_json());
+            }
+            Acc::Distinct(_, inner) => inner.push_pair(first, second),
+            _ => {}
+        }
+    }
+
+    fn push_ordered(&mut self, sort_keys: Vec<Value>, arg: Value, second: Option<Value>) {
+        if let Acc::Ordered { keys, args, .. } = self {
+            keys.extend(sort_keys);
+            args.push((arg, second));
         }
     }
 
     fn value(&self) -> Value {
         match self {
             Acc::Count(n) => Value::Int(*n),
-            Acc::CountDistinct(seen) => Value::Int(seen.len() as i64),
+            Acc::Distinct(_, inner) => inner.value(),
+            Acc::Array(items) if items.is_empty() => Value::Null,
+            Acc::Array(items) => Value::str(serde_json::Value::from(items.clone()).to_string()),
+            Acc::Object(map) if map.is_empty() => Value::Null,
+            Acc::Object(map) => Value::str(serde_json::Value::from(map.clone()).to_string()),
+            Acc::Median(values) => median(values),
+            Acc::Percentile {
+                values,
+                fraction,
+                desc,
+            } => percentile_cont(values, *fraction, *desc),
+            Acc::DiscretePercentile {
+                values,
+                fraction,
+                desc,
+            } => percentile_disc(values, *fraction, *desc),
+            Acc::CountIf(n) => Value::Int(*n),
+            Acc::Extreme { best, .. } => best.as_ref().map_or(Value::Null, |(v, _)| v.clone()),
+            Acc::AnyValue(seen) => seen.clone().unwrap_or(Value::Null),
+            // `min_by_key` keeps the first of the most frequent.
+            Acc::Mode(_, counts) => counts
+                .iter()
+                .min_by_key(|(_, n)| std::cmp::Reverse(*n))
+                .map_or(Value::Null, |(v, _)| v.clone()),
+            Acc::Spread {
+                n,
+                m2,
+                sample,
+                sqrt,
+                ..
+            } => match n.checked_sub(usize::from(*sample)) {
+                Some(dof) if dof > 0 => {
+                    let variance = *m2 / dof as f64;
+                    Value::Float(if *sqrt { variance.sqrt() } else { variance })
+                }
+                _ => Value::Null,
+            },
+            Acc::Bool { value, .. } => value.map_or(Value::Null, Value::Bool),
             Acc::Concat(out, _, _) => Value::str(out.as_str()),
             Acc::Sum(_, _, false) => Value::Null,
             Acc::Sum(_, Some(i), true) => Value::Int(*i),
@@ -379,7 +695,23 @@ impl Acc {
             Acc::Min(v) | Acc::Max(v) => v.clone().unwrap_or(Value::Null),
             Acc::Avg(_, 0) => Value::Null,
             Acc::Avg(sum, n) => Value::Float(*sum / *n as f64),
-            Acc::Null => Value::Null,
+            Acc::Ordered {
+                dirs,
+                keys,
+                args,
+                inner,
+            } => {
+                let mut acc = inner.clone();
+
+                for i in sorted_order(keys, dirs, args.len(), None) {
+                    match &args[i] {
+                        (key, Some(value)) => acc.push_pair(key.clone(), value.clone()),
+                        (arg, None) => acc.push(arg.clone()),
+                    }
+                }
+
+                acc.value()
+            }
         }
     }
 }
@@ -573,6 +905,15 @@ impl<'q> AggPlan<'q> {
             collect_aggregates(e, &mut specs);
         }
 
+        // Here rather than at parse time, where `$1` is not bound yet.
+        for f in &specs {
+            if matches!(agg_kind(f), Some(AggKind::Percentile { .. }))
+                && percentile_fraction(f).is_none()
+            {
+                return Err(MqdbError::SqlExec(PERCENTILE_FRACTION.into()));
+            }
+        }
+
         Ok(Self {
             select,
             group_by,
@@ -588,6 +929,8 @@ impl<'q> AggPlan<'q> {
             groups: Vec::new(),
             single: FxHashMap::default(),
             multi: FxHashMap::default(),
+            key_buf: Vec::new(),
+            val_buf: Vec::new(),
         };
         if self.group_by.is_empty() {
             agg.groups.push(agg.new_group(Vec::new()));
@@ -605,6 +948,8 @@ struct Group {
 struct Compiled<'p> {
     keys: Vec<CompiledExpr<'p>>,
     args: Vec<AggArg<'p>>,
+    orders: Vec<Vec<CompiledExpr<'p>>>,
+    filters: Vec<Option<CompiledExpr<'p>>>,
 }
 
 /// Folds rows into per-group accumulators without keeping the rows.
@@ -614,6 +959,9 @@ pub(super) struct Aggregator<'p> {
     groups: Vec<Group>,
     single: FxHashMap<ValueKey, usize>,
     multi: FxHashMap<Vec<ValueKey>, usize>,
+    /// Reused by each row's `GROUP BY` of several keys.
+    key_buf: Vec<ValueKey>,
+    val_buf: Vec<Value>,
 }
 
 impl<'p> Aggregator<'p> {
@@ -637,37 +985,107 @@ impl<'p> Aggregator<'p> {
                 .iter()
                 .map(|f| AggArg::new(f, &row.columns))
                 .collect(),
+            orders: plan
+                .specs
+                .iter()
+                .map(|f| {
+                    agg_order_by(f)
+                        .iter()
+                        .map(|o| CompiledExpr::new(&o.expr, &row.columns))
+                        .collect()
+                })
+                .collect(),
+            filters: plan
+                .specs
+                .iter()
+                .map(|f| {
+                    f.filter
+                        .as_deref()
+                        .map(|e| CompiledExpr::new(e, &row.columns))
+                })
+                .collect(),
         });
         let idx = if plan.group_by.is_empty() {
             0
         } else {
-            let key: Vec<Value> = compiled.keys.iter().map(|e| e.eval(row)).collect();
             let next = self.groups.len();
-            let found = if let [k] = key.as_slice() {
-                *self.single.entry(value_key(k)).or_insert(next)
+            // The group's key values are built only for a new group.
+            let (found, key) = if let [k] = compiled.keys.as_slice() {
+                let value = k.eval(row);
+                let found = *self.single.entry(value_key(&value)).or_insert(next);
+                (found, (found == next).then(|| vec![value]))
             } else {
-                *self.multi.entry(row_key(&key)).or_insert(next)
-            };
-            match found {
-                i if i < next => i,
-                _ => {
-                    let g = self.new_group(key);
-                    self.groups.push(g);
-                    self.groups.len() - 1
+                // Evaluated once: a key such as `random()` differs each time.
+                self.val_buf.clear();
+                self.val_buf
+                    .extend(compiled.keys.iter().map(|e| e.eval(row)));
+                self.key_buf.clear();
+                self.key_buf.extend(self.val_buf.iter().map(value_key));
+                match self.multi.get(self.key_buf.as_slice()) {
+                    Some(&found) => (found, None),
+                    None => {
+                        self.multi.insert(self.key_buf.clone(), next);
+                        (next, Some(std::mem::take(&mut self.val_buf)))
+                    }
                 }
+            };
+            if let Some(key) = key {
+                let group = self.new_group(key);
+                self.groups.push(group);
             }
+
+            found
         };
         let compiled = self.compiled.as_ref().expect("compiled above");
         let group = &mut self.groups[idx];
 
-        for (acc, arg) in group.accs.iter_mut().zip(&compiled.args) {
-            let v = if acc.needs_arg() {
-                arg.eval(row)
-            } else {
-                Value::Null
-            };
-            acc.push(v);
+        for (((acc, arg), order), filter) in group
+            .accs
+            .iter_mut()
+            .zip(&compiled.args)
+            .zip(&compiled.orders)
+            .zip(&compiled.filters)
+        {
+            if filter.as_ref().is_some_and(|f| !f.is_truthy(row)) {
+                continue;
+            }
+
+            if !order.is_empty() {
+                let keys = order.iter().map(|e| e.eval(row)).collect();
+                match arg {
+                    AggArg::Pair(key, value) => {
+                        acc.push_ordered(keys, key.eval(row), Some(value.eval(row)));
+                    }
+                    _ => acc.push_ordered(keys, arg.eval(row), None),
+                }
+                continue;
+            }
+
+            if let AggArg::Pair(key, value) = arg {
+                acc.push_pair(key.eval(row), value.eval(row));
+                continue;
+            }
+
+            acc.push(arg.eval(row));
         }
+    }
+
+    /// Counts `rows` at once if every aggregate is a plain `count(*)` with no
+    /// `GROUP BY`; `false`, counting nothing, otherwise.
+    pub(super) fn count_rows(&mut self, rows: usize) -> bool {
+        let countable = self.plan.group_by.is_empty()
+            && !self.plan.specs.is_empty()
+            && self.plan.specs.iter().all(is_count_star);
+
+        if countable {
+            for acc in &mut self.groups[0].accs {
+                if let Acc::Count(n) = acc {
+                    *n += rows as i64;
+                }
+            }
+        }
+
+        countable
     }
 
     pub(super) fn finish(
@@ -758,6 +1176,40 @@ pub(super) fn resolve_order_expr_alias(expr: &Expr, projection: &[SelectItem]) -
     expr.clone()
 }
 
+/// `DISTINCT ON`: the first row, in the current order, of each value of `exprs`.
+fn keep_first_per_key(rows: &mut Vec<Row>, exprs: &[Expr]) {
+    let Some(first) = rows.first() else {
+        return;
+    };
+    let columns = Arc::clone(&first.columns);
+    let compiled: Vec<CompiledExpr> = exprs
+        .iter()
+        .map(|e| CompiledExpr::new(e, &columns))
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    rows.retain(|row| {
+        let key: Vec<Value> = compiled.iter().map(|c| c.eval(row)).collect();
+        seen.insert(row_key(&key))
+    });
+}
+
+/// `count(*)`, with no `DISTINCT`, `FILTER` or ordering.
+fn is_count_star(f: &Function) -> bool {
+    agg_kind(f) == Some(AggKind::Count)
+        && f.filter.is_none()
+        && !is_distinct(f)
+        && agg_order_by(f).is_empty()
+        && matches!(
+            &f.args,
+            FunctionArguments::List(al) if al.clauses.is_empty()
+                && matches!(al.args.as_slice(), [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)])
+        )
+}
+
+pub(super) fn agg_kind(f: &Function) -> Option<AggKind> {
+    AggKind::from_name(&function_name(f).to_ascii_lowercase())
+}
+
 fn is_distinct(f: &Function) -> bool {
     matches!(
         &f.args,
@@ -801,7 +1253,11 @@ impl<'a> SqlEngine<'a> {
 
         let columns = projection_columns(&select.projection, rows.first(), known_columns);
         let mut rows = rows;
-        let distinct = select.distinct.is_some();
+        let distinct_on = match &select.distinct {
+            Some(Distinct::On(exprs)) => exprs.as_slice(),
+            _ => &[],
+        };
+        let distinct = select.distinct.is_some() && distinct_on.is_empty();
         let (skip, take) = limit_offset_counts(limit, offset);
 
         // A plain identifier may name a SELECT alias.
@@ -821,8 +1277,25 @@ impl<'a> SqlEngine<'a> {
                 }
             }
 
-            let keep = take.filter(|_| !distinct).map(|t| t.saturating_add(skip));
+            // Rows that `DISTINCT` will drop must not count towards the limit.
+            let keep = take
+                .filter(|_| select.distinct.is_none())
+                .map(|t| t.saturating_add(skip));
             apply_order_by_exprs(&mut rows, &resolved, keep);
+        }
+
+        if !distinct_on.is_empty() {
+            let resolved: Vec<Expr> = distinct_on
+                .iter()
+                .map(|e| resolve_order_expr_alias(e, &select.projection))
+                .collect();
+            if !known_columns.is_empty() {
+                for e in &resolved {
+                    validate_expr_columns(e, known_columns)?;
+                }
+            }
+
+            keep_first_per_key(&mut rows, &resolved);
         }
 
         let project = |rows: Vec<Row>| -> Vec<Vec<Value>> {

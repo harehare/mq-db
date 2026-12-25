@@ -7,9 +7,9 @@ use super::limits;
 use super::output::QueryOutput;
 use crate::MqdbError;
 use crate::block::BlockType;
-use crate::document::ZoneMaps;
+use crate::document::Document;
 use crate::indexes::{IndexHint, tokenize};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use sqlparser::ast::{
     BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, InTarget, TableFactor,
     TableWithJoins, Value as SqlValue,
@@ -71,79 +71,136 @@ pub(super) fn find_equi_join_exprs<'a>(
     None
 }
 
-/// Whether a document can be skipped without reading its blocks. Skips are
-/// never rechecked, so `true` only when no block can match.
-pub(super) fn zone_map_skip(zone_maps: &ZoneMaps, where_expr: &Expr) -> bool {
-    let mut eq_block_type: Option<BlockType> = None;
-    let mut eq_content: Option<String> = None;
-    let mut eq_lang: Option<String> = None;
-    let mut eq_depth: Option<u8> = None;
+/// The conjuncts of a `WHERE` that can rule out a document without reading its
+/// blocks, parsed once per scan.
+#[derive(Default)]
+pub(super) struct ZoneFilter {
+    block_type: Option<BlockType>,
+    content: Option<String>,
+    lang: Option<String>,
+    depth: Option<u8>,
+    ids: Option<FxHashSet<i64>>,
+}
 
-    for conjunct in flatten_and_conjuncts(where_expr) {
-        let Expr::BinaryOp {
+impl ZoneFilter {
+    /// `id_column` is the column holding the document id in the scanned table.
+    pub(super) fn new(where_expr: Option<&Expr>, id_column: &str) -> Self {
+        let mut filter = Self::default();
+
+        for conjunct in where_expr.map(flatten_and_conjuncts).unwrap_or_default() {
+            if let Some(ids) = document_ids(conjunct, id_column) {
+                filter.ids = Some(match filter.ids.take() {
+                    Some(held) => held.intersection(&ids).copied().collect(),
+                    None => ids,
+                });
+                continue;
+            }
+
+            let Expr::BinaryOp {
+                left,
+                op: BinaryOperator::Eq,
+                right,
+            } = conjunct
+            else {
+                continue;
+            };
+            let col = expr_col_name(left).or_else(|| expr_col_name(right));
+            let val = expr_str_val(right).or_else(|| expr_str_val(left));
+            let int_val = expr_int_val(right).or_else(|| expr_int_val(left));
+
+            match col.as_deref() {
+                Some("block_type") => {
+                    if let Some(bt) = val.as_deref().and_then(BlockType::from_str) {
+                        filter.block_type = Some(bt);
+                    }
+                }
+                Some("content") => filter.content = val,
+                // lang = '' matches non-code blocks, which code_languages doesn't cover.
+                Some("lang") => {
+                    if let Some(s) = val.filter(|s| !s.is_empty()) {
+                        filter.lang = Some(s);
+                    }
+                }
+                // depth = 0 matches non-headings, which max_heading_depth doesn't cover.
+                Some("depth") => {
+                    if let Some(n) = int_val.and_then(|n| u8::try_from(n).ok())
+                        && n > 0
+                    {
+                        filter.depth = Some(n);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        filter
+    }
+
+    /// Whether the document id alone rules `doc` out.
+    pub(super) fn skips_id(&self, doc: &Document) -> bool {
+        self.ids
+            .as_ref()
+            .is_some_and(|ids| !ids.contains(&i64::from(doc.id.get())))
+    }
+
+    /// Whether `doc` can be skipped without reading its blocks. Skips are never
+    /// rechecked, so `true` only when no block can match.
+    pub(super) fn skips(&self, doc: &Document) -> bool {
+        let zone_maps = &doc.zone_maps;
+
+        if self.skips_id(doc) {
+            return true;
+        }
+        if let Some(lang) = &self.lang
+            && !zone_maps.code_languages.contains(lang)
+        {
+            return true;
+        }
+        if let Some(depth) = self.depth
+            && depth > zone_maps.max_heading_depth
+        {
+            return true;
+        }
+
+        // `content` alone could match a non-heading block.
+        self.block_type == Some(BlockType::Heading)
+            && self.content.as_ref().is_some_and(|content| {
+                !zone_maps
+                    .heading_contents
+                    .iter()
+                    .any(|h| h.eq_ignore_ascii_case(content))
+            })
+    }
+}
+
+/// The ids `id_column = n` or `id_column IN (n, ...)` allows; `None` for any
+/// other shape, including text that would compare equal to a number.
+pub(super) fn document_ids(conjunct: &Expr, id_column: &str) -> Option<FxHashSet<i64>> {
+    let is_id = |e: &Expr| expr_col_name(e).as_deref() == Some(id_column);
+
+    match conjunct {
+        Expr::BinaryOp {
             left,
             op: BinaryOperator::Eq,
             right,
-        } = conjunct
-        else {
-            continue;
-        };
-        let col = expr_col_name(left).or_else(|| expr_col_name(right));
-        let val = expr_str_val(right).or_else(|| expr_str_val(left));
-        let int_val = expr_int_val(right).or_else(|| expr_int_val(left));
-
-        match col.as_deref() {
-            Some("block_type") => {
-                if let Some(s) = val.as_deref()
-                    && let Some(bt) = BlockType::from_str(s)
-                {
-                    eq_block_type = Some(bt);
-                }
-            }
-            Some("content") => eq_content = val,
-            // lang = '' matches non-code blocks, which code_languages doesn't cover.
-            Some("lang") => {
-                if let Some(s) = val
-                    && !s.is_empty()
-                {
-                    eq_lang = Some(s);
-                }
-            }
-            // depth = 0 matches non-headings, which max_heading_depth doesn't cover.
-            Some("depth") => {
-                if let Some(n) = int_val
-                    && let Ok(n) = u8::try_from(n)
-                    && n > 0
-                {
-                    eq_depth = Some(n);
-                }
-            }
-            _ => {}
+        } => {
+            let value = if is_id(left) {
+                right
+            } else if is_id(right) {
+                left
+            } else {
+                return None;
+            };
+            Some(std::iter::once(expr_int_val(value)?).collect())
         }
+        Expr::In {
+            expr,
+            target: InTarget::List(list),
+            negated: false,
+            ..
+        } if is_id(expr) => list.iter().map(expr_int_val).collect(),
+        _ => None,
     }
-
-    if let Some(lang) = &eq_lang
-        && !zone_maps.code_languages.contains(lang)
-    {
-        return true;
-    }
-    if let Some(depth) = eq_depth
-        && depth > zone_maps.max_heading_depth
-    {
-        return true;
-    }
-    // `content` alone could match a non-heading block.
-    if let Some(content) = &eq_content
-        && eq_block_type == Some(BlockType::Heading)
-        && !zone_maps
-            .heading_contents
-            .iter()
-            .any(|h| h.eq_ignore_ascii_case(content))
-    {
-        return true;
-    }
-
-    false
 }
 
 /// Whether `twj` is the real `blocks` table rather than a CTE shadowing it,
@@ -371,11 +428,10 @@ impl<'a> SqlEngine<'a> {
         zone_filter: Option<&Expr>,
     ) -> Result<Vec<u64>, MqdbError> {
         let mut totals = vec![0; hints.len()];
+        let zone = ZoneFilter::new(zone_filter, "document_id");
         // Documents outside, hints inside: a lazy store reads each one once.
         for (i, doc) in self.store.documents().iter().enumerate() {
-            if let Some(we) = zone_filter
-                && zone_map_skip(&doc.zone_maps, we)
-            {
+            if zone.skips(doc) {
                 continue;
             }
             limits::check()?;

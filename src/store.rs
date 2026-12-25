@@ -21,6 +21,7 @@ pub(crate) struct CustomTableState {
     pub segments: Vec<crate::storage::RowSegment>,
     pub not_null: Vec<usize>,
     pub unique: Vec<Vec<usize>>,
+    pub types: Vec<crate::storage::catalog::ColumnType>,
 }
 
 pub(crate) struct TxSnapshot {
@@ -131,6 +132,7 @@ fn persist_unsaved_table_rows(
             num_rows: state.rows.len() as u32,
             not_null: state.not_null.clone(),
             unique: state.unique.clone(),
+            types: state.types.clone(),
         })
         .collect())
 }
@@ -436,6 +438,7 @@ impl DocumentStore {
                 segments: vec![],
                 not_null: vec![],
                 unique: vec![],
+                types: vec![],
             },
         );
     }

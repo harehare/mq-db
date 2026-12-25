@@ -26,10 +26,12 @@ pub fn find_hits(
          ORDER BY score DESC, path ASC \
          LIMIT {limit}"
     );
-    let out = SqlEngine::new(store)?.execute(&sql)?;
-    Ok(out
-        .text_rows()
-        .into_iter()
+    Ok(hits_from(SqlEngine::new(store)?.execute(&sql)?.text_rows()))
+}
+
+/// Reads `path, block_type, content, score` rows.
+pub(crate) fn hits_from(rows: Vec<Vec<String>>) -> Vec<FindHit> {
+    rows.into_iter()
         .filter_map(|row| {
             let [path, block_type, content, score] = <[String; 4]>::try_from(row).ok()?;
             Some(FindHit {
@@ -39,7 +41,7 @@ pub fn find_hits(
                 score: score.parse().unwrap_or(0.0),
             })
         })
-        .collect())
+        .collect()
 }
 
 /// A `window`-char snippet of `content` centred on the first match of a
@@ -83,6 +85,16 @@ pub fn snippet(content: &str, query: &str, window: usize) -> (String, Vec<(usize
     ranges.sort_unstable();
     merge_overlapping(&mut ranges);
 
+    window_around(&chars, ranges, window)
+}
+
+/// Cuts `window` chars of `chars` around the first of `ranges`, adding `…` where
+/// text was dropped, and returns the ranges shifted into the result.
+pub(crate) fn window_around(
+    chars: &[char],
+    ranges: Vec<(usize, usize)>,
+    window: usize,
+) -> (String, Vec<(usize, usize)>) {
     let center = ranges.first().map_or(0, |&(s, _)| s);
     let half = window / 2;
     let win_start = center
@@ -128,7 +140,7 @@ fn char_positions(haystack: &[char], needle: &[char]) -> Vec<(usize, usize)> {
 }
 
 /// Merges overlapping or adjacent ranges, sorted by start.
-fn merge_overlapping(ranges: &mut Vec<(usize, usize)>) {
+pub(crate) fn merge_overlapping(ranges: &mut Vec<(usize, usize)>) {
     let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
 
     for &(s, e) in ranges.iter() {

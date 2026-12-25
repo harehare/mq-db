@@ -320,3 +320,22 @@ fn qualified_writes_to_attached_store_are_rejected() {
         .unwrap_err();
     assert!(err.to_string().contains("not supported"));
 }
+
+#[rstest::rstest]
+#[case::wildcard("SELECT 1 NOT IN (SELECT * FROM other.e)", &["true"])]
+#[case::nested("SELECT k FROM (SELECT *, 1 AS x FROM other.e) AS s", &[])]
+fn an_empty_attached_table_keeps_its_columns(#[case] sql: &str, #[case] expected: &[&str]) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("other.mq-db");
+    let mut other = DocumentStore::new();
+    other.execute_sql_mut("CREATE TABLE e (k INTEGER)").unwrap();
+    other.save(&path).unwrap();
+
+    let store = make_store();
+    let engine = SqlEngine::new(&store).unwrap();
+    engine
+        .execute(&format!("ATTACH DATABASE '{}' AS other", path.display()))
+        .unwrap();
+
+    assert_eq!(engine.execute(sql).unwrap().text_rows().concat(), expected);
+}

@@ -263,3 +263,92 @@ fn group_by_a_scalar_function_projects_its_value(#[case] sql: &str) {
         vec![vec!["BASH", "1"], vec!["RUST", "2"]]
     );
 }
+
+#[rstest::rstest]
+#[case("count(*) FILTER (WHERE x > 1)", "3")]
+#[case("sum(x) FILTER (WHERE x > 100)", "NULL")]
+#[case("sum(DISTINCT x)", "6")]
+#[case("avg(DISTINCT x)", "2")]
+#[case("count(DISTINCT x)", "3")]
+#[case("string_agg(DISTINCT x, '-')", "1-2-3")]
+#[case("array_agg(x)", "[1,2,2,3,null]")]
+#[case("array_agg(DISTINCT x) FILTER (WHERE x < 3)", "[1,2]")]
+#[case("array_agg(x) FILTER (WHERE x > 100)", "NULL")]
+#[case("median(x)", "2")]
+#[case("var_pop(x)", "0.5")]
+#[case("round(stddev(x), 4)", "0.8165")]
+#[case("bool_and(x > 0)", "true")]
+#[case("every(x > 1)", "false")]
+#[case("bool_or(x = 3)", "true")]
+fn aggregates(#[case] aggregate: &str, #[case] expected: &str) {
+    let store = DocumentStore::new();
+    let sql = format!("SELECT {aggregate} FROM (VALUES (1), (2), (2), (3), (NULL)) t(x)");
+    let out = SqlEngine::new(&store).unwrap().execute(&sql).unwrap();
+    assert_eq!(out.text_rows()[0][0], expected, "{sql}");
+}
+
+#[rstest::rstest]
+#[case("json_array(1, 'a', NULL, true)", r#"[1,"a",null,true]"#)]
+#[case("json_object('a', 1)", r#"{"a":1}"#)]
+#[case("json(' [1, 2] ')", "[1,2]")]
+#[case("json_valid('{')", "false")]
+#[case("json_type('[]')", "array")]
+#[case("json_array_length('[1,2,3]')", "3")]
+#[case("random() >= 0 AND random() < 1", "true")]
+#[case("octet_length('é')", "2")]
+#[case("starts_with('abc', 'ab')", "true")]
+#[case("ends_with('abc', 'ab')", "false")]
+#[case("cbrt(27)", "3")]
+#[case("round(degrees(atan2(1, 1)))", "45")]
+#[case("round(sin(radians(90)))", "1")]
+fn standard_scalar_functions(#[case] expr: &str, #[case] expected: &str) {
+    let store = DocumentStore::new();
+    let out = SqlEngine::new(&store)
+        .unwrap()
+        .execute(&format!("SELECT {expr}"))
+        .unwrap();
+    assert_eq!(out.text_rows()[0][0], expected, "{expr}");
+}
+
+#[rstest::rstest]
+#[case("count(*) + 1", "4")]
+#[case("round(avg(x), 2)", "1.67")]
+#[case("coalesce(max(x), 9)", "2")]
+#[case("CASE WHEN sum(x) > 4 THEN 'big' ELSE 'small' END", "big")]
+#[case("CAST(min(x) AS TEXT)", "1")]
+fn aggregate_inside_an_expression_returns_one_row(#[case] expr: &str, #[case] expected: &str) {
+    let store = DocumentStore::new();
+    let sql = format!("SELECT {expr} FROM (VALUES (1), (2), (2)) t(x)");
+    let out = SqlEngine::new(&store).unwrap().execute(&sql).unwrap();
+    assert_eq!(out.text_rows(), vec![vec![expected.to_string()]], "{sql}");
+}
+
+#[test]
+fn mq_reused_engine_keeps_no_state_between_calls() {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    let run = |program: &str, content: &str| {
+        engine
+            .execute(&format!("SELECT mq('{program}', '{content}')"))
+            .unwrap()
+            .text_rows()[0][0]
+            .clone()
+    };
+
+    for _ in 0..2 {
+        assert_eq!(run("let x = to_text() | x", "a"), "a");
+        assert_eq!(run("def f(): \"d\"; | f()", "b"), "d");
+        assert_eq!(run("x", "c"), "NULL");
+        assert_eq!(run("f()", "c"), "NULL");
+        assert_eq!(run("to_text(", "c"), "NULL");
+        assert_eq!(run("", "c"), "NULL");
+    }
+
+    // Past the program cap the engine is replaced.
+    for i in 0..100 {
+        assert_eq!(
+            run(&format!("to_text() | add(\"{i}\")"), "n"),
+            format!("n{i}")
+        );
+    }
+}

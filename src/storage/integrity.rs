@@ -441,6 +441,7 @@ mod tests {
             num_rows: 1,
             not_null: vec![],
             unique: vec![],
+            types: vec![],
         };
         storage
             .flush_catalog(&CatalogRef {
@@ -464,6 +465,7 @@ mod tests {
             num_rows,
             not_null: vec![],
             unique: vec![],
+            types: vec![],
         }
     }
 

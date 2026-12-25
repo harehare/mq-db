@@ -37,7 +37,7 @@
 //!
 //! Sections follow in this order. A reader treats a section whose bytes are
 //! missing as empty, so a file written before a section existed still opens;
-//! that is why new sections may only be appended. The last two are written
+//! that is why new sections may only be appended. The last three are written
 //! only when they have content, so other stores stay byte-identical.
 //!
 //! ```text
@@ -52,6 +52,8 @@
 //! constraints:    count u32 | count x (table name: len u16 | utf-8,
 //!                     not_null: columns, unique: group_count u16 | group_count x columns)
 //!     columns = count u16 | count x column u16
+//! column types:   count u32 | count x (table name: len u16 | utf-8,
+//!                     count u16 | count x u8: 0 text, 1 integer, 2 real)
 //! ```
 //!
 //! A page link of 0 means "none": page 0 is the file header, so no chain starts there.
@@ -95,6 +97,17 @@ pub struct CustomTableEntry {
     pub not_null: Vec<usize>,
     /// `UNIQUE` column groups, by position.
     pub unique: Vec<Vec<usize>>,
+    /// Declared types by position; empty when every column is text.
+    pub types: Vec<ColumnType>,
+}
+
+/// How the cells of a custom table column are read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ColumnType {
+    #[default]
+    Text,
+    Integer,
+    Real,
 }
 
 /// A persisted `CREATE VIEW`.
@@ -247,7 +260,11 @@ fn serialize_tail(out: &mut Vec<u8>, catalog: &CatalogRef) {
         .iter()
         .filter(|t| !t.not_null.is_empty() || !t.unique.is_empty())
         .collect();
-    if !vector_indexes.is_empty() || !constrained.is_empty() {
+    let typed: Vec<&CustomTableEntry> = custom_tables
+        .iter()
+        .filter(|t| !t.types.is_empty())
+        .collect();
+    if !vector_indexes.is_empty() || !constrained.is_empty() || !typed.is_empty() {
         out.put_len_u32(vector_indexes.len(), "vector index count");
 
         for vi in vector_indexes {
@@ -260,7 +277,7 @@ fn serialize_tail(out: &mut Vec<u8>, catalog: &CatalogRef) {
         }
     }
 
-    if !constrained.is_empty() {
+    if !constrained.is_empty() || !typed.is_empty() {
         out.put_len_u32(constrained.len(), "constrained table count");
 
         for ct in constrained {
@@ -270,6 +287,23 @@ fn serialize_tail(out: &mut Vec<u8>, catalog: &CatalogRef) {
 
             for group in &ct.unique {
                 encode_columns(out, group);
+            }
+        }
+    }
+
+    if !typed.is_empty() {
+        out.put_len_u32(typed.len(), "typed table count");
+
+        for ct in typed {
+            out.put_str_u16(&ct.name, "table name length");
+            out.put_len_u16(ct.types.len(), "column type count");
+
+            for ty in &ct.types {
+                out.put_u8(match ty {
+                    ColumnType::Text => 0,
+                    ColumnType::Integer => 1,
+                    ColumnType::Real => 2,
+                });
             }
         }
     }
@@ -624,6 +658,7 @@ pub fn read_catalog_segments(
                 num_rows,
                 not_null: vec![],
                 unique: vec![],
+                types: vec![],
             });
         }
 
@@ -713,6 +748,31 @@ pub fn read_catalog_segments(
             for _ in 0..groups {
                 let group = decode_columns(&mut decoder, width)?;
                 table.unique.push(group);
+            }
+        }
+    }
+
+    if decoder.remaining() >= 4 {
+        let count = decoder.read_u32()?;
+
+        for _ in 0..count {
+            let name = decoder.read_str_u16()?;
+            let table = custom_tables
+                .iter_mut()
+                .find(|t| t.name == name)
+                .ok_or_else(|| invalid_data("column types name an unknown table"))?;
+
+            if usize::from(decoder.read_u16()?) != table.columns.len() {
+                return Err(invalid_data("column type count differs from the columns"));
+            }
+
+            for _ in 0..table.columns.len() {
+                table.types.push(match decoder.read_u8()? {
+                    0 => ColumnType::Text,
+                    1 => ColumnType::Integer,
+                    2 => ColumnType::Real,
+                    _ => return Err(invalid_data("unknown column type")),
+                });
             }
         }
     }
@@ -1144,6 +1204,7 @@ mod golden {
                 num_rows: 4,
                 not_null: vec![0],
                 unique: vec![vec![0, 1]],
+                types: vec![],
             }],
             content_hashes: vec![(DocumentId::new(1), 0x0102_0304_0506_0708)],
             views: vec![ViewEntry {

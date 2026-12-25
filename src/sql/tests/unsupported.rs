@@ -1,0 +1,45 @@
+use super::*;
+
+#[rstest::rstest]
+#[case("SELECT no_such_function(1)", "no_such_function()")]
+#[case("SELECT corr(x, x) FROM (VALUES (1)) t(x)", "corr()")]
+#[case("SELECT row_number()", "without OVER")]
+#[case("SELECT median(x) OVER () FROM (VALUES (1)) t(x)", "median()")]
+#[case("SELECT upper('a') FILTER (WHERE true)", "FILTER")]
+#[case("SELECT count(*) FILTER (WHERE true) OVER ()", "FILTER")]
+#[case("SELECT upper(DISTINCT 'a')", "DISTINCT")]
+#[case("SELECT TOP 1 id FROM documents", "TOP")]
+#[case("SELECT id FROM documents FETCH FIRST 1 ROWS ONLY", "FETCH")]
+#[case("SELECT id FROM documents FOR UPDATE", "FOR UPDATE")]
+#[case("SELECT * FROM documents TABLESAMPLE BERNOULLI (1)", "TABLESAMPLE")]
+#[case("SELECT * FROM documents d, LATERAL (SELECT 1) x", "LATERAL")]
+#[case("SELECT * EXCLUDE (id) FROM documents", "after *")]
+#[case("SELECT DATE '2026-01-01'", "expression")]
+#[case("SELECT 1 = ANY(SELECT 1)", "expression")]
+#[case(
+    "SELECT * FROM (SELECT 1 WHERE no_such_function()) t",
+    "no_such_function()"
+)]
+#[case("CREATE VIEW v AS SELECT no_such_function()", "no_such_function()")]
+#[case("CREATE MATERIALIZED VIEW v AS SELECT 1", "MATERIALIZED")]
+#[case("CREATE TEMP TABLE t (a TEXT)", "CREATE TABLE option")]
+#[case("CREATE TABLE t (a TEXT DEFAULT 'x')", "DEFAULT")]
+#[case("CREATE TABLE t (a INT CHECK (a > 0))", "CHECK")]
+#[case("CREATE TABLE t (a TEXT REFERENCES u(id))", "REFERENCES")]
+#[case(
+    "CREATE TABLE t (a TEXT, FOREIGN KEY (a) REFERENCES u(id))",
+    "constraint"
+)]
+#[case("INSERT OR ABORT INTO t VALUES (1)", "INSERT OR")]
+#[case("DROP TABLE t CASCADE", "CASCADE")]
+#[case("ROLLBACK TO SAVEPOINT s", "SAVEPOINT")]
+fn unimplemented_sql_is_an_error(#[case] sql: &str, #[case] expected: &str) {
+    let store = DocumentStore::new();
+    let err = SqlEngine::new(&store)
+        .unwrap()
+        .execute(sql)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("unsupported"), "{sql}: {err}");
+    assert!(err.contains(expected), "{sql}: {err}");
+}

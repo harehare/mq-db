@@ -54,6 +54,7 @@
 //! ```
 
 mod aggregate;
+mod aggregate_kind;
 mod analysis;
 mod cancel;
 mod compiled;
@@ -62,13 +63,17 @@ mod datetime;
 mod ddl;
 mod dml;
 mod engine;
+mod expand;
 mod explain;
 mod external;
 mod fts;
 mod function;
+mod hybrid;
 mod inline_edit;
 mod join;
 pub(crate) mod limits;
+mod links;
+mod memo;
 mod nesting;
 mod output;
 mod parsed;
@@ -85,10 +90,13 @@ mod scalar;
 mod scan;
 mod source_file;
 mod summarize;
+mod supported;
+mod table_function;
 #[cfg(test)]
 mod tests;
 mod text_edit;
 mod transaction;
+mod upsert;
 mod value;
 mod vector_index;
 mod window;

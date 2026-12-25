@@ -1,17 +1,21 @@
 //! DDL, custom-table `INSERT` and metadata statements.
 
 use super::analysis::ident_value;
+use super::dml::{check_constraints, surviving_segments};
 use super::engine::SqlEngine;
 use super::limits;
 use super::output::ok_result;
 use super::output::{QueryOutput, text_cells};
-use super::rows::{Cell, cell_is_missing, cell_text};
+use super::rows::{Cell, cell_is_missing, typed_cell};
+use super::upsert::{self, Fate, Merged, OnClash};
 use super::value::Value;
 use crate::MqdbError;
+use crate::storage::RowSegment;
+use crate::storage::catalog::ColumnType;
 use crate::store::CustomTableState;
 use sqlparser::ast::{
-    ColumnDef, ColumnOption, CreateTable, CreateView, Expr, IndexColumn, Insert, ObjectName,
-    TableConstraint, TableObject,
+    ColumnDef, ColumnOption, CreateTable, CreateView, Expr, IndexColumn, Insert, ObjectName, Query,
+    SelectItem, SetExpr, SqliteOnConflict, TableConstraint, TableFactor, TableObject,
 };
 
 /// Table name for DDL/DML targets, which must be unqualified; writes
@@ -87,7 +91,122 @@ fn table_constraints(
     (not_null, unique)
 }
 
+/// The column types `CREATE TABLE` declares; empty when all are text.
+fn declared_types(columns: &[ColumnDef]) -> Vec<ColumnType> {
+    let types = columns.iter().map(|column| {
+        let name = column.data_type.to_string().to_ascii_uppercase();
+
+        match name.split([' ', '(']).next().unwrap_or("") {
+            "INT" | "INTEGER" | "BIGINT" | "SMALLINT" | "TINYINT" | "MEDIUMINT" | "INT2"
+            | "INT4" | "INT8" => ColumnType::Integer,
+            "REAL" | "FLOAT" | "FLOAT4" | "FLOAT8" | "DOUBLE" | "DECIMAL" | "DEC" | "NUMERIC" => {
+                ColumnType::Real
+            }
+            _ => ColumnType::Text,
+        }
+    });
+
+    typed_or_empty(types.collect())
+}
+
+/// The types of `CREATE TABLE AS`: those `copied` from the source, else numeric
+/// for a column holding only numbers.
+fn result_types(copied: &[Option<ColumnType>], rows: &[Vec<Value>]) -> Vec<ColumnType> {
+    let types = copied.iter().enumerate().map(|(i, copied)| {
+        if let Some(ty) = copied {
+            return *ty;
+        }
+
+        let values = || {
+            rows.iter()
+                .filter_map(|row| row.get(i))
+                .filter(|v| !v.is_null())
+        };
+
+        if values().next().is_none() {
+            ColumnType::Text
+        } else if values().all(|v| matches!(v, Value::Int(_))) {
+            ColumnType::Integer
+        } else if values().all(|v| matches!(v, Value::Int(_) | Value::Float(_))) {
+            ColumnType::Real
+        } else {
+            ColumnType::Text
+        }
+    });
+
+    typed_or_empty(types.collect())
+}
+
+fn typed_or_empty(types: Vec<ColumnType>) -> Vec<ColumnType> {
+    if types.iter().all(|t| *t == ColumnType::Text) {
+        Vec::new()
+    } else {
+        types
+    }
+}
+
 impl<'a> SqlEngine<'a> {
+    /// For each of the `width` columns of `query`, the type of the custom table
+    /// column it copies; `None` for anything computed.
+    fn copied_types(&self, query: &Query, width: usize) -> Vec<Option<ColumnType>> {
+        let unknown = vec![None; width];
+        let SetExpr::Select(select) = query.body.as_ref() else {
+            return unknown;
+        };
+        let [from] = select.from.as_slice() else {
+            return unknown;
+        };
+        let TableFactor::Table {
+            name, args: None, ..
+        } = &from.relation
+        else {
+            return unknown;
+        };
+
+        if query.with.is_some() || !from.joins.is_empty() || name.0.len() != 1 {
+            return unknown;
+        }
+
+        let table = ident_value(&name.0[0]).to_lowercase();
+        let tables = self.store.custom_tables.read().unwrap();
+        let Some(state) = tables.get(&table) else {
+            return unknown;
+        };
+        let type_at = |i: usize| state.types.get(i).copied().unwrap_or_default();
+
+        if let [SelectItem::Wildcard(_)] = select.projection.as_slice()
+            && state.columns.len() == width
+        {
+            return (0..width).map(|i| Some(type_at(i))).collect();
+        }
+
+        if select.projection.len() != width {
+            return unknown;
+        }
+
+        select
+            .projection
+            .iter()
+            .map(|item| {
+                let (SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }) = item
+                else {
+                    return None;
+                };
+                let column = match expr {
+                    Expr::Identifier(i) => &i.value,
+                    Expr::CompoundIdentifier(parts) => &parts.last()?.value,
+                    _ => return None,
+                };
+
+                state
+                    .columns
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(column))
+                    .map(type_at)
+            })
+            .collect()
+    }
+
     /// `DETACH [DATABASE] <alias>`: not parsed generically by `sqlparser`
     /// under `GenericDialect`, so handled here like `DESC`/`SHOW TABLES`.
     pub(super) fn exec_detach(&self, trimmed: &str) -> Result<QueryOutput, MqdbError> {
@@ -140,6 +259,8 @@ impl<'a> SqlEngine<'a> {
                 ("url", "text"),
                 ("text", "text"),
                 ("title", "text"),
+                ("target_document_id", "integer"),
+                ("target_anchor", "text"),
             ]),
             "documents" => Some(vec![
                 ("id", "integer"),
@@ -170,7 +291,15 @@ impl<'a> SqlEngine<'a> {
             let rows = state
                 .columns
                 .iter()
-                .map(|c| vec![Value::str(c.as_str()), Value::str("text")])
+                .enumerate()
+                .map(|(i, c)| {
+                    let ty = match state.types.get(i).copied().unwrap_or_default() {
+                        ColumnType::Text => "text",
+                        ColumnType::Integer => "integer",
+                        ColumnType::Real => "real",
+                    };
+                    vec![Value::str(c.as_str()), Value::str(ty)]
+                })
                 .collect();
             return Ok(QueryOutput {
                 columns: vec!["column".to_string(), "type".to_string()],
@@ -260,10 +389,17 @@ impl<'a> SqlEngine<'a> {
 
             let result = self.exec_query(query)?;
             let n = result.rows.len();
+            let copied = self.copied_types(query, result.columns.len());
+            let types = result_types(&copied, &result.rows);
             let rows: Vec<Vec<Cell>> = result
                 .rows
                 .iter()
-                .map(|r| r.iter().map(cell_text).collect())
+                .map(|r| {
+                    r.iter()
+                        .enumerate()
+                        .map(|(i, v)| typed_cell(v, types.get(i).copied().unwrap_or_default()))
+                        .collect()
+                })
                 .collect();
             limits::commit_point()?;
             self.store.drop_vector_indexes_for_table(&table_name);
@@ -277,6 +413,7 @@ impl<'a> SqlEngine<'a> {
                     segments: vec![],
                     not_null: vec![],
                     unique: vec![],
+                    types,
                 },
             );
             if let Err(err) = self.store.flush_catalog_for(self.session_id) {
@@ -328,6 +465,7 @@ impl<'a> SqlEngine<'a> {
             )));
         }
 
+        let types = declared_types(&ct.columns);
         let (not_null, unique) = table_constraints(&columns, &ct.columns, &ct.constraints);
         limits::commit_point()?;
         self.store.custom_tables.write().unwrap().insert(
@@ -340,6 +478,7 @@ impl<'a> SqlEngine<'a> {
                 segments: vec![],
                 not_null,
                 unique,
+                types,
             },
         );
         if let Err(err) = self.store.flush_catalog_for(self.session_id) {
@@ -563,6 +702,24 @@ impl<'a> SqlEngine<'a> {
             Some(indices?)
         };
 
+        let (clash, columns, unique, types) = {
+            let guard = self.store.custom_tables.read().unwrap();
+            let state = guard
+                .get(&table_name)
+                .ok_or_else(|| MqdbError::SqlExec(format!("unknown table: {table_name}")))?;
+            let clash = OnClash::of(ins, &table_name, &state.columns, &state.unique)?;
+            (
+                clash,
+                state.columns.clone(),
+                state.unique.clone(),
+                state.types.clone(),
+            )
+        };
+        // Checked before anything is written.
+        if let Some(items) = &ins.returning {
+            upsert::returning(items, &table_name, &columns, &types, &[])?;
+        }
+
         let (new_rows, first_new_row) = {
             let mut guard = self.store.custom_tables.write().unwrap();
             let state = guard
@@ -588,18 +745,33 @@ impl<'a> SqlEngine<'a> {
                             )));
                         }
 
-                        row = src_row.iter().map(cell_text).collect();
+                        row = src_row
+                            .iter()
+                            .enumerate()
+                            .map(|(i, v)| typed_cell(v, types.get(i).copied().unwrap_or_default()))
+                            .collect();
                     }
                     Some(idx_map) => {
                         for (dst_idx, &src_idx) in idx_map.iter().enumerate() {
                             if let Some(v) = src_row.get(dst_idx) {
-                                row[src_idx] = cell_text(v);
+                                let ty = types.get(src_idx).copied().unwrap_or_default();
+                                row[src_idx] = typed_cell(v, ty);
                             }
                         }
                     }
                 }
 
                 new_rows.push(row);
+            }
+
+            // SQLite's OR IGNORE also skips these; ON CONFLICT DO NOTHING does not.
+            if matches!(ins.or, Some(SqliteOnConflict::Ignore)) || ins.ignore {
+                new_rows.retain(|row| {
+                    !state
+                        .not_null
+                        .iter()
+                        .any(|&idx| cell_is_missing(row.get(idx)))
+                });
             }
 
             for row in &new_rows {
@@ -615,6 +787,29 @@ impl<'a> SqlEngine<'a> {
                         )));
                     }
                 }
+            }
+
+            if !matches!(clash, OnClash::Fail) {
+                let old_rows = state.rows.clone();
+                let segments = state.segments.clone();
+                drop(guard);
+                let merged = upsert::merge(
+                    &table_name,
+                    &columns,
+                    &types,
+                    &unique,
+                    &old_rows,
+                    new_rows,
+                    &clash,
+                )?;
+                let output = match &ins.returning {
+                    Some(items) => {
+                        upsert::returning(items, &table_name, &columns, &types, &merged.written)?
+                    }
+                    None => upsert::affected(merged.written.len()),
+                };
+                self.store_merged(&table_name, merged, old_rows.len(), &segments)?;
+                return Ok(output);
             }
 
             for group in &state.unique {
@@ -659,32 +854,69 @@ impl<'a> SqlEngine<'a> {
             state.rows.extend(new_rows.iter().cloned());
             (new_rows, first_new_row)
         }; // write lock released before flush
-        let inserted = new_rows.len();
+        let output = match &ins.returning {
+            Some(items) => upsert::returning(items, &table_name, &columns, &types, &new_rows)?,
+            None => upsert::affected(new_rows.len()),
+        };
+        self.persist_appended(&table_name, first_new_row, &new_rows)?;
 
-        if inserted > 0 {
-            // Appended rows only add to what an index describes.
-            self.store
-                .extend_vector_indexes(&table_name, first_new_row, &new_rows);
+        Ok(output)
+    }
+
+    /// Persists rows just appended to `table_name`, undoing them on failure.
+    fn persist_appended(
+        &self,
+        table_name: &str,
+        first_new_row: usize,
+        new_rows: &[Vec<Cell>],
+    ) -> Result<(), MqdbError> {
+        if new_rows.is_empty() {
+            return Ok(());
         }
 
-        // Append only the new rows.
+        // Appended rows only add to what an index describes.
+        self.store
+            .extend_vector_indexes(table_name, first_new_row, new_rows);
+
         if let Err(err) =
             self.store
-                .append_table_rows_to_storage(&table_name, &new_rows, self.session_id)
+                .append_table_rows_to_storage(table_name, new_rows, self.session_id)
         {
-            self.store.rollback_appended_rows(&table_name, inserted);
+            self.store
+                .rollback_appended_rows(table_name, new_rows.len());
             // The index already includes the rows that were just rolled back.
-            self.store.drop_vector_indexes_for_table(&table_name);
+            self.store.drop_vector_indexes_for_table(table_name);
             return Err(err);
         }
-        if inserted > 0 {
-            self.store.note_catalog_mutation(self.session_id);
+
+        self.store.note_catalog_mutation(self.session_id);
+        Ok(())
+    }
+
+    /// Writes the outcome of a conflict clause; the caller holds `catalog_commit`.
+    fn store_merged(
+        &self,
+        table_name: &str,
+        merged: Merged,
+        old_len: usize,
+        segments: &[RowSegment],
+    ) -> Result<(), MqdbError> {
+        if merged.fates.iter().any(|f| *f != Fate::Same) {
+            let segments = surviving_segments(segments, &merged.fates);
+            return self.replace_rows(table_name, merged.rows, segments);
         }
 
-        Ok(QueryOutput {
-            columns: vec!["rows_affected".to_string()],
-            rows: vec![vec![Value::Int(inserted as i64)]],
-        })
+        let new_rows = &merged.rows[old_len..];
+        {
+            let mut guard = self.store.custom_tables.write().unwrap();
+            let state = guard
+                .get_mut(table_name)
+                .ok_or_else(|| MqdbError::SqlExec(format!("unknown table: {table_name}")))?;
+            check_constraints(table_name, state, &merged.rows)?;
+            limits::commit_point()?;
+            state.rows.extend_from_slice(new_rows);
+        }
+        self.persist_appended(table_name, old_len, new_rows)
     }
 
     pub(super) fn exec_drop_tables(

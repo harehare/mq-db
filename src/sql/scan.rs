@@ -1,24 +1,26 @@
 //! Table and view row materialisation with index hints.
 
 use super::analysis::ident_value;
-use super::compiled::CompiledExpr;
 use super::engine::SqlEngine;
-use super::external::resolve_table_function;
+use super::expand::{expand_lateral, expansion_columns, is_expansion};
+use super::external::{resolve_file_function, unknown_table_function};
 use super::join::{
-    combine_into, combine_rows, combined_columns, cross_join, hash_equi_join, into_rows,
-    null_extend_row, null_extended_columns, output_to_rows,
+    EMPTY_SCHEMA, Keep, combined_columns, cross_join, into_rows, merge_using, natural_keys,
+    output_to_rows, predicate_join, using_predicate,
 };
 use super::limits;
+use super::links::{LinkResolver, definitions};
 use super::output::QueryOutput;
 use super::parsed::StatementFacts;
-use super::plan::{find_equi_join_exprs, zone_map_skip};
+use super::plan::ZoneFilter;
 use super::profile;
 use super::pushdown::Pushdown;
 use super::rewrite::fold_constants;
 use super::rows::{
-    BlockRowBuilder, QUERY_COLUMNS, QUERY_NEEDS, block_anchors, cell_value, doc_to_row, link_rows,
-    qualified_block_columns, qualify_row,
+    BlockRowBuilder, LINK_COLUMNS, QUERY_COLUMNS, QUERY_NEEDS, block_anchors, block_links,
+    doc_to_row, qualified_block_columns, qualify_row, row_values,
 };
+use super::table_function::TableFunction;
 use super::value::{Row, Value};
 use crate::MqdbError;
 use crate::indexes::IndexHint;
@@ -60,20 +62,47 @@ impl<'a> SqlEngine<'a> {
             Ok::<_, MqdbError>(rows)
         };
         let mut factor_index = 0;
-        let mut rows = if matches!(from[0].relation, TableFactor::UNNEST { .. }) {
+        EMPTY_SCHEMA.with(|s| s.borrow_mut().take());
+        let mut rows = if is_expansion(&from[0].relation) {
             let unit = Row {
                 columns: Vec::<String>::new().into(),
                 values: vec![],
             };
-            unnest_lateral(vec![unit], &from[0].relation, false, None)?
+            expand_lateral(vec![unit], &from[0].relation, false, None)?
         } else {
             table_rows(0, &from[0].relation, hint, zone_filter)?
         };
-        for join in &from[0].joins {
-            factor_index += 1;
+        let mut columns = match schema_of(&rows) {
+            Some(columns) => columns,
+            None if is_expansion(&from[0].relation) => expansion_columns(&from[0].relation)?,
+            None => self.schema(&from[0].relation),
+        };
+        // Cleared when a side with no rows has no declared columns either.
+        let mut schema_known = !columns.is_empty();
 
-            if matches!(join.relation, TableFactor::UNNEST { .. }) {
-                let (outer, constraint) = match &join.join_operator {
+        // As in SQLite, a comma is a cross join in one left-to-right chain.
+        let comma = JoinOperator::CrossJoin(JoinConstraint::None);
+        let steps = from.iter().enumerate().flat_map(|(i, twj)| {
+            (i > 0)
+                .then_some((&twj.relation, &comma, true))
+                .into_iter()
+                .chain(
+                    twj.joins
+                        .iter()
+                        .map(|j| (&j.relation, &j.join_operator, false)),
+                )
+        });
+        // Where the current comma item's columns begin.
+        let mut item_start = 0;
+
+        for (relation, join_operator, new_item) in steps {
+            factor_index += 1;
+            if new_item {
+                item_start = columns.len();
+            }
+
+            if is_expansion(relation) {
+                let (outer, constraint) = match join_operator {
                     JoinOperator::Join(c) | JoinOperator::Inner(c) | JoinOperator::CrossJoin(c) => {
                         (false, c)
                     }
@@ -82,7 +111,7 @@ impl<'a> SqlEngine<'a> {
                     JoinOperator::OuterApply => (true, &JoinConstraint::None),
                     other => {
                         return Err(MqdbError::SqlExec(format!(
-                            "unsupported join type with UNNEST: {other:?}"
+                            "unsupported join type with UNNEST or json_each: {other:?}"
                         )));
                     }
                 };
@@ -93,105 +122,114 @@ impl<'a> SqlEngine<'a> {
                     JoinConstraint::None => None,
                     _ => {
                         return Err(MqdbError::SqlExec(
-                            "a join with UNNEST supports only ON".into(),
+                            "a join with UNNEST or json_each supports only ON".into(),
                         ));
                     }
                 };
-                rows = unnest_lateral(rows, &join.relation, outer, on.as_ref())?;
+                rows = expand_lateral(rows, relation, outer, on.as_ref())?;
+                columns = combined_columns(&columns, &expansion_columns(relation)?);
                 continue;
             }
 
-            let right = table_rows(factor_index, &join.relation, &IndexHint::FullScan, None)?;
-            let outer = matches!(
-                &join.join_operator,
-                JoinOperator::Left(_) | JoinOperator::LeftOuter(_)
-            );
-            match &join.join_operator {
-                JoinOperator::Inner(JoinConstraint::On(on))
-                | JoinOperator::Join(JoinConstraint::On(on))
-                | JoinOperator::Left(JoinConstraint::On(on))
-                | JoinOperator::LeftOuter(JoinConstraint::On(on)) => {
-                    let resolved = fold_constants(&self.resolve_subqueries(on, None)?);
-                    let left_cols = rows.first().map(|r| r.columns.clone()).unwrap_or_default();
-                    // A pre-filtered table may be empty but still has columns to NULL-extend.
-                    let right_cols = right
-                        .first()
-                        .map(|r| r.columns.clone())
-                        .or_else(|| {
-                            pushdown
-                                .and_then(|p| p.tables.get(factor_index))
-                                .map(|t| t.columns.clone())
-                        })
-                        .unwrap_or_default();
-                    rows = match find_equi_join_exprs(&resolved, &left_cols, &right_cols) {
-                        Some((left_key, right_key)) => hash_equi_join(
-                            rows,
-                            right,
-                            left_key,
-                            right_key,
-                            &resolved,
-                            outer,
-                            &right_cols,
-                        )?,
-                        None => {
-                            let mut combined = Vec::new();
-                            let predicate = CompiledExpr::new(
-                                &resolved,
-                                &combined_columns(&left_cols, &right_cols),
-                            );
-                            let ext = rows.first().map(|l| null_extended_columns(l, &right_cols));
-                            let mut scratch = Row {
-                                columns: combined_columns(&left_cols, &right_cols),
-                                values: Vec::new(),
-                            };
-                            for l in &rows {
-                                let mut matched = false;
-
-                                for r in &right {
-                                    if limits::stop() {
-                                        limits::check()?;
-                                    }
-
-                                    combine_into(&mut scratch, l, r);
-
-                                    if predicate.is_truthy(&scratch) {
-                                        matched = true;
-                                        combined.push(scratch.clone());
-                                        limits::check_rows(combined.len())?;
-                                    }
-                                }
-
-                                if let Some(ext) = ext.as_ref().filter(|_| outer && !matched) {
-                                    combined.push(null_extend_row(l, ext));
-                                    limits::check_rows(combined.len())?;
-                                }
-                            }
-
-                            combined
-                        }
-                    };
+            EMPTY_SCHEMA.with(|s| s.borrow_mut().take());
+            let right = table_rows(factor_index, relation, &IndexHint::FullScan, None)?;
+            // A pre-filtered table may be empty but still has columns to NULL-extend.
+            let right_cols = schema_of(&right)
+                .or_else(|| {
+                    pushdown
+                        .and_then(|p| p.tables.get(factor_index))
+                        .map(|t| Arc::from(t.columns.to_vec()))
+                })
+                .unwrap_or_else(|| self.schema(relation));
+            schema_known &= !right_cols.is_empty();
+            let (keep, constraint) = match join_operator {
+                JoinOperator::Inner(c) | JoinOperator::Join(c) => ((false, false), c),
+                JoinOperator::Left(c) | JoinOperator::LeftOuter(c) => ((true, false), c),
+                JoinOperator::Right(c) | JoinOperator::RightOuter(c) => ((false, true), c),
+                JoinOperator::FullOuter(c) => ((true, true), c),
+                JoinOperator::CrossJoin(c) => ((false, false), c),
+                _ => return Err(MqdbError::SqlExec("unsupported join type".into())),
+            };
+            let keep = Keep {
+                left: keep.0,
+                right: keep.1,
+            };
+            let using = match constraint {
+                JoinConstraint::Using(names) => Some(
+                    names
+                        .iter()
+                        .map(|n| n.0.last().map(ident_value).unwrap_or("").to_string())
+                        .collect(),
+                ),
+                JoinConstraint::Natural => Some(natural_keys(&columns, &right_cols)),
+                JoinConstraint::On(_) | JoinConstraint::None => None,
+                JoinConstraint::UsingAlias(..) => {
+                    return Err(MqdbError::SqlExec("unsupported: USING ... AS".into()));
                 }
-                _ => {
-                    rows = cross_join(rows, right)?;
-                }
+            };
+
+            // An empty side with unknown columns has no key to check, and an
+            // inner join with it has no rows.
+            if using.is_some() && !schema_known && right.is_empty() && !keep.left {
+                rows = Vec::new();
+                continue;
+            }
+
+            if let Some(keys) = using {
+                let keys: Vec<String> = keys;
+                let (predicate, pairs) = using_predicate(&keys, &columns, &right_cols)?;
+                let joined = predicate_join(rows, &columns, right, &right_cols, &predicate, keep)?;
+                (rows, columns, item_start) =
+                    merge_using(joined, &keys, &pairs, &columns, &right_cols, item_start);
+            } else if let JoinConstraint::On(on) = constraint {
+                let on = fold_constants(&self.resolve_subqueries(on, None)?);
+                rows = predicate_join(rows, &columns, right, &right_cols, &on, keep)?;
+                columns = combined_columns(&columns, &right_cols);
+            } else if keep.left || keep.right {
+                return Err(MqdbError::SqlExec("an outer join needs ON or USING".into()));
+            } else {
+                rows = cross_join(rows, right)?;
+                columns = combined_columns(&columns, &right_cols);
             }
         }
 
-        for twj in from.iter().skip(1) {
-            for factor in
-                std::iter::once(&twj.relation).chain(twj.joins.iter().map(|j| &j.relation))
-            {
-                factor_index += 1;
-                rows = if matches!(factor, TableFactor::UNNEST { .. }) {
-                    unnest_lateral(rows, factor, false, None)?
-                } else {
-                    let right = table_rows(factor_index, factor, &IndexHint::FullScan, None)?;
-                    cross_join(rows, right)?
-                };
-            }
-        }
+        // Publishes this FROM's schema, replacing any left by one of its factors.
+        let publish = rows.is_empty() && schema_known;
+        EMPTY_SCHEMA.with(|s| *s.borrow_mut() = publish.then_some(columns));
 
         Ok(rows)
+    }
+
+    fn schema(&self, factor: &TableFactor) -> Arc<[String]> {
+        if let TableFactor::Table {
+            name,
+            alias,
+            args: None,
+            ..
+        } = factor
+            && let Some(ident) = name.0.last()
+        {
+            let table = ident_value(ident).to_lowercase();
+            let prefix = alias.as_ref().map_or(table.as_str(), |a| &a.name.value);
+            let columns = match name.0.iter().rev().nth(1) {
+                None => self.static_columns(&table, prefix),
+                Some(schema) => {
+                    let attached = self.store.attached.read().unwrap();
+                    attached
+                        .get(ident_value(schema).to_lowercase().as_str())
+                        .and_then(|other| SqlEngine::new(other).ok())
+                        .and_then(|other| other.static_columns(&table, prefix))
+                }
+            };
+
+            if let Some(columns) = columns {
+                return columns;
+            }
+        }
+
+        EMPTY_SCHEMA
+            .with(|s| s.borrow_mut().take())
+            .unwrap_or_else(|| Vec::new().into())
     }
 
     fn table_rows_with_hint(
@@ -242,16 +280,24 @@ impl<'a> SqlEngine<'a> {
         if let Some(func_args) = &func_args {
             let prefix = alias.as_deref().unwrap_or(&table_name).to_string();
 
-            if table_name == "vector_search" {
-                return self.vector_search_rows(func_args, &prefix);
+            let Some(function) = TableFunction::from_name(&table_name) else {
+                return Err(unknown_table_function(&table_name));
+            };
+
+            if function.reads_files() {
+                self.check_files_allowed(&table_name)?;
             }
 
-            if table_name == "export_markdown" {
-                return self.export_markdown_rows(func_args, &prefix);
-            }
-
-            self.check_files_allowed(&table_name)?;
-            return resolve_table_function(&table_name, func_args, &prefix);
+            return match function {
+                TableFunction::VectorSearch => self.vector_search_rows(func_args, &prefix),
+                TableFunction::HybridSearch => self.hybrid_search_rows(func_args, &prefix),
+                TableFunction::ExportMarkdown => self.export_markdown_rows(func_args, &prefix),
+                TableFunction::ReadCsv | TableFunction::ReadJson | TableFunction::ReadMarkdown => {
+                    resolve_file_function(function, &table_name, func_args, &prefix)
+                }
+                // Expanded per row before getting here unless schema-qualified.
+                TableFunction::JsonEach => Err(unknown_table_function(&table_name)),
+            };
         }
 
         // `<alias>.<table>` reads an ATTACHed store, without CTE shadowing.
@@ -368,13 +414,14 @@ impl<'a> SqlEngine<'a> {
         let mut builder = BlockRowBuilder::new(Arc::clone(columns));
         let mut row = builder.scratch();
         let mut global_idx: u32 = 0;
+        let zone = ZoneFilter::new(zone_filter, "document_id");
 
         for i in 0..self.store.documents().len() {
             *docs += 1;
             let doc_len = self.store.doc_block_len(i) as u32;
             // Checked before `doc_view`, so a skipped document is never read.
-            if let Some(we) = zone_filter {
-                let skip = zone_map_skip(&self.store.documents()[i].zone_maps, we);
+            if zone_filter.is_some() {
+                let skip = zone.skips(&self.store.documents()[i]);
 
                 if count {
                     stats::ZONE_MAP_CHECKED.fetch_add(1, Relaxed);
@@ -485,19 +532,52 @@ impl<'a> SqlEngine<'a> {
                 self.scan_blocks_counted(&columns, hint, zone_filter, count, sink)?;
             }
             "links" => {
+                let columns: Arc<[String]> = LINK_COLUMNS
+                    .iter()
+                    .map(|c| format!("{prefix}.{c}"))
+                    .collect();
+                let mut resolver = LinkResolver::new(self);
                 let mut global_idx: u32 = 0;
+                let zone = ZoneFilter::new(zone_filter, "document_id");
 
-                for di in 0..self.store.documents().len() {
+                for (di, doc) in self.store.documents().iter().enumerate() {
+                    if zone.skips_id(doc) {
+                        global_idx += self.store.doc_block_len(di) as u32;
+                        continue;
+                    }
+
                     let view = self.doc_view(di)?;
                     let blocks = view.blocks();
+                    let definitions = definitions(blocks);
 
                     for (i, block) in blocks.iter().enumerate() {
                         if limits::stop() {
                             return Ok(true);
                         }
 
-                        for row in link_rows(view.doc().id, block, global_idx + i as u32) {
-                            if sink(&qualify_row(row, prefix)).is_break() {
+                        for [kind, url, text, title] in block_links(block) {
+                            // A reference link names a definition instead of a URL.
+                            let target = if kind.ends_with("ref") {
+                                definitions.get(&url.to_lowercase()).map_or("", |u| u)
+                            } else {
+                                url
+                            };
+                            let (target_id, target_anchor) = resolver.resolve(self, di, target)?;
+                            let row = Row {
+                                columns: Arc::clone(&columns),
+                                values: vec![
+                                    Value::Int(i64::from(view.doc().id.get())),
+                                    Value::Int(i64::from(global_idx) + i as i64),
+                                    Value::str(kind),
+                                    Value::str(url),
+                                    Value::str(text),
+                                    Value::str(title),
+                                    target_id,
+                                    target_anchor,
+                                ],
+                            };
+
+                            if sink(&row).is_break() {
                                 return Ok(true);
                             }
                         }
@@ -507,7 +587,13 @@ impl<'a> SqlEngine<'a> {
                 }
             }
             "documents" => {
+                let zone = ZoneFilter::new(zone_filter, "id");
+
                 for doc in self.store.documents().iter() {
+                    if zone.skips_id(doc) {
+                        continue;
+                    }
+
                     if limits::stop() || sink(&qualify_row(doc_to_row(doc), prefix)).is_break() {
                         break;
                     }
@@ -527,7 +613,7 @@ impl<'a> SqlEngine<'a> {
                     let row = qualify_row(
                         Row {
                             columns: state.columns.clone().into(),
-                            values: row_vals.iter().map(cell_value).collect(),
+                            values: row_values(row_vals, &state.types),
                         },
                         prefix,
                     );
@@ -588,145 +674,6 @@ impl<'a> SqlEngine<'a> {
     }
 }
 
-/// `UNNEST`: one row per array element, shorter arrays padded with NULL.
-/// `outer` keeps a row whose arrays are all empty.
-fn unnest_lateral(
-    rows: Vec<Row>,
-    factor: &TableFactor,
-    outer: bool,
-    on: Option<&Expr>,
-) -> Result<Vec<Row>, MqdbError> {
-    let TableFactor::UNNEST {
-        alias,
-        array_exprs,
-        with_offset,
-        with_ordinality,
-        with_offset_alias,
-    } = factor
-    else {
-        unreachable!("caller checked UNNEST");
-    };
-    let prefix = alias.as_ref().map_or("unnest", |a| a.name.value.as_str());
-    let mut names: Vec<String> = match alias {
-        Some(a) if !a.columns.is_empty() => {
-            a.columns.iter().map(|c| c.name.value.clone()).collect()
-        }
-        _ if array_exprs.len() == 1 => vec!["unnest".to_string()],
-        _ => (1..=array_exprs.len())
-            .map(|i| format!("unnest{i}"))
-            .collect(),
-    };
-    let numbered = *with_ordinality || *with_offset;
-
-    if numbered && names.len() == array_exprs.len() {
-        names.push(match with_offset_alias {
-            Some(a) => a.value.clone(),
-            None if *with_offset => "offset".to_string(),
-            None => "ordinality".to_string(),
-        });
-    }
-
-    let expected = array_exprs.len() + usize::from(numbered);
-
-    if names.len() != expected {
-        return Err(MqdbError::SqlExec(format!(
-            "UNNEST alias names {} columns but produces {expected}",
-            names.len()
-        )));
-    }
-
-    let element_columns: Arc<[String]> = names.iter().map(|n| format!("{prefix}.{n}")).collect();
-    let Some(first) = rows.first() else {
-        return Ok(rows);
-    };
-    let left_columns = Arc::clone(&first.columns);
-    let compiled: Vec<CompiledExpr> = array_exprs
-        .iter()
-        .map(|e| CompiledExpr::new(e, &left_columns))
-        .collect();
-
-    let predicate =
-        on.map(|e| CompiledExpr::new(e, &combined_columns(&left_columns, &element_columns)));
-    let mut out = Vec::new();
-
-    for row in &rows {
-        limits::check()?;
-        let before = out.len();
-        let arrays = compiled
-            .iter()
-            .map(|e| json_array_elements(&e.eval(row)))
-            .collect::<Result<Vec<_>, _>>()?;
-        let len = arrays.iter().map(Vec::len).max().unwrap_or(0);
-
-        for i in 0..len {
-            let mut values: Vec<Value> = arrays
-                .iter()
-                .map(|a| a.get(i).cloned().unwrap_or(Value::Null))
-                .collect();
-            if numbered {
-                values.push(Value::Int(i as i64 + i64::from(!*with_offset)));
-            }
-
-            let combined = combine_rows(
-                row,
-                &Row {
-                    columns: Arc::clone(&element_columns),
-                    values,
-                },
-            );
-            if predicate.as_ref().is_none_or(|p| p.is_truthy(&combined)) {
-                out.push(combined);
-                limits::check_rows(out.len())?;
-            }
-        }
-
-        if outer && out.len() == before {
-            out.push(combine_rows(
-                row,
-                &Row {
-                    columns: Arc::clone(&element_columns),
-                    values: vec![Value::Null; element_columns.len()],
-                },
-            ));
-        }
-    }
-
-    Ok(out)
-}
-
-fn json_array_elements(v: &Value) -> Result<Vec<Value>, MqdbError> {
-    let text = match v {
-        Value::Null => return Ok(Vec::new()),
-        Value::Str(s) => s,
-        other => {
-            return Err(MqdbError::SqlExec(format!(
-                "UNNEST expects a JSON array, got {}",
-                other.display()
-            )));
-        }
-    };
-    let parsed: serde_json::Value = serde_json::from_str(text)
-        .map_err(|_| MqdbError::SqlExec(format!("UNNEST expects a JSON array, got '{text}'")))?;
-    let serde_json::Value::Array(items) = parsed else {
-        return Err(MqdbError::SqlExec(format!(
-            "UNNEST expects a JSON array, got '{text}'"
-        )));
-    };
-    Ok(items
-        .into_iter()
-        .map(|item| match item {
-            serde_json::Value::Null => Value::Null,
-            serde_json::Value::Bool(b) => Value::Bool(b),
-            serde_json::Value::Number(n) => n
-                .as_i64()
-                .map(Value::Int)
-                .unwrap_or_else(|| Value::Float(n.as_f64().unwrap_or(f64::NAN))),
-            serde_json::Value::String(s) => Value::str(s),
-            nested => Value::str(nested.to_string()),
-        })
-        .collect())
-}
-
 /// Drops the columns the statement never mentions, so a join copies fewer values.
 pub(super) fn prune_to_referenced(rows: &mut [Row]) {
     #[cfg(test)]
@@ -777,4 +724,8 @@ pub(super) fn prune_to_referenced(rows: &mut [Row]) {
         });
         row.columns = Arc::clone(&columns);
     }
+}
+
+fn schema_of(rows: &[Row]) -> Option<Arc<[String]>> {
+    rows.first().map(|r| Arc::clone(&r.columns))
 }

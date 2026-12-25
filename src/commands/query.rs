@@ -127,6 +127,8 @@ pub(crate) fn find(args: FindArgs) -> anyhow::Result<()> {
         #[cfg(feature = "embed")]
         semantic,
         #[cfg(feature = "embed")]
+        hybrid,
+        #[cfg(feature = "embed")]
         table,
         #[cfg(feature = "embed")]
         api,
@@ -136,6 +138,8 @@ pub(crate) fn find(args: FindArgs) -> anyhow::Result<()> {
     let hits = if semantic {
         // The model is read from the table; this one is only a fallback.
         mq_db::embed::semantic_hits(&store, &api.config(String::new()), &table, &query, limit)
+    } else if hybrid {
+        mq_db::embed::hybrid_hits(&store, &api.config(String::new()), &table, &query, limit)
     } else {
         mq_db::search::find_hits(&store, &query, limit)
     };

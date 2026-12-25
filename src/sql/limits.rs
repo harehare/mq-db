@@ -1,6 +1,6 @@
 //! Deadline, cancellation and intermediate-row cap for one statement.
 
-use super::cancel::{cancelled, committed, set_committed};
+use super::cancel::{cancelled, committed, seen_cancelled, set_committed};
 use crate::MqdbError;
 use crate::error::TIME_LIMIT_EXCEEDED;
 use std::cell::Cell;
@@ -17,6 +17,8 @@ pub struct QueryLimits {
 
 /// How many `stop()` calls share one clock read.
 const CLOCK_INTERVAL: u32 = 256;
+/// How many `stop()` calls share one look at the cancel flag.
+const CANCEL_INTERVAL: u32 = 64;
 
 thread_local! {
     static LIMITS: Cell<QueryLimits> = Cell::new(QueryLimits::default());
@@ -50,14 +52,19 @@ fn expired_now() -> bool {
 
 /// For row loops: whether to give up. The caller must then reach [`check`].
 pub(crate) fn stop() -> bool {
+    let ticks = TICKS.get().wrapping_add(1);
+    TICKS.set(ticks);
+
     if committed() {
         return false;
     }
 
-    let ticks = TICKS.get().wrapping_add(1);
-    TICKS.set(ticks);
+    if seen_cancelled() {
+        return true;
+    }
 
-    if cancelled() {
+    // The first call looks too, so a loop started after a cancel does no work.
+    if (ticks == 1 || ticks.is_multiple_of(CANCEL_INTERVAL)) && cancelled() {
         return true;
     }
 
@@ -99,5 +106,52 @@ pub(super) fn check_rows(rows: usize) -> Result<(), MqdbError> {
             "query exceeded the limit of {max} intermediate rows; narrow the join or CTE"
         ))),
         _ => Ok(()),
+    }
+}
+
+/// The longest string, in bytes, a function or `||` builds; longer is `NULL`, so
+/// that one query cannot exhaust the memory of a server.
+pub(super) const MAX_BUILT_LEN: usize = 10_000_000;
+
+/// `parts` joined by `sep`, or `None` past [`MAX_BUILT_LEN`].
+pub(super) fn join_within_limit(
+    parts: impl IntoIterator<Item = String>,
+    sep: &str,
+) -> Option<String> {
+    let mut out = String::new();
+
+    for (i, part) in parts.into_iter().enumerate() {
+        let sep = if i == 0 { "" } else { sep };
+
+        if out.len() + sep.len() + part.len() > MAX_BUILT_LEN {
+            return None;
+        }
+
+        out.push_str(sep);
+        out.push_str(&part);
+    }
+
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::cancel::CancelScope;
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn an_observed_cancel_stays_observed() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let scope = CancelScope::enter(Arc::clone(&flag));
+        assert!(!stop());
+
+        flag.store(true, Ordering::Relaxed);
+        assert!((0..CANCEL_INTERVAL).any(|_| stop()));
+        assert!((0..CANCEL_INTERVAL * 2).all(|_| stop()));
+
+        drop(scope);
+        assert!(!stop());
     }
 }

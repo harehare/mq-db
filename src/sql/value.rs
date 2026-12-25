@@ -16,11 +16,29 @@ impl Value {
     pub fn str(s: impl Into<std::sync::Arc<str>>) -> Value {
         Value::Str(s.into())
     }
+    pub(super) fn to_json(&self) -> serde_json::Value {
+        match self {
+            Value::Str(s) => serde_json::Value::from(&**s),
+            Value::Int(i) => serde_json::Value::from(*i),
+            Value::Float(f) => serde_json::Value::from(*f),
+            Value::Bool(b) => serde_json::Value::from(*b),
+            Value::Null => serde_json::Value::Null,
+        }
+    }
+
     pub fn as_str(&self) -> Option<&str> {
         if let Value::Str(s) = self {
             Some(s)
         } else {
             None
+        }
+    }
+    /// The text of a string or number, as the text functions and `LIKE` read it.
+    pub(super) fn as_text(&self) -> Option<std::borrow::Cow<'_, str>> {
+        match self {
+            Value::Str(s) => Some(std::borrow::Cow::Borrowed(s)),
+            Value::Int(_) | Value::Float(_) => Some(std::borrow::Cow::Owned(self.display())),
+            _ => None,
         }
     }
     pub fn as_i64(&self) -> Option<i64> {
@@ -65,6 +83,12 @@ impl Value {
             (Value::Int(i), Value::Str(s)) | (Value::Str(s), Value::Int(i)) => {
                 canonical_int(s) == Some(*i)
             }
+            (Value::Float(f), Value::Str(s)) | (Value::Str(s), Value::Float(f)) => {
+                canonical_float(s) == Some(*f)
+            }
+            (Value::Int(i), Value::Float(f)) | (Value::Float(f), Value::Int(i)) => {
+                exact_int(*f) == Some(*i)
+            }
             _ => self == other,
         }
     }
@@ -92,12 +116,23 @@ impl Value {
 
     pub(super) fn cmp_val(&self, other: &Value) -> Option<std::cmp::Ordering> {
         match (self, other) {
-            (Value::Int(a), Value::Str(s)) => canonical_int(s).map(|b| a.cmp(&b)),
-            (Value::Str(s), Value::Int(b)) => canonical_int(s).map(|a| a.cmp(b)),
+            (Value::Int(a), Value::Str(s)) => canonical_int(s).map_or_else(
+                || (*a as f64).partial_cmp(&canonical_float(s)?),
+                |b| Some(a.cmp(&b)),
+            ),
+            (Value::Str(s), Value::Int(b)) => canonical_int(s).map_or_else(
+                || canonical_float(s)?.partial_cmp(&(*b as f64)),
+                |a| Some(a.cmp(b)),
+            ),
+            (Value::Float(a), Value::Str(s)) => a.partial_cmp(&canonical_float(s)?),
+            (Value::Str(s), Value::Float(b)) => canonical_float(s)?.partial_cmp(b),
             (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
             (Value::Float(a), Value::Float(b)) => a.partial_cmp(b),
-            (Value::Int(a), Value::Float(b)) => (*a as f64).partial_cmp(b),
-            (Value::Float(a), Value::Int(b)) => a.partial_cmp(&(*b as f64)),
+            (Value::Int(a), Value::Float(b)) => (!b.is_nan()).then(|| cmp_i64_f64(*a, *b)),
+            (Value::Float(a), Value::Int(b)) => {
+                (!a.is_nan()).then(|| cmp_i64_f64(*b, *a).reverse())
+            }
+            (Value::Bool(a), Value::Bool(b)) => Some(a.cmp(b)),
             (Value::Str(a), Value::Str(b)) => Some(a.cmp(b)),
             (Value::Null, Value::Null) => Some(std::cmp::Ordering::Equal),
             _ => None,
@@ -115,7 +150,8 @@ impl std::fmt::Display for Value {
 }
 
 /// Hashable identity of a value for `DISTINCT`, set operations and recursive
-/// CTE dedup: same type and same value (floats by bits, `-0.0` as `0.0`).
+/// CTE dedup: same type and same value, except that a float equal to an integer
+/// is that integer.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) enum ValueKey {
     Str(std::sync::Arc<str>),
@@ -129,7 +165,10 @@ pub(super) fn value_key(v: &Value) -> ValueKey {
     match v {
         Value::Str(s) => ValueKey::Str(std::sync::Arc::clone(s)),
         Value::Int(i) => ValueKey::Int(*i),
-        Value::Float(f) => ValueKey::Float(if *f == 0.0 { 0 } else { f.to_bits() }),
+        Value::Float(f) => match exact_int(*f) {
+            Some(i) => ValueKey::Int(i),
+            None => ValueKey::Float(f.to_bits()),
+        },
         Value::Bool(b) => ValueKey::Bool(*b),
         Value::Null => ValueKey::Null,
     }
@@ -193,7 +232,35 @@ fn cmp_i64_f64(i: i64, f: f64) -> std::cmp::Ordering {
 
 /// The integer `s` spells in canonical form (no sign prefix, padding or spaces).
 pub(super) fn canonical_int(s: &str) -> Option<i64> {
-    s.parse::<i64>().ok().filter(|n| n.to_string() == s)
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    let canonical = s == "0" || digits.starts_with(|c: char| matches!(c, '1'..='9'));
+    canonical.then(|| s.parse().ok()).flatten()
+}
+
+/// `s` as a finite float, if it is written the way one is displayed.
+pub(super) fn canonical_float(s: &str) -> Option<f64> {
+    s.parse::<f64>()
+        .ok()
+        .filter(|f| f.is_finite() && f.to_string() == s)
+}
+
+/// Truncates toward zero; `None` for non-finite or outside `[-2^63, 2^63)`.
+pub(super) fn float_to_i64(f: f64) -> Option<i64> {
+    let t = f.trunc();
+    (-9223372036854775808.0..9223372036854775808.0)
+        .contains(&t)
+        .then_some(t as i64)
+}
+
+/// `f` as an integer, or unchanged if it does not fit one.
+pub(super) fn whole_number(f: f64) -> Value {
+    float_to_i64(f).map_or(Value::Float(f), Value::Int)
+}
+
+/// `f` as an integer, if it is one exactly.
+fn exact_int(f: f64) -> Option<i64> {
+    // `i64::MAX as f64` rounds up to 2^63, which is out of range.
+    (f.fract() == 0.0 && f >= i64::MIN as f64 && f < i64::MAX as f64).then_some(f as i64)
 }
 
 /// Hash key matching [`Value::sql_eq`]; `NULL` has none, as it equals nothing.
@@ -209,16 +276,24 @@ pub(super) fn value_join_key(v: &Value) -> Option<JoinKey> {
     match v {
         Value::Str(s) => Some(match canonical_int(s) {
             Some(i) => JoinKey::Int(i),
-            None => JoinKey::Str(s.to_string()),
+            None => match canonical_float(s) {
+                Some(f) => float_join_key(f),
+                None => JoinKey::Str(s.to_string()),
+            },
         }),
         Value::Int(i) => Some(JoinKey::Int(*i)),
         Value::Bool(b) => Some(JoinKey::Bool(*b)),
         Value::Null => None,                   // NULL matches nothing
         Value::Float(f) if f.is_nan() => None, // NaN matches nothing
-        Value::Float(f) => {
-            let normalized = if *f == 0.0 { 0.0 } else { *f };
-            Some(JoinKey::FloatBits(normalized.to_bits()))
-        }
+        Value::Float(f) => Some(float_join_key(*f)),
+    }
+}
+
+/// A float equal to an integer shares its key.
+fn float_join_key(f: f64) -> JoinKey {
+    match exact_int(f) {
+        Some(i) => JoinKey::Int(i),
+        None => JoinKey::FloatBits(f.to_bits()),
     }
 }
 
@@ -266,6 +341,120 @@ pub(super) fn numeric(v: Value) -> Value {
         }
         _ => v,
     }
+}
+
+/// `v` as `DECIMAL(precision, scale)`, rounded half away from zero on its
+/// decimal digits, or `NULL` if it does not fit.
+pub(super) fn cast_decimal(v: &Value, precision: u64, scale: i64) -> Value {
+    /// Sign, integer digits, fraction digits and exponent.
+    fn split(text: &str) -> Option<(bool, &str, &str, i64)> {
+        let all_digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+        let (mantissa, exponent) = match text.split_once(['e', 'E']) {
+            Some((mantissa, e)) => {
+                let digits = e.strip_prefix(['-', '+']).unwrap_or(e);
+
+                if digits.is_empty() || !all_digits(digits) {
+                    return None;
+                }
+
+                // Capped far past any value that fits, so it can't overflow.
+                let size = digits.bytes().fold(0i64, |n, d| {
+                    (n * 10 + i64::from(d - b'0')).min(1_000_000_000_000)
+                });
+                (mantissa, if e.starts_with('-') { -size } else { size })
+            }
+            None => (text, 0),
+        };
+        let negative = mantissa.starts_with('-');
+        let digits = mantissa.strip_prefix(['-', '+']).unwrap_or(mantissa);
+        let (int, frac) = digits.split_once('.').unwrap_or((digits, ""));
+
+        (all_digits(int) && all_digits(frac) && !(int.is_empty() && frac.is_empty()))
+            .then_some((negative, int, frac, exponent))
+    }
+
+    // Text is read as written; a float by its shortest form, as a literal was.
+    let text = match v {
+        Value::Str(s) if split(s.trim()).is_some() => s.trim().to_string(),
+        _ => match numeric(v.clone()) {
+            n @ (Value::Int(_) | Value::Float(_)) => n.display(),
+            _ => return Value::Null,
+        },
+    };
+    let Some((negative, int, frac, exponent)) = split(&text) else {
+        return Value::Null;
+    };
+    let scale = scale.clamp(-400, 400);
+    let mut digits: Vec<u8> = int.bytes().chain(frac.bytes()).collect();
+    let zeros = digits.iter().take_while(|&&d| d == b'0').count();
+    digits.drain(..zeros);
+    // How many of the digits are kept.
+    let keep = int.len() as i64 - zeros as i64 + exponent + scale;
+
+    if keep < 0 || digits.is_empty() {
+        digits.clear();
+    } else if keep as u64 > precision.min(800) {
+        // Too long, and not worth padding out: no float is this large.
+        return Value::Null;
+    } else {
+        let keep = keep as usize;
+        let round_up = digits.get(keep).is_some_and(|&d| d >= b'5');
+        digits.resize(keep, b'0');
+
+        if round_up {
+            match digits.iter().rposition(|&d| d != b'9') {
+                Some(i) => {
+                    digits[i] += 1;
+                    digits[i + 1..].fill(b'0');
+                }
+                None => {
+                    digits.fill(b'0');
+                    digits.insert(0, b'1');
+                }
+            }
+        }
+    }
+
+    let start = digits.iter().position(|&d| d != b'0');
+    let digits = start.map_or(&[][..], |i| &digits[i..]);
+
+    if digits.len() as u64 > precision {
+        return Value::Null;
+    }
+
+    if scale >= 0
+        && let n @ Value::Int(_) = numeric(v.clone())
+    {
+        return n;
+    }
+
+    let sign = if negative && !digits.is_empty() {
+        "-"
+    } else {
+        ""
+    };
+    let unscaled = if digits.is_empty() {
+        "0"
+    } else {
+        std::str::from_utf8(digits).unwrap_or("0")
+    };
+    let number = format!("{sign}{unscaled}e{}", -scale);
+    let Some(float) = number.parse::<f64>().ok().filter(|f| f.is_finite()) else {
+        return Value::Null;
+    };
+
+    if scale > 0 {
+        return Value::Float(float);
+    }
+
+    let zeros = "0".repeat(if digits.is_empty() {
+        0
+    } else {
+        scale.unsigned_abs() as usize
+    });
+    format!("{sign}{unscaled}{zeros}")
+        .parse()
+        .map_or_else(|_| whole_number(float), Value::Int)
 }
 
 pub(super) fn eval_sql_value(v: &sqlparser::ast::Value) -> Value {

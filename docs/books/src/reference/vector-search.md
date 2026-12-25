@@ -121,3 +121,21 @@ mq-db find "how do I handle errors?" --semantic
 ```
 
 It embeds the query through the same endpoint, using the model recorded in the table, and prints blocks in the same format as plain `find`, ranked by similarity. `--table`, `--endpoint`, `--api-key-env` and `--dimensions` work as they do for `embed`. If the query's vector size differs from the stored ones, pass the `--dimensions` you used when embedding.
+
+## Hybrid search
+
+`hybrid_search(table, 'query text', '[query vector]', k)` ranks blocks by BM25 and by vector similarity, then merges the two with reciprocal rank fusion: each ranking adds `1 / (60 + rank)` to a block's `score`. `table` needs `content_hash` and `embedding` columns, as `mq-db embed` writes them. It returns the columns of `blocks` plus `score`, best first.
+
+```sql
+SELECT d.path, h.content, h.score
+FROM hybrid_search('embeddings', 'rotate api keys', '[0.12, -0.03, ...]', 10) h
+JOIN documents d ON d.id = h.document_id;
+```
+
+Each ranking contributes its best `max(4 * k, 100)`. A block needs only one query term to enter the BM25 ranking.
+
+From the CLI, `find --hybrid` embeds the query for you:
+
+```bash
+mq-db find "rotate api keys" --hybrid
+```

@@ -1,8 +1,10 @@
 use super::*;
 use crate::QueryLimits;
 use crate::sql::ParsedStatement;
+use crate::sql::cancel::{CancelScope, CommitScope};
+use crate::sql::limits::stop;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 fn table_store() -> DocumentStore {
@@ -108,4 +110,16 @@ fn an_aborted_write_back_leaves_the_file_alone(#[case] sql: &str) {
     // The flag doesn't outlive the call.
     s.execute_parsed_mut(&parsed).unwrap();
     assert_ne!(std::fs::read_to_string(&path).unwrap(), "# Title\n\nBody\n");
+}
+
+#[test]
+fn an_observed_cancellation_stops_every_later_row() {
+    let flag = Arc::new(AtomicBool::new(false));
+    let _commit = CommitScope::enter();
+    let _scope = CancelScope::enter(Arc::clone(&flag));
+
+    assert!(!stop());
+    flag.store(true, Ordering::Relaxed);
+    assert!((0..1024).any(|_| stop()));
+    assert!((0..1024).all(|_| stop()));
 }

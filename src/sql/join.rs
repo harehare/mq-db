@@ -3,11 +3,12 @@
 use super::compiled::CompiledExpr;
 use super::limits;
 use super::output::QueryOutput;
+use super::plan::find_equi_join_exprs;
 use super::rows::qualify_row;
-use super::value::{JoinKey, Row, Value, value_join_key};
+use super::value::{JoinKey, Row, Value, resolve_column, value_join_key};
 use crate::MqdbError;
 use rustc_hash::FxHashMap;
-use sqlparser::ast::Expr;
+use sqlparser::ast::{BinaryOperator, Expr};
 use std::cell::RefCell;
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -24,6 +25,7 @@ pub(super) fn parse_display_value(s: &str) -> Value {
 
 pub(super) fn output_to_rows(out: &QueryOutput, prefix: &str) -> Vec<Row> {
     let columns: Arc<[String]> = out.columns.clone().into();
+    note_schema(&columns, out.rows.is_empty(), prefix);
     out.rows
         .iter()
         .map(|r| {
@@ -41,6 +43,7 @@ pub(super) fn output_to_rows(out: &QueryOutput, prefix: &str) -> Vec<Row> {
 /// [`output_to_rows`] for an output nobody else holds: moves the cells.
 pub(super) fn into_rows(out: QueryOutput, prefix: &str) -> Vec<Row> {
     let columns: Arc<[String]> = out.columns.into();
+    note_schema(&columns, out.rows.is_empty(), prefix);
     out.rows
         .into_iter()
         .map(|values| {
@@ -93,11 +96,6 @@ pub(super) fn combine_into(row: &mut Row, l: &Row, r: &Row) {
     row.values.extend(r.values.iter().cloned());
 }
 
-/// The columns of `l` NULL-extended over `right_cols`, built once per join.
-pub(super) fn null_extended_columns(l: &Row, right_cols: &[String]) -> Arc<[String]> {
-    l.columns.iter().chain(right_cols).cloned().collect()
-}
-
 /// NULL-extends an unmatched `LEFT JOIN` row.
 pub(super) fn null_extend_row(l: &Row, columns: &Arc<[String]>) -> Row {
     let mut vals = Vec::with_capacity(columns.len());
@@ -138,6 +136,7 @@ pub(super) struct HashProbe<'e> {
     ext: Arc<[String]>,
     scratch: Row,
     outer: bool,
+    matched_right: Vec<bool>,
 }
 
 impl<'e> HashProbe<'e> {
@@ -165,6 +164,7 @@ impl<'e> HashProbe<'e> {
             left_key: CompiledExpr::new(left_key_expr, left_cols),
             predicate: CompiledExpr::new(full_predicate, &columns),
             ext: left_cols.iter().chain(right_cols.iter()).cloned().collect(),
+            matched_right: vec![false; right.len()],
             right,
             buckets,
             scratch: Row {
@@ -199,6 +199,7 @@ impl<'e> HashProbe<'e> {
 
                 if self.predicate.is_truthy(&self.scratch) {
                     matched = true;
+                    self.matched_right[i] = true;
                     emit(&self.scratch)?;
                 }
             }
@@ -211,57 +212,247 @@ impl<'e> HashProbe<'e> {
     }
 }
 
-/// Hash equi-join, avoiding the full cross product.
-pub(super) fn hash_equi_join(
-    left: Vec<Row>,
-    right: Vec<Row>,
-    left_key_expr: &Expr,
-    right_key_expr: &Expr,
-    full_predicate: &Expr,
-    outer: bool,
-    right_cols: &[String],
-) -> Result<Vec<Row>, MqdbError> {
-    let Some(first_l) = left.first() else {
-        return Ok(Vec::new());
-    };
-    if right.is_empty() {
-        if !outer {
-            return Ok(Vec::new());
-        }
+thread_local! {
+    /// Columns of the last relation that came out empty, so its schema survives.
+    pub(super) static EMPTY_SCHEMA: RefCell<Option<Columns>> = const { RefCell::new(None) };
+    /// Qualified `USING` columns that `*` leaves out in the running `SELECT`.
+    pub(super) static USING_HIDDEN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
 
-        limits::check_rows(left.len())?;
-        let ext = null_extended_columns(first_l, right_cols);
-        return Ok(left.iter().map(|l| null_extend_row(l, &ext)).collect());
+fn note_schema(columns: &Columns, empty: bool, prefix: &str) {
+    // A `*` left unexpanded stands for columns nobody knows.
+    if empty && !columns.iter().any(|c| c == "*") {
+        let qualified = columns.iter().map(|c| format!("{prefix}.{c}")).collect();
+        EMPTY_SCHEMA.with(|s| *s.borrow_mut() = Some(qualified));
+    }
+}
+
+/// Whether `*` shows `column`.
+pub(super) fn in_wildcard(column: &str) -> bool {
+    USING_HIDDEN.with(|h| !h.borrow().iter().any(|c| c == column))
+}
+
+/// The `ON` form of `USING (keys)`, comparing each side's column of that name.
+pub(super) fn using_predicate(
+    keys: &[String],
+    left_cols: &[String],
+    right_cols: &[String],
+) -> Result<(Expr, Vec<(usize, usize)>), MqdbError> {
+    let column = |name: &str| match name.rsplit_once('.') {
+        Some((table, column)) => Expr::CompoundIdentifier(vec![table.into(), column.into()]),
+        None => Expr::Identifier(name.into()),
+    };
+    let mut predicate = Expr::value(sqlparser::ast::Value::Boolean(true));
+    let mut pairs = Vec::new();
+
+    for key in keys {
+        let find = |columns: &[String]| {
+            resolve_column(columns, key)
+                .ok_or_else(|| MqdbError::SqlExec(format!("unknown column in USING: {key}")))
+        };
+        let (l, r) = (find(left_cols)?, find(right_cols)?);
+        let equal = Expr::BinaryOp {
+            left: Box::new(column(&left_cols[l])),
+            op: BinaryOperator::Eq,
+            right: Box::new(column(&right_cols[r])),
+        };
+        predicate = if pairs.is_empty() {
+            equal
+        } else {
+            Expr::BinaryOp {
+                left: Box::new(predicate),
+                op: BinaryOperator::And,
+                right: Box::new(equal),
+            }
+        };
+        pairs.push((l, r));
     }
 
-    let right_cols_arc = Arc::clone(&right[0].columns);
-    let mut probe = HashProbe::new(
-        &first_l.columns,
-        right,
-        &right_cols_arc,
-        left_key_expr,
-        right_key_expr,
-        full_predicate,
-        outer,
-    );
-    let mut out = Vec::new();
+    Ok((predicate, pairs))
+}
 
-    for l in &left {
-        let mut capped = Ok(());
-        let _ = probe.probe(l, &mut |row| {
-            out.push(row.clone());
-            capped = limits::check_rows(out.len());
+/// The column names both sides have, for `NATURAL JOIN`.
+pub(super) fn natural_keys(left_cols: &[String], right_cols: &[String]) -> Vec<String> {
+    let short = |c: &String| c.rsplit('.').next().unwrap_or(c).to_string();
+    let mut keys: Vec<String> = Vec::new();
 
-            if capped.is_ok() {
-                ControlFlow::Continue(())
-            } else {
-                ControlFlow::Break(())
+    for name in left_cols.iter().map(short) {
+        if right_cols
+            .iter()
+            .any(|r| short(r).eq_ignore_ascii_case(&name))
+            && !keys.iter().any(|k| k.eq_ignore_ascii_case(&name))
+        {
+            keys.push(name);
+        }
+    }
+
+    keys
+}
+
+/// Puts one coalesced column per `USING` key at `start`, where the join's comma
+/// item begins, or at its left source if that is earlier. Hides both sources from
+/// `*` and returns the new `start`.
+pub(super) fn merge_using(
+    rows: Vec<Row>,
+    keys: &[String],
+    pairs: &[(usize, usize)],
+    left_cols: &[String],
+    right_cols: &[String],
+    start: usize,
+) -> (Vec<Row>, Columns, usize) {
+    let combined: Vec<&String> = left_cols.iter().chain(right_cols).collect();
+    let kept: Vec<usize> = (0..combined.len())
+        .filter(|&i| !keys.iter().any(|k| k.eq_ignore_ascii_case(combined[i])))
+        .collect();
+    // Each output column is a merged key (`Ok`) or a combined column (`Err`).
+    let mut layout: Vec<Result<usize, usize>> = Vec::with_capacity(keys.len() + kept.len());
+    let mut new_start = 0;
+    for i in 0..combined.len() {
+        if i == start {
+            new_start = layout.len();
+        }
+        layout.extend(
+            (0..pairs.len())
+                .filter(|&k| pairs[k].0.min(start) == i)
+                .map(Ok),
+        );
+        if kept.contains(&i) {
+            layout.push(Err(i));
+        }
+    }
+    let columns: Columns = layout
+        .iter()
+        .map(|&slot| match slot {
+            Ok(k) => keys[k].clone(),
+            Err(i) => combined[i].clone(),
+        })
+        .collect();
+
+    USING_HIDDEN.with(|hidden| {
+        for &(l, r) in pairs {
+            for name in [&left_cols[l], &right_cols[r]] {
+                if name.contains('.') {
+                    hidden.borrow_mut().push(name.clone());
+                }
             }
-        });
-        capped?;
+        }
+    });
 
-        if limits::stop() {
-            limits::check()?;
+    let rows = rows
+        .into_iter()
+        .map(|row| {
+            let values = layout
+                .iter()
+                .map(|&slot| match slot {
+                    Ok(k) => {
+                        let (l, r) = pairs[k];
+                        match &row.values[l] {
+                            Value::Null => row.values[left_cols.len() + r].clone(),
+                            v => v.clone(),
+                        }
+                    }
+                    Err(i) => row.values[i].clone(),
+                })
+                .collect();
+            Row {
+                columns: Arc::clone(&columns),
+                values,
+            }
+        })
+        .collect();
+
+    (rows, columns, new_start)
+}
+
+/// Which unmatched rows a join keeps, NULL-extended.
+#[derive(Clone, Copy)]
+pub(super) struct Keep {
+    pub(super) left: bool,
+    pub(super) right: bool,
+}
+
+/// `ON` join of two relations whose schemas are given, as either may be empty.
+/// Hashes the right side on an equi-key when the predicate has one.
+pub(super) fn predicate_join(
+    left: Vec<Row>,
+    left_cols: &Arc<[String]>,
+    right: Vec<Row>,
+    right_cols: &Arc<[String]>,
+    predicate: &Expr,
+    keep: Keep,
+) -> Result<Vec<Row>, MqdbError> {
+    let columns = combined_columns(left_cols, right_cols);
+    let mut out = Vec::new();
+    let mut push = |row: Row| -> Result<(), MqdbError> {
+        out.push(row);
+        limits::check_rows(out.len())
+    };
+
+    let (right, matched_right) = match find_equi_join_exprs(predicate, left_cols, right_cols) {
+        Some((left_key, right_key)) => {
+            let mut probe = HashProbe::new(
+                left_cols, right, right_cols, left_key, right_key, predicate, keep.left,
+            );
+
+            for l in &left {
+                let mut capped = Ok(());
+                let _ = probe.probe(l, &mut |row| {
+                    capped = push(row.clone());
+
+                    if capped.is_ok() {
+                        ControlFlow::Continue(())
+                    } else {
+                        ControlFlow::Break(())
+                    }
+                });
+                capped?;
+                limits::check()?;
+            }
+
+            (probe.right, probe.matched_right)
+        }
+        None => {
+            let compiled = CompiledExpr::new(predicate, &columns);
+            let mut matched_right = vec![false; right.len()];
+            let mut scratch = Row {
+                columns: Arc::clone(&columns),
+                values: Vec::new(),
+            };
+
+            for l in &left {
+                let mut matched = false;
+
+                for (i, r) in right.iter().enumerate() {
+                    if limits::stop() {
+                        limits::check()?;
+                    }
+
+                    combine_into(&mut scratch, l, r);
+
+                    if compiled.is_truthy(&scratch) {
+                        matched = true;
+                        matched_right[i] = true;
+                        push(scratch.clone())?;
+                    }
+                }
+
+                if keep.left && !matched {
+                    push(null_extend_row(l, &columns))?;
+                }
+            }
+
+            (right, matched_right)
+        }
+    };
+
+    if keep.right {
+        for (r, _) in right.iter().zip(matched_right).filter(|(_, m)| !m) {
+            let mut values = vec![Value::Null; left_cols.len()];
+            values.extend(r.values.iter().cloned());
+            push(Row {
+                columns: Arc::clone(&columns),
+                values,
+            })?;
         }
     }
 

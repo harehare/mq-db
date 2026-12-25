@@ -261,6 +261,7 @@ impl DocumentStore {
                 num_rows: state.rows.len() as u32,
                 not_null: state.not_null.clone(),
                 unique: state.unique.clone(),
+                types: state.types.clone(),
             })
             .collect();
         drop(ct_guard);

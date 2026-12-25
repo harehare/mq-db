@@ -1,9 +1,10 @@
 //! Conversion of documents and blocks to rows, plus shared row/AST helpers.
 
 use super::output::json_string;
-use super::value::{Row, Value};
-use crate::block::{Block, DocumentId, Properties, PropertyValue};
+use super::value::{Row, Value, canonical_float, canonical_int};
+use crate::block::{Block, BlockType, DocumentId, Properties, PropertyValue};
 use crate::document::Document;
+use crate::storage::catalog::ColumnType;
 pub(super) use crate::storage::codec::Cell;
 use rustc_hash::FxHashMap;
 use sha2::{Digest, Sha256};
@@ -45,6 +46,8 @@ pub(super) struct ColumnNeeds {
     pub(super) content_hash: bool,
     pub(super) properties: bool,
     pub(super) anchor: bool,
+    pub(super) depth: bool,
+    pub(super) lang: bool,
 }
 
 impl ColumnNeeds {
@@ -53,12 +56,16 @@ impl ColumnNeeds {
         content_hash: false,
         properties: false,
         anchor: false,
+        depth: false,
+        lang: false,
     };
     pub(super) const ALL: ColumnNeeds = ColumnNeeds {
         content: true,
         content_hash: true,
         properties: true,
         anchor: true,
+        depth: true,
+        lang: true,
     };
 
     pub(super) fn merge(self, other: ColumnNeeds) -> ColumnNeeds {
@@ -67,6 +74,8 @@ impl ColumnNeeds {
             content_hash: self.content_hash || other.content_hash,
             properties: self.properties || other.properties,
             anchor: self.anchor || other.anchor,
+            depth: self.depth || other.depth,
+            lang: self.lang || other.lang,
         }
     }
 }
@@ -95,7 +104,7 @@ thread_local! {
 }
 
 /// SHA-256 over `block_type`, a NUL and `content`, as 64 hex digits.
-fn content_hash(block: &Block) -> String {
+pub(super) fn content_hash(block: &Block) -> String {
     let mut hasher = Sha256::new();
     hasher.update(block.block_type.as_str().as_bytes());
     hasher.update([0]);
@@ -191,7 +200,8 @@ pub(super) fn qualified_block_columns(prefix: &str) -> Arc<[String]> {
 pub(super) struct BlockRowBuilder {
     columns: Arc<[String]>,
     needs: ColumnNeeds,
-    interned: FxHashMap<&'static str, Arc<str>>,
+    /// `block_type` text, indexed by the variant.
+    types: [Option<Arc<str>>; BlockType::COUNT],
     last_lang: Arc<str>,
 }
 
@@ -200,7 +210,7 @@ impl BlockRowBuilder {
         Self {
             columns,
             needs: QUERY_NEEDS.with(std::cell::Cell::get),
-            interned: FxHashMap::default(),
+            types: Default::default(),
             last_lang: Arc::from(""),
         }
     }
@@ -227,17 +237,20 @@ impl BlockRowBuilder {
         anchor: &str,
     ) {
         let needs = self.needs;
-        let ty = block.block_type.as_str();
-        let block_type = self
-            .interned
-            .entry(ty)
-            .or_insert_with(|| Arc::from(ty))
+        let block_type = self.types[block.block_type.clone() as usize]
+            .get_or_insert_with(|| Arc::from(block.block_type.as_str()))
             .clone();
-        let lang = block.code_lang().unwrap_or("");
+        let lang = if needs.lang {
+            let lang = block.code_lang().unwrap_or("");
 
-        if *self.last_lang != *lang {
-            self.last_lang = Arc::from(lang);
-        }
+            if *self.last_lang != *lang {
+                self.last_lang = Arc::from(lang);
+            }
+
+            Value::Str(self.last_lang.clone())
+        } else {
+            Value::Null
+        };
 
         let opt = |need: bool, f: &dyn Fn() -> String| {
             if need { Value::str(f()) } else { Value::Null }
@@ -255,8 +268,12 @@ impl BlockRowBuilder {
             },
             Value::Int(block.pre as i64),
             Value::Int(block.post as i64),
-            Value::Int(block.heading_depth().unwrap_or(0) as i64),
-            Value::Str(self.last_lang.clone()),
+            if needs.depth {
+                Value::Int(block.heading_depth().unwrap_or(0) as i64)
+            } else {
+                Value::Null
+            },
+            lang,
             opt(needs.properties, &|| properties_to_json(&block.properties)),
             opt(needs.content_hash, &|| content_hash(block)),
             opt(needs.anchor, &|| anchor.to_string()),
@@ -264,37 +281,32 @@ impl BlockRowBuilder {
     }
 }
 
-pub(super) const LINK_COLUMNS: [&str; 6] =
-    ["document_id", "block_id", "kind", "url", "text", "title"];
+pub(super) const LINK_COLUMNS: [&str; 8] = [
+    "document_id",
+    "block_id",
+    "kind",
+    "url",
+    "text",
+    "title",
+    "target_document_id",
+    "target_anchor",
+];
 
-/// One row per link or image recorded on `block` at index time.
-pub(super) fn link_rows(doc_id: DocumentId, block: &Block, block_idx: u32) -> Vec<Row> {
-    let Some(PropertyValue::Array(links)) = block.properties.get("links") else {
-        return Vec::new();
+/// The `[kind, url, text, title]` of each link or image recorded on `block` at index time.
+pub(super) fn block_links(block: &Block) -> impl Iterator<Item = [&str; 4]> {
+    let links = match block.properties.get("links") {
+        Some(PropertyValue::Array(links)) => links.as_slice(),
+        _ => &[],
     };
-    links
-        .iter()
-        .filter_map(|link| {
-            let PropertyValue::Array(fields) = link else {
-                return None;
-            };
-            let field = |i: usize| match fields.get(i) {
-                Some(PropertyValue::String(s)) => Value::str(s.clone()),
-                _ => Value::str(String::new()),
-            };
-            Some(Row {
-                columns: LINK_COLUMNS.iter().map(|c| c.to_string()).collect(),
-                values: vec![
-                    Value::Int(i64::from(doc_id.get())),
-                    Value::Int(block_idx as i64),
-                    field(0),
-                    field(1),
-                    field(2),
-                    field(3),
-                ],
-            })
-        })
-        .collect()
+    links.iter().filter_map(|link| {
+        let PropertyValue::Array(fields) = link else {
+            return None;
+        };
+        Some(std::array::from_fn(|i| match fields.get(i) {
+            Some(PropertyValue::String(s)) => s.as_str(),
+            _ => "",
+        }))
+    })
 }
 
 fn json_string_array<'a>(items: impl Iterator<Item = &'a String>) -> String {
@@ -365,12 +377,63 @@ pub(super) fn cell_is_missing(cell: Option<&Cell>) -> bool {
     }
 }
 
-/// The value of a stored table cell.
-pub(super) fn cell_value(cell: &Cell) -> Value {
-    match cell {
-        None => Value::Null,
-        Some(text) => Value::str(text.as_str()),
+/// The value of a cell in a column of type `ty`. A numeric column gives a number
+/// only for text written the way that number displays, so no digits are lost.
+pub(super) fn typed_value(cell: &Cell, ty: ColumnType) -> Value {
+    let Some(text) = cell else {
+        return Value::Null;
+    };
+    let number = match ty {
+        ColumnType::Text => None,
+        ColumnType::Integer => canonical_int(text)
+            .map(Value::Int)
+            .or_else(|| canonical_float(text).map(Value::Float)),
+        ColumnType::Real => canonical_float(text).map(Value::Float),
+    };
+
+    number.unwrap_or_else(|| Value::str(text.as_str()))
+}
+
+/// The values of a stored row of a table with these column types.
+pub(super) fn row_values(cells: &[Cell], types: &[ColumnType]) -> Vec<Value> {
+    cells
+        .iter()
+        .enumerate()
+        .map(|(i, cell)| typed_value(cell, types.get(i).copied().unwrap_or_default()))
+        .collect()
+}
+
+/// The cell a column of type `ty` stores for `value`. A numeric column rewrites
+/// a number to one spelling (`01` to `1`), so that `UNIQUE` sees equal numbers.
+pub(super) fn typed_cell(value: &Value, ty: ColumnType) -> Cell {
+    let text = cell_text(value)?;
+
+    Some(match ty {
+        ColumnType::Text => text,
+        ColumnType::Integer | ColumnType::Real => normalize_number(&text).unwrap_or(text),
+    })
+}
+
+/// `text` as a number is displayed, or `None` if it is not one or rewriting it
+/// could lose digits.
+fn normalize_number(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+
+    if let Ok(int) = trimmed.parse::<i64>() {
+        return Some(int.to_string());
     }
+
+    // A float holds 15 significant digits exactly.
+    let mantissa = trimmed.split(['e', 'E']).next()?;
+    let digits = mantissa
+        .chars()
+        .filter(char::is_ascii_digit)
+        .skip_while(|c| *c == '0')
+        .count();
+    let float: f64 = trimmed.parse().ok()?;
+
+    // Adding zero turns -0.0 into 0.
+    (float.is_finite() && digits <= 15).then(|| (float + 0.0).to_string())
 }
 
 /// Prefixes each column name with `prefix.`; consecutive rows of one table share the result.

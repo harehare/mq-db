@@ -1,8 +1,10 @@
 //! `SqlEngine` and statement dispatch.
 
+use super::aggregate::PERCENTILE_FRACTION;
 use super::cancel::{CancelScope, CommitScope, cancelled};
 use super::fts::{BM25_CACHE, QUERY_HAS_BM25, QUERY_TOKENIZER};
 use super::limits::{LimitScope, QueryLimits};
+use super::memo::SubqueryMemo;
 use super::output::QueryOutput;
 use super::output::ok_result;
 use super::parsed::{Kind, ParsedStatement, StatementClass};
@@ -68,6 +70,8 @@ pub struct SqlEngine<'a> {
     /// read can move the rows out; `true` once moved.
     pub(super) cte_single_use: std::cell::RefCell<FxHashMap<usize, bool>>,
     pub(super) view_stack: std::cell::RefCell<Vec<String>>,
+    /// Results of the subqueries of each row loop running, innermost last.
+    pub(super) subquery_memos: std::cell::RefCell<Vec<SubqueryMemo>>,
     /// Lazy documents the statement has read, so each counts once in the cache
     /// statistics.
     read_docs: std::cell::RefCell<FxHashSet<usize>>,
@@ -113,6 +117,7 @@ impl<'a> SqlEngine<'a> {
             cte_scopes: std::cell::RefCell::new(Vec::new()),
             cte_single_use: std::cell::RefCell::new(FxHashMap::default()),
             view_stack: std::cell::RefCell::new(Vec::new()),
+            subquery_memos: Default::default(),
             read_docs: Default::default(),
             session_id,
             deny_files: false,
@@ -205,6 +210,7 @@ impl<'a> SqlEngine<'a> {
         // Reads too: memory may hold rows that a reopen would not.
         self.store.check_commit_certain()?;
         let _limit_scope = self.limits.map(LimitScope::enter);
+        let _file_scope = super::external::MarkdownQueryScope::enter();
         let _tokenizer_guard = TokenizerRestore(QUERY_TOKENIZER.with(std::cell::Cell::get));
         QUERY_TOKENIZER.with(|c| c.set(self.store.tokenizer()));
         let (stmt, facts) = match &parsed.kind {
@@ -212,10 +218,14 @@ impl<'a> SqlEngine<'a> {
             Kind::Sql(stmt, facts) => (stmt.as_ref(), facts),
         };
 
+        // Up front: a row path that evaluates nothing would let a view save it.
+        if facts.bad_percentile {
+            return Err(MqdbError::SqlExec(PERCENTILE_FRACTION.into()));
+        }
+
         let prev_has_bm25 = QUERY_HAS_BM25.with(std::cell::Cell::get);
         QUERY_HAS_BM25.with(|c| c.set(facts.uses_bm25));
         let _bm25_guard = Bm25QueryScope(prev_has_bm25);
-        let _markdown_scope = super::external::MarkdownQueryScope::enter();
 
         let prev_needs = QUERY_NEEDS.with(std::cell::Cell::get);
         QUERY_NEEDS.with(|c| c.set(facts.needs));

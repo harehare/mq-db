@@ -2,7 +2,25 @@
 
 <!-- verify: handbook -->
 
-mq-db runs standard `SELECT` statements: `WHERE`, `JOIN` (inner, left, right, full, cross), `GROUP BY` / `HAVING`, `ORDER BY`, `LIMIT` / `OFFSET`, `DISTINCT`, `UNION` / `INTERSECT` / `EXCEPT`, subqueries and [CTEs](cte.md). This page covers the parts that go beyond that, plus how values are typed. The examples run against the [sample handbook](../cookbook/index.md#the-sample-handbook).
+mq-db runs standard `SELECT` statements: `WHERE`, `JOIN` (inner, left, right, full, cross, with `ON`, `USING` or `NATURAL`), `GROUP BY` / `HAVING`, `ORDER BY`, `LIMIT` / `OFFSET`, `DISTINCT`, `UNION` / `INTERSECT` / `EXCEPT`, subqueries and [CTEs](cte.md). This page covers the parts that go beyond that, plus how values are typed. The examples run against the [sample handbook](../cookbook/index.md#the-sample-handbook).
+
+## `DISTINCT ON`
+
+`SELECT DISTINCT ON (expr, …)` keeps the first row of each value of the expressions, in `ORDER BY` order. Start the `ORDER BY` with the same expressions, then add what decides which row wins:
+
+```sql
+-- The first heading of each document
+SELECT DISTINCT ON (document_id) document_id, content
+FROM blocks
+WHERE block_type = 'heading'
+ORDER BY document_id, pre
+```
+
+It cannot be combined with `GROUP BY` or aggregates.
+
+## Unsupported SQL
+
+A clause, operator or function that mq-db does not implement is an error (`unsupported: ...`), not ignored.
 
 ## Typed results
 
@@ -86,7 +104,7 @@ ORDER BY t.total DESC
 (4 rows)
 ```
 
-A subquery in the `SELECT` list must return one row and one column:
+A subquery in the `SELECT` list must return one row and one column. It can read the outer row, as can a subquery in `ORDER BY`, except in a query that aggregates or groups:
 
 ```sql
 SELECT path, block_count,
@@ -153,6 +171,19 @@ ORDER BY d.path, t.tag
 └───────────────────────────────┴──────────┘
 (3 rows)
 ```
+
+## `json_each`
+
+`json_each(json)` returns `key`, `value` and `type` for each member of an object (or element of an array, keyed from 0). Like `UNNEST`, it can read a column of the tables before it, such as the front matter in `documents.properties`:
+
+```sql
+SELECT p.key, count(*) AS documents
+FROM documents d, json_each(d.properties) AS p
+GROUP BY p.key
+ORDER BY documents DESC
+```
+
+Nested objects and arrays come back as JSON text, `NULL` gives no rows, and any other value is an error.
 
 ## `SUMMARIZE`
 

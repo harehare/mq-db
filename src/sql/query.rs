@@ -5,18 +5,20 @@ use super::aggregate::{
 };
 use super::analysis::ident_value;
 use super::analysis::{
-    collect_column_names, collect_subqueries, expr_has_subquery, validate_expr_columns,
-    validate_projection_columns, value_to_expr,
+    collect_column_names, collect_subqueries, expr_has_subquery, has_correlated_subquery,
+    output_names, select_own_aliases, validate_expr_columns, validate_projection_columns,
+    value_to_expr,
 };
 use super::cancel::cancelled;
 use super::compiled::{CompiledExpr, eval_const, eval_once};
 use super::compiled::{in_values, retain_matching};
 use super::engine::SqlEngine;
-use super::external::table_factor_ident;
+use super::expand::{expanded_columns, is_expansion};
+use super::external::{csv_columns, table_factor_ident};
 use super::fts::{
     Bm25CorpusScope, QUERY_HAS_BM25, TableBm25Scope, TableTokenizersScope, TokenizerScope,
 };
-use super::join::HashProbe;
+use super::join::{EMPTY_SCHEMA, HashProbe, USING_HIDDEN};
 use super::limits;
 use super::output::QueryOutput;
 use super::plan::{candidate_hints_for_where, find_equi_join_exprs, from_names_unshadowed_blocks};
@@ -27,19 +29,25 @@ use super::result_ops::{
     offset_expr_of, reorder, sorted_order, unwrap_nested,
 };
 use super::rewrite::{fold_constants, substitute_outer_refs_query};
-use super::rows::qualified_block_columns;
+use super::rows::{BLOCK_COLUMNS, DOCUMENT_COLUMNS, LINK_COLUMNS, qualified_block_columns};
+use super::table_function::TableFunction;
 use super::value::{Row, Value, ValueKey, resolve_column, row_key};
 use super::window;
+use super::window::HIDDEN_PREFIX;
 use crate::MqdbError;
 use crate::indexes::IndexHint;
 use rustc_hash::FxHashMap;
 use sqlparser::ast::{
-    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, InTarget,
-    JoinConstraint, JoinOperator, LimitClause, OrderByExpr, OrderByKind, Query, Select, SelectItem,
-    SetExpr, SetOperator, SetQuantifier, TableFactor, TableWithJoins, Value as SqlValue, Values,
-    visit_expressions_mut,
+    CaseWhen, Distinct, Expr, FunctionArg, FunctionArgExpr, FunctionArgumentClause,
+    FunctionArguments, Ident, InTarget, JoinConstraint, JoinOperator, LimitClause, OrderByExpr,
+    OrderByKind, Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier, Statement,
+    TableFactor, TableWithJoins, Value as SqlValue, Values, Visit, VisitMut, Visitor, VisitorMut,
+    WindowType, visit_expressions, visit_expressions_mut,
 };
+use sqlparser::dialect::GenericDialect;
+use sqlparser::parser::Parser;
 use std::ops::ControlFlow;
+use std::rc::Rc;
 use std::sync::Arc;
 
 const MAX_RECURSIVE_CTE_ITERATIONS: usize = 10_000;
@@ -168,6 +176,24 @@ fn int_expr(n: i64) -> Expr {
     value_to_expr(&Value::Int(n))
 }
 
+fn sorts_by_subquery(order_by: &Option<sqlparser::ast::OrderBy>) -> bool {
+    matches!(
+        order_by.as_ref().map(|ob| &ob.kind),
+        Some(OrderByKind::Expressions(keys)) if keys.iter().any(|k| expr_has_subquery(&k.expr))
+    )
+}
+
+fn has_select_subquery(select: &Select, order_by: &Option<sqlparser::ast::OrderBy>) -> bool {
+    sorts_by_subquery(order_by)
+        || select
+            .projection
+            .iter()
+            .filter_map(projected_expr)
+            .chain(&select.having)
+            .chain(&select.qualify)
+            .any(expr_has_subquery)
+}
+
 /// `LIMIT` + `OFFSET` of a `SELECT` mapping each input row to one output row.
 fn row_cap(
     select: &Select,
@@ -219,6 +245,11 @@ fn order_set_output(
     };
     // One unique name per output position, which keys are rewritten to use.
     let slots: Arc<[String]> = (0..out.columns.len()).map(|i| format!("\0{i}")).collect();
+    if exprs.iter().any(|oe| expr_has_subquery(&oe.expr)) {
+        return Err(MqdbError::SqlExec(
+            "unsupported: a correlated subquery in the ORDER BY of a set operation".into(),
+        ));
+    }
     let bound = exprs
         .iter()
         .map(|oe| bind_to_slots(&oe.expr, names, &out.columns, &slots))
@@ -239,6 +270,102 @@ fn order_set_output(
     let order = sorted_order(&values, &dirs, out.rows.len(), keep);
     reorder(&mut out.rows, order);
     Ok(out)
+}
+
+/// Moves what `expr` needs evaluated per row into `exprs`, leaving a hidden
+/// column in its place. That is all of `expr`, unless it calls a window
+/// function: then only its subquery nodes, so the window pass sees the call.
+fn bind_to_hidden(
+    expr: &mut Expr,
+    tag: &str,
+    names: &mut Vec<String>,
+    exprs: &mut Vec<Expr>,
+) -> Result<(), MqdbError> {
+    let mut take = |e: &mut Expr| {
+        let name = format!("{HIDDEN_PREFIX}{tag}_{}", names.len());
+        let column = Expr::Identifier(Ident::new(name.clone()));
+        exprs.push(std::mem::replace(e, column));
+        names.push(name);
+    };
+
+    if !calls_window(expr) {
+        take(expr);
+        return Ok(());
+    }
+
+    /// Takes the outermost subquery nodes, never looking inside a query.
+    struct Outermost<F>(usize, F);
+
+    impl<F: FnMut(&mut Expr)> VisitorMut for Outermost<F> {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+            self.0 += 1;
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+            self.0 -= 1;
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
+            let subquery = matches!(
+                e,
+                Expr::Subquery(_)
+                    | Expr::Exists { .. }
+                    | Expr::In {
+                        target: InTarget::Subquery(_),
+                        ..
+                    }
+            );
+
+            if self.0 == 0 && subquery && !calls_window(e) {
+                (self.1)(e);
+            }
+
+            ControlFlow::Continue(())
+        }
+    }
+
+    let _ = VisitMut::visit(expr, &mut Outermost(0, take));
+
+    if expr_has_subquery(expr) {
+        return Err(MqdbError::SqlExec(format!(
+            "unsupported: window function and subquery in {expr}"
+        )));
+    }
+
+    Ok(())
+}
+
+/// Whether `expr` itself, outside its subqueries, calls a window function.
+fn calls_window(expr: &Expr) -> bool {
+    #[derive(Default)]
+    struct FindWindow(usize);
+
+    impl Visitor for FindWindow {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            self.0 += 1;
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            self.0 -= 1;
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            match expr {
+                Expr::Function(f) if self.0 == 0 && f.over.is_some() => ControlFlow::Break(()),
+                _ => ControlFlow::Continue(()),
+            }
+        }
+    }
+
+    expr.visit(&mut FindWindow::default()).is_break()
 }
 
 /// Rewrites a sort key's positions and column names to `slots`.
@@ -337,6 +464,27 @@ fn capped_derived_from(
     };
     **subquery = with_limit(subquery, cap)?;
     Some(twj)
+}
+
+fn projected_expr(item: &SelectItem) -> Option<&Expr> {
+    match item {
+        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e),
+        _ => None,
+    }
+}
+
+struct UsingScope(Vec<String>);
+
+impl UsingScope {
+    fn enter() -> Self {
+        Self(USING_HIDDEN.with(|h| std::mem::take(&mut *h.borrow_mut())))
+    }
+}
+
+impl Drop for UsingScope {
+    fn drop(&mut self) {
+        USING_HIDDEN.with(|h| *h.borrow_mut() = std::mem::take(&mut self.0));
+    }
 }
 
 impl<'a> SqlEngine<'a> {
@@ -501,6 +649,8 @@ impl<'a> SqlEngine<'a> {
             rows: result_rows,
         };
         if let Some(order_by) = &query.order_by {
+            let resolved = self.resolve_order_subqueries(&query.order_by, &[])?;
+            let order_by = resolved.as_ref().unwrap_or(order_by);
             out = order_set_output(out, &anchor_names, order_by, keep)?;
         }
 
@@ -537,6 +687,8 @@ impl<'a> SqlEngine<'a> {
             Some(order_by) => {
                 let (skip, take) = limit_offset_counts(limit_expr.as_ref(), offset_expr.as_ref());
                 let names = out.columns.clone();
+                let resolved = self.resolve_order_subqueries(&query.order_by, &[])?;
+                let order_by = resolved.as_ref().unwrap_or(order_by);
                 order_set_output(out, &names, order_by, take.map(|t| t.saturating_add(skip)))?
             }
             None => out,
@@ -625,9 +777,16 @@ impl<'a> SqlEngine<'a> {
         limit: Option<&Expr>,
         offset: Option<&Expr>,
     ) -> Result<QueryOutput, MqdbError> {
-        if let Some(resolved) = self.resolve_projection_subqueries(select)? {
-            return self.exec_select_inner(&resolved, order_by, limit, offset);
+        // A sequential producer needs pipes read in execution order, so subqueries
+        // wait until a `FROM` that may read one is materialised.
+        let deferred = has_select_subquery(select, order_by) && self.may_read_pipes(&select.from);
+        if !deferred
+            && let Some((select, order_by)) = self.resolve_uncorrelated(select, order_by)?
+        {
+            return self.exec_select_inner(&select, &order_by, limit, offset);
         }
+
+        let _using_scope = UsingScope::enter();
 
         // FROM's tokenizer is the default; aliases of other tables override it.
         let _tokenizer_scope = TokenizerScope::set(self.tokenizer_for_from(&select.from));
@@ -663,7 +822,18 @@ impl<'a> SqlEngine<'a> {
         };
         let pushdown = self.plan_pushdown(&select.from, where_expr);
         let windowed = window::has_window_or_qualify(select, order_by);
-        if !windowed
+        let correlated = sorts_by_subquery(order_by)
+            || select
+                .projection
+                .iter()
+                .filter_map(projected_expr)
+                .any(expr_has_subquery);
+        // `DISTINCT ON` needs every row sorted before it picks any.
+        let streaming = !deferred
+            && !windowed
+            && !correlated
+            && !matches!(select.distinct, Some(Distinct::On(_)));
+        if streaming
             && let Some(prefix) = self.streamable_blocks_prefix(select)
             && let Some(out) = self.select_blocks_streaming(
                 select,
@@ -677,7 +847,7 @@ impl<'a> SqlEngine<'a> {
         {
             return Ok(out);
         }
-        if !windowed
+        if streaming
             && let Some(out) =
                 self.select_limited_streaming(select, pushdown.as_ref(), order_by, limit, offset)?
         {
@@ -688,17 +858,46 @@ impl<'a> SqlEngine<'a> {
             .as_ref()
             .map_or(&select.from[..], std::slice::from_ref);
         let timer = profile::Timer::start();
+        EMPTY_SCHEMA.with(|s| s.borrow_mut().take());
         let mut rows =
             self.materialise_from_with_hint(from, &hint, zone_filter, pushdown.as_ref())?;
         timer.finish("materialise", rows.len() as u64, String::new);
         limits::check()?;
+        let joined_schema = EMPTY_SCHEMA
+            .with(|s| s.borrow_mut().take())
+            .filter(|_| rows.is_empty());
+
+        let late = if deferred {
+            self.resolve_uncorrelated(select, order_by)?
+        } else {
+            None
+        };
+        let (select, order_by) = late.as_ref().map_or((select, order_by), |(s, o)| (s, o));
+        // Only correlated subqueries are left in either clause by now.
+        let sorts_by_subquery = sorts_by_subquery(order_by);
+        if sorts_by_subquery
+            && (has_aggregate(&select.projection)
+                || select.having.is_some()
+                || !group_by_of(select).is_empty())
+        {
+            return Err(MqdbError::SqlExec(
+                "unsupported: a correlated subquery in an aggregate query".into(),
+            ));
+        }
+        let correlated = sorts_by_subquery
+            || select
+                .projection
+                .iter()
+                .filter_map(projected_expr)
+                .any(expr_has_subquery);
 
         // Skipped when empty (no FROM, or no rows and no declared schema).
         let known_columns: Vec<String> = match rows.first() {
             Some(r) => r.columns.to_vec(),
-            None => match &pushdown {
-                Some(p) => p.columns.clone(),
-                None => self.declared_columns(&select.from),
+            None => match (joined_schema, &pushdown) {
+                (Some(columns), _) => columns.to_vec(),
+                (None, Some(p)) => p.columns.clone(),
+                (None, None) => Vec::new(),
             },
         };
         if !known_columns.is_empty() {
@@ -733,7 +932,9 @@ impl<'a> SqlEngine<'a> {
                 }
                 None => None,
             };
-            if expr_has_subquery(where_expr) && self.where_is_correlated(where_expr, sample) {
+            if expr_has_subquery(where_expr)
+                && (sample.is_none() || self.where_is_correlated(where_expr, sample))
+            {
                 if rows.is_empty() {
                     // No row will execute the subquery, so an unknown table
                     // in it would otherwise go unreported.
@@ -747,6 +948,7 @@ impl<'a> SqlEngine<'a> {
                 }
 
                 // May be correlated, so resolve per row.
+                let _memo = self.memoize_subqueries([where_expr]);
                 let mut err = None;
                 rows.retain(|row| {
                     if err.is_some() || limits::stop() {
@@ -775,6 +977,15 @@ impl<'a> SqlEngine<'a> {
                 format!("{rows_before_filter} in")
             });
         }
+
+        let mut known_columns = known_columns;
+        let bound = correlated
+            .then(|| self.bind_row_subqueries(select, order_by, &mut rows, &mut known_columns))
+            .transpose()?;
+        let (select, order_by) = match &bound {
+            Some((select, order_by)) => (select, order_by),
+            None => (select, order_by),
+        };
 
         // 3. WINDOW / QUALIFY, then PROJECT / GROUP / ORDER / LIMIT
         if windowed {
@@ -811,8 +1022,68 @@ impl<'a> SqlEngine<'a> {
         Ok(out)
     }
 
-    /// `select` with each uncorrelated subquery in its SELECT list and `HAVING`
-    /// replaced by its value, or `None` when there are none.
+    /// Whether materialising `from` may read a file: it holds more than base
+    /// tables, or an `ON` that runs a subquery.
+    fn may_read_pipes(&self, from: &[TableWithJoins]) -> bool {
+        let is_local_table = |factor: &TableFactor| {
+            let TableFactor::Table {
+                name, args: None, ..
+            } = factor
+            else {
+                return false;
+            };
+            let [ident] = name.0.as_slice() else {
+                return false;
+            };
+            let table = ident_value(ident).to_lowercase();
+            let is_cte = self
+                .cte_scopes
+                .borrow()
+                .iter()
+                .any(|scope| scope.contains_key(&table));
+
+            is_cte || !self.store.views.read().unwrap().contains_key(&table)
+        };
+
+        from.iter().any(|twj| {
+            !is_local_table(&twj.relation)
+                || twj.joins.iter().any(|join| {
+                    !is_local_table(&join.relation)
+                        || visit_expressions(&join.join_operator, |e| {
+                            if expr_has_subquery(e) {
+                                ControlFlow::Break(())
+                            } else {
+                                ControlFlow::Continue(())
+                            }
+                        })
+                        .is_break()
+                })
+        })
+    }
+
+    /// The SELECT list, `HAVING`, `QUALIFY` and `ORDER BY` with uncorrelated subqueries
+    /// replaced by their values, or `None` when there are none.
+    #[allow(clippy::type_complexity)]
+    fn resolve_uncorrelated(
+        &self,
+        select: &Select,
+        order_by: &Option<sqlparser::ast::OrderBy>,
+    ) -> Result<Option<(Select, Option<sqlparser::ast::OrderBy>)>, MqdbError> {
+        let resolved = self.resolve_projection_subqueries(select)?;
+        let outer = select_own_aliases(select);
+        let resolved_order = self.resolve_order_subqueries(order_by, &outer)?;
+
+        Ok((resolved.is_some() || resolved_order.is_some()).then(|| {
+            (
+                resolved.unwrap_or_else(|| select.clone()),
+                resolved_order.or_else(|| order_by.clone()),
+            )
+        }))
+    }
+
+    /// `select` with each uncorrelated subquery in its SELECT list, `HAVING` and
+    /// `QUALIFY` replaced by its value, or `None` when there are none. Correlated ones are
+    /// left for [`bind_row_subqueries`](Self::bind_row_subqueries).
     fn resolve_projection_subqueries(&self, select: &Select) -> Result<Option<Select>, MqdbError> {
         let in_projection = select.projection.iter().any(|item| match item {
             SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
@@ -822,80 +1093,252 @@ impl<'a> SqlEngine<'a> {
         });
         let in_having = select.having.as_ref().is_some_and(expr_has_subquery);
 
-        if !in_projection && !in_having {
+        let in_qualify = select.qualify.as_ref().is_some_and(expr_has_subquery);
+
+        if !in_projection && !in_having && !in_qualify {
             return Ok(None);
         }
 
+        let outer = select_own_aliases(select);
+        let lookup = |f: &TableFactor| self.factor_columns(f);
+        let correlated = |e: &Expr| has_correlated_subquery(e, &outer, &lookup);
+        let aggregated = has_aggregate(&select.projection)
+            || select.having.is_some()
+            || !group_by_of(select).is_empty();
+        if aggregated
+            && select
+                .projection
+                .iter()
+                .filter_map(projected_expr)
+                .chain(&select.having)
+                .any(correlated)
+        {
+            return Err(MqdbError::SqlExec(
+                "unsupported: a correlated subquery in an aggregate query".into(),
+            ));
+        }
+
+        // Nothing binds these per row, and unresolved ones would match no row.
+        if select.qualify.as_ref().is_some_and(correlated) {
+            return Err(MqdbError::SqlExec(
+                "unsupported: a correlated subquery in QUALIFY".into(),
+            ));
+        }
+
+        let mut changed = false;
         let mut resolved = select.clone();
+        if let Some(qualify) = &mut resolved.qualify
+            && in_qualify
+        {
+            *qualify = self.resolve_subqueries(qualify, None)?;
+
+            // Reporting progress with one left would retry forever.
+            if expr_has_subquery(qualify) {
+                return Err(MqdbError::SqlExec(format!(
+                    "unsupported: subquery inside {qualify}"
+                )));
+            }
+
+            changed = true;
+        }
         if let Some(having) = &mut resolved.having
             && in_having
         {
             *having = self.resolve_subqueries(having, None)?;
+            changed = true;
         }
         for item in &mut resolved.projection {
             match item {
-                SelectItem::UnnamedExpr(e) if expr_has_subquery(e) => {
+                SelectItem::UnnamedExpr(e) if expr_has_subquery(e) && !correlated(e) => {
                     // Keep the subquery text as the column name, as before resolving.
                     let alias = Ident::new(e.to_string());
                     *item = SelectItem::ExprWithAlias {
                         expr: self.resolve_subqueries(e, None)?,
                         alias,
                     };
+                    changed = true;
                 }
-                SelectItem::ExprWithAlias { expr, .. } if expr_has_subquery(expr) => {
+                SelectItem::ExprWithAlias { expr, .. }
+                    if expr_has_subquery(expr) && !correlated(expr) =>
+                {
                     *expr = self.resolve_subqueries(expr, None)?;
+                    changed = true;
                 }
                 _ => {}
             }
         }
 
-        Ok(Some(resolved))
+        Ok(changed.then_some(resolved))
     }
 
-    /// Qualified columns of a `CREATE TABLE` table that is the whole FROM
-    /// clause, so an empty one still has a schema for `*` and column checks.
-    fn declared_columns(&self, from: &[TableWithJoins]) -> Vec<String> {
-        let [twj] = from else { return Vec::new() };
-        let TableFactor::Table {
-            name,
-            alias,
-            args: None,
-            ..
-        } = &twj.relation
-        else {
-            return Vec::new();
-        };
-        let [ident] = name.0.as_slice() else {
-            return Vec::new();
-        };
-        let table = ident_value(ident).to_lowercase();
-        let shadowed = !twj.joins.is_empty()
-            || self
-                .cte_scopes
-                .borrow()
-                .iter()
-                .any(|scope| scope.contains_key(&table))
-            || self.store.views.read().unwrap().contains_key(&table);
-        if shadowed {
-            return Vec::new();
+    /// `order_by` with each uncorrelated subquery replaced by its value, or
+    /// `None` when there are none. `outer` holds the sorted rows' `FROM` aliases.
+    fn resolve_order_subqueries(
+        &self,
+        order_by: &Option<sqlparser::ast::OrderBy>,
+        outer: &[String],
+    ) -> Result<Option<sqlparser::ast::OrderBy>, MqdbError> {
+        let mut resolved = order_by.clone();
+        let mut changed = false;
+
+        if let Some(ob) = &mut resolved
+            && let OrderByKind::Expressions(exprs) = &mut ob.kind
+        {
+            for oe in exprs {
+                if expr_has_subquery(&oe.expr)
+                    && !has_correlated_subquery(&oe.expr, outer, &|f| self.factor_columns(f))
+                {
+                    // Nested, so that a resolved number is not read as a position.
+                    let value = self.resolve_subqueries(&oe.expr, None)?;
+                    oe.expr = Expr::Nested(Box::new(value));
+                    changed = true;
+                }
+            }
         }
 
-        let prefix = alias
-            .as_ref()
-            .map_or(table.as_str(), |a| a.name.value.as_str());
-        self.store
-            .custom_tables
-            .read()
-            .unwrap()
-            .get(&table)
-            .map(|state| {
-                state
-                    .columns
+        Ok(resolved.filter(|_| changed))
+    }
+
+    /// Evaluates each correlated subquery in the SELECT list and `ORDER BY` once
+    /// per row into a hidden column, and returns both reading those columns.
+    fn bind_row_subqueries(
+        &self,
+        select: &Select,
+        order_by: &Option<sqlparser::ast::OrderBy>,
+        rows: &mut [Row],
+        known_columns: &mut Vec<String>,
+    ) -> Result<(Select, Option<sqlparser::ast::OrderBy>), MqdbError> {
+        let mut bound = select.clone();
+        let mut bound_order = order_by.clone();
+        let mut names = Vec::new();
+        let mut exprs = Vec::new();
+
+        for (i, item) in bound.projection.iter_mut().enumerate() {
+            let Some(mut expr) = projected_expr(item)
+                .filter(|e| expr_has_subquery(e))
+                .cloned()
+            else {
+                continue;
+            };
+            let alias = match &*item {
+                SelectItem::ExprWithAlias { alias, .. } => alias.clone(),
+                _ => Ident::new(expr.to_string()),
+            };
+            bind_to_hidden(&mut expr, &format!("sub{i}"), &mut names, &mut exprs)?;
+            *item = SelectItem::ExprWithAlias { expr, alias };
+        }
+
+        if let Some(ob) = &mut bound_order
+            && let OrderByKind::Expressions(keys) = &mut ob.kind
+        {
+            for (i, oe) in keys.iter_mut().enumerate() {
+                if expr_has_subquery(&oe.expr) {
+                    bind_to_hidden(&mut oe.expr, &format!("ord{i}"), &mut names, &mut exprs)?;
+                }
+            }
+        }
+
+        if rows.is_empty() {
+            // No row will run them, so an unknown table would go unreported.
+            let mut subqueries = Vec::new();
+            for e in &exprs {
+                collect_subqueries(e, &mut subqueries);
+            }
+            let mut ctes = Vec::new();
+
+            for q in subqueries {
+                self.check_query_relations(q, &mut ctes)?;
+            }
+        }
+        if !known_columns.is_empty() {
+            known_columns.extend(names.iter().cloned());
+        }
+
+        let _memo = self.memoize_subqueries(&exprs);
+        let mut columns: Option<Arc<[String]>> = None;
+        for row in rows {
+            limits::check()?;
+            let values = exprs
+                .iter()
+                .map(|e| {
+                    let resolved = self.resolve_subqueries(e, Some(row))?;
+                    Ok(eval_once(&fold_constants(&resolved), row))
+                })
+                .collect::<Result<Vec<_>, MqdbError>>()?;
+            row.values.extend(values);
+            row.columns = Arc::clone(
+                columns.get_or_insert_with(|| row.columns.iter().chain(&names).cloned().collect()),
+            );
+        }
+
+        Ok((bound, bound_order))
+    }
+
+    /// The column names `factor` provides, or `None` when they can't be told
+    /// without running it.
+    fn factor_columns(&self, factor: &TableFactor) -> Option<Vec<String>> {
+        let owned = |columns: &[&str]| Some(columns.iter().map(ToString::to_string).collect());
+
+        match factor {
+            TableFactor::Table {
+                name, args: None, ..
+            } => {
+                let [ident] = name.0.as_slice() else {
+                    return None;
+                };
+                let table = ident_value(ident).to_lowercase();
+
+                if let Some(out) = self
+                    .cte_scopes
+                    .borrow()
                     .iter()
-                    .map(|c| format!("{prefix}.{c}"))
-                    .collect()
-            })
-            .unwrap_or_default()
+                    .rev()
+                    .find_map(|scope| scope.get(&table))
+                {
+                    return Some(out.columns.clone());
+                }
+
+                match table.as_str() {
+                    "blocks" => owned(&BLOCK_COLUMNS),
+                    "links" => owned(&LINK_COLUMNS),
+                    "documents" => owned(&DOCUMENT_COLUMNS),
+                    _ => {
+                        if let Some(sql) = self.store.views.read().unwrap().get(&table) {
+                            let statements = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
+
+                            return match statements.first()? {
+                                Statement::Query(query) => output_names(query),
+                                _ => None,
+                            };
+                        }
+
+                        self.store
+                            .custom_tables
+                            .read()
+                            .unwrap()
+                            .get(&table)
+                            .map(|state| state.columns.clone())
+                    }
+                }
+            }
+            TableFactor::Derived {
+                subquery, alias, ..
+            } => match alias {
+                Some(a) if !a.columns.is_empty() => {
+                    Some(a.columns.iter().map(|c| c.name.value.clone()).collect())
+                }
+                _ => output_names(subquery),
+            },
+            TableFactor::Table {
+                name,
+                args: Some(args),
+                ..
+            } if TableFunction::of(name) == Some(TableFunction::ReadCsv) => {
+                self.check_files_allowed("read_csv").ok()?;
+                csv_columns(args)
+            }
+            _ => expanded_columns(factor),
+        }
     }
 
     fn streamable_blocks_prefix(&self, select: &Select) -> Option<String> {
@@ -931,14 +1374,8 @@ impl<'a> SqlEngine<'a> {
         offset: Option<&Expr>,
     ) -> Result<Option<QueryOutput>, MqdbError> {
         let columns = qualified_block_columns(prefix);
-        let mut nonempty = false;
-        self.scan_blocks_counted(&columns, hint, zone_filter, false, &mut |_| {
-            nonempty = true;
-            ControlFlow::Break(())
-        })?;
         let where_expr = select.selection.as_ref();
-        if nonempty
-            && let Some(we) = where_expr
+        if let Some(we) = where_expr
             && expr_has_subquery(we)
         {
             let sample = Row {
@@ -950,19 +1387,12 @@ impl<'a> SqlEngine<'a> {
             }
         }
 
-        let known_columns: Vec<String> = if nonempty {
-            columns.to_vec()
-        } else {
-            Vec::new()
-        };
-        if !known_columns.is_empty() {
-            if let Some(we) = where_expr {
-                validate_expr_columns(we, &known_columns)?;
-            }
-
-            validate_projection_columns(&select.projection, &known_columns)?;
+        if let Some(we) = where_expr {
+            validate_expr_columns(we, &columns)?;
         }
+        validate_projection_columns(&select.projection, &columns)?;
 
+        let known_columns = &columns[..];
         let where_fully_indexed = matches!(hint, IndexHint::TermMatch(_))
             && matches!(where_expr.map(unwrap_nested), Some(Expr::Function(_)));
         let resolved = match where_expr {
@@ -973,18 +1403,31 @@ impl<'a> SqlEngine<'a> {
         };
         let filter = resolved.as_ref().map(|e| CompiledExpr::new(e, &columns));
         let passes = |row: &Row| filter.as_ref().is_none_or(|f| f.is_truthy(row));
+        // With its subqueries resolved, it may rule out more documents.
+        let zone_filter = zone_filter.map(|we| resolved.as_ref().unwrap_or(we));
 
         let group_by_exprs = group_by_of(select);
 
         if has_aggregate(&select.projection) || !group_by_exprs.is_empty() {
-            if !known_columns.is_empty() {
-                for e in &group_by_exprs {
-                    validate_expr_columns(e, &known_columns)?;
-                }
+            for e in &group_by_exprs {
+                validate_expr_columns(e, &columns)?;
             }
 
             let plan = AggPlan::new(select, &group_by_exprs, order_by)?;
             let mut agg = plan.aggregator();
+
+            // Without WHERE the block counts answer `count(*)` unread.
+            if where_expr.is_none() {
+                let timer = profile::Timer::start();
+                let docs = 0..self.store.documents().len();
+                let rows = docs.map(|i| self.store.doc_block_len(i)).sum();
+
+                if agg.count_rows(rows) {
+                    timer.finish("scan", rows as u64, || "block counts only".to_string());
+                    return agg.finish(limit, offset).map(Some);
+                }
+            }
+
             self.scan_blocks(&columns, hint, zone_filter, &mut |row| {
                 if passes(row) {
                     agg.push(row);
@@ -1034,7 +1477,7 @@ impl<'a> SqlEngine<'a> {
                 ControlFlow::Continue(())
             })?;
             return Ok(Some(QueryOutput {
-                columns: projection_columns(&select.projection, None, &known_columns),
+                columns: projection_columns(&select.projection, None, known_columns),
                 rows: out,
             }));
         }
@@ -1054,7 +1497,7 @@ impl<'a> SqlEngine<'a> {
                 .collect();
             if !known_columns.is_empty() {
                 for oe in &resolved {
-                    validate_expr_columns(&oe.expr, &known_columns)?;
+                    validate_expr_columns(&oe.expr, known_columns)?;
                 }
             }
 
@@ -1067,14 +1510,7 @@ impl<'a> SqlEngine<'a> {
                 ControlFlow::Continue(())
             })?;
             return self
-                .project_and_aggregate(
-                    select,
-                    top.finish(),
-                    order_by,
-                    limit,
-                    offset,
-                    &known_columns,
-                )
+                .project_and_aggregate(select, top.finish(), order_by, limit, offset, known_columns)
                 .map(Some);
         }
         let mut rows = Vec::new();
@@ -1085,7 +1521,7 @@ impl<'a> SqlEngine<'a> {
 
             ControlFlow::Continue(())
         })?;
-        self.project_and_aggregate(select, rows, order_by, limit, offset, &known_columns)
+        self.project_and_aggregate(select, rows, order_by, limit, offset, known_columns)
             .map(Some)
     }
 
@@ -1143,7 +1579,8 @@ impl<'a> SqlEngine<'a> {
                 | JoinOperator::LeftOuter(JoinConstraint::On(on)) => (on, true),
                 _ => return Ok(None),
             };
-            if !matches!(join.relation, TableFactor::Table { .. }) {
+            // An expansion needs its left row, which a hashed side never sees.
+            if !matches!(join.relation, TableFactor::Table { .. }) || is_expansion(&join.relation) {
                 return Ok(None);
             }
 
@@ -1318,10 +1755,11 @@ impl<'a> SqlEngine<'a> {
         collect_subqueries(expr, &mut subqueries);
         subqueries
             .into_iter()
-            .any(|q| substitute_outer_refs_query(q, sample) != *q)
+            .any(|q| self.correlate_subquery(q, Some(sample)) != *q)
     }
 
-    /// Errors on an unknown table name in `query` or its WHERE subqueries.
+    /// Errors on an unknown table name in `query`, its CTEs, derived tables or
+    /// subqueries.
     fn check_query_relations(
         &self,
         query: &Query,
@@ -1330,19 +1768,39 @@ impl<'a> SqlEngine<'a> {
         let before = ctes.len();
 
         if let Some(with) = &query.with {
-            ctes.extend(
-                with.cte_tables
-                    .iter()
-                    .map(|c| c.alias.name.value.to_lowercase()),
-            );
+            for cte in &with.cte_tables {
+                let name = cte.alias.name.value.to_lowercase();
+
+                // Only a recursive CTE can name itself.
+                if with.recursive {
+                    ctes.push(name.clone());
+                    self.check_query_relations(&cte.query, ctes)?;
+                } else {
+                    self.check_query_relations(&cte.query, ctes)?;
+                    ctes.push(name);
+                }
+            }
         }
 
-        let result = match query.body.as_ref() {
-            SetExpr::Select(select) => self.check_select_relations(select, ctes),
-            _ => Ok(()),
-        };
+        let result = self.check_body_relations(&query.body, ctes);
         ctes.truncate(before);
         result
+    }
+
+    fn check_body_relations(
+        &self,
+        body: &SetExpr,
+        ctes: &mut Vec<String>,
+    ) -> Result<(), MqdbError> {
+        match body {
+            SetExpr::Select(select) => self.check_select_relations(select, ctes),
+            SetExpr::SetOperation { left, right, .. } => {
+                self.check_body_relations(left, ctes)?;
+                self.check_body_relations(right, ctes)
+            }
+            SetExpr::Query(query) => self.check_query_relations(query, ctes),
+            _ => Ok(()),
+        }
     }
 
     fn check_select_relations(
@@ -1354,6 +1812,10 @@ impl<'a> SqlEngine<'a> {
             let factors =
                 std::iter::once(&twj.relation).chain(twj.joins.iter().map(|j| &j.relation));
             for factor in factors {
+                if let TableFactor::Derived { subquery, .. } = factor {
+                    self.check_query_relations(subquery, ctes)?;
+                }
+
                 let TableFactor::Table {
                     name, args: None, ..
                 } = factor
@@ -1382,13 +1844,17 @@ impl<'a> SqlEngine<'a> {
             }
         }
 
-        if let Some(where_expr) = &select.selection {
-            let mut nested = Vec::new();
-            collect_subqueries(where_expr, &mut nested);
+        let mut nested = Vec::new();
+        let exprs = select.projection.iter().filter_map(projected_expr);
 
-            for q in nested {
-                self.check_query_relations(q, ctes)?;
-            }
+        let clauses = [&select.selection, &select.having, &select.qualify];
+
+        for e in exprs.chain(clauses.into_iter().flatten()) {
+            collect_subqueries(e, &mut nested);
+        }
+
+        for q in nested {
+            self.check_query_relations(q, ctes)?;
         }
 
         Ok(())
@@ -1449,8 +1915,7 @@ impl<'a> SqlEngine<'a> {
                 high: Box::new(self.resolve_subqueries(high, outer_row)?),
             }),
             Expr::Subquery(q) => {
-                let q = self.correlate_subquery(q, outer_row);
-                let out = self.exec_query(&q)?;
+                let out = self.exec_subquery(self.correlate_subquery(q, outer_row), outer_row)?;
 
                 if out.columns.len() != 1 {
                     return Err(MqdbError::SqlExec(format!(
@@ -1479,7 +1944,15 @@ impl<'a> SqlEngine<'a> {
                 global,
             } => {
                 let q = self.correlate_subquery(subquery, outer_row);
-                let out = self.exec_query(&q)?;
+                let out = self.exec_subquery(q, outer_row)?;
+
+                if out.columns.len() != 1 {
+                    return Err(MqdbError::SqlExec(format!(
+                        "IN subquery must return one column, got {}",
+                        out.columns.len()
+                    )));
+                }
+
                 let needle_expr = self.resolve_subqueries(e, outer_row)?;
                 let Some(row) = outer_row else {
                     // Uncorrelated: expand into a literal list.
@@ -1505,8 +1978,13 @@ impl<'a> SqlEngine<'a> {
                 Ok(super::analysis::value_to_expr(&result))
             }
             Expr::Exists { subquery, negated } => {
-                let q = self.correlate_subquery(subquery, outer_row);
-                let out = self.exec_query(&q)?;
+                let mut q = self.correlate_subquery(subquery, outer_row);
+                // One row settles it.
+                if let Some(limited) = with_limit(&q, 1) {
+                    q = limited;
+                }
+
+                let out = self.exec_subquery(q, outer_row)?;
                 let exists = !out.rows.is_empty();
                 let result = if *negated { !exists } else { exists };
                 Ok(Expr::Value(SqlValue::Boolean(result).with_empty_span()))
@@ -1515,42 +1993,118 @@ impl<'a> SqlEngine<'a> {
                 self.resolve_subqueries(inner, outer_row)?,
             ))),
             Expr::Function(f) => {
-                let new_args = match &f.args {
-                    FunctionArguments::List(al) => {
-                        let resolved: Result<Vec<_>, _> = al
-                            .args
-                            .iter()
-                            .map(|a| match a {
-                                FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => {
-                                    Ok::<FunctionArg, MqdbError>(FunctionArg::Unnamed(
-                                        FunctionArgExpr::Expr(
-                                            self.resolve_subqueries(e, outer_row)?,
-                                        ),
-                                    ))
-                                }
-                                _ => Ok(a.clone()),
-                            })
-                            .collect();
-                        FunctionArguments::List(sqlparser::ast::FunctionArgumentList {
-                            args: resolved?,
-                            ..al.clone()
-                        })
+                let mut out = f.clone();
+                if let FunctionArguments::List(al) = &mut out.args {
+                    for arg in &mut al.args {
+                        if let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) = arg {
+                            *e = self.resolve_subqueries(e, outer_row)?;
+                        }
                     }
-                    other => other.clone(),
-                };
-                Ok(Expr::Function(Function {
-                    args: new_args,
-                    ..f.clone()
-                }))
+                    for clause in &mut al.clauses {
+                        if let FunctionArgumentClause::OrderBy(exprs) = clause {
+                            for o in exprs {
+                                o.expr = self.resolve_subqueries(&o.expr, outer_row)?;
+                            }
+                        }
+                    }
+                }
+                if let Some(WindowType::WindowSpec(spec)) = &mut out.over {
+                    let order = spec.order_by.iter_mut().map(|o| &mut o.expr);
+
+                    for e in spec.partition_by.iter_mut().chain(order) {
+                        *e = self.resolve_subqueries(e, outer_row)?;
+                    }
+                }
+
+                let out = Expr::Function(out);
+                // A subquery left behind would be rewritten again forever.
+                if expr_has_subquery(&out) {
+                    return Err(MqdbError::SqlExec(format!(
+                        "unsupported: subquery inside {out}"
+                    )));
+                }
+                Ok(out)
             }
+            Expr::Cast {
+                kind,
+                expr: e,
+                data_type,
+                format,
+            } => Ok(Expr::Cast {
+                kind: kind.clone(),
+                expr: Box::new(self.resolve_subqueries(e, outer_row)?),
+                data_type: data_type.clone(),
+                format: format.clone(),
+            }),
+            Expr::Case {
+                case_token,
+                end_token,
+                operand,
+                conditions,
+                else_result,
+            } => {
+                let boxed = |e: &Option<Box<Expr>>| {
+                    e.as_ref()
+                        .map(|e| self.resolve_subqueries(e, outer_row).map(Box::new))
+                        .transpose()
+                };
+
+                Ok(Expr::Case {
+                    case_token: case_token.clone(),
+                    end_token: end_token.clone(),
+                    operand: boxed(operand)?,
+                    conditions: conditions
+                        .iter()
+                        .map(|w| {
+                            Ok::<_, MqdbError>(CaseWhen {
+                                condition: self.resolve_subqueries(&w.condition, outer_row)?,
+                                result: self.resolve_subqueries(&w.result, outer_row)?,
+                            })
+                        })
+                        .collect::<Result<_, _>>()?,
+                    else_result: boxed(else_result)?,
+                })
+            }
+            Expr::Like {
+                negated,
+                any,
+                expr: e,
+                pattern,
+                escape_char,
+            } => Ok(Expr::Like {
+                negated: *negated,
+                any: *any,
+                expr: Box::new(self.resolve_subqueries(e, outer_row)?),
+                pattern: Box::new(self.resolve_subqueries(pattern, outer_row)?),
+                escape_char: escape_char
+                    .as_ref()
+                    .map(|e| self.resolve_subqueries(e, outer_row).map(Box::new))
+                    .transpose()?,
+            }),
+            other if expr_has_subquery(other) => Err(MqdbError::SqlExec(format!(
+                "unsupported: subquery inside {other}"
+            ))),
             other => Ok(other.clone()),
+        }
+    }
+
+    /// Runs a subquery already bound to `outer_row`, if any.
+    fn exec_subquery(
+        &self,
+        query: Query,
+        outer_row: Option<&Row>,
+    ) -> Result<Rc<QueryOutput>, MqdbError> {
+        if outer_row.is_some() {
+            self.exec_bound_subquery(query)
+        } else {
+            self.exec_query(&query).map(Rc::new)
         }
     }
 
     /// Binds `query`'s outer references to `outer_row`, if any.
     fn correlate_subquery(&self, query: &Query, outer_row: Option<&Row>) -> Query {
         match outer_row {
-            Some(row) => substitute_outer_refs_query(query, row),
+            Some(row) => substitute_outer_refs_query(query, row, &|f| self.factor_columns(f)),
             None => query.clone(),
         }
     }

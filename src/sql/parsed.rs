@@ -1,7 +1,10 @@
 //! A statement parsed once and analysed from its AST.
 
+use super::aggregate::{agg_kind, percentile_fraction};
+use super::aggregate_kind::AggKind;
 use super::copy::writes_files;
 use super::rows::{ColumnNeeds, ReferencedColumns};
+use super::table_function::TableFunction;
 use super::write_back::statement_writes_markdown;
 use crate::MqdbError;
 use sqlparser::ast::{
@@ -36,6 +39,8 @@ pub(super) struct StatementFacts {
     pub(super) uses_bm25: bool,
     reads_only_documents: bool,
     touches_files: bool,
+    /// A `percentile_cont()` whose fraction is unbound or outside 0 to 1.
+    pub(super) bad_percentile: bool,
 }
 
 /// How much a statement can change; see [`ParsedStatement::class`].
@@ -113,6 +118,7 @@ impl ParsedStatement {
             .into_iter()
             .next()
             .ok_or_else(|| MqdbError::SqlParse("empty query".into()))?;
+        super::supported::check(&stmt)?;
         let facts = StatementFacts::of(&stmt);
         Ok(Self {
             kind: Kind::Sql(Box::new(stmt), facts),
@@ -250,10 +256,17 @@ impl ParsedStatement {
         match &self.kind {
             Kind::Meta(_) => false,
             Kind::Sql(stmt, _) => match &**stmt {
-                Statement::Insert(i) => i
-                    .source
-                    .as_ref()
-                    .is_some_and(|q| !matches!(*q.body, sqlparser::ast::SetExpr::Values(_))),
+                // A conflict clause or `RETURNING` reports on rows already there.
+                Statement::Insert(i) => {
+                    i.on.is_some()
+                        || i.or.is_some()
+                        || i.replace_into
+                        || i.ignore
+                        || i.returning.is_some()
+                        || i.source
+                            .as_ref()
+                            .is_some_and(|q| !matches!(*q.body, sqlparser::ast::SetExpr::Values(_)))
+                }
                 Statement::Update(_) | Statement::Delete(_) => true,
                 Statement::CreateTable(c) => c.query.is_some(),
                 Statement::CreateView { .. } => true,
@@ -305,6 +318,7 @@ impl StatementFacts {
             reads_only_documents: is_plain_query
                 && !v.uses_bm25
                 && v.relations.iter().all(|r| r == "documents"),
+            bad_percentile: v.bad_percentile,
             touches_files: writes_files(stmt)
                 || matches!(stmt, Statement::AttachDatabase { .. })
                 || v.calls_file_reader,
@@ -390,6 +404,7 @@ struct FactsVisitor {
     relations: Vec<String>,
     /// A `read_csv(..)`-style table function call, not a table of that name.
     calls_file_reader: bool,
+    bad_percentile: bool,
 }
 
 impl Default for FactsVisitor {
@@ -401,6 +416,7 @@ impl Default for FactsVisitor {
             uses_bm25: false,
             relations: Vec::new(),
             calls_file_reader: false,
+            bad_percentile: false,
         }
     }
 }
@@ -410,11 +426,13 @@ impl FactsVisitor {
         let short = name.rsplit('.').next().unwrap_or(name);
         self.columns.insert(short.to_ascii_lowercase().into());
 
-        match name.to_ascii_lowercase().as_str() {
+        match short.to_ascii_lowercase().as_str() {
             "content" => self.needs.content = true,
             "content_hash" => self.needs.content_hash = true,
             "properties" => self.needs.properties = true,
             "anchor" => self.needs.anchor = true,
+            "depth" => self.needs.depth = true,
+            "lang" => self.needs.lang = true,
             _ => {}
         }
     }
@@ -471,10 +489,7 @@ impl Visitor for FactsVisitor {
             args: Some(_),
             ..
         } = factor
-            && matches!(
-                name.to_string().to_ascii_lowercase().as_str(),
-                "read_csv" | "read_json" | "read_markdown"
-            )
+            && TableFunction::of(name).is_some_and(TableFunction::reads_files)
         {
             self.calls_file_reader = true;
         }
@@ -497,6 +512,12 @@ impl Visitor for FactsVisitor {
             }
             Expr::Function(f) if f.name.to_string().eq_ignore_ascii_case("bm25") => {
                 self.uses_bm25 = true;
+            }
+            Expr::Function(f)
+                if matches!(agg_kind(f), Some(AggKind::Percentile { .. }))
+                    && percentile_fraction(f).is_none() =>
+            {
+                self.bad_percentile = true;
             }
             _ => {}
         }
@@ -568,6 +589,17 @@ mod tests {
         assert_eq!(
             ParsedStatement::parse(sql).unwrap().needs_blocks(),
             expected
+        );
+    }
+
+    #[rstest::rstest]
+    #[case("SELECT * FROM \"read_csv\"('x')")]
+    #[case("SELECT * FROM a.read_json('x')")]
+    #[case("SELECT * FROM a.\"READ_MARKDOWN\"('x')")]
+    fn touches_files_sees_quoted_and_qualified_readers(#[case] sql: &str) {
+        assert!(
+            ParsedStatement::parse(sql).unwrap().touches_files(),
+            "{sql}"
         );
     }
 

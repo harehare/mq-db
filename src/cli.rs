@@ -166,7 +166,12 @@ pub(crate) struct FindArgs {
     #[arg(long)]
     pub(crate) semantic: bool,
 
-    /// Table `mq-db embed` stored the embeddings in (with --semantic)
+    /// Merge the keyword and meaning rankings. Needs `mq-db embed` too.
+    #[cfg(feature = "embed")]
+    #[arg(long, conflicts_with = "semantic")]
+    pub(crate) hybrid: bool,
+
+    /// Table `mq-db embed` stored the embeddings in (with --semantic or --hybrid)
     #[cfg(feature = "embed")]
     #[arg(long, default_value = "embeddings")]
     pub(crate) table: String,

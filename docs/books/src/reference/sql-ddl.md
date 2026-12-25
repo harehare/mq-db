@@ -23,7 +23,38 @@
 
 `UPDATE` and `DELETE` accept an alias and subqueries in `WHERE`, enforce `NOT NULL` and `UNIQUE`, and take effect atomically: a failing statement leaves the table unchanged. They roll back with `ROLLBACK`. `UPDATE ... FROM`, `JOIN`, `RETURNING`, `ORDER BY` and `LIMIT` are not supported. The same statements on `blocks` are [write-back](write-back.md) and need `--write-back`.
 
-Cells are stored as text. In arithmetic a cell holding a number counts as that number (`SET age = age + 1`), and the result is stored back as text.
+### Column types
+
+A column declared as an integer (`INTEGER`, `BIGINT`, …) or a real number (`REAL`, `DOUBLE`, `DECIMAL`, …) gives numbers, so comparisons and `ORDER BY` are numeric. Every other column is text. Cells are stored as text either way.
+
+- A value that is not a number is kept as text, as in SQLite.
+- A number is stored in one spelling (`007` becomes `7`), so `UNIQUE` sees equal numbers as equal. More than 15 significant digits that don't fit an integer are kept as written and read as text.
+- `REAL` and `DECIMAL` values are floating point, not exact decimals.
+- `CREATE TABLE … AS SELECT` from one table keeps the types of the columns it copies; any other column is numeric when all of its values are numbers.
+- Tables created by earlier versions have no types; all their columns are text. Writing to a store with an earlier version drops the types.
+
+In arithmetic a text cell holding a number counts as that number.
+
+## Conflicts and `RETURNING`
+
+These apply to custom tables. A conflict is a repeated `UNIQUE` or `PRIMARY KEY`. A `NOT NULL` violation is an error, except that `INSERT OR IGNORE` skips the row.
+
+| Statement | A conflicting row |
+| --- | --- |
+| `INSERT OR IGNORE INTO …`, `INSERT … ON CONFLICT DO NOTHING` | is skipped |
+| `INSERT … ON CONFLICT (key) DO NOTHING` | is skipped if it conflicts on `key`, otherwise an error |
+| `INSERT OR REPLACE INTO …`, `REPLACE INTO …` | replaces the rows it conflicts with |
+| `INSERT … ON CONFLICT (key) DO UPDATE SET … [WHERE …]` | updates the stored row; `excluded.column` is the value being inserted |
+
+```sql
+INSERT INTO counters VALUES ('builds', 1)
+ON CONFLICT (name) DO UPDATE SET n = counters.n + excluded.n
+RETURNING name, n
+```
+
+`INSERT`, `UPDATE` and `DELETE` take `RETURNING`, which returns the rows as written (as they were, for `DELETE`). `RETURNING` and `DO UPDATE` cannot contain subqueries or aggregates.
+
+Comparing two text columns compares them as text; declare numbers as `INTEGER` or `REAL` (see [Column types](#column-types)).
 
 ## Transactions
 
