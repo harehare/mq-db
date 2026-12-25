@@ -43,7 +43,7 @@ What changes beyond the reader and writer:
 | --- | --- |
 | Integrity check | It reports a page referenced twice. Shared pages need a check that record ranges do not overlap instead |
 | Vacuum and auto-vacuum | A replaced document leaves dead bytes inside a live page, which counting unreachable pages misses. The policy needs the live bytes from the catalog |
-| Corruption | One damaged page can lose about 25 small documents instead of one |
+| Corruption | One damaged page can lose about 13 small documents instead of one |
 | Format | A new version. Older stores stay readable and are migrated before writing |
 | Branch and merge | They read documents through catalog entries; to be confirmed by their tests |
 
