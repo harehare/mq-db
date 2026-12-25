@@ -97,7 +97,7 @@ pub(super) fn projection_col_name(item: &SelectItem, idx: usize) -> String {
             f.name.0.last().map(ident_value).unwrap_or("").to_string()
         }
         SelectItem::ExprWithAlias { alias, .. } => alias.value.clone(),
-        SelectItem::Wildcard(_) => "*".to_string(),
+        SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => "*".to_string(),
         _ => format!("col{}", idx),
     }
 }

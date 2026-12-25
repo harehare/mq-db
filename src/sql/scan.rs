@@ -62,6 +62,7 @@ impl<'a> SqlEngine<'a> {
             Ok::<_, MqdbError>(rows)
         };
         let mut factor_index = 0;
+        EMPTY_SCHEMA.with(|s| s.borrow_mut().take());
         let mut rows = if is_expansion(&from[0].relation) {
             let unit = Row {
                 columns: Vec::<String>::new().into(),
@@ -193,8 +194,7 @@ impl<'a> SqlEngine<'a> {
         }
 
         // Publishes this FROM's schema, replacing any left by one of its factors.
-        let publish =
-            rows.is_empty() && schema_known && (joined || is_expansion(&from[0].relation));
+        let publish = rows.is_empty() && schema_known;
         EMPTY_SCHEMA.with(|s| *s.borrow_mut() = publish.then_some(columns));
 
         Ok(rows)
@@ -207,12 +207,22 @@ impl<'a> SqlEngine<'a> {
             args: None,
             ..
         } = factor
-            && let [ident] = name.0.as_slice()
+            && let Some(ident) = name.0.last()
         {
             let table = ident_value(ident).to_lowercase();
             let prefix = alias.as_ref().map_or(table.as_str(), |a| &a.name.value);
+            let columns = match name.0.iter().rev().nth(1) {
+                None => self.static_columns(&table, prefix),
+                Some(schema) => {
+                    let attached = self.store.attached.read().unwrap();
+                    attached
+                        .get(ident_value(schema).to_lowercase().as_str())
+                        .and_then(|other| SqlEngine::new(other).ok())
+                        .and_then(|other| other.static_columns(&table, prefix))
+                }
+            };
 
-            if let Some(columns) = self.static_columns(&table, prefix) {
+            if let Some(columns) = columns {
                 return columns;
             }
         }

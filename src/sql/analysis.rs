@@ -7,8 +7,8 @@ use super::value::Value;
 use super::window::visit_own_expressions;
 use crate::MqdbError;
 use sqlparser::ast::{
-    Expr, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, InTarget,
-    ObjectNamePart, OrderByKind, Query, Select, SelectItem, SetExpr, TableFactor,
+    Distinct, Expr, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments,
+    InTarget, ObjectNamePart, OrderByKind, Query, Select, SelectItem, SetExpr, TableFactor,
     Value as SqlValue, Visit, Visitor, visit_expressions,
 };
 use std::ops::ControlFlow;
@@ -304,8 +304,7 @@ struct Scope {
     /// `None` when some `FROM` item's columns are unknown.
     columns: Option<Vec<String>>,
     ctes: Vec<String>,
-    /// Addresses of the `ORDER BY` and `QUALIFY` names that refer to the
-    /// subquery's own output.
+    /// Addresses of the names that refer to the subquery's own output.
     output_refs: Vec<usize>,
     expansions: Vec<Preceding>,
 }
@@ -383,13 +382,6 @@ impl<'l> Scopes<'l> {
 
                 scope.aliases.extend(aliases);
                 extend_known(&mut scope.columns, columns);
-
-                // `GROUP BY` and `HAVING` may name an output alias.
-                if !select.from.is_empty()
-                    && let Some(columns) = &mut scope.columns
-                {
-                    columns.extend(select.projection.iter().filter_map(explicit_alias));
-                }
             }
             SetExpr::SetOperation { left, right, .. } => {
                 self.collect(left, scope);
@@ -507,9 +499,14 @@ pub(super) fn output_names(query: &Query) -> Option<Vec<String>> {
     Some(names)
 }
 
-/// Adds the addresses of the names in each `QUALIFY` of `body` that are aliases
-/// of its own `SELECT`. Nested queries follow their own scopes.
-fn qualify_refs(body: &SetExpr, refs: &mut Vec<usize>) {
+/// Whether `name` is one of the SELECT `aliases`, which match only in full.
+fn is_alias(aliases: &[String], name: &str) -> bool {
+    aliases.iter().any(|a| a.eq_ignore_ascii_case(name))
+}
+
+/// Adds the addresses of the names in `body`'s own clauses that are aliases of
+/// its `SELECT`. Nested queries follow their own scopes.
+fn alias_refs(body: &SetExpr, refs: &mut Vec<usize>) {
     match body {
         SetExpr::Select(select) => {
             let aliases: Vec<String> = select
@@ -517,28 +514,65 @@ fn qualify_refs(body: &SetExpr, refs: &mut Vec<usize>) {
                 .iter()
                 .filter_map(explicit_alias)
                 .collect();
+
+            if let Some(Distinct::On(keys)) = &select.distinct {
+                for key in keys {
+                    if let Expr::Identifier(i) = key
+                        && is_alias(&aliases, &i.value)
+                    {
+                        refs.push(std::ptr::from_ref(key).addr());
+                    }
+                }
+            }
+
+            if !select.from.is_empty() {
+                let mut add = |e: &Expr| {
+                    if let Expr::Identifier(i) = e
+                        && is_alias(&aliases, &i.value)
+                    {
+                        refs.push(std::ptr::from_ref(e).addr());
+                    }
+                    ControlFlow::<()>::Continue(())
+                };
+                let _ = visit_own_expressions(&select.group_by, &mut add);
+                let _ = visit_own_expressions(&select.having, &mut add);
+            }
+
+            // Windows are computed before aliases are substituted.
+            let mut in_window = Vec::new();
             let _ = visit_own_expressions(&select.qualify, |e: &Expr| {
-                if let Expr::Identifier(i) = e
-                    && column_known(&aliases, &i.value)
-                {
-                    refs.push(std::ptr::from_ref(e).addr());
+                let address = std::ptr::from_ref(e).addr();
+
+                match e {
+                    Expr::Function(f) if f.over.is_some() => {
+                        let _ = visit_own_expressions(f, |inner: &Expr| {
+                            in_window.push(std::ptr::from_ref(inner).addr());
+                            ControlFlow::Continue(())
+                        });
+                    }
+                    Expr::Identifier(i)
+                        if !in_window.contains(&address) && is_alias(&aliases, &i.value) =>
+                    {
+                        refs.push(address);
+                    }
+                    _ => {}
                 }
                 ControlFlow::<()>::Continue(())
             });
         }
         SetExpr::SetOperation { left, right, .. } => {
-            qualify_refs(left, refs);
-            qualify_refs(right, refs);
+            alias_refs(left, refs);
+            alias_refs(right, refs);
         }
         _ => {}
     }
 }
 
-/// Addresses of the names in `query`'s own `ORDER BY` and `QUALIFY` that mean an
-/// output column: a bare alias, or any output name after a set operation.
+/// Addresses of the names in `query`'s own clauses that mean an output column: a
+/// bare alias, or in an `ORDER BY` after a set operation any output name.
 fn output_refs(query: &Query) -> Vec<usize> {
     let mut refs = Vec::new();
-    qualify_refs(&query.body, &mut refs);
+    alias_refs(&query.body, &mut refs);
 
     let Some(OrderByKind::Expressions(keys)) = query.order_by.as_ref().map(|o| &o.kind) else {
         return refs;
@@ -559,7 +593,7 @@ fn output_refs(query: &Query) -> Vec<usize> {
                 }
 
                 if let Expr::Identifier(i) = expr
-                    && column_known(&aliases, &i.value)
+                    && is_alias(&aliases, &i.value)
                 {
                     refs.push(std::ptr::from_ref(expr).addr());
                 }

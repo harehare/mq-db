@@ -897,7 +897,7 @@ impl<'a> SqlEngine<'a> {
             None => match (joined_schema, &pushdown) {
                 (Some(columns), _) => columns.to_vec(),
                 (None, Some(p)) => p.columns.clone(),
-                (None, None) => self.declared_columns(&select.from),
+                (None, None) => Vec::new(),
             },
         };
         if !known_columns.is_empty() {
@@ -1272,35 +1272,6 @@ impl<'a> SqlEngine<'a> {
         }
 
         Ok((bound, bound_order))
-    }
-
-    /// Qualified columns of a real table that is the whole FROM clause, so an
-    /// empty scan of it still has a schema for `*` and column checks.
-    fn declared_columns(&self, from: &[TableWithJoins]) -> Vec<String> {
-        let [twj] = from else { return Vec::new() };
-        let TableFactor::Table {
-            name,
-            alias,
-            args: None,
-            ..
-        } = &twj.relation
-        else {
-            return Vec::new();
-        };
-        let [ident] = name.0.as_slice() else {
-            return Vec::new();
-        };
-        let table = ident_value(ident).to_lowercase();
-        if !twj.joins.is_empty() || self.store.views.read().unwrap().contains_key(&table) {
-            return Vec::new();
-        }
-
-        let prefix = alias
-            .as_ref()
-            .map_or(table.as_str(), |a| a.name.value.as_str());
-        self.static_columns(&table, prefix)
-            .map(|columns| columns.to_vec())
-            .unwrap_or_default()
     }
 
     /// The column names `factor` provides, or `None` when they can't be told

@@ -220,7 +220,8 @@ thread_local! {
 }
 
 fn note_schema(columns: &Columns, empty: bool, prefix: &str) {
-    if empty {
+    // A `*` left unexpanded stands for columns nobody knows.
+    if empty && !columns.iter().any(|c| c == "*") {
         let qualified = columns.iter().map(|c| format!("{prefix}.{c}")).collect();
         EMPTY_SCHEMA.with(|s| *s.borrow_mut() = Some(qualified));
     }

@@ -95,11 +95,12 @@ enum Node<'e> {
     InList(Box<Node<'e>>, Vec<Node<'e>>, bool),
     InSet(Box<Node<'e>>, FxHashSet<Option<JoinKey>>, bool),
     Between(Box<Node<'e>>, Box<Node<'e>>, Box<Node<'e>>, bool),
-    Like(Box<Node<'e>>, Box<Node<'e>>, bool, Option<char>),
+    /// The last operand is the `ESCAPE` clause, if there is one.
+    Like(Box<Node<'e>>, Box<Node<'e>>, bool, Option<Box<Node<'e>>>),
     /// `LIKE` a constant pattern.
     LikeConst(Box<Node<'e>>, LikePattern, bool),
     RLike(Box<Node<'e>>, Box<Node<'e>>, bool),
-    Similar(Box<Node<'e>>, Box<Node<'e>>, bool, Option<char>),
+    Similar(Box<Node<'e>>, Box<Node<'e>>, bool, Option<Box<Node<'e>>>),
     BitNot(Box<Node<'e>>),
     /// The text, what replaces part of it, from where and for how long.
     Overlay(
@@ -262,12 +263,7 @@ fn compile<'e>(expr: &'e Expr, columns: &[String]) -> Node<'e> {
             negated,
             pattern,
             escape_char: esc,
-        } => Node::Similar(
-            sub(expr),
-            sub(pattern),
-            *negated,
-            esc.as_ref().map_or(Some('\\'), |_| escape_char(esc)),
-        ),
+        } => Node::Similar(sub(expr), sub(pattern), *negated, esc.as_deref().map(sub)),
         Expr::Overlay {
             expr,
             overlay_what,
@@ -357,10 +353,15 @@ fn compile<'e>(expr: &'e Expr, columns: &[String]) -> Node<'e> {
             escape_char: esc,
             ..
         } => {
-            let escape = escape_char(esc);
+            let escape = esc.as_deref().map(sub);
             let pattern = sub(pattern);
-            let constant = match &*pattern {
-                Node::Lit(v) => v.as_text().map(|p| LikePattern::new(&p, escape)),
+            let constant_escape = match escape.as_deref() {
+                None => Some(None),
+                Some(Node::Lit(v)) if !v.is_null() => Some(escape_char(v)),
+                Some(_) => None,
+            };
+            let constant = match (&*pattern, constant_escape) {
+                (Node::Lit(v), Some(escape)) => v.as_text().map(|p| LikePattern::new(&p, escape)),
                 _ => None,
             };
 
@@ -461,7 +462,12 @@ impl Node<'_> {
                 between_values(&e.eval(row), &lo.eval(row), &hi.eval(row), *negated)
             }
             Node::Like(e, p, negated, esc) => {
-                like_values(&e.eval(row), &p.eval(row), *negated, *esc)
+                let escape = match esc.as_ref().map(|e| e.eval(row)) {
+                    Some(v) if v.is_null() => return Value::Null,
+                    Some(v) => escape_char(&v),
+                    None => None,
+                };
+                like_values(&e.eval(row), &p.eval(row), *negated, escape)
             }
             Node::LikeConst(e, pattern, negated) => {
                 let value = e.eval_ref(row);
@@ -474,8 +480,13 @@ impl Node<'_> {
             }
             Node::RLike(e, p, negated) => rlike_values(&e.eval(row), &p.eval(row), *negated),
             Node::Similar(e, p, negated, esc) => {
+                let escape = match esc.as_ref().map(|e| e.eval(row)) {
+                    Some(v) if v.is_null() => return Value::Null,
+                    Some(v) => escape_char(&v),
+                    None => Some('\\'),
+                };
                 match (e.eval_ref(row).as_text(), p.eval_ref(row).as_text()) {
-                    (Some(s), Some(p)) => match compile_regex(&similar_to_regex(&p, *esc)) {
+                    (Some(s), Some(p)) => match compile_regex(&similar_to_regex(&p, escape)) {
                         Some(re) => Value::Bool(re.is_match(&s) != *negated),
                         None => Value::Null,
                     },
@@ -1021,8 +1032,7 @@ fn truth(v: &Value) -> Option<bool> {
     (!v.is_null()).then(|| v.is_truthy())
 }
 
-/// The `ESCAPE` character of a `LIKE`, if it names one.
-fn escape_char(escape: &Option<Box<Expr>>) -> Option<char> {
-    let e = escape.as_deref()?;
-    eval_const(e).as_str()?.chars().next()
+/// The character a non-null `ESCAPE` value names; an empty string names none.
+fn escape_char(escape: &Value) -> Option<char> {
+    escape.as_str()?.chars().next()
 }
