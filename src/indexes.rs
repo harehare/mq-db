@@ -1119,23 +1119,195 @@ mod tests {
         assert_eq!(idx.term.intersect(&query).len(), 1);
     }
 
+    fn terms(index: &DocumentIndex) -> Vec<(String, Vec<u32>)> {
+        index
+            .term
+            .iter()
+            .map(|(term, blocks)| (term.to_string(), blocks.to_vec()))
+            .collect()
+    }
+
+    #[test]
+    fn test_term_index_build_and_postings() {
+        let blocks = blocks_from("# Hello World\n\nSome prose about Rust\n");
+        let idx = DocumentIndex::build(&blocks, TokenizerKind::Word);
+        let hits = idx.term.intersect(&["rust".to_string()]);
+        assert_eq!(hits.len(), 1);
+        assert!(blocks[hits[0] as usize].content.contains("Rust"));
+    }
+
+    #[test]
+    fn test_term_index_intersect_and_semantics() {
+        let blocks = blocks_from("# H1\n\nfoo bar baz\n\nfoo only\n");
+        let idx = DocumentIndex::build(&blocks, TokenizerKind::Word);
+
+        let both = idx.term.intersect(&["foo".to_string(), "bar".to_string()]);
+        assert_eq!(both.len(), 1);
+
+        let missing = idx
+            .term
+            .intersect(&["foo".to_string(), "nonexistent".to_string()]);
+        assert!(missing.is_empty());
+
+        assert!(idx.term.intersect(&[]).is_empty());
+    }
+
+    #[rstest]
+    #[case::empty("", 0xcbf2_9ce4_8422_2325)]
+    #[case::ascii("a", 0xaf63_dc4c_8601_ec8c)]
+    #[case::case_folded("FooBar", 0x8594_4171_f739_67e8)]
+    fn test_content_key_is_stable(#[case] content: &str, #[case] key: u64) {
+        assert_eq!(HashIndex::content_key(content), key);
+    }
+
+    #[test]
+    fn test_content_lookup_survives_serialisation() {
+        let blocks = blocks_from("# Title\n\nSame Text\n\nsame text\n\n日本語の段落\n");
+        let idx = DocumentIndex::build(&blocks, TokenizerKind::Word);
+        let restored = DocumentIndex::from_bytes(&idx.to_bytes()).unwrap();
+        assert_eq!(restored.hash.by_content("SAME TEXT"), [1, 2]);
+        assert_eq!(restored.hash.by_content("日本語の段落"), [3]);
+        assert!(restored.hash.by_content("absent").is_empty());
+    }
+
+    #[test]
+    fn test_content_key_ignores_case_including_non_ascii() {
+        assert_eq!(HashIndex::content_key("ÄÖÜ"), HashIndex::content_key("äöü"));
+        assert_eq!(
+            HashIndex::content_key("İ"),
+            HashIndex::content_key("i\u{307}")
+        );
+        assert_ne!(HashIndex::content_key("a"), HashIndex::content_key("b"));
+    }
+
+    #[test]
+    fn test_colliding_keys_share_a_bucket_and_survive_serialisation() {
+        let blocks = blocks_from("# Title\n\nAlpha\n\nBeta\n");
+        let mut idx = DocumentIndex::build(&blocks, TokenizerKind::Word);
+        let alpha = HashIndex::content_key("alpha");
+        let beta = HashIndex::content_key("beta");
+        assert_eq!(idx.hash.by_content.find(|k| k.cmp(&beta)), [2]);
+        idx.hash.by_content = Postings::default();
+        idx.hash.by_content.push(alpha, [1, 2]);
+
+        let restored = DocumentIndex::from_bytes(&idx.to_bytes()).unwrap();
+        let candidates = restored.hash.by_content("alpha");
+        assert_eq!(candidates, [1, 2]);
+        assert!(restored.hash.by_content("beta").is_empty());
+        let matched: Vec<_> = candidates
+            .iter()
+            .filter(|&&i| blocks[i as usize].content.eq_ignore_ascii_case("alpha"))
+            .collect();
+        assert_eq!(matched, [&1]);
+    }
+
+    #[test]
+    fn test_large_content_lookup_survives_serialisation() {
+        let big = "x".repeat(200_000);
+        let blocks = blocks_from(&format!("# Title\n\n{big}\n"));
+        let idx = DocumentIndex::build(&blocks, TokenizerKind::Word);
+        let restored = DocumentIndex::from_bytes(&idx.to_bytes()).unwrap();
+        assert_eq!(restored.hash.by_content(&big.to_uppercase()), [1]);
+    }
+
+    #[test]
+    fn test_truncated_content_index_is_an_error_not_a_panic() {
+        let blocks = blocks_from("# Title\n\nSame Text\n\nother\n");
+        let bytes = DocumentIndex::build(&blocks, TokenizerKind::Word).to_bytes();
+        for len in 0..bytes.len() {
+            let _ = DocumentIndex::from_bytes(&bytes[..len]);
+        }
+        assert!(DocumentIndex::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn test_document_index_to_bytes_from_bytes_roundtrip_includes_term_index() {
+        let blocks =
+            blocks_from("# Title\n\nSome prose here.\n\n```rust\nfn main() { let x = 1; }\n```\n");
+        let idx = DocumentIndex::build(&blocks, TokenizerKind::Word);
+        let restored = DocumentIndex::from_bytes(&idx.to_bytes()).unwrap();
+        let (original, round_tripped) = (terms(&idx), terms(&restored));
+
+        assert!(!original.is_empty());
+        assert_eq!(original, round_tripped);
+    }
+
     #[test]
     fn test_document_index_to_bytes_from_bytes_roundtrip_with_trigram() {
         let blocks = blocks_from("# 日記\n\n今日は良い天気です\n");
         let idx = DocumentIndex::build(&blocks, TokenizerKind::Trigram);
         let restored = DocumentIndex::from_bytes(&idx.to_bytes()).unwrap();
 
-        let terms = |index: &DocumentIndex| -> Vec<(String, Vec<u32>)> {
-            index
-                .term
-                .iter()
-                .map(|(term, blocks)| (term.to_string(), blocks.to_vec()))
-                .collect()
-        };
         let (original, round_tripped) = (terms(&idx), terms(&restored));
 
         assert!(!original.is_empty());
         assert_eq!(original, round_tripped);
+    }
+
+    #[test]
+    fn pre_and_post_lookups_match_a_scan() {
+        let blocks = blocks_from("# A\n\nx\n\n## B\n\ny\n\n# C\n\nz\n");
+        let index = BTreeIndex::build(&blocks);
+        let last = blocks.iter().map(|b| b.post).max().unwrap() + 1;
+        let scan = |position: fn(&Block) -> u32, lo: u32, hi: u32| -> Vec<u32> {
+            let mut found: Vec<(u32, u32)> = blocks.iter().map(position).zip(0..).collect();
+            found.retain(|&(p, _)| (lo..=hi).contains(&p));
+            found.sort_unstable();
+            found.into_iter().map(|(_, idx)| idx).collect()
+        };
+
+        for lo in 0..=last {
+            assert_eq!(
+                index.get_by_pre(lo),
+                scan(|b| b.pre, lo, lo).first().copied()
+            );
+            assert_eq!(
+                index.get_by_post(lo),
+                scan(|b| b.post, lo, lo).first().copied()
+            );
+
+            for hi in 0..=last {
+                assert_eq!(
+                    index.range_by_pre(lo, hi).collect::<Vec<_>>(),
+                    scan(|b| b.pre, lo, hi)
+                );
+                assert_eq!(
+                    index.range_by_post(lo, hi).collect::<Vec<_>>(),
+                    scan(|b| b.post, lo, hi)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn intersect_keeps_only_blocks_with_every_term() {
+        let blocks = blocks_from("a b\n\na\n\nb c\n\na c\n\na b c\n\nb\n");
+        let index = TermIndex::build(&blocks, TokenizerKind::Word);
+        let find = |terms: &[&str]| {
+            let terms: Vec<String> = terms.iter().map(ToString::to_string).collect();
+            index.intersect(&terms)
+        };
+
+        assert_eq!(find(&["a", "b"]), [0, 4]);
+        assert_eq!(find(&["b", "a"]), [0, 4]);
+        assert_eq!(find(&["a", "c"]), [3, 4]);
+        assert_eq!(find(&["c", "b", "a"]), [4]);
+        assert_eq!(find(&["a"]), [0, 1, 3, 4]);
+    }
+
+    #[test]
+    fn sections_stored_out_of_order_are_sorted_when_read() {
+        let index = |by_pre| DocumentIndex {
+            btree: BTreeIndex {
+                by_pre,
+                by_post: Vec::new(),
+            },
+            ..DocumentIndex::default()
+        };
+        let bytes = index(vec![(5, 0), (1, 1), (3, 2)]).to_bytes();
+        let read = DocumentIndex::from_bytes(&bytes).unwrap();
+
+        assert_eq!(read.btree.by_pre, [(1, 1), (3, 2), (5, 0)]);
     }
 }
 

@@ -146,6 +146,8 @@ fn series(#[case] args: &str, #[case] expected: &[&str]) {
     "usage: generate_series"
 )]
 #[case("generate_series(1, 2, 0)", "step cannot be 0")]
+#[case("generate_series(start => 1, stop => 2)", "only positional arguments")]
+#[case("other.generate_series(1, 2)", "generate_series")]
 #[case("generate_series(1, 9000000000000000000)", "more than 1000000 rows")]
 fn bad_series_are_errors(#[case] call: &str, #[case] message: &str) {
     let error = run(&format!("SELECT * FROM {call}")).unwrap_err();
@@ -187,4 +189,29 @@ fn a_series_respects_the_row_limit() {
             .execute("SELECT * FROM generate_series(1, 11)")
             .is_err()
     );
+}
+
+#[test]
+fn url_encode_is_null_when_the_result_could_exceed_the_text_limit() {
+    let is_null = |len: usize| run(&format!("SELECT url_encode(repeat('a', {len})) IS NULL"));
+
+    assert_eq!(is_null(3_333_333).unwrap(), ["false"]);
+    assert_eq!(is_null(3_333_334).unwrap(), ["true"]);
+}
+
+#[rstest::rstest]
+#[case("SELECT * FROM generate_series(1, 1000000)")]
+#[case("SELECT median(x) OVER (ORDER BY x) FROM (VALUES (1), (2)) t(x)")]
+fn long_loops_stop_at_the_deadline(#[case] sql: &str) {
+    let store = DocumentStore::new();
+    let limits = QueryLimits {
+        deadline: Some(std::time::Instant::now()),
+        ..QueryLimits::default()
+    };
+    let result = SqlEngine::new(&store)
+        .unwrap()
+        .with_limits(limits)
+        .execute(sql);
+
+    assert!(result.is_err(), "{sql}");
 }
