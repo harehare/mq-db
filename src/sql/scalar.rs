@@ -36,6 +36,7 @@ pub(super) fn scalar_function(name: &str) -> Option<ScalarFn> {
         "upper" => string::upper,
         "length" | "len" | "char_length" | "character_length" => string::length,
         "trim" => string::trim,
+        "btrim" => string::btrim,
         "ltrim" => string::ltrim,
         "rtrim" => string::rtrim,
         "concat" => string::concat,
@@ -51,7 +52,7 @@ pub(super) fn scalar_function(name: &str) -> Option<ScalarFn> {
         "reverse" => string::reverse,
         "repeat" => string::repeat,
         "initcap" => string::initcap,
-        "ascii" => string::ascii,
+        "ascii" | "unicode" => string::ascii,
         "chr" => string::chr,
         "instr" | "strpos" => string::instr,
         "split_part" => string::split_part,
@@ -95,14 +96,14 @@ pub(super) fn scalar_function(name: &str) -> Option<ScalarFn> {
         "pi" => numeric::pi,
         "greatest" => numeric::greatest,
         "least" => numeric::least,
-        "coalesce" | "ifnull" => misc::coalesce,
+        "coalesce" | "ifnull" | "nvl" => misc::coalesce,
         "nullif" => misc::nullif,
         "typeof" => misc::type_of,
         "now" | "current_timestamp" => datetime::now,
         "current_date" => datetime::current_date,
         "current_time" => datetime::current_time,
         "date_trunc" => datetime::date_trunc,
-        "date_diff" => datetime::date_diff,
+        "date_diff" | "datediff" => datetime::date_diff,
         "date_add" => datetime::date_add,
         "date_sub" => datetime::date_sub,
         "strftime" => datetime::strftime,
@@ -114,12 +115,21 @@ pub(super) fn scalar_function(name: &str) -> Option<ScalarFn> {
         "json_valid" => json::json_valid,
         "json_type" => json::json_type,
         "json_array_length" | "array_length" => json::json_array_length,
-        "iif" => misc::iif,
+        "iif" | "if" => misc::iif,
         "format" | "printf" => string::format_value,
         "translate" => string::translate,
         "date" => datetime::date,
         "datetime" => datetime::datetime,
         "date_part" => datetime::date_part,
+        "year" => datetime::year,
+        "quarter" => datetime::quarter,
+        "month" => datetime::month,
+        "day" => datetime::day,
+        "hour" => datetime::hour,
+        "minute" => datetime::minute,
+        "second" => datetime::second,
+        "dayname" => datetime::dayname,
+        "monthname" => datetime::monthname,
         "last_day" => datetime::last_day,
         "from_unixtime" | "to_timestamp" => datetime::from_unixtime,
         "unixepoch" => datetime::unixepoch,
@@ -154,8 +164,8 @@ pub(super) fn arity(name: &str) -> (usize, usize) {
         // The clock functions take a precision, which is ignored.
         "current_date" | "current_time" | "current_timestamp" | "unixepoch" => (0, 1),
         "json_array" | "json_object" => (0, ANY),
-        "trim" | "ltrim" | "rtrim" | "round" | "trunc" | "truncate" | "ceil" | "ceiling"
-        | "floor" | "log" | "basename" => (1, 2),
+        "trim" | "btrim" | "ltrim" | "rtrim" | "round" | "trunc" | "truncate" | "ceil"
+        | "ceiling" | "floor" | "log" | "basename" => (1, 2),
         "concat" | "concat_ws" | "greatest" | "least" | "coalesce" | "ifnull" | "format"
         | "printf" => (1, ANY),
         "json_extract"
@@ -193,15 +203,16 @@ pub(super) fn arity(name: &str) -> (usize, usize) {
         | "nullif"
         | "date_trunc"
         | "date_part"
-        | "strftime" => (2, 2),
+        | "strftime"
+        | "nvl" => (2, 2),
         "regexp_extract" | "regexp_extract_all" | "lpad" | "rpad" | "date_add" | "date_sub" => {
             (2, 3)
         }
         "highlight" => (2, 4),
         "snippet" => (2, 5),
         "json_remove" => (2, ANY),
-        "replace" | "translate" | "split_part" | "date_diff" | "iif" | "array_slice"
-        | "make_date" => (3, 3),
+        "replace" | "translate" | "split_part" | "date_diff" | "datediff" | "iif" | "if"
+        | "array_slice" | "make_date" => (3, 3),
         "regexp_replace" => (3, 4),
         "json_set" => (3, ANY),
         "under" => (4, 4),

@@ -28,6 +28,11 @@ pub(super) fn trim(args: &[Value]) -> Value {
     str_fn(args, |s| s.trim().to_string())
 }
 
+pub(super) fn btrim(args: &[Value]) -> Value {
+    let chars = trim_char_set(args, 1);
+    str_fn(args, |s| s.trim_matches(|c| chars.contains(&c)).to_string())
+}
+
 pub(super) fn ltrim(args: &[Value]) -> Value {
     let chars = trim_char_set(args, 1);
     str_fn(args, |s| {

@@ -211,3 +211,47 @@ fn min_and_max_are_the_ends_of_the_order_by(#[case] values: &str) {
         expected
     );
 }
+
+#[rstest]
+#[case("year('2026-03-15 10:20:30')", "2026")]
+#[case("quarter('2026-03-15')", "1")]
+#[case("month('2026-03-15')", "3")]
+#[case("day('2026-03-15')", "15")]
+#[case("hour('2026-03-15 10:20:30')", "10")]
+#[case("minute('2026-03-15 10:20:30')", "20")]
+#[case("second('2026-03-15 10:20:30')", "30")]
+#[case("year('soon')", "NULL")]
+#[case("dayname('2026-03-15')", "Sunday")]
+#[case("monthname('2026-03-15')", "March")]
+#[case("dayname(NULL)", "NULL")]
+#[case("datediff('day', '2026-01-01', '2026-01-31')", "30")]
+#[case("nvl(NULL, 2)", "2")]
+#[case("if(1 = 1, 'a', 'b')", "a")]
+#[case("unicode('A')", "65")]
+#[case("btrim('  a  ')", "a")]
+#[case("btrim('xxaxx', 'x')", "a")]
+fn common_spellings_from_other_databases(#[case] call: &str, #[case] expected: &str) {
+    let store = DocumentStore::new();
+    let out = SqlEngine::new(&store)
+        .unwrap()
+        .execute(&format!("SELECT {call}"))
+        .unwrap();
+
+    assert_eq!(out.text_rows(), [[expected]], "{call}");
+}
+
+#[rstest]
+#[case("arg_max(k, v)", "a")]
+#[case("arg_min(k, v)", "b")]
+#[case("listagg(k, '/')", "a/b")]
+fn common_aggregate_spellings(#[case] call: &str, #[case] expected: &str) {
+    let store = DocumentStore::new();
+    let out = SqlEngine::new(&store)
+        .unwrap()
+        .execute(&format!(
+            "SELECT {call} FROM (VALUES ('a', 2), ('b', 1)) t(k, v)"
+        ))
+        .unwrap();
+
+    assert_eq!(out.text_rows(), [[expected]], "{call}");
+}

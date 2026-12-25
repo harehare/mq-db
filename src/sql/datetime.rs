@@ -250,6 +250,19 @@ pub(super) fn eval_date(s: &str) -> Value {
     parse_or_now(s).map_or(Value::Null, |(days, _)| Value::str(format_date(days)))
 }
 
+pub(super) fn eval_dayname(s: &str) -> Value {
+    parse_datetime(s).map_or(Value::Null, |(days, _)| {
+        Value::str(WEEKDAY_NAMES[weekday_from_days(days) as usize])
+    })
+}
+
+pub(super) fn eval_monthname(s: &str) -> Value {
+    parse_datetime(s).map_or(Value::Null, |(days, _)| {
+        let (_, m, _) = civil_from_days(days);
+        Value::str(MONTH_NAMES[m as usize - 1])
+    })
+}
+
 pub(super) fn eval_last_day(s: &str) -> Value {
     parse_or_now(s).map_or(Value::Null, |(days, _)| {
         let (y, m, _) = civil_from_days(days);

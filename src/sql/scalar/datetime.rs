@@ -2,8 +2,8 @@
 
 use crate::sql::datetime::{
     DateUnit, current_datetime_utc, eval_date, eval_date_add, eval_date_diff, eval_date_trunc,
-    eval_datetime, eval_from_unixtime, eval_last_day, eval_make_date, eval_strftime, eval_to_char,
-    eval_unixepoch, extract_value,
+    eval_datetime, eval_dayname, eval_from_unixtime, eval_last_day, eval_make_date, eval_monthname,
+    eval_strftime, eval_to_char, eval_unixepoch, extract_value,
 };
 use crate::sql::value::Value;
 use sqlparser::ast::DateTimeField;
@@ -125,6 +125,51 @@ pub(super) fn from_unixtime(args: &[Value]) -> Value {
     args.first()
         .and_then(Value::as_i64)
         .map_or(Value::Null, eval_from_unixtime)
+}
+
+fn field(args: &[Value], field: DateTimeField) -> Value {
+    args.first()
+        .map_or(Value::Null, |date| extract_value(&field, date))
+}
+
+pub(super) fn year(args: &[Value]) -> Value {
+    field(args, DateTimeField::Year)
+}
+
+pub(super) fn quarter(args: &[Value]) -> Value {
+    field(args, DateTimeField::Quarter)
+}
+
+pub(super) fn month(args: &[Value]) -> Value {
+    field(args, DateTimeField::Month)
+}
+
+pub(super) fn day(args: &[Value]) -> Value {
+    field(args, DateTimeField::Day)
+}
+
+pub(super) fn hour(args: &[Value]) -> Value {
+    field(args, DateTimeField::Hour)
+}
+
+pub(super) fn minute(args: &[Value]) -> Value {
+    field(args, DateTimeField::Minute)
+}
+
+pub(super) fn second(args: &[Value]) -> Value {
+    field(args, DateTimeField::Second)
+}
+
+pub(super) fn dayname(args: &[Value]) -> Value {
+    args.first()
+        .and_then(Value::as_str)
+        .map_or(Value::Null, eval_dayname)
+}
+
+pub(super) fn monthname(args: &[Value]) -> Value {
+    args.first()
+        .and_then(Value::as_str)
+        .map_or(Value::Null, eval_monthname)
 }
 
 /// `date_part('year', date)`: `EXTRACT` with the field as text.

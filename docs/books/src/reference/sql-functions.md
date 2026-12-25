@@ -61,7 +61,7 @@ FROM blocks WHERE block_type = 'code' AND lang = 'markdown';
 | --- | --- |
 | `lower` / `upper` | Case conversion |
 | `length` / `len` / `char_length` / `character_length` | Character count |
-| `trim` / `ltrim` / `rtrim` | Strip whitespace, or the given characters |
+| `trim` (`btrim`) / `ltrim` / `rtrim` | Strip whitespace, or the given characters |
 | `concat` / `concat_ws` | Join strings (with optional separator), skipping `NULL`s; `\|\|` with a `NULL` is `NULL` |
 | `replace` | Replace all occurrences of a substring |
 | `substring` / `substr` | Extract a substring (1-based, `FROM`/`FOR` or comma form) |
@@ -71,7 +71,7 @@ FROM blocks WHERE block_type = 'code' AND lang = 'markdown';
 | `reverse` | Reverse a string |
 | `repeat` | Repeat a string `n` times (`NULL` if the result would exceed 10,000,000 bytes) |
 | `initcap` | Capitalize each word |
-| `ascii` / `chr` | Char ↔ code point |
+| `ascii` (`unicode`) / `chr` | Char ↔ code point |
 | `split_part` | Extract the nth delimiter-separated field |
 | `string_to_array(s, delim)` | Split into a JSON array; expand it with `UNNEST` |
 | `regexp_substr(s, pattern)` | The first match; `NULL` if there is none |
@@ -150,10 +150,12 @@ Integer `+`, `-`, `*` and `/` give a float when the result does not fit in an in
 | `date(s)` | The date of a date or date-time string; `date('now')` is today |
 | `datetime(s)` | The date and time of a date or date-time string |
 | `date_trunc(unit, s)` | Start of the `year`, `quarter`, `month`, `week` (Monday), `day`, `hour`, `minute` or `second` |
-| `date_diff(unit, from, to)` | Number of unit boundaries between two dates; same units |
+| `date_diff(unit, from, to)` / `datediff` | Number of unit boundaries between two dates; same units |
 | `date_add(s, n[, unit])` / `date_sub` | Move a date by `n` units (default `day`); same units |
 | `last_day(s)` | The last day of the month of a date |
 | `generate_series(start, stop[, unit])` | Table function: one row per date, see [`generate_series`](select.md#generate_series) |
+| `year` / `quarter` / `month` / `day` / `hour` / `minute` / `second(s)` | That part of a date or timestamp as a number |
+| `dayname(s)` / `monthname(s)` | The English name of the weekday or month |
 | `EXTRACT(field FROM s)` / `date_part('field', s)` | `year`, `quarter`, `month`, `week` (ISO), `day`, `hour`, `minute`, `second`, `dow`, `isodow`, `isoyear`, `doy` or `epoch` |
 | `strftime(format, s)` | `%Y %y %m %B %b %d %e %H %I %M %S %p %j %w %u %A %a %V %G %F %T %s %%` |
 | `to_char(s, format)` | PostgreSQL patterns: `YYYY YY IYYY MM MON MONTH DD DDD DY DAY ID IW HH24 HH12 HH MI SS AM PM`. Letters are matched in any case, and names follow it. `FM` before a pattern drops its padding. Put other letters in double quotes: `to_char(s, 'YYYY-MM-DD"T"HH24:MI')`; otherwise the result is `NULL` |
@@ -177,11 +179,11 @@ Write `INTERVAL '1 year 2 months'`, `INTERVAL '30' DAY` or `INTERVAL 30 DAY`, wi
 
 | Function | Description |
 | --- | --- |
-| `coalesce` / `ifnull` | First non-`NULL` argument |
+| `coalesce` / `ifnull` / `nvl` | First non-`NULL` argument |
 | `nullif` | `NULL` if the two arguments are equal |
 | `CASE WHEN … THEN … ELSE … END` | Conditional expressions |
 | `typeof` | Runtime type of a value |
-| `iif(condition, a, b)` | `a` if the condition is true, else `b` |
+| `iif(condition, a, b)` / `if` | `a` if the condition is true, else `b` |
 
 ## Aggregates
 
@@ -191,14 +193,14 @@ Usable with `GROUP BY`:
 | --- | --- |
 | `count(*)` / `count(DISTINCT col)` | Row / distinct-value count |
 | `min` / `max` / `sum` / `avg` | Standard aggregates |
-| `group_concat` / `string_agg(expr[, sep])` | Concatenate group values (default separator `,`) |
+| `group_concat` / `string_agg` / `listagg(expr[, sep])` | Concatenate group values (default separator `,`) |
 | `array_agg` / `json_agg` / `json_group_array` | Group values as a JSON array, `NULL`s included; expand it with `UNNEST` |
 | `json_object_agg(key, value)` / `json_group_object` | Group pairs as a JSON object. A repeated key keeps the last value and `NULL` keys are skipped |
 | `median` | Median of the numeric values |
 | `percentile_cont(p) WITHIN GROUP (ORDER BY x)` | The value at fraction `p` (0 to 1) of the numeric values, interpolated |
 | `percentile_disc(p) WITHIN GROUP (ORDER BY x)` | The first value whose position reaches fraction `p`, returned unchanged; text works too |
 | `count_if(condition)` | Number of rows where the condition is true |
-| `max_by(value, key)` / `min_by(value, key)` | `value` from the row with the greatest / least `key`; the first of a tie |
+| `max_by(value, key)` / `min_by(value, key)` (`arg_max` / `arg_min`) | `value` from the row with the greatest / least `key`; the first of a tie |
 | `any_value` | The first non-`NULL` value |
 | `mode` | The most frequent non-`NULL` value; the first seen of a tie |
 | `stddev` / `stddev_samp` / `stddev_pop` | Standard deviation (sample, sample, population) |
