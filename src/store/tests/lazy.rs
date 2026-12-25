@@ -210,10 +210,9 @@ fn threads_racing_on_cold_documents_agree() {
 fn a_legacy_file_rebuilds_indexes_instead_of_trusting_stored_ones() {
     let dir = tempfile::tempdir().unwrap();
     let path = saved_store(&dir, 3);
-    let want = run(
-        &DocumentStore::load(&path).unwrap(),
-        "SELECT id, content FROM blocks",
-    );
+    // Only a query that uses an index reads it.
+    let sql = "SELECT id, content FROM blocks WHERE block_type = 'heading'";
+    let want = run(&DocumentStore::load(&path).unwrap(), sql);
     let index_page = DocumentStore::open_lazy(&path).unwrap().documents()[1]
         .index_start_page
         .expect("the index is stored")
@@ -229,7 +228,7 @@ fn a_legacy_file_rebuilds_indexes_instead_of_trusting_stored_ones() {
     zap(&mut bytes);
     std::fs::write(&path, &bytes).unwrap();
     let current = DocumentStore::open_lazy(&path).unwrap();
-    assert!(run(&current, "SELECT id, content FROM blocks").is_err());
+    assert!(run(&current, sql).is_err());
 
     // Legacy version: stored indexes are ignored, so the same damage is harmless.
     let mut bytes = original;
@@ -241,7 +240,7 @@ fn a_legacy_file_rebuilds_indexes_instead_of_trusting_stored_ones() {
     bytes[4..8].copy_from_slice(&crate::storage::page::compute_checksum(&page).to_le_bytes());
     std::fs::write(&path, &bytes).unwrap();
     let legacy = DocumentStore::open_lazy(&path).unwrap();
-    assert_eq!(run(&legacy, "SELECT id, content FROM blocks"), want);
+    assert_eq!(run(&legacy, sql), want);
 }
 
 #[test]

@@ -3,18 +3,20 @@
 use std::{
     collections::BTreeMap,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use rustc_hash::FxHashMap;
 
 use super::*;
-use crate::{block::Block, document::Document};
+use crate::{block::Block, document::Document, indexes::IndexHint};
 
-/// A document's blocks and secondary index, loaded together.
+/// A document's blocks and secondary index, each read on first use: a full scan
+/// needs no index, and an index lookup without hits needs no blocks.
+#[derive(Default)]
 pub(crate) struct LoadedDoc {
-    pub(crate) blocks: Vec<Block>,
-    pub(crate) index: DocumentIndex,
+    blocks: OnceLock<Vec<Block>>,
+    index: OnceLock<DocumentIndex>,
 }
 
 struct DocCache {
@@ -94,52 +96,72 @@ impl LazySource {
         }
     }
 
-    fn read(&self, doc: &Document, tokenizer: TokenizerKind) -> Result<LoadedDoc, MqdbError> {
-        let mut storage = self.storage.lock().unwrap();
-        let blocks = storage.read_blocks(doc.first_block_page, doc.block_count)?;
-        let index = if self.persisted_index
-            && let Some(index_start_page) = doc.index_start_page
-        {
-            DocumentIndex::from_bytes(&storage.read_index_bytes(index_start_page)?)?
-        } else {
-            DocumentIndex::build(&blocks, tokenizer)
-        };
+    fn blocks<'d>(&self, doc: &Document, data: &'d LoadedDoc) -> Result<&'d [Block], MqdbError> {
+        if let Some(blocks) = data.blocks.get() {
+            return Ok(blocks);
+        }
 
-        Ok(LoadedDoc { blocks, index })
+        let blocks = self
+            .storage
+            .lock()
+            .unwrap()
+            .read_blocks(doc.first_block_page, doc.block_count)?;
+        Ok(data.blocks.get_or_init(|| blocks))
+    }
+
+    fn index<'d>(
+        &self,
+        doc: &Document,
+        data: &'d LoadedDoc,
+        tokenizer: TokenizerKind,
+    ) -> Result<&'d DocumentIndex, MqdbError> {
+        if let Some(index) = data.index.get() {
+            return Ok(index);
+        }
+
+        let index = match doc.index_start_page.filter(|_| self.persisted_index) {
+            Some(page) => {
+                let bytes = self.storage.lock().unwrap().read_index_bytes(page)?;
+                DocumentIndex::from_bytes(&bytes)?
+            }
+            None => DocumentIndex::build(self.blocks(doc, data)?, tokenizer),
+        };
+        Ok(data.index.get_or_init(|| index))
     }
 
     /// Moves the document out of the cache, or reads it without caching, so
     /// promotion never holds two copies.
-    fn take(&self, doc: &Document, tokenizer: TokenizerKind) -> Result<LoadedDoc, MqdbError> {
-        let hit = self.cache.lock().unwrap().take(doc.id);
-
-        match hit {
-            Some(a) => Ok(Arc::try_unwrap(a).unwrap_or_else(|a| LoadedDoc {
-                blocks: a.blocks.clone(),
-                index: a.index.clone(),
-            })),
-            None => self.read(doc, tokenizer),
-        }
-    }
-
-    /// The document, and whether it was already cached.
-    fn load(
+    fn take(
         &self,
         doc: &Document,
         tokenizer: TokenizerKind,
-    ) -> Result<(Arc<LoadedDoc>, bool), MqdbError> {
-        if let Some(hit) = self.cache.lock().unwrap().get(doc.id) {
-            return Ok((hit, true));
+    ) -> Result<(Vec<Block>, DocumentIndex), MqdbError> {
+        let data = self.cache.lock().unwrap().take(doc.id).unwrap_or_default();
+        self.blocks(doc, &data)?;
+        self.index(doc, &data, tokenizer)?;
+
+        let LoadedDoc { blocks, index } =
+            Arc::try_unwrap(data).unwrap_or_else(|shared| LoadedDoc {
+                blocks: shared.blocks.clone(),
+                index: shared.index.clone(),
+            });
+        Ok((
+            blocks.into_inner().expect("blocks were just read"),
+            index.into_inner().expect("the index was just read"),
+        ))
+    }
+
+    /// The document's cache entry, and whether it was already cached.
+    fn entry(&self, id: DocumentId) -> (Arc<LoadedDoc>, bool) {
+        let mut cache = self.cache.lock().unwrap();
+
+        if let Some(hit) = cache.get(id) {
+            return (hit, true);
         }
 
-        let loaded = Arc::new(self.read(doc, tokenizer)?);
-
-        self.cache
-            .lock()
-            .unwrap()
-            .insert(doc.id, Arc::clone(&loaded));
-
-        Ok((loaded, false))
+        let data = Arc::new(LoadedDoc::default());
+        cache.insert(id, Arc::clone(&data));
+        (data, false)
     }
 }
 
@@ -152,6 +174,8 @@ pub(crate) enum DocView<'a> {
     Lazy {
         doc: &'a Document,
         data: Arc<LoadedDoc>,
+        source: &'a LazySource,
+        tokenizer: TokenizerKind,
     },
 }
 
@@ -162,17 +186,33 @@ impl DocView<'_> {
         }
     }
 
-    pub(crate) fn blocks(&self) -> &[Block] {
+    pub(crate) fn blocks(&self) -> Result<&[Block], MqdbError> {
         match self {
-            Self::Resident { doc, .. } => &doc.blocks,
-            Self::Lazy { data, .. } => &data.blocks,
+            Self::Resident { doc, .. } => Ok(&doc.blocks),
+            Self::Lazy {
+                doc, data, source, ..
+            } => source.blocks(doc, data),
         }
     }
 
-    pub(crate) fn index(&self) -> &DocumentIndex {
+    pub(crate) fn index(&self) -> Result<&DocumentIndex, MqdbError> {
         match self {
-            Self::Resident { index, .. } => index,
-            Self::Lazy { data, .. } => &data.index,
+            Self::Resident { index, .. } => Ok(index),
+            Self::Lazy {
+                doc,
+                data,
+                source,
+                tokenizer,
+            } => source.index(doc, data, *tokenizer),
+        }
+    }
+
+    /// Positions of the blocks `hint` selects, or `None` for a full scan, which
+    /// reads no index.
+    pub(crate) fn candidates(&self, hint: &IndexHint) -> Result<Option<Vec<u32>>, MqdbError> {
+        match hint {
+            IndexHint::FullScan => Ok(None),
+            _ => Ok(hint.resolve(self.index()?)),
         }
     }
 }
@@ -216,9 +256,9 @@ impl DocumentStore {
             let doc = &self.documents[i];
 
             if doc.blocks.is_empty() && doc.block_count > 0 {
-                let data = lazy.take(doc, self.tokenizer)?;
-                self.doc_indexes[i] = Some(data.index);
-                self.documents[i].blocks = data.blocks;
+                let (blocks, index) = lazy.take(doc, self.tokenizer)?;
+                self.doc_indexes[i] = Some(index);
+                self.documents[i].blocks = blocks;
             }
         }
 
@@ -259,13 +299,21 @@ impl DocumentStore {
         }
     }
 
-    /// Blocks and index of a lazily loaded document `i`, and whether they were
-    /// already cached.
-    pub(crate) fn load_lazy_doc(&self, i: usize) -> Result<(Arc<LoadedDoc>, bool), MqdbError> {
-        let lazy = self
+    /// A view of the lazily loaded document `i`, and whether it was already cached.
+    pub(crate) fn lazy_doc_view(&self, i: usize) -> Result<(DocView<'_>, bool), MqdbError> {
+        let source = self
             .lazy
             .as_ref()
             .ok_or_else(|| MqdbError::Storage("store is not lazy".into()))?;
-        lazy.load(&self.documents[i], self.tokenizer)
+        let doc = &self.documents[i];
+        let (data, cached) = source.entry(doc.id);
+        let view = DocView::Lazy {
+            doc,
+            data,
+            source,
+            tokenizer: self.tokenizer,
+        };
+
+        Ok((view, cached))
     }
 }

@@ -160,15 +160,15 @@ impl<'a> SqlEngine<'a> {
         Ok(())
     }
 
-    /// Document `i` with its blocks and index, reading them from disk first
-    /// if the store is lazy.
+    /// Document `i`, whose blocks and index are read from disk on first use if
+    /// the store is lazy.
     pub(super) fn doc_view(&self, i: usize) -> Result<DocView<'_>, MqdbError> {
         let doc = &self.store.documents()[i];
 
         match &self.indexes[i] {
             Some(index) => Ok(DocView::Resident { doc, index }),
             None => {
-                let (data, cached) = self.store.load_lazy_doc(i)?;
+                let (view, cached) = self.store.lazy_doc_view(i)?;
 
                 if self.read_docs.borrow_mut().insert(i) {
                     let counter = if cached {
@@ -179,7 +179,7 @@ impl<'a> SqlEngine<'a> {
                     counter.fetch_add(1, Ordering::Relaxed);
                 }
 
-                Ok(DocView::Lazy { doc, data })
+                Ok(view)
             }
         }
     }

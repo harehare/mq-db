@@ -436,7 +436,14 @@ impl<'a> SqlEngine<'a> {
             }
 
             let view = self.doc_view(i)?;
-            let (doc, blocks, doc_idx) = (view.doc(), view.blocks(), view.index());
+            let picked = view.candidates(hint)?;
+
+            if picked.as_ref().is_some_and(Vec::is_empty) {
+                global_idx += doc_len;
+                continue;
+            }
+
+            let (doc, blocks) = (view.doc(), view.blocks()?);
             let anchors = if builder.needs_anchor() {
                 block_anchors(blocks)
             } else {
@@ -461,7 +468,7 @@ impl<'a> SqlEngine<'a> {
                 *emitted += 1;
                 sink(&row)
             };
-            let flow = match hint.resolve(doc_idx) {
+            let flow = match picked {
                 Some(local_indices) => local_indices.into_iter().try_for_each(&mut emit),
                 None => (0..doc_len).try_for_each(&mut emit),
             };
@@ -547,7 +554,7 @@ impl<'a> SqlEngine<'a> {
                     }
 
                     let view = self.doc_view(di)?;
-                    let blocks = view.blocks();
+                    let blocks = view.blocks()?;
                     let definitions = definitions(blocks);
 
                     for (i, block) in blocks.iter().enumerate() {

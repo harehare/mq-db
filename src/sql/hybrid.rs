@@ -71,7 +71,7 @@ impl SqlEngine<'_> {
             limits::check()?;
             let view = self.doc_view(di)?;
 
-            for (bi, block) in view.blocks().iter().enumerate() {
+            for (bi, block) in view.blocks()?.iter().enumerate() {
                 let score = corpus.score(&block.content, &query);
 
                 if score > 0.0 {
@@ -167,7 +167,7 @@ impl SqlEngine<'_> {
 
         for &((di, bi), score) in hits {
             let view = self.doc_view(di)?;
-            let blocks = view.blocks();
+            let blocks = view.blocks()?;
             let anchor = if builder.needs_anchor() {
                 anchors.entry(di).or_insert_with(|| block_anchors(blocks))[bi].as_str()
             } else {

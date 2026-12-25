@@ -435,7 +435,7 @@ impl SqlEngine<'_> {
                     values: vec![
                         Value::Int(i64::from(d.id.get())),
                         path,
-                        Value::str(crate::export::blocks_to_markdown(view.blocks())),
+                        Value::str(crate::export::blocks_to_markdown(view.blocks()?)),
                     ],
                 },
                 prefix,

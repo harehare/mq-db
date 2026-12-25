@@ -435,17 +435,12 @@ impl<'a> SqlEngine<'a> {
                 continue;
             }
             limits::check()?;
-            let view = self.doc_view(i);
+            let view = self.doc_view(i)?;
 
             for (total, hint) in totals.iter_mut().zip(hints) {
-                *total += match &view {
-                    Ok(view) => hint
-                        .resolve(view.index())
-                        .map(|v| v.len() as u64)
-                        .unwrap_or(view.blocks().len() as u64),
-                    // The scan itself reports a document that cannot be read.
-                    Err(_) => self.store.doc_block_len(i) as u64,
-                };
+                // The scan itself reports a document that cannot be read.
+                let picked = view.candidates(hint).ok().flatten();
+                *total += picked.map_or(self.store.doc_block_len(i), |v| v.len()) as u64;
             }
         }
 
