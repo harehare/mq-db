@@ -439,7 +439,7 @@ impl<'a> SqlEngine<'a> {
 
             for (total, hint) in totals.iter_mut().zip(hints) {
                 // The scan itself reports a document that cannot be read.
-                let picked = view.candidates(hint).ok().flatten();
+                let picked = view.index().ok().and_then(|index| hint.resolve(index));
                 *total += picked.map_or(self.store.doc_block_len(i), |v| v.len()) as u64;
             }
         }
@@ -453,9 +453,12 @@ impl<'a> SqlEngine<'a> {
         candidates: Vec<IndexHint>,
         zone_filter: Option<&Expr>,
     ) -> Result<IndexHint, MqdbError> {
-        // A sole candidate needs no pricing, and pricing would load documents.
-        if candidates.len() <= 1 {
-            return Ok(candidates.into_iter().next().unwrap_or(IndexHint::FullScan));
+        // Pricing would load every index of a lazy store, where a first scan needs only that of `match()`.
+        if candidates.len() <= 1 || self.store.is_lazy() {
+            let best = candidates
+                .into_iter()
+                .min_by_key(|hint| !matches!(hint, IndexHint::TermMatch(_)));
+            return Ok(best.unwrap_or(IndexHint::FullScan));
         }
 
         let costs = self.estimate_hint_costs(&candidates, zone_filter)?;

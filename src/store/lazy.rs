@@ -207,11 +207,15 @@ impl DocView<'_> {
         }
     }
 
-    /// Positions of the blocks `hint` selects, or `None` for a full scan, which
-    /// reads no index.
+    /// Positions of the blocks `hint` selects, or `None` for a full scan. Blocks not
+    /// yet read are scanned, except for `match()`: reading the index costs more.
     pub(crate) fn candidates(&self, hint: &IndexHint) -> Result<Option<Vec<u32>>, MqdbError> {
+        let first_read = matches!(self, Self::Lazy { data, .. } if data.blocks.get().is_none());
+
         match hint {
             IndexHint::FullScan => Ok(None),
+            IndexHint::TermMatch(_) => Ok(hint.resolve(self.index()?)),
+            _ if first_read => Ok(None),
             _ => Ok(hint.resolve(self.index()?)),
         }
     }
@@ -227,6 +231,11 @@ impl DocumentStore {
     /// [`make_resident`](Self::make_resident) before mutating.
     pub fn open_lazy(path: impl AsRef<Path>) -> Result<Self, MqdbError> {
         Self::load_catalog_with(path.as_ref(), true)
+    }
+
+    /// Whether documents are still loaded on demand.
+    pub(crate) fn is_lazy(&self) -> bool {
+        self.lazy.is_some()
     }
 
     /// Bounds how many lazily loaded documents stay in memory. Ignored by

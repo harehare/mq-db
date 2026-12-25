@@ -1,6 +1,6 @@
 # EXPLAIN / EXPLAIN ANALYZE
 
-See which index (zone map, `BitmapIndex`, `BTreeIndex`, `HashIndex`, `TermIndex`, or full scan) a query's `WHERE`/`JOIN` resolves to, without running it. When more than one index is viable for the same `WHERE` clause, the choice is **cost-based**: each candidate's real matching-block count is read from its index, and the cheapest wins; `EXPLAIN` shows every candidate considered.
+See which index (zone map, `BitmapIndex`, `BTreeIndex`, `HashIndex`, `TermIndex`, or full scan) a query's `WHERE`/`JOIN` resolves to, without running it. When more than one index is viable for the same `WHERE` clause, the choice is **cost-based**: each candidate's real matching-block count is read from its index, and the cheapest wins; `EXPLAIN` shows every candidate considered. A statement that only reads a store file loads documents on demand; there, the first scan of a document filters its blocks directly unless the index is `TermIndex`, because reading the index would take longer.
 
 ```bash
 mq-db sql "EXPLAIN SELECT content FROM blocks WHERE block_type = 'code' AND lang = 'json'" --db store.mq-db

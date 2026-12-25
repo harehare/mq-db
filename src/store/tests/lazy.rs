@@ -210,8 +210,8 @@ fn threads_racing_on_cold_documents_agree() {
 fn a_legacy_file_rebuilds_indexes_instead_of_trusting_stored_ones() {
     let dir = tempfile::tempdir().unwrap();
     let path = saved_store(&dir, 3);
-    // Only a query that uses an index reads it.
-    let sql = "SELECT id, content FROM blocks WHERE block_type = 'heading'";
+    // Only `match()` always reads the index.
+    let sql = "SELECT id, content FROM blocks WHERE match(content, 'doc')";
     let want = run(&DocumentStore::load(&path).unwrap(), sql);
     let index_page = DocumentStore::open_lazy(&path).unwrap().documents()[1]
         .index_start_page
@@ -290,7 +290,7 @@ fn a_ranked_search_keeps_only_the_cache_in_memory() {
 }
 
 #[test]
-fn pricing_several_hints_reads_each_document_once() {
+fn choosing_among_several_hints_loads_no_document() {
     let dir = tempfile::tempdir().unwrap();
     let path = saved_store(&dir, 8);
     let lazy = DocumentStore::open_lazy(&path).unwrap();
@@ -300,8 +300,8 @@ fn pricing_several_hints_reads_each_document_once() {
         "SELECT content FROM blocks WHERE block_type = 'code' AND lang = 'rust'",
     );
     assert_eq!(got.len(), 2);
-    // Two Rust documents: one read to price, one to scan.
-    assert_eq!(lazy.lazy_load_total(), 4);
+    // The scan alone reads the two Rust documents.
+    assert_eq!(lazy.lazy_load_total(), 2);
 }
 
 #[test]
@@ -320,4 +320,32 @@ fn a_deferred_writable_store_reads_lazily_and_changes_after_make_resident() {
 
     let reread = DocumentStore::load(&path).unwrap();
     assert_eq!(rows(&reread, "SELECT id FROM blocks").len(), 19);
+}
+
+#[test]
+fn index_conditions_match_a_full_load_on_first_and_repeated_scans() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = saved_store(&dir, 12);
+    let eager = DocumentStore::load(&path).unwrap();
+
+    for condition in [
+        "block_type = 'code'",
+        "block_type IN ('code', 'paragraph') AND pre > 1",
+        "depth = 1",
+        "lang = 'rust' AND block_type = 'code'",
+        "content = 'needle3 text'",
+        "pre = 0",
+        "pre BETWEEN 1 AND 3",
+        "block_type = 'paragraph' AND match(content, 'needle5')",
+        "match(content, 'needle5')",
+        "block_type = 'html'",
+    ] {
+        let lazy = DocumentStore::open_lazy(&path).unwrap();
+        let sql = format!("SELECT id, content FROM blocks WHERE {condition}");
+        let expected = rows(&eager, &sql);
+
+        for pass in 1..=3 {
+            assert_eq!(rows(&lazy, &sql), expected, "{condition}, pass {pass}");
+        }
+    }
 }
