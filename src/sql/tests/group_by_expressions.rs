@@ -314,3 +314,46 @@ fn grouped_expressions_over_stored_tables_follow_standard_sql() {
     }
     check_cases(&engine);
 }
+
+#[rstest::rstest]
+#[case("SELECT k % 2 AS odd, count(*) FROM t GROUP BY odd ORDER BY odd", &["0 | 1", "1 | 2"])]
+#[case("SELECT upper(g) AS u, sum(k) FROM t GROUP BY U ORDER BY u", &["A | 3", "B | 3"])]
+#[case("SELECT k % 2 AS odd, count(*) AS n FROM t GROUP BY odd HAVING count(*) > 1", &["1 | 2"])]
+// A column of the input wins over an alias of the same name.
+#[case("SELECT max(k) AS g, count(*) FROM t GROUP BY g ORDER BY 1", &["2 | 2", "3 | 1"])]
+#[case("SELECT k % 2 AS odd, count(*) FROM t WHERE k > 9 GROUP BY odd", &[])]
+fn group_by_reads_a_select_alias(#[case] sql: &str, #[case] expected: &[&str]) {
+    let store = DocumentStore::new();
+    let sql = format!("WITH t(k, g) AS (VALUES (1, 'a'), (2, 'a'), (3, 'b')) {sql}");
+    let rows = SqlEngine::new(&store).unwrap().execute(&sql).unwrap();
+    let rows: Vec<String> = rows.text_rows().iter().map(|r| r.join(" | ")).collect();
+
+    assert_eq!(rows, expected, "{sql}");
+}
+
+#[rstest::rstest]
+#[case("SELECT count(*) AS n FROM blocks GROUP BY n")]
+#[case("SELECT 1 AS one FROM blocks GROUP BY missing")]
+fn group_by_rejects_other_names(#[case] sql: &str) {
+    let mut store = DocumentStore::new();
+    store.add_str("# a\n").unwrap();
+
+    assert!(
+        SqlEngine::new(&store).unwrap().execute(sql).is_err(),
+        "{sql}"
+    );
+}
+
+#[test]
+fn group_by_an_alias_over_blocks() {
+    let mut store = DocumentStore::new();
+    store.add_str("# a\n\ntext\n\nmore\n").unwrap();
+    let rows = SqlEngine::new(&store)
+        .unwrap()
+        .execute(
+            "SELECT upper(block_type) AS kind, count(*) FROM blocks GROUP BY kind ORDER BY kind",
+        )
+        .unwrap();
+
+    assert_eq!(rows.text_rows(), [["HEADING", "1"], ["PARAGRAPH", "2"]]);
+}

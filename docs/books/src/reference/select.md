@@ -63,7 +63,7 @@ A join never matches `NULL` keys, so `a JOIN b ON a.k = b.k` drops rows where ei
 
 ## Shorthands
 
-`GROUP BY ALL` groups by every `SELECT` item that is not an aggregate. `ORDER BY 2` and `GROUP BY 1` refer to `SELECT` items by position:
+`GROUP BY ALL` groups by every `SELECT` item that is not an aggregate. `ORDER BY 2` and `GROUP BY 1` refer to `SELECT` items by position, and `GROUP BY kind` may name a `SELECT` alias unless the input has a column `kind`:
 
 ```sql
 SELECT block_type, count(*) AS n FROM blocks GROUP BY ALL ORDER BY 2 DESC, 1 LIMIT 4

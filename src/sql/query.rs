@@ -1,7 +1,8 @@
 //! `SELECT` execution: CTEs, set expressions and subqueries.
 
 use super::aggregate::{
-    AggPlan, Projector, group_by_of, has_aggregate, projection_columns, resolve_order_expr_alias,
+    AggPlan, Projector, group_by_of, group_keys, has_aggregate, projection_columns,
+    resolve_order_expr_alias,
 };
 use super::analysis::ident_value;
 use super::analysis::{
@@ -1420,7 +1421,7 @@ impl<'a> SqlEngine<'a> {
         // With its subqueries resolved, it may rule out more documents.
         let zone_filter = zone_filter.map(|we| resolved.as_ref().unwrap_or(we));
 
-        let group_by_exprs = group_by_of(select);
+        let group_by_exprs = group_keys(select, &columns);
 
         if has_aggregate(&select.projection) || !group_by_exprs.is_empty() {
             for e in &group_by_exprs {

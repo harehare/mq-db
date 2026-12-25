@@ -3,7 +3,7 @@
 use super::aggregate_kind::AggKind;
 use super::analysis::ident_value;
 use super::analysis::{validate_expr_columns, value_to_expr};
-use super::compiled::{CompiledExpr, eval_const};
+use super::compiled::{CompiledExpr, column_index, eval_const};
 use super::engine::SqlEngine;
 use super::function::function_name;
 use super::join::in_wildcard;
@@ -170,6 +170,27 @@ pub(super) fn group_by_of(select: &Select) -> Vec<Expr> {
                 .collect()
         }
     }
+}
+
+/// [`group_by_of`], with a name that is not among `columns` read as a SELECT alias.
+pub(super) fn group_keys(select: &Select, columns: &[String]) -> Vec<Expr> {
+    group_by_of(select)
+        .into_iter()
+        .map(|key| {
+            if !matches!(key, Expr::Identifier(_)) || column_index(&key, columns).is_some() {
+                return key;
+            }
+
+            let aliased = resolve_order_expr_alias(&key, &select.projection);
+
+            // An aggregate cannot be a key, so its alias stays an unknown column.
+            if contains_aggregate(&aliased) {
+                key
+            } else {
+                aliased
+            }
+        })
+        .collect()
 }
 
 /// The SELECT item an integer literal `n` names (1-based), as in `ORDER BY 2`.
@@ -1262,7 +1283,8 @@ impl<'a> SqlEngine<'a> {
         offset: Option<&Expr>,
         known_columns: &[String],
     ) -> Result<QueryOutput, MqdbError> {
-        let group_by_exprs = group_by_of(select);
+        let columns = rows.first().map_or(known_columns, |row| &row.columns[..]);
+        let group_by_exprs = group_keys(select, columns);
         let is_agg = has_aggregate(&select.projection);
 
         if is_agg || !group_by_exprs.is_empty() {
