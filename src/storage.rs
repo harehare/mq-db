@@ -2,6 +2,7 @@ pub mod catalog;
 pub mod codec;
 pub(crate) mod integrity;
 pub mod page;
+mod read_ahead;
 #[cfg(test)]
 pub(crate) mod testutil;
 pub(crate) mod wire;
