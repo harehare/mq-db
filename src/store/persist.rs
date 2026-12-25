@@ -1,6 +1,6 @@
 use super::vector_indexes::states_from_entries;
 use super::*;
-use crate::{fsio, storage, storage::codec::decode_blocks, wal};
+use crate::{fsio, parallel, storage, storage::codec::decode_blocks, wal};
 
 /// A fully written replacement file, already renamed into place.
 struct Replacement {
@@ -751,7 +751,56 @@ fn decode_zone_maps(entries: &[CatalogEntry]) -> Result<Vec<crate::document::Zon
 }
 
 const LOAD_BATCH: usize = 1024;
+/// How many encoded bytes a batch holds before it is decoded.
+const LOAD_BATCH_BYTES: usize = 16 << 20;
 pub(super) const MIN_DOCS_PER_THREAD: usize = 64;
+
+/// Reads `count` encoded items and decodes them on threads, in order. Only one
+/// batch of encoded bytes is held at a time, and an item of `max_bytes` or more
+/// is decoded on its own.
+fn decode_in_batches<M: Send, R: Send>(
+    count: usize,
+    max_bytes: usize,
+    mut read: impl FnMut(usize) -> Result<(Vec<u8>, M), MqdbError>,
+    decode: impl Fn(Vec<u8>, M) -> Result<R, MqdbError> + Sync,
+) -> Result<Vec<R>, MqdbError> {
+    let mut out = Vec::with_capacity(count);
+    let mut batch: Vec<(Vec<u8>, M)> = Vec::new();
+    let mut bytes = 0;
+    let mut flush = |batch: &mut Vec<(Vec<u8>, M)>, bytes: usize| {
+        // Few large items are worth a thread each.
+        let min_per_thread = if bytes < max_bytes / 4 {
+            MIN_DOCS_PER_THREAD
+        } else {
+            1
+        };
+        let decoded =
+            parallel::map_owned(std::mem::take(batch), min_per_thread, |(b, m)| decode(b, m));
+
+        for item in decoded {
+            out.push(item?);
+        }
+
+        Ok::<_, MqdbError>(())
+    };
+
+    for i in 0..count {
+        let (encoded, meta) = read(i)?;
+        let len = encoded.len();
+
+        if !batch.is_empty() && (batch.len() == LOAD_BATCH || bytes + len > max_bytes) {
+            flush(&mut batch, bytes)?;
+            bytes = 0;
+        }
+
+        bytes += len;
+        batch.push((encoded, meta));
+    }
+
+    flush(&mut batch, bytes)?;
+
+    Ok(out)
+}
 
 /// Reads the blocks of every document that has none in memory yet.
 pub(super) fn load_missing_blocks(
@@ -762,24 +811,21 @@ pub(super) fn load_missing_blocks(
         .iter_mut()
         .filter(|d| d.blocks.is_empty() && d.block_count > 0)
         .collect();
+    let decoded = decode_in_batches(
+        missing.len(),
+        LOAD_BATCH_BYTES,
+        |i| {
+            let doc = &missing[i];
+            Ok((
+                storage.read_block_chain(doc.first_block_page)?,
+                doc.block_count,
+            ))
+        },
+        |bytes, count| decode_blocks(&bytes, count),
+    )?;
 
-    for batch in missing.chunks_mut(LOAD_BATCH) {
-        let encoded = batch
-            .iter()
-            .map(|doc| {
-                Ok((
-                    storage.read_block_chain(doc.first_block_page)?,
-                    doc.block_count,
-                ))
-            })
-            .collect::<Result<Vec<_>, MqdbError>>()?;
-        let decoded = parallel::map(&encoded, MIN_DOCS_PER_THREAD, |(bytes, count)| {
-            decode_blocks(bytes, *count)
-        });
-
-        for (doc, blocks) in batch.iter_mut().zip(decoded) {
-            doc.blocks = blocks?;
-        }
+    for (doc, blocks) in missing.iter_mut().zip(decoded) {
+        doc.blocks = blocks;
     }
 
     Ok(())
@@ -790,20 +836,41 @@ pub(super) fn load_indexes(
     storage: &mut Storage,
     pages: &[PageId],
 ) -> Result<Vec<DocumentIndex>, MqdbError> {
-    let mut indexes = Vec::with_capacity(pages.len());
+    decode_in_batches(
+        pages.len(),
+        LOAD_BATCH_BYTES,
+        |i| Ok((storage.read_index_bytes(pages[i])?, ())),
+        |bytes, ()| DocumentIndex::from_bytes(&bytes),
+    )
+}
 
-    for batch in pages.chunks(LOAD_BATCH) {
-        let encoded = batch
-            .iter()
-            .map(|page| storage.read_index_bytes(*page))
-            .collect::<Result<Vec<_>, _>>()?;
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-        for index in parallel::map(&encoded, MIN_DOCS_PER_THREAD, |bytes| {
-            DocumentIndex::from_bytes(bytes)
-        }) {
-            indexes.push(index?);
-        }
+    #[rstest::rstest]
+    #[case(&[], 10)]
+    #[case(&[3, 3, 3, 3, 3], 10)]
+    #[case(&[4, 25, 4, 4, 40], 10)]
+    fn batches_hold_no_more_than_the_byte_limit(#[case] sizes: &[usize], #[case] max: usize) {
+        let held = AtomicUsize::new(0);
+        let decoded = super::decode_in_batches(
+            sizes.len(),
+            max,
+            |i| {
+                // The item just read may wait while the batch before it is decoded.
+                let before = held.fetch_add(sizes[i], Ordering::SeqCst);
+                assert!(before <= max.max(sizes[i.saturating_sub(1)]));
+                Ok((vec![0u8; sizes[i]], i))
+            },
+            |bytes, i| {
+                held.fetch_sub(bytes.len(), Ordering::SeqCst);
+                Ok((i, bytes.len()))
+            },
+        )
+        .unwrap();
+        let expected: Vec<_> = sizes.iter().copied().enumerate().collect();
+
+        assert_eq!(decoded, expected);
     }
-
-    Ok(indexes)
 }
