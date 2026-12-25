@@ -1,5 +1,7 @@
 //! `ORDER BY`, `LIMIT`/`OFFSET` and set operations on result rows.
 
+use super::analysis::{expr_has_subquery, validate_expr_columns};
+use super::column::Columns;
 use super::compiled::{CompiledExpr, eval_const};
 use super::output::QueryOutput;
 use super::value::{Row, Value, ValueKey, row_key};
@@ -9,10 +11,6 @@ use sqlparser::ast::{
     Expr, LimitClause, OrderByExpr, OrderBySort, Query, SetOperator, SetQuantifier,
 };
 use std::sync::Arc;
-
-pub(super) fn expr_structurally_eq(a: &Expr, b: &Expr) -> bool {
-    a == b
-}
 
 /// One `ORDER BY` key's direction and `NULL` placement.
 #[derive(Clone, Copy)]
@@ -133,7 +131,7 @@ pub(super) struct TopK<'e> {
 }
 
 impl<'e> TopK<'e> {
-    pub(super) fn new(exprs: &'e [OrderByExpr], columns: &Arc<[String]>, k: usize) -> Self {
+    pub(super) fn new(exprs: &'e [OrderByExpr], columns: &Columns, k: usize) -> Self {
         Self {
             compiled: exprs
                 .iter()
@@ -321,16 +319,39 @@ pub(super) fn apply_limit_offset<T>(
     rows
 }
 
-/// The `(offset, limit)` row counts of literal `OFFSET`/`LIMIT` expressions.
+/// The `(offset, limit)` row counts of literal `OFFSET`/`LIMIT` expressions. A
+/// negative one is ignored.
 pub(super) fn limit_offset_counts(
     limit: Option<&Expr>,
     offset: Option<&Expr>,
 ) -> (usize, Option<usize>) {
     let count = |e: &Expr| match eval_const(e) {
-        Value::Int(n) => Some(n as usize),
+        Value::Int(n) => usize::try_from(n).ok(),
         _ => None,
     };
     (offset.and_then(count).unwrap_or(0), limit.and_then(count))
+}
+
+/// Rejects a `LIMIT` or `OFFSET` that [`limit_offset_counts`] would ignore: `NULL`
+/// and a negative number mean none, anything else must be an integer.
+pub(super) fn validate_limit_offset(query: &Query) -> Result<(), MqdbError> {
+    for (clause, expr) in [
+        ("LIMIT", limit_expr_of(query)),
+        ("OFFSET", offset_expr_of(query)),
+    ] {
+        let Some(expr) = expr else {
+            continue;
+        };
+        validate_expr_columns(&expr, &[])?;
+
+        if expr_has_subquery(&expr) || !matches!(eval_const(&expr), Value::Int(_) | Value::Null) {
+            return Err(MqdbError::SqlExec(format!(
+                "{clause} must be an integer, got {expr}"
+            )));
+        }
+    }
+
+    Ok(())
 }
 
 /// Strips redundant `(...)` wrappers so callers can pattern-match the inner

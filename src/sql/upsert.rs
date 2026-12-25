@@ -1,10 +1,12 @@
 //! `ON CONFLICT`, `INSERT OR IGNORE / REPLACE` and `RETURNING` for custom tables.
 
 use super::aggregate::Projector;
+use super::column::qualified_columns;
 use super::compiled::CompiledExpr;
+use super::join::combined_columns;
 use super::limits;
 use super::output::QueryOutput;
-use super::rows::{Cell, qualify_row, row_values, typed_cell};
+use super::rows::{Cell, row_values, typed_cell};
 use super::value::{Row, Value};
 use crate::MqdbError;
 use crate::storage::catalog::ColumnType;
@@ -198,10 +200,10 @@ pub(super) fn merge(
         keys.add(row, at);
     }
 
-    let scope: Arc<[String]> = [table, "excluded"]
-        .iter()
-        .flat_map(|prefix| columns.iter().map(move |c| format!("{prefix}.{c}")))
-        .collect();
+    let scope = combined_columns(
+        &qualified_columns(table, columns),
+        &qualified_columns("excluded", columns),
+    );
     let update = match clash {
         OnClash::Update {
             assignments,
@@ -209,11 +211,11 @@ pub(super) fn merge(
             ..
         } => {
             for (_, e) in assignments {
-                super::analysis::validate_expr_columns(e, &scope)?;
+                super::analysis::validate_expr_columns(*e, &scope)?;
             }
 
             if let Some(e) = selection {
-                super::analysis::validate_expr_columns(e, &scope)?;
+                super::analysis::validate_expr_columns(*e, &scope)?;
             }
 
             Some((
@@ -317,26 +319,20 @@ pub(super) fn returning(
     types: &[ColumnType],
     rows: &[Vec<Cell>],
 ) -> Result<QueryOutput, MqdbError> {
-    let names: Arc<[String]> = columns.into();
-    let row = |cells: &[Cell]| {
-        qualify_row(
-            Row {
-                columns: Arc::clone(&names),
-                values: row_values(cells, types),
-            },
-            prefix,
-        )
-    };
-    let shape = row(&vec![None; columns.len()]);
-    let qualifiers = [prefix.to_lowercase()];
-    super::analysis::validate_projection_columns(items, &shape.columns, &qualifiers)?;
-    let projector = Projector::new(items, &shape.columns, &qualifiers);
+    let columns = qualified_columns(prefix, columns);
+    super::analysis::validate_projection_columns(items, &columns)?;
+    let projector = Projector::new(items, &columns);
 
     Ok(QueryOutput {
-        columns: super::aggregate::projection_columns(items, &qualifiers, Some(&shape), &[]),
+        columns: super::aggregate::projection_columns(items, &columns),
         rows: rows
             .iter()
-            .map(|cells| projector.project(&row(cells)))
+            .map(|cells| {
+                projector.project(&Row {
+                    columns: Arc::clone(&columns),
+                    values: row_values(cells, types),
+                })
+            })
             .collect(),
     })
 }

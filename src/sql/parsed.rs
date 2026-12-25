@@ -425,10 +425,18 @@ impl Default for FactsVisitor {
 
 impl FactsVisitor {
     fn note_column(&mut self, name: &str) {
-        let short = name.rsplit('.').next().unwrap_or(name);
-        self.columns.insert(short.to_ascii_lowercase().into());
+        let name = name.to_ascii_lowercase();
 
-        match short.to_ascii_lowercase().as_str() {
+        // `"t.x"` in one pair of quotes may mean `t.x`.
+        for (at, _) in name.match_indices('.') {
+            self.note_name(&name[at + 1..]);
+        }
+
+        self.note_name(&name);
+    }
+
+    fn note_name(&mut self, name: &str) {
+        match name {
             "content" => self.needs.content = true,
             "content_hash" => self.needs.content_hash = true,
             "properties" => self.needs.properties = true,
@@ -437,6 +445,8 @@ impl FactsVisitor {
             "lang" => self.needs.lang = true,
             _ => {}
         }
+
+        self.columns.insert(name.into());
     }
 
     // A wildcard, `USING` or `NATURAL` join reads columns no expression names.

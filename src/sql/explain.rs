@@ -1,5 +1,6 @@
 //! `EXPLAIN [ANALYZE]` plan description.
 
+use super::column::Columns;
 use super::engine::SqlEngine;
 use super::external::table_factor_ident;
 use super::join::combined_columns;
@@ -19,7 +20,6 @@ use sqlparser::ast::{
     BinaryOperator, Expr, GroupByExpr, JoinConstraint, JoinOperator, OrderByKind, OrderBySort,
     Query, Select, SetExpr, Statement,
 };
-use std::sync::Arc;
 
 pub(super) fn describe_hint(hint: &IndexHint) -> String {
     match hint {
@@ -102,7 +102,7 @@ fn zone_map_candidate_fields(where_expr: &Expr) -> Vec<&'static str> {
     fields
 }
 
-fn describe_join_strategy(on: &Expr, left: &Arc<[String]>, right: &Arc<[String]>) -> String {
+fn describe_join_strategy(on: &Expr, left: &Columns, right: &Columns) -> String {
     if left.is_empty() || right.is_empty() {
         return "hash join if ON has an equality between the two sides, else nested loop".into();
     }

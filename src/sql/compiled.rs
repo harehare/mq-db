@@ -2,7 +2,8 @@
 //! to indexes once instead of being looked up by name for every row.
 
 use super::aggregate::is_aggregate_name;
-use super::analysis::{collect_column_names, expr_has_subquery};
+use super::analysis::expr_has_subquery;
+use super::column::{Column, ColumnRef, Columns};
 use super::datetime::IntervalSpan;
 use super::datetime::{cast_datetime, eval_date, extract_value};
 use super::fts::{Bm25CorpusScope, QUERY_TABLE_BM25, QUERY_TABLE_TOKENIZERS, TokenizerScope};
@@ -11,8 +12,9 @@ use super::limits;
 use super::limits::join_within_limit;
 use super::pattern::{LikePattern, compile_regex, similar_to_regex};
 use super::scalar::{ScalarFn, json_arrow, round_to_scale, scalar_function};
-use super::value::{JoinKey, Row, Value, numeric, resolve_column, value_join_key};
+use super::value::{JoinKey, Row, Value, numeric, value_join_key};
 use super::value::{cast_decimal, eval_sql_value, float_to_i64};
+use super::window::visit_own_expressions;
 use rustc_hash::FxHashSet;
 use sqlparser::ast::{
     BinaryOperator, CeilFloorKind, DataType, DateTimeField, ExactNumberInfo, Expr, Function,
@@ -25,13 +27,13 @@ use std::sync::Arc;
 
 /// An [`Expr`] bound to one schema; rows of another schema are compiled on the fly.
 pub(super) struct CompiledExpr<'e> {
-    columns: Arc<[String]>,
+    columns: Columns,
     root: Node<'e>,
     ast: &'e Expr,
 }
 
 impl<'e> CompiledExpr<'e> {
-    pub(super) fn new(ast: &'e Expr, columns: &Arc<[String]>) -> Self {
+    pub(super) fn new(ast: &'e Expr, columns: &Columns) -> Self {
         Self {
             columns: Arc::clone(columns),
             root: compile(ast, columns),
@@ -54,7 +56,7 @@ impl<'e> CompiledExpr<'e> {
 
 /// Evaluates an expression that reads no columns.
 pub(super) fn eval_const(expr: &Expr) -> Value {
-    let columns: Arc<[String]> = Vec::new().into();
+    let columns: Columns = Vec::new().into();
     let row = Row {
         columns: Arc::clone(&columns),
         values: vec![],
@@ -207,7 +209,7 @@ fn unnested(mut e: &Expr) -> &Expr {
 
 /// The places in `columns` that `expr` reads; all of them if it has a subquery,
 /// which may read any.
-pub(super) fn columns_read(expr: &Expr, columns: &[String]) -> Vec<usize> {
+pub(super) fn columns_read(expr: &Expr, columns: &[Column]) -> Vec<usize> {
     if expr_has_subquery(expr) {
         return (0..columns.len()).collect();
     }
@@ -223,23 +225,11 @@ pub(super) fn columns_read(expr: &Expr, columns: &[String]) -> Vec<usize> {
 }
 
 /// The place in `columns` of the column that `expr` names, if it is one.
-pub(super) fn column_index(expr: &Expr, columns: &[String]) -> Option<usize> {
-    match expr {
-        Expr::Identifier(i) => resolve_column(columns, &i.value),
-        Expr::CompoundIdentifier(parts) => {
-            let full = parts
-                .iter()
-                .map(|i| i.value.as_str())
-                .collect::<Vec<_>>()
-                .join(".");
-            let short = parts.last().map_or("", |i| i.value.as_str());
-            resolve_column(columns, &full).or_else(|| resolve_column(columns, short))
-        }
-        _ => None,
-    }
+pub(super) fn column_index(expr: &Expr, columns: &[Column]) -> Option<usize> {
+    ColumnRef::of(expr)?.find(columns)
 }
 
-fn compile<'e>(expr: &'e Expr, columns: &[String]) -> Node<'e> {
+fn compile<'e>(expr: &'e Expr, columns: &[Column]) -> Node<'e> {
     let sub = |e: &'e Expr| Box::new(compile(e, columns));
     let col = |found: Option<usize>| found.map_or(Node::Lit(Value::Null), Node::Col);
 
@@ -992,13 +982,14 @@ fn first_arg_alias(f: &Function) -> Option<String> {
         Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(e))) => e,
         _ => return None,
     };
-    let mut names = Vec::new();
-    collect_column_names(expr, &mut names);
-    let mut aliases = names
-        .iter()
-        .map(|n| n.split_once('.').map(|(alias, _)| alias.to_lowercase()));
-    let first = aliases.next()??;
+    let mut aliases = Vec::new();
+    let _ = visit_own_expressions(expr, |e| {
+        aliases.extend(ColumnRef::of(e).map(|c| c.qualifier.map(str::to_lowercase)));
+        ControlFlow::Continue(())
+    });
+    let first = aliases.first()?.clone()?;
     aliases
+        .iter()
         .all(|alias| alias.as_deref() == Some(first.as_str()))
         .then_some(first)
 }

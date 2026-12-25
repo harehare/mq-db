@@ -2,6 +2,8 @@
 //! that the rest of the query reads.
 
 use super::aggregate::{AggCall, AggInput, agg_kind};
+use super::analysis::validate_expr_columns;
+use super::column::{Column, Columns};
 use super::compiled::{CompiledExpr, eval_const};
 use super::function::{arg_expr, function_name};
 use super::limits;
@@ -39,6 +41,11 @@ const MAX_WINDOW_TEXT: usize = 100_000_000;
 const ROWS_PER_CHECK: usize = 64;
 
 pub(super) const HIDDEN_PREFIX: &str = "__window_";
+
+/// The name of the hidden column that holds window call `index`.
+fn hidden_name(index: usize) -> String {
+    format!("{HIDDEN_PREFIX}{index}")
+}
 
 /// Calls `f` on every expression of `node`, leaving nested queries to their own SELECT.
 pub(super) fn visit_own_expressions<N: Visit>(
@@ -92,13 +99,13 @@ pub(super) fn has_window_or_qualify(select: &Select, order_by: &Option<OrderBy>)
 }
 
 /// Rewritten SELECT, ORDER BY, rows and the schema they resolve against.
-pub(super) type Windowed = (Select, Option<OrderBy>, Vec<Row>, Vec<String>);
+pub(super) type Windowed = (Select, Option<OrderBy>, Vec<Row>, Vec<Column>);
 
 pub(super) fn apply(
     select: &Select,
     order_by: &Option<OrderBy>,
     mut rows: Vec<Row>,
-    known_columns: Vec<String>,
+    known_columns: Vec<Column>,
 ) -> Result<Windowed, MqdbError> {
     let mut select = select.clone();
     let mut order_by = order_by.clone();
@@ -114,7 +121,7 @@ pub(super) fn apply(
                 calls.push(f.clone());
                 calls.len() - 1
             });
-            *e = Expr::Identifier(Ident::new(format!("{HIDDEN_PREFIX}{idx}")));
+            *e = Expr::Identifier(Ident::new(hidden_name(idx)));
         }
         ControlFlow::<()>::Continue(())
     };
@@ -142,7 +149,9 @@ pub(super) fn apply(
     let mut schema = rows.first().map_or(known_columns, |r| r.columns.to_vec());
 
     if !schema.is_empty() {
-        schema.extend((0..calls.len()).map(|i| format!("{HIDDEN_PREFIX}{i}")));
+        validate_expr_columns(&calls, &schema)?;
+        validate_expr_columns(&select.named_window, &schema)?;
+        schema.extend((0..calls.len()).map(|i| Column::internal(&hidden_name(i))));
     }
 
     if !calls.is_empty() && !rows.is_empty() {
@@ -153,10 +162,10 @@ pub(super) fn apply(
             values.push(compute(f, &named, &rows, &base)?);
         }
 
-        let columns: Arc<[String]> = base
+        let columns: Columns = base
             .iter()
             .cloned()
-            .chain((0..calls.len()).map(|i| format!("{HIDDEN_PREFIX}{i}")))
+            .chain((0..calls.len()).map(|i| Column::internal(&hidden_name(i))))
             .collect();
         for (r, row) in rows.iter_mut().enumerate() {
             row.columns = Arc::clone(&columns);
@@ -166,6 +175,10 @@ pub(super) fn apply(
 
     if let Some(q) = select.qualify.take() {
         let q = resolve_aliases(q, &select.projection);
+
+        if !schema.is_empty() {
+            validate_expr_columns(&q, &schema)?;
+        }
 
         if let Some(first) = rows.first() {
             let pred = CompiledExpr::new(&q, &Arc::clone(&first.columns));
@@ -267,7 +280,7 @@ struct Partition {
     peer_start: Vec<usize>,
 }
 
-fn partitions(spec: &WindowSpec, rows: &[Row], columns: &Arc<[String]>) -> Vec<Partition> {
+fn partitions(spec: &WindowSpec, rows: &[Row], columns: &Columns) -> Vec<Partition> {
     let part_exprs: Vec<CompiledExpr> = spec
         .partition_by
         .iter()
@@ -412,7 +425,7 @@ fn compute(
     f: &Function,
     named: &FxHashMap<String, WindowSpec>,
     rows: &[Row],
-    columns: &Arc<[String]>,
+    columns: &Columns,
 ) -> Result<Vec<Value>, MqdbError> {
     let spec = window_spec(f, named)?;
     let name = function_name(f).to_ascii_lowercase();

@@ -1,7 +1,9 @@
 //! `UNNEST`, `json_each` and `generate_series`: table factors whose rows come from each row on their left.
 
-use super::analysis::expr_has_subquery;
-use super::compiled::CompiledExpr;
+use super::aggregate::contains_aggregate;
+use super::analysis::{expr_has_subquery, validate_expr_columns};
+use super::column::{Columns, qualified_columns};
+use super::compiled::{CompiledExpr, eval_once};
 use super::engine::SqlEngine;
 use super::join::{combine_rows, combined_columns};
 use super::limits;
@@ -10,6 +12,7 @@ use super::table_function::TableFunction;
 use super::value::{Row, Value};
 use crate::MqdbError;
 use sqlparser::ast::{Expr, FunctionArg, FunctionArgExpr, TableAlias, TableFactor, TableWithJoins};
+use std::borrow::Cow;
 use std::sync::Arc;
 
 enum Source {
@@ -24,15 +27,13 @@ enum Source {
 /// An argument, ready to read from each row on the left.
 enum Argument<'f> {
     Compiled(CompiledExpr<'f>),
-    /// Holds a subquery already run, as it reads nothing from the left.
-    Constant(Value),
     /// Holds a subquery to run for each row.
     Correlated(&'f Expr),
 }
 
 struct Expansion<'f> {
     source: Source,
-    columns: Arc<[String]>,
+    columns: Columns,
     exprs: Vec<&'f Expr>,
 }
 
@@ -50,7 +51,7 @@ pub(super) fn is_expansion(factor: &TableFactor) -> bool {
 }
 
 /// The columns `factor` adds, known even when it produces no row.
-pub(super) fn expansion_columns(factor: &TableFactor) -> Result<Arc<[String]>, MqdbError> {
+pub(super) fn expansion_columns(factor: &TableFactor) -> Result<Columns, MqdbError> {
     Ok(Expansion::of(factor)?.columns)
 }
 
@@ -60,31 +61,60 @@ pub(super) fn expand_lateral(
     engine: &SqlEngine,
     from: &[TableWithJoins],
     rows: Vec<Row>,
+    left_columns: &Columns,
     factor: &TableFactor,
     outer: bool,
     on: Option<&Expr>,
 ) -> Result<Vec<Row>, MqdbError> {
     let expansion = Expansion::of(factor)?;
-    let Some(first) = rows.first() else {
+    let joined_columns = combined_columns(left_columns, &expansion.columns);
+
+    // The left columns are unknown if it is empty and came from an empty source.
+    if !rows.is_empty() || !left_columns.is_empty() {
+        for e in &expansion.exprs {
+            validate_expr_columns(*e, left_columns)?;
+        }
+
+        if let Some(on) = on {
+            validate_expr_columns(on, &joined_columns)?;
+        }
+    }
+
+    if let Some(e) = expansion.exprs.iter().find(|e| contains_aggregate(e)) {
+        return Err(MqdbError::SqlExec(format!(
+            "aggregate functions are not allowed in FROM: {e}"
+        )));
+    }
+
+    if rows.is_empty() {
         return Ok(rows);
-    };
-    let left_columns = Arc::clone(&first.columns);
-    let arguments = expansion
+    }
+
+    // `None` where a subquery reads the left row. The rest of an argument may
+    // read it even if its subquery does not.
+    let resolved = expansion
         .exprs
         .iter()
         .map(|&e| {
             Ok(if !expr_has_subquery(e) {
-                Argument::Compiled(CompiledExpr::new(e, &left_columns))
+                Some(Cow::Borrowed(e))
             } else if engine.is_correlated(e, from) {
-                Argument::Correlated(e)
+                None
             } else {
-                let resolved = engine.resolve_subqueries(e, None)?;
-                Argument::Constant(CompiledExpr::new(&resolved, &left_columns).eval(first))
+                Some(Cow::Owned(engine.resolve_subqueries(e, None)?))
             })
         })
         .collect::<Result<Vec<_>, MqdbError>>()?;
-    let predicate =
-        on.map(|e| CompiledExpr::new(e, &combined_columns(&left_columns, &expansion.columns)));
+    let arguments: Vec<Argument> = resolved
+        .iter()
+        .zip(&expansion.exprs)
+        .map(|(resolved, &e)| match resolved {
+            Some(resolved) => Argument::Compiled(CompiledExpr::new(resolved, left_columns)),
+            None => Argument::Correlated(e),
+        })
+        .collect();
+    let _memo = engine.memoize_subqueries(expansion.exprs.iter().copied());
+    let predicate = on.map(|e| CompiledExpr::new(e, &joined_columns));
     let mut out = Vec::new();
 
     for row in &rows {
@@ -95,10 +125,9 @@ pub(super) fn expand_lateral(
             .map(|argument| {
                 Ok(match argument {
                     Argument::Compiled(e) => e.eval(row),
-                    Argument::Constant(value) => value.clone(),
                     Argument::Correlated(e) => {
                         let resolved = engine.resolve_subqueries(e, Some(row))?;
-                        CompiledExpr::new(&resolved, &left_columns).eval(row)
+                        eval_once(&resolved, row)
                     }
                 })
             })
@@ -135,7 +164,14 @@ pub(super) fn expanded_columns(factor: &TableFactor) -> Option<Vec<String>> {
         return None;
     }
 
-    Expansion::of(factor).ok().map(|e| e.columns.to_vec())
+    let expansion = Expansion::of(factor).ok()?;
+    Some(
+        expansion
+            .columns
+            .iter()
+            .map(|c| c.name().to_string())
+            .collect(),
+    )
 }
 
 impl<'f> Expansion<'f> {
@@ -272,7 +308,7 @@ fn qualified(
     default_prefix: &str,
     names: Vec<String>,
     expected: usize,
-) -> Result<Arc<[String]>, MqdbError> {
+) -> Result<Columns, MqdbError> {
     if names.len() != expected {
         return Err(MqdbError::SqlExec(format!(
             "{what} alias names {} columns but produces {expected}",
@@ -281,7 +317,17 @@ fn qualified(
     }
 
     let prefix = alias.map_or(default_prefix, |a| a.name.value.as_str());
-    Ok(names.iter().map(|n| format!("{prefix}.{n}")).collect())
+    Ok(qualified_columns(prefix, names))
+}
+
+/// The start of `text`, for an error message.
+fn excerpt(text: &str) -> Cow<'_, str> {
+    const MAX_CHARS: usize = 80;
+
+    match text.char_indices().nth(MAX_CHARS) {
+        Some((end, _)) => format!("{}...", &text[..end]).into(),
+        None => text.into(),
+    }
 }
 
 /// `NULL` is empty; anything but JSON text is an error.
@@ -298,7 +344,7 @@ fn parse_container(what: &str, v: &Value) -> Result<Option<serde_json::Value>, M
     };
     serde_json::from_str(text)
         .map(Some)
-        .map_err(|_| MqdbError::SqlExec(format!("{what}, got '{text}'")))
+        .map_err(|_| MqdbError::SqlExec(format!("{what}, got '{}'", excerpt(text))))
 }
 
 fn array_elements(v: &Value) -> Result<Vec<Value>, MqdbError> {
@@ -307,7 +353,10 @@ fn array_elements(v: &Value) -> Result<Vec<Value>, MqdbError> {
     match parse_container(WHAT, v)? {
         None => Ok(Vec::new()),
         Some(serde_json::Value::Array(items)) => Ok(items.into_iter().map(to_value).collect()),
-        Some(_) => Err(MqdbError::SqlExec(format!("{WHAT}, got '{}'", v.display()))),
+        Some(_) => Err(MqdbError::SqlExec(format!(
+            "{WHAT}, got '{}'",
+            excerpt(&v.display())
+        ))),
     }
 }
 
@@ -337,7 +386,10 @@ fn members(v: &Value) -> Result<Vec<Vec<Value>>, MqdbError> {
             .into_iter()
             .map(|(key, item)| row(Value::str(key), item))
             .collect()),
-        Some(_) => Err(MqdbError::SqlExec(format!("{WHAT}, got '{}'", v.display()))),
+        Some(_) => Err(MqdbError::SqlExec(format!(
+            "{WHAT}, got '{}'",
+            excerpt(&v.display())
+        ))),
     }
 }
 

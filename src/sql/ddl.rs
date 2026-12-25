@@ -1,7 +1,7 @@
 //! DDL, custom-table `INSERT` and metadata statements.
 
-use super::aggregate::wildcard_columns;
 use super::analysis::ident_value;
+use super::column::qualified_columns;
 use super::dml::{check_constraints, surviving_segments};
 use super::engine::SqlEngine;
 use super::limits;
@@ -10,6 +10,7 @@ use super::output::{QueryOutput, text_cells};
 use super::rows::{Cell, cell_is_missing, typed_cell};
 use super::upsert::{self, Fate, Merged, OnClash};
 use super::value::Value;
+use super::wildcard::Wildcard;
 use crate::MqdbError;
 use crate::storage::RowSegment;
 use crate::storage::catalog::ColumnType;
@@ -178,20 +179,14 @@ impl<'a> SqlEngine<'a> {
         };
         let type_at = |i: usize| state.types.get(i).copied().unwrap_or_default();
         let prefix = alias.as_ref().map_or(table.as_str(), |a| &a.name.value);
-        let qualified: Vec<String> = state
-            .columns
-            .iter()
-            .map(|c| format!("{prefix}.{c}"))
-            .collect();
-        let qualifiers = [prefix.to_lowercase()];
+        let qualified = qualified_columns(prefix, &state.columns);
         let mut types = Vec::with_capacity(width);
 
         for item in &select.projection {
             match item {
                 SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => {
-                    types.extend(
-                        wildcard_columns(item, &qualified, &qualifiers).map(|i| Some(type_at(i))),
-                    );
+                    let shown = Wildcard::of(item).positions(&qualified);
+                    types.extend(shown.into_iter().map(|i| Some(type_at(i))));
                 }
                 SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
                     let column = match expr {

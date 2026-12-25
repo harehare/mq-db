@@ -85,6 +85,8 @@ SELECT block_type, count(*) AS n FROM blocks GROUP BY ALL ORDER BY 2 DESC, 1 LIM
 
 `SELECT * EXCLUDE (content, properties) FROM blocks` selects every column but those; it also works as `b.* EXCLUDE (…)`.
 
+A quoted name may hold a dot, such as a `"p.id"` header in a CSV file. `"p.id"` is then that column, while `p.id` is the column `id` of the table `p`. A name that matches no column is an error, and so is a qualifier that names no table in `FROM`.
+
 ## Subqueries in `FROM`
 
 A subquery in `FROM` needs an alias. Column aliases after it rename its columns:
@@ -201,7 +203,7 @@ GROUP BY m.month
 ORDER BY m.month
 ```
 
-A `NULL` argument gives no rows. A call that would return more than 1,000,000 rows is an error.
+An argument may be a subquery or read the tables before it, as in `generate_series(1, (SELECT max(depth) FROM blocks))`. A `NULL` argument gives no rows. A call that would return more than 1,000,000 rows is an error.
 
 ## `SUMMARIZE`
 

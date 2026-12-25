@@ -1,5 +1,7 @@
 //! Scalar values and result rows.
 
+use super::column::{ColumnRef, Columns};
+
 /// A SQL value. Query results keep these types end to end; text is produced
 /// only when rendering (see [`Value::display`]).
 #[derive(Debug, Clone, PartialEq)]
@@ -299,30 +301,14 @@ fn float_join_key(f: f64) -> JoinKey {
 
 #[derive(Debug, Clone)]
 pub(super) struct Row {
-    pub(super) columns: std::sync::Arc<[String]>,
+    pub(super) columns: Columns,
     pub(super) values: Vec<Value>,
 }
 
 impl Row {
-    pub(super) fn get(&self, col: &str) -> Option<&Value> {
-        resolve_column(&self.columns, col).and_then(|i| self.values.get(i))
+    pub(super) fn get(&self, column: ColumnRef) -> Option<&Value> {
+        column.find(&self.columns).and_then(|i| self.values.get(i))
     }
-}
-
-/// The index [`Row::get`] reads for `col`: an exact (case-insensitive) name
-/// first, else the first column whose unqualified name matches.
-pub(super) fn resolve_column(columns: &[String], col: &str) -> Option<usize> {
-    if let Some(i) = columns.iter().position(|c| c.eq_ignore_ascii_case(col)) {
-        return Some(i);
-    }
-
-    let short = col.rsplit('.').next().unwrap_or(col);
-    columns.iter().position(|c| {
-        c.rsplit('.')
-            .next()
-            .unwrap_or(c)
-            .eq_ignore_ascii_case(short)
-    })
 }
 
 /// `v`, with text that reads as a number turned into one.

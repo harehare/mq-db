@@ -1,7 +1,8 @@
 //! `UPDATE`/`DELETE`/`INSERT` on `blocks` with write-back to Markdown files.
 
-use super::analysis::ident_value;
+use super::analysis::{expr_has_subquery, ident_value, validate_expr_columns};
 use super::cancel::{CancelScope, CommitScope};
+use super::column::ColumnRef;
 use super::compiled::retain_matching;
 use super::compiled::{CompiledExpr, eval_const};
 use super::ddl::require_unqualified;
@@ -106,6 +107,12 @@ fn collect_matched_edits(
     }
 
     let engine = SqlEngine::new(store)?;
+    let columns = engine.schema(&target.relation);
+
+    for expr in selection.into_iter().chain(set_value) {
+        validate_expr_columns(expr, &columns)?;
+    }
+
     let mut rows = engine.materialise_from_with_hint(
         std::slice::from_ref(target),
         &IndexHint::FullScan,
@@ -129,13 +136,13 @@ fn collect_matched_edits(
             }
 
             let document_id = DocumentId::new(
-                row.get("document_id")
+                row.get(ColumnRef::bare("document_id"))
                     .and_then(Value::as_i64)
                     .ok_or_else(|| MqdbError::SqlExec("matched row missing document_id".into()))?
                     as u32,
             );
             let pre = row
-                .get("pre")
+                .get(ColumnRef::bare("pre"))
                 .and_then(Value::as_i64)
                 .ok_or_else(|| MqdbError::SqlExec("matched row missing pre".into()))?
                 as u32;
@@ -691,6 +698,14 @@ fn collect_new_blocks(ins: &Insert) -> Result<Vec<NewBlockSpec>, MqdbError> {
             let mut lang: Option<String> = None;
 
             for (name, expr) in col_names.iter().zip(row.iter()) {
+                validate_expr_columns(expr, &[])?;
+
+                if expr_has_subquery(expr) {
+                    return Err(MqdbError::SqlExec(format!(
+                        "unsupported: a subquery in INSERT INTO blocks: {expr}"
+                    )));
+                }
+
                 let value = eval_const(expr);
 
                 match name.as_str() {

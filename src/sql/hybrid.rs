@@ -1,10 +1,11 @@
 //! `hybrid_search()`: BM25 and vector rankings of blocks merged by reciprocal rank fusion.
 
+use super::column::{ColumnRef, qualified_columns};
 use super::engine::SqlEngine;
 use super::fts::Bm25Corpus;
 use super::limits;
 use super::plan::{expr_int_val, expr_str_val};
-use super::rows::{BlockRowBuilder, block_anchors, content_hash, qualified_block_columns};
+use super::rows::{BLOCK_COLUMNS, BlockRowBuilder, block_anchors, content_hash};
 use super::value::{Row, Value};
 use crate::MqdbError;
 use crate::vector::parse_vector_text;
@@ -118,13 +119,7 @@ impl SqlEngine<'_> {
         }
 
         for row in &rows {
-            let column = |name: &str| {
-                let found = row.columns.iter().position(|c| {
-                    c.strip_prefix("v.")
-                        .is_some_and(|c| c.eq_ignore_ascii_case(name))
-                });
-                found.map(|i| &row.values[i])
-            };
+            let column = |name: &str| row.get(ColumnRef::bare(name));
             let (Some(hash), Some(score)) = (column("content_hash"), column("score")) else {
                 return Err(MqdbError::SqlExec(format!(
                     "hybrid_search: table '{table}' has no column 'content_hash'"
@@ -147,11 +142,7 @@ impl SqlEngine<'_> {
     }
 
     fn block_rows(&self, hits: &[(BlockRef, f64)], prefix: &str) -> Result<Vec<Row>, MqdbError> {
-        let columns: std::sync::Arc<[String]> = qualified_block_columns(prefix)
-            .iter()
-            .cloned()
-            .chain([format!("{prefix}.score")])
-            .collect();
+        let columns = qualified_columns(prefix, BLOCK_COLUMNS.iter().chain(&["score"]));
         let mut builder = BlockRowBuilder::new(columns);
         // Block ids number the blocks across all documents.
         let mut first_ids = Vec::with_capacity(self.store.documents().len());

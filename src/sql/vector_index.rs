@@ -1,12 +1,13 @@
 //! `CREATE INDEX ... USING hnsw`, `DROP INDEX` and the `vector_search()`
 //! table function.
 
+use super::column::{Columns, qualified_columns};
 use super::ddl::require_unqualified;
 use super::engine::SqlEngine;
 use super::limits;
 use super::output::QueryOutput;
 use super::plan::{expr_int_val, expr_str_val};
-use super::rows::{Cell, qualify_row, row_values};
+use super::rows::{Cell, row_values};
 use super::value::{Row, Value};
 use crate::MqdbError;
 use crate::vector::{HnswParams, normalized, parse_vector_text};
@@ -298,21 +299,17 @@ impl SqlEngine<'_> {
             None => exact_search(&state.rows, col, query, k),
         };
 
-        let mut columns: Vec<String> = state.columns.clone();
-        columns.push("score".to_string());
-        let columns: std::sync::Arc<[String]> = columns.into();
+        let score = "score".to_string();
+        let columns = qualified_columns(prefix, state.columns.iter().chain([&score]));
         Ok(hits
             .into_iter()
             .map(|(row, score)| {
                 let mut values = row_values(&state.rows[row], &state.types);
                 values.push(Value::Float(f64::from(score)));
-                qualify_row(
-                    Row {
-                        columns: columns.clone(),
-                        values,
-                    },
-                    prefix,
-                )
+                Row {
+                    columns: Columns::clone(&columns),
+                    values,
+                }
             })
             .collect())
     }

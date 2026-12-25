@@ -2,6 +2,7 @@
 
 use super::analysis::expr_has_subquery;
 use super::analysis::ident_value;
+use super::column::{Column, Columns};
 use super::compiled::column_index;
 use super::engine::SqlEngine;
 use super::fts::query_tokenizer;
@@ -19,7 +20,6 @@ use sqlparser::ast::{
     TableWithJoins, Value as SqlValue, visit_expressions,
 };
 use std::ops::ControlFlow;
-use std::sync::Arc;
 
 /// Conjuncts of a top-level AND chain; `OR` stays a single leaf.
 pub(super) fn flatten_and_conjuncts(expr: &Expr) -> Vec<&Expr> {
@@ -48,8 +48,8 @@ enum JoinSide {
 /// expression over one side equal to one over the other. None means a nested loop.
 pub(super) fn equi_join_keys<'a>(
     on: &'a Expr,
-    left_cols: &Arc<[String]>,
-    right_cols: &Arc<[String]>,
+    left_cols: &Columns,
+    right_cols: &Columns,
 ) -> Vec<(&'a Expr, &'a Expr)> {
     let columns = combined_columns(left_cols, right_cols);
     let side = |expr: &Expr| join_side(expr, &columns, left_cols, right_cols);
@@ -77,9 +77,9 @@ pub(super) fn equi_join_keys<'a>(
 
 fn join_side(
     expr: &Expr,
-    columns: &[String],
-    left_cols: &[String],
-    right_cols: &[String],
+    columns: &[Column],
+    left_cols: &[Column],
+    right_cols: &[Column],
 ) -> Option<JoinSide> {
     // The key must read the column that the predicate reads from the joined row.
     let column_side = |expr: &Expr| {

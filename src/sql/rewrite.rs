@@ -1,6 +1,7 @@
 //! Expression rewriting: outer-reference substitution and constant folding.
 
 use super::analysis::{ColumnLookup, Scopes, value_to_expr};
+use super::column::ColumnRef;
 use super::compiled::eval_const;
 use super::value::Row;
 use sqlparser::ast::{
@@ -24,16 +25,7 @@ pub(super) fn substitute_outer_refs_query(
         /// The value of `expr`, if it is an outer reference.
         fn outer_value(&self, expr: &Expr) -> Option<Expr> {
             self.scopes.outer_ref(expr)?;
-            let name = match expr {
-                Expr::Identifier(i) => i.value.clone(),
-                Expr::CompoundIdentifier(parts) => parts
-                    .iter()
-                    .map(|i| i.value.as_str())
-                    .collect::<Vec<_>>()
-                    .join("."),
-                _ => return None,
-            };
-            self.outer_row.get(&name).map(value_to_expr)
+            self.outer_row.get(ColumnRef::of(expr)?).map(value_to_expr)
         }
 
         /// Substitutes a sort or group key, nested so that a number is not
