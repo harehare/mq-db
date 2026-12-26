@@ -230,6 +230,8 @@ pub enum PageType {
     TableDir,
     /// Commit record in page slot 1 or 2.
     Superblock,
+    /// Document records back to back (see `storage::record`).
+    Packed,
     Unknown(u32),
 }
 
@@ -245,6 +247,7 @@ impl PageType {
             Self::TableData => 6,
             Self::TableDir => 7,
             Self::Superblock => 8,
+            Self::Packed => 9,
             Self::Unknown(raw) => raw,
         }
     }
@@ -260,6 +263,7 @@ impl PageType {
             6 => Self::TableData,
             7 => Self::TableDir,
             8 => Self::Superblock,
+            9 => Self::Packed,
             raw => Self::Unknown(raw),
         }
     }
@@ -286,13 +290,23 @@ pub enum FormatVersion {
     V8 = 8,
     /// Segmented catalogs, table constraints and hashed content keys in secondary indexes.
     V9 = 9,
+    /// Documents share pages.
+    V10 = 10,
 }
 
 impl FormatVersion {
     /// What this build writes; every other readable version is migrated to it.
-    pub const CURRENT: Self = Self::V9;
+    pub const CURRENT: Self = Self::V10;
 
-    const ALL: [Self; 6] = [Self::V4, Self::V5, Self::V6, Self::V7, Self::V8, Self::V9];
+    const ALL: [Self; 7] = [
+        Self::V4,
+        Self::V5,
+        Self::V6,
+        Self::V7,
+        Self::V8,
+        Self::V9,
+        Self::V10,
+    ];
 
     pub const fn get(self) -> u32 {
         self as u32
@@ -304,12 +318,27 @@ impl FormatVersion {
     }
 
     /// Every version this build can open, oldest first.
-    pub fn readable() -> [Self; 6] {
+    pub fn readable() -> [Self; 7] {
         Self::ALL
     }
 
     pub fn is_current(self) -> bool {
         self == Self::CURRENT
+    }
+
+    /// Whether page 0 may record a branch's base and a page-layout id.
+    pub fn has_branches(self) -> bool {
+        self >= Self::V9
+    }
+
+    /// Whether documents are stored as records in shared pages.
+    pub fn has_packed_records(self) -> bool {
+        self >= Self::V10
+    }
+
+    /// Whether stored secondary indexes can be read, rather than rebuilt from blocks.
+    pub fn has_current_index(self) -> bool {
+        self >= Self::V9
     }
 
     /// Whether commits are recorded in the two superblocks (page 1 and 2) rather
@@ -529,11 +558,16 @@ pub(crate) fn read_branch_record(path: &Path) -> Result<Option<BranchRecord>, Mq
 }
 
 fn file_header_body(
+    version: FormatVersion,
     num_pages: u32,
     layout: Layout,
     branch: Option<&BranchRecord>,
 ) -> Result<[u8; PAGE_BODY_SIZE], MqdbError> {
-    let mut bytes = FileHeader::current(num_pages).encode();
+    let mut bytes = FileHeader {
+        version: version.get(),
+        ..FileHeader::current(num_pages)
+    }
+    .encode();
 
     if let Some(branch) = branch {
         bytes.extend_from_slice(&branch.encode()?);
@@ -672,7 +706,7 @@ impl PageFile {
             read_ahead: ReadAhead::default(),
             num_pages: 1,
             header_dirty: false,
-            version: FormatVersion::CURRENT,
+            version: base.version,
             wal: None,
             read_log: None,
             branch: Some((record, Box::new(base))),
@@ -833,11 +867,12 @@ impl PageFile {
 
         let body = &page[PAGE_HEADER_SIZE..];
         let header = FileHeader::decode(body)?;
-        let record = if header.version == FILE_VERSION {
-            BranchRecord::decode(body)?
-        } else {
-            None
-        };
+        let record =
+            if FormatVersion::from_raw(header.version).is_some_and(FormatVersion::has_branches) {
+                BranchRecord::decode(body)?
+            } else {
+                None
+            };
 
         header.check_magic()?;
         let FileHeader {
@@ -884,7 +919,7 @@ impl PageFile {
         // Use the physical length: a crash may leave pages past the last commit.
         let physical_pages = u32::try_from(file_len / PAGE_SIZE as u64)
             .map_err(|_| invalid_data("database file has too many pages"))?;
-        let layout = if version == FormatVersion::CURRENT {
+        let layout = if version.has_branches() {
             Layout::new(u64::from_le_bytes(
                 body[LAYOUT_AT..]
                     .try_into()
@@ -1030,6 +1065,16 @@ impl PageFile {
             wal.log_page(page_id, data)?;
         }
 
+        self.append_page_unlogged(data)
+    }
+
+    /// Appends without copying to the redo log, for a page whose contents are
+    /// logged when it is rewritten.
+    pub(crate) fn append_page_unlogged(
+        &mut self,
+        data: &[u8; PAGE_SIZE],
+    ) -> Result<PageId, MqdbError> {
+        let page_id = PageId(self.num_pages);
         // Not physical EOF: a partial tail may exist past `num_pages`.
         self.write_at(self.offset(page_id), data)?;
         self.num_pages = self
@@ -1038,6 +1083,43 @@ impl PageFile {
             .ok_or_else(|| invalid_data("page count overflow"))?;
         self.header_dirty = true;
         Ok(page_id)
+    }
+
+    /// Copies the first `pages` pages to `out` as a file with no base. `slot`
+    /// gets `superblock`; the other slot is blank if a torn write left it unreadable.
+    pub(crate) fn write_standalone(
+        &mut self,
+        out: &Path,
+        pages: u32,
+        slot: crate::storage::Slot,
+        superblock: &[u8; PAGE_SIZE],
+    ) -> Result<(), MqdbError> {
+        let mut copy = Self::create(out)?;
+
+        for id in (1..pages).map(PageId::new) {
+            let page = if id == slot.page() {
+                *superblock
+            } else if id.get() < FIRST_DATA_PAGE {
+                self.read_page(id)
+                    .unwrap_or_else(|_| make_page(PageType::Superblock, id, None, &[]))
+            } else {
+                self.read_page(id)?
+            };
+            copy.append_page(&page)?;
+        }
+
+        copy.set_version(self.version)?;
+        copy.sync_all()
+    }
+
+    /// Declares the file to be in `version`, for writing fixtures in an older format.
+    pub(crate) fn set_version(&mut self, version: FormatVersion) -> Result<(), MqdbError> {
+        // A branch's header must keep the page count it was created with.
+        if self.version == version {
+            return Ok(());
+        }
+        self.version = version;
+        self.write_file_header()
     }
 
     /// Persists `num_pages` if it changed since the last write. Must run
@@ -1125,6 +1207,7 @@ impl PageFile {
 
     fn write_file_header(&mut self) -> Result<(), MqdbError> {
         let body = file_header_body(
+            self.version,
             self.num_pages,
             self.layout,
             self.branch.as_ref().map(|(r, _)| r),
@@ -1182,12 +1265,18 @@ mod header_tests {
 
     #[test]
     fn a_branch_header_is_laid_out_as_documented() {
-        let body = file_header_body(7, Layout::NONE, Some(&branch("/b.x"))).unwrap();
+        let body = file_header_body(
+            FormatVersion::CURRENT,
+            7,
+            Layout::NONE,
+            Some(&branch("/b.x")),
+        )
+        .unwrap();
         assert_eq!(
             hex(&body[..FileHeader::LEN + BranchRecord::FIXED + 4]),
             concat!(
                 "4244514d",         // magic
-                "09000000",         // version 9
+                "0a000000",         // version 10
                 "00200000",         // page size 8192
                 "07000000",         // num_pages
                 "01000000",         // catalog_start
@@ -1204,13 +1293,19 @@ mod header_tests {
 
     #[test]
     fn a_header_without_a_branch_has_no_branch_record() {
-        let body = file_header_body(3, Layout::NONE, None).unwrap();
+        let body = file_header_body(FormatVersion::CURRENT, 3, Layout::NONE, None).unwrap();
         assert_eq!(BranchRecord::decode(&body).unwrap(), None);
     }
 
     #[test]
     fn a_branch_record_cut_short_is_damage() {
-        let mut body = file_header_body(7, Layout::NONE, Some(&branch("/b.x"))).unwrap();
+        let mut body = file_header_body(
+            FormatVersion::CURRENT,
+            7,
+            Layout::NONE,
+            Some(&branch("/b.x")),
+        )
+        .unwrap();
         // Claim a path longer than the page.
         let len_at = FileHeader::LEN + BranchRecord::FIXED - BranchRecord::PATH_SIZE_LEN;
         body[len_at..len_at + 2].copy_from_slice(&u16::MAX.to_le_bytes());
@@ -1234,7 +1329,7 @@ mod header_tests {
                 digest: CatalogDigest::new(digest),
                 layout,
             };
-            let body = file_header_body(num_pages, layout, Some(&record)).unwrap();
+            let body = file_header_body(FormatVersion::CURRENT, num_pages, layout, Some(&record)).unwrap();
             let header = FileHeader::decode(&body).unwrap();
             prop_assert_eq!(header, FileHeader::current(num_pages));
             prop_assert_eq!(BranchRecord::decode(&body).unwrap(), Some(record));

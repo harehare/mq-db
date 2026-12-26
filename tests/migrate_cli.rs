@@ -126,8 +126,11 @@ fn a_commit_after_migrating_a_logged_v8_store_restores_from_backup() {
     let db = dir.path().join("store.mq-db");
     let mut s = DocumentStore::new();
     s.upsert_document(Path::new("a.md"), "# A\n").unwrap();
-    s.save(&db).unwrap();
-    DocumentStore::open(&db).unwrap().enable_wal().unwrap();
+    s.save_as_v9(&db).unwrap();
+    DocumentStore::open_as_v9(&db)
+        .unwrap()
+        .enable_wal()
+        .unwrap();
     patch_version(&db, 8);
     DocumentStore::migrate(&db).unwrap();
 

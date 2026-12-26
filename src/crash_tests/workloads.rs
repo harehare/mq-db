@@ -6,11 +6,15 @@ fn upsert(s: &mut DocumentStore, path: &str, content: &str) {
     s.upsert_document(Path::new(path), content).unwrap();
 }
 
-fn seed(root: &Path) {
+fn seeded() -> DocumentStore {
     let mut s = DocumentStore::new();
     upsert(&mut s, "a.md", "# A\n\nalpha\n");
     upsert(&mut s, "b.md", "# B\n\nbeta\n");
-    s.save(root.join(DB)).unwrap();
+    s
+}
+
+fn seed(root: &Path) {
+    seeded().save(root.join(DB)).unwrap();
 }
 
 fn seed_logged(root: &Path) {
@@ -213,7 +217,7 @@ fn recover_migration(db: &Path) -> Result<(), crate::MqdbError> {
 fn migrating_from_v8() {
     explore(Workload {
         setup: |root| {
-            seed(root);
+            seeded().save_as_v9(root.join(DB)).unwrap();
             patch_version(&root.join(DB), 8);
         },
         run: migrate,
@@ -226,7 +230,11 @@ fn migrating_from_v8() {
 fn migrating_from_v8_with_a_log() {
     explore(Workload {
         setup: |root| {
-            seed_logged(root);
+            seeded().save_as_v9(root.join(DB)).unwrap();
+            DocumentStore::open_as_v9(root.join(DB))
+                .unwrap()
+                .enable_wal()
+                .unwrap();
             patch_version(&root.join(DB), 8);
         },
         run: migrate,

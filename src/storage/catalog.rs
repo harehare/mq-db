@@ -27,10 +27,12 @@
 //! ```text
 //! document_id u32
 //! path:           0 | 1 len u16 | utf-8
-//! first_block_page u32   (0 = none)
+//! blocks_at       ref
 //! num_blocks u32
 //! zone_map:       len u32 | bytes        (see `codec::encode_zone_map`)
-//! index_start_page u32   (0 = none)
+//! index_at        ref
+//!
+//! ref: page u32 (0 = none) | from v10, unless none: offset u16 | len u32
 //! ```
 //!
 //! ## tail
@@ -68,6 +70,7 @@ use crate::{
         CatalogDigest, PAGE_BODY_SIZE, PAGE_HEADER_SIZE, PageFile, PageHeader, PageId, PageType,
         make_page, parse_page_header,
     },
+    storage::record::BlobRef,
     storage::wire::{Decoder, PutBytes, leading_u64},
 };
 
@@ -75,11 +78,11 @@ use crate::{
 pub struct CatalogEntry {
     pub document_id: DocumentId,
     pub path: Option<String>,
-    pub first_block_page: Option<PageId>,
+    pub blocks_at: Option<BlobRef>,
     pub num_blocks: u32,
     pub zone_map_bytes: Vec<u8>,
-    /// First page of the persisted secondary index chain, if stored.
-    pub index_start_page: Option<PageId>,
+    /// The persisted secondary index, if stored.
+    pub index_at: Option<BlobRef>,
 }
 
 /// A custom table's catalog entry. Rows live in their own page chain, so
@@ -207,6 +210,31 @@ fn check_catalog_encodable(catalog: &CatalogRef) -> Result<(), MqdbError> {
     Ok(())
 }
 
+fn encode_ref(out: &mut Vec<u8>, at: Option<BlobRef>) {
+    out.put_page_link(at.map(BlobRef::first_page));
+
+    if let Some(BlobRef::Packed { offset, len, .. }) = at {
+        out.put_u16(offset);
+        out.put_u32(len);
+    }
+}
+
+fn decode_ref(decoder: &mut Decoder<'_>, packed: bool) -> Result<Option<BlobRef>, MqdbError> {
+    let Some(page) = decoder.read_page_link()? else {
+        return Ok(None);
+    };
+
+    Ok(Some(if packed {
+        BlobRef::Packed {
+            page,
+            offset: decoder.read_u16()?,
+            len: decoder.read_u32()?,
+        }
+    } else {
+        BlobRef::Chain(page)
+    }))
+}
+
 fn encode_entry(out: &mut Vec<u8>, entry: &CatalogEntry) {
     out.put_u32(entry.document_id.get());
 
@@ -218,32 +246,32 @@ fn encode_entry(out: &mut Vec<u8>, entry: &CatalogEntry) {
         None => out.put_bool(false),
     }
 
-    out.put_page_link(entry.first_block_page);
+    encode_ref(out, entry.blocks_at);
     out.put_u32(entry.num_blocks);
     out.put_len_u32(entry.zone_map_bytes.len(), "zone map length");
     out.extend_from_slice(&entry.zone_map_bytes);
-    out.put_page_link(entry.index_start_page);
+    encode_ref(out, entry.index_at);
 }
 
-fn decode_entry(decoder: &mut Decoder<'_>) -> Result<CatalogEntry, MqdbError> {
+fn decode_entry(decoder: &mut Decoder<'_>, packed: bool) -> Result<CatalogEntry, MqdbError> {
     let document_id = DocumentId::new(decoder.read_u32()?);
     let path = match decoder.read_u8()? {
         0 => None,
         1 => Some(decoder.read_str_u16()?),
         value => return Err(invalid_data(format!("invalid path presence tag: {value}"))),
     };
-    let first_block_page = decoder.read_page_link()?;
+    let blocks_at = decode_ref(decoder, packed)?;
     let num_blocks = decoder.read_u32()?;
     let zone_map_len = decoder.read_count_u32("zone map length")?;
     let zone_map_bytes = decoder.read_bytes(zone_map_len)?.to_vec();
-    let index_start_page = decoder.read_page_link()?;
+    let index_at = decode_ref(decoder, packed)?;
     Ok(CatalogEntry {
         document_id,
         path,
-        first_block_page,
+        blocks_at,
         num_blocks,
         zone_map_bytes,
-        index_start_page,
+        index_at,
     })
 }
 
@@ -639,6 +667,7 @@ pub fn read_catalog_segments(
     pf: &mut PageFile,
     start_page: PageId,
 ) -> Result<(CatalogData, Vec<CatalogSegment>), MqdbError> {
+    let packed = pf.version.has_packed_records();
     let bytes = read_chain(pf, start_page)?;
     let mut decoder = Decoder::new(&bytes);
     let entry_count = decoder.read_u32()?;
@@ -660,7 +689,7 @@ pub fn read_catalog_segments(
             let count = seg.read_u32()?;
 
             for _ in 0..count {
-                entries.push(decode_entry(&mut seg)?);
+                entries.push(decode_entry(&mut seg, packed)?);
             }
 
             let hash_count = seg.read_u32()?;
@@ -681,7 +710,7 @@ pub fn read_catalog_segments(
         entries.reserve(entry_count.min(decoder.remaining()));
 
         for _ in 0..entry_count {
-            entries.push(decode_entry(&mut decoder)?);
+            entries.push(decode_entry(&mut decoder, packed)?);
         }
     }
 
@@ -844,8 +873,17 @@ pub fn read_catalog_segments(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::page::FormatVersion;
     use crate::storage::page::{PageFile, PageType, make_page};
     use crate::storage::testutil::test_file_path;
+
+    fn packed(page: u32) -> BlobRef {
+        BlobRef::Packed {
+            page: PageId::new(page),
+            offset: 40,
+            len: 100,
+        }
+    }
 
     /// Encodes catalog bytes in the format that predates content-hash
     /// tracking (entries + custom tables, no trailing hash section); this
@@ -868,14 +906,18 @@ mod tests {
                 }
                 None => out.push(0),
             }
-            out.extend_from_slice(&PageId::raw_link(entry.first_block_page).to_le_bytes());
+            out.extend_from_slice(
+                &PageId::raw_link(entry.blocks_at.map(BlobRef::first_page)).to_le_bytes(),
+            );
             out.extend_from_slice(&entry.num_blocks.to_le_bytes());
             out.extend_from_slice(
                 &crate::storage::wire::len_u32(entry.zone_map_bytes.len(), "zone map len")
                     .to_le_bytes(),
             );
             out.extend_from_slice(&entry.zone_map_bytes);
-            out.extend_from_slice(&PageId::raw_link(entry.index_start_page).to_le_bytes());
+            out.extend_from_slice(
+                &PageId::raw_link(entry.index_at.map(BlobRef::first_page)).to_le_bytes(),
+            );
         }
         // Pre-migration files always had a (possibly empty) custom-table
         // count here, but no bytes at all after it.
@@ -891,10 +933,10 @@ mod tests {
         let entry = CatalogEntry {
             document_id: DocumentId::new(7),
             path: Some("doc.md".to_string()),
-            first_block_page: Some(PageId::new(3)),
+            blocks_at: Some(BlobRef::Chain(PageId::new(3))),
             num_blocks: 5,
             zone_map_bytes: vec![1, 2, 3],
-            index_start_page: Some(PageId::new(9)),
+            index_at: Some(BlobRef::Chain(PageId::new(9))),
         };
         let bytes = serialize_catalog_pre_hash_format(std::slice::from_ref(&entry));
 
@@ -905,6 +947,7 @@ mod tests {
         drop(pf);
 
         let mut reopened = PageFile::open(&path).unwrap();
+        reopened.version = FormatVersion::V9;
         let CatalogData {
             entries,
             custom_tables,
@@ -931,10 +974,10 @@ mod tests {
         let entry = CatalogEntry {
             document_id: DocumentId::new(1),
             path: Some("a.md".to_string()),
-            first_block_page: Some(PageId::new(1)),
+            blocks_at: Some(packed(1)),
             num_blocks: 2,
             zone_map_bytes: vec![],
-            index_start_page: None,
+            index_at: None,
         };
         let hashes = vec![
             (DocumentId::new(1), 0xDEAD_BEEFu64),
@@ -988,10 +1031,10 @@ mod tests {
         let entry = CatalogEntry {
             document_id: DocumentId::new(1),
             path: Some("a.md".to_string()),
-            first_block_page: Some(PageId::new(1)),
+            blocks_at: Some(packed(1)),
             num_blocks: 2,
             zone_map_bytes: vec![],
-            index_start_page: None,
+            index_at: None,
         };
         let views = vec![
             ViewEntry {
@@ -1051,10 +1094,10 @@ mod tests {
             let entry = CatalogEntry {
                 document_id: DocumentId::new(1),
                 path: Some("a.md".to_string()),
-                first_block_page: Some(PageId::new(1)),
+                blocks_at: Some(packed(1)),
                 num_blocks: 2,
                 zone_map_bytes: vec![],
-                index_start_page: None,
+                index_at: None,
             };
 
             let mut pf = PageFile::create(&path).unwrap();
@@ -1089,14 +1132,22 @@ mod tests {
 mod segment_tests {
     use super::*;
 
+    fn packed(page: u32) -> BlobRef {
+        BlobRef::Packed {
+            page: PageId::new(page),
+            offset: 40,
+            len: 100,
+        }
+    }
+
     fn entry(id: u32) -> CatalogEntry {
         CatalogEntry {
             document_id: DocumentId::new(id),
             path: Some(format!("doc-{id}.md")),
-            first_block_page: Some(PageId::new(id + 10)),
+            blocks_at: Some(packed(id + 10)),
             num_blocks: 3,
             zone_map_bytes: vec![7; 40],
-            index_start_page: None,
+            index_at: None,
         }
     }
 
@@ -1233,18 +1284,26 @@ mod golden {
                 CatalogEntry {
                     document_id: DocumentId::new(1),
                     path: Some("a.md".to_string()),
-                    first_block_page: Some(page(3)),
+                    blocks_at: Some(BlobRef::Packed {
+                        page: page(3),
+                        offset: 0,
+                        len: 70,
+                    }),
                     num_blocks: 2,
                     zone_map_bytes: vec![9, 8],
-                    index_start_page: Some(page(5)),
+                    index_at: Some(BlobRef::Packed {
+                        page: page(3),
+                        offset: 70,
+                        len: 90,
+                    }),
                 },
                 CatalogEntry {
                     document_id: DocumentId::new(2),
                     path: None,
-                    first_block_page: None,
+                    blocks_at: None,
                     num_blocks: 0,
                     zone_map_bytes: vec![],
-                    index_start_page: None,
+                    index_at: None,
                 },
             ],
             custom_tables: vec![CustomTableEntry {
@@ -1289,7 +1348,7 @@ mod golden {
         let data = fixed_catalog();
         assert_eq!(
             hex(&serialize_catalog(&borrowed(&data))),
-            "0200000001000000010400612e6d640300000002000000020000000908050000000200000000000000000000000000000000000000000100000001007402000200696404006e616d650600000006000000040000000100000001000000080706050403020101000000010076080053454c454354203101010000000200697801007404006e616d65080000000400000001000000010074010000000100020000000100"
+            "0200000001000000010400612e6d6403000000000046000000020000000200000009080300000046005a0000000200000000000000000000000000000000000000000100000001007402000200696404006e616d650600000006000000040000000100000001000000080706050403020101000000010076080053454c454354203101010000000200697801007404006e616d65080000000400000001000000010074010000000100020000000100"
         );
     }
 
@@ -1300,10 +1359,10 @@ mod golden {
             .map(|document_id| CatalogEntry {
                 document_id: DocumentId::new(document_id),
                 path: None,
-                first_block_page: None,
+                blocks_at: None,
                 num_blocks: 0,
                 zone_map_bytes: vec![],
-                index_start_page: None,
+                index_at: None,
             })
             .collect();
         let path = test_file_path("golden-segmented");

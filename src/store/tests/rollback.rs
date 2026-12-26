@@ -356,3 +356,34 @@ fn a_failed_page_sync_closes_the_store_until_it_is_reopened() {
         [[Some("b".to_string())]]
     );
 }
+
+/// A failed shared page can take earlier documents of the batch with it, so
+/// nothing from that batch may be committed.
+#[rstest::rstest]
+fn a_failed_record_page_commits_nothing(#[values(0, 1, 2, 3)] ok: u32) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("s.mq-db");
+    let (small, large) = (dir.path().join("a.md"), dir.path().join("b.md"));
+    std::fs::write(&small, "# A\n").unwrap();
+    std::fs::write(&large, "word ".repeat(4000)).unwrap();
+    DocumentStore::new().save(&db).unwrap();
+    let mut store = DocumentStore::open(&db).unwrap();
+    store
+        .storage
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .fail_record_io_for_test(ok);
+
+    let result = store.reindex_paths(&[small, large], false);
+
+    assert!(
+        matches!(result, Err(MqdbError::ReopenRequired)),
+        "{result:?}"
+    );
+    assert!(store.reopen_if_uncertain().unwrap());
+    assert!(store.documents.is_empty());
+    let problems = crate::storage::integrity::inspect(&db).unwrap().problems;
+    assert!(problems.is_empty(), "{problems:?}");
+}

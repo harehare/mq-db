@@ -2,6 +2,7 @@ mod codec;
 mod golden;
 mod migration;
 mod properties;
+mod records;
 mod recovery;
 mod round_trip;
 mod tables;

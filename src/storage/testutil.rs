@@ -9,6 +9,7 @@ use std::{
 
 use proptest::prelude::*;
 
+use crate::storage::record::BlobRef;
 use crate::{
     block::DocumentId,
     indexes::TokenizerKind,
@@ -78,24 +79,27 @@ pub(crate) fn arb_superblock() -> impl Strategy<Value = Superblock> {
     })
 }
 
+fn arb_record() -> impl Strategy<Value = Option<BlobRef>> {
+    (arb_page_link(), any::<u16>(), any::<u32>())
+        .prop_map(|(page, offset, len)| page.map(|page| BlobRef::Packed { page, offset, len }))
+}
+
 fn arb_entry(document_id: DocumentId) -> impl Strategy<Value = CatalogEntry> {
     (
         prop::option::of(arb_text()),
-        arb_page_link(),
+        arb_record(),
         any::<u32>(),
         prop::collection::vec(any::<u8>(), 0..40),
-        arb_page_link(),
+        arb_record(),
     )
         .prop_map(
-            move |(path, first_block_page, num_blocks, zone_map_bytes, index_start_page)| {
-                CatalogEntry {
-                    document_id,
-                    path,
-                    first_block_page,
-                    num_blocks,
-                    zone_map_bytes,
-                    index_start_page,
-                }
+            move |(path, blocks_at, num_blocks, zone_map_bytes, index_at)| CatalogEntry {
+                document_id,
+                path,
+                blocks_at,
+                num_blocks,
+                zone_map_bytes,
+                index_at,
             },
         )
 }

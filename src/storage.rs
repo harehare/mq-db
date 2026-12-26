@@ -3,6 +3,7 @@ pub mod codec;
 pub(crate) mod integrity;
 pub mod page;
 mod read_ahead;
+pub mod record;
 #[cfg(test)]
 pub(crate) mod testutil;
 pub(crate) mod wire;
@@ -21,6 +22,7 @@ use crate::{
             BranchRecord, CatalogDigest, FormatVersion, Generation, PAGE_BODY_SIZE,
             PAGE_HEADER_SIZE, PageFile, PageHeader, PageId, PageType, make_page, parse_page_header,
         },
+        record::BlobRef,
         wire::{Decoder, PutBytes},
     },
 };
@@ -85,14 +87,19 @@ pub struct Storage {
     /// Document segments of the committed catalog, reused by the next commit.
     catalog_segments: Vec<CatalogSegment>,
     /// A write whose fate is unknown closed this handle: a commit that may or may
-    /// not be durable, or pages a failed sync may have lost.
+    /// not be durable, or pages a failed sync or record write may have lost.
     must_reopen: bool,
+    /// Records not yet committed; see [`record`].
+    open_page: Option<record::OpenPage>,
+    writes_v9: bool,
     #[cfg(test)]
     fail_superblock_write: bool,
     #[cfg(test)]
     fail_superblock_sync: bool,
     #[cfg(test)]
     fail_page_sync: bool,
+    #[cfg(test)]
+    fail_record_io_after: Option<u32>,
 }
 
 const SUPERBLOCK_MAGIC: u32 = 0x4D51_5342; // "MQSB"
@@ -771,7 +778,7 @@ pub(crate) fn recover_legacy_commit(path: &Path, replay_unproven: bool) -> Resul
     }
 
     let header = wal::read_header(&wal_path)?;
-    let last = wal::repair(&wal_path)?;
+    let last = wal::last_commit(&wal_path)?;
     let db = newest_superblock(&mut page_file);
     if redo_pending_commit(
         &wal_path,
@@ -788,6 +795,7 @@ pub(crate) fn recover_legacy_commit(path: &Path, replay_unproven: bool) -> Resul
             page_file.version
         )));
     }
+    wal::repair(&wal_path)?;
     Ok(())
 }
 
@@ -810,17 +818,7 @@ fn recover_wal(
     let db = newest_superblock(page_file);
     let db_generation = db.as_ref().map_or(Generation::ZERO, |(g, _, _)| *g);
 
-    let in_step = match (&last, &db) {
-        (None, _) => {
-            header.base_generation == db_generation
-                && header.base_digest == file_fingerprint(page_file)
-        }
-        (Some(c), Some((g, slot, image))) if c.generation == *g => {
-            commit_matches_file(c, *slot, image, page_file)
-        }
-        _ => false,
-    };
-    if in_step {
+    if log_in_step(header, &last, &db, page_file) {
         return Ok(Some(wal::Writer::open(&wal_path)?));
     }
 
@@ -837,6 +835,27 @@ fn recover_wal(
         },
     )?;
     Ok(Some(wal::Writer::open(&wal_path)?))
+}
+
+/// Whether the log ends at the file's newest commit.
+fn log_in_step(
+    header: crate::wal::Header,
+    last: &Option<crate::wal::Commit>,
+    db: &Option<(Generation, Slot, Box<[u8; page::PAGE_SIZE]>)>,
+    page_file: &mut PageFile,
+) -> bool {
+    let db_generation = db.as_ref().map_or(Generation::ZERO, |(g, _, _)| *g);
+
+    match (last, db) {
+        (None, _) => {
+            header.base_generation == db_generation
+                && header.base_digest == file_fingerprint(page_file)
+        }
+        (Some(c), Some((g, slot, image))) if c.generation == *g => {
+            commit_matches_file(c, *slot, image, page_file)
+        }
+        _ => false,
+    }
 }
 
 /// The committed state a store file is in right now.
@@ -896,6 +915,12 @@ impl Storage {
     #[cfg(test)]
     pub(crate) fn fail_page_sync_for_test(&mut self) {
         self.fail_page_sync = true;
+    }
+
+    /// Fails the shared-page allocation or write that follows `ok` successful ones.
+    #[cfg(test)]
+    pub(crate) fn fail_record_io_for_test(&mut self, ok: u32) {
+        self.fail_record_io_after = Some(ok);
     }
 
     /// Rewrites and syncs the log and the commit this handle opened at. After a
@@ -968,7 +993,9 @@ impl Storage {
             ));
         }
 
-        if self.generation == Generation::ZERO || !self.page_file.version.is_current() {
+        if self.generation == Generation::ZERO
+            || !(self.page_file.version.is_current() || self.writes_v9)
+        {
             return Err(invalid_data(
                 "the write-ahead log needs the current file format; run any command on it with `--yes` to migrate it first",
             ));
@@ -1045,12 +1072,16 @@ impl Storage {
             generation,
             catalog_segments: Vec::new(),
             must_reopen: false,
+            open_page: None,
+            writes_v9: false,
             #[cfg(test)]
             fail_superblock_write: false,
             #[cfg(test)]
             fail_superblock_sync: false,
             #[cfg(test)]
             fail_page_sync: false,
+            #[cfg(test)]
+            fail_record_io_after: None,
         })
     }
     /// Create a new empty database file. Writes file header + empty catalog.
@@ -1086,12 +1117,16 @@ impl Storage {
             generation: Generation::FIRST,
             catalog_segments: Vec::new(),
             must_reopen: false,
+            open_page: None,
+            writes_v9: false,
             #[cfg(test)]
             fail_superblock_write: false,
             #[cfg(test)]
             fail_superblock_sync: false,
             #[cfg(test)]
             fail_page_sync: false,
+            #[cfg(test)]
+            fail_record_io_after: None,
         })
     }
 
@@ -1103,11 +1138,32 @@ impl Storage {
     /// it is refused while a branch listed in `<base>.branches` still reads it;
     /// a branch moved elsewhere is no longer known to the base.
     pub fn create_branch(base: &Path, path: &Path) -> Result<Self, MqdbError> {
+        Self::create_branch_of(base, path, FormatVersion::CURRENT)
+    }
+
+    /// [`Self::enable_wal`] as a v9 build did, for tests of merging into one.
+    #[doc(hidden)]
+    pub fn enable_wal_as_v9(&mut self) -> Result<(), MqdbError> {
+        self.write_as_v9()?;
+        self.enable_wal().map(drop)
+    }
+
+    /// [`Self::create_branch`] off a v9 base, for tests of reading and migrating it.
+    #[doc(hidden)]
+    pub fn create_branch_as_v9(base: &Path, path: &Path) -> Result<(), MqdbError> {
+        Self::create_branch_of(base, path, FormatVersion::V9).map(drop)
+    }
+
+    fn create_branch_of(
+        base: &Path,
+        path: &Path,
+        version: FormatVersion,
+    ) -> Result<Self, MqdbError> {
         if path.exists() {
             return Err(invalid_data(format!("{} already exists", path.display())));
         }
         let _registry = BranchRegistryLock::acquire(base)?;
-        let storage = Self::build_branch(base, path)?;
+        let storage = Self::build_branch(base, path, version)?;
         if let Err(e) = register_branch(base, path).and_then(|()| Self::forget_merges(base, path)) {
             drop(storage);
             let _ = crate::fsio::remove_file(path);
@@ -1118,10 +1174,10 @@ impl Storage {
 
     /// Writes the branch file at `path` from the base's newest commit. The
     /// caller holds the base's registry lock and registers the branch.
-    fn build_branch(base: &Path, path: &Path) -> Result<Self, MqdbError> {
+    fn build_branch(base: &Path, path: &Path, version: FormatVersion) -> Result<Self, MqdbError> {
         let mut base_file = PageFile::open_as_branch_base(base, path)?;
 
-        if !base_file.version.is_current() {
+        if base_file.version != version {
             return Err(invalid_data(
                 "a branch needs the current file format; run any command on the base with `--yes` to migrate it first",
             ));
@@ -1201,12 +1257,16 @@ impl Storage {
             generation,
             catalog_segments: Vec::new(),
             must_reopen: false,
+            open_page: None,
+            writes_v9: false,
             #[cfg(test)]
             fail_superblock_write: false,
             #[cfg(test)]
             fail_superblock_sync: false,
             #[cfg(test)]
             fail_page_sync: false,
+            #[cfg(test)]
+            fail_record_io_after: None,
         })
     }
 
@@ -1288,7 +1348,7 @@ impl Storage {
         std::fs::create_dir(&stage)?;
         let result = (|| -> Result<Self, MqdbError> {
             let tmp = stage.join("b");
-            let fresh = Self::build_branch(&base, &tmp)?;
+            let fresh = Self::build_branch(&base, &tmp, old.page_file.version)?;
             let publish = || -> Result<(), MqdbError> {
                 register_branch(&base, path)?;
                 crate::fsio::rename(&tmp, path)?;
@@ -1301,6 +1361,75 @@ impl Storage {
         // Every staging handle is closed by now.
         let _ = std::fs::remove_dir_all(&stage);
         result
+    }
+
+    /// Opens the base of a branch to merge into it. A v9 base cannot be
+    /// migrated while the branch reads it, so it is written as v9.
+    pub(crate) fn open_merge_base(path: &Path) -> Result<Self, MqdbError> {
+        let mut storage = Self::open(path)?;
+        if storage.page_file.version == FormatVersion::V9 {
+            storage.write_as_v9()?;
+            storage.continue_v9_wal()?;
+        }
+        Ok(storage)
+    }
+
+    /// Attaches the log of a v9 store, which [`Self::open`] leaves alone. Fails
+    /// rather than rotating it if it cannot be shown to continue this file.
+    fn continue_v9_wal(&mut self) -> Result<(), MqdbError> {
+        let wal_path = crate::wal::path_for(&self.path);
+        if !wal_path.exists() {
+            return Ok(());
+        }
+
+        let header = crate::wal::read_header(&wal_path)?;
+        let last = crate::wal::last_commit(&wal_path)?;
+        let db = newest_superblock(&mut self.page_file);
+        let redo = redo_pending_commit(&wal_path, header, &last, &db, &mut self.page_file, false)?;
+        let db = newest_superblock(&mut self.page_file);
+
+        if redo == Redo::Ambiguous || !log_in_step(header, &last, &db, &mut self.page_file) {
+            return Err(invalid_data(format!(
+                "the write-ahead log {} does not provably continue {}, so the merge could not be \
+                 logged. Nothing was merged; move the log aside to merge without it",
+                wal_path.display(),
+                self.path.display()
+            )));
+        }
+
+        // Only now that the log is known to be this file's may its tail be cut.
+        crate::wal::repair(&wal_path)?;
+        let (newest, ..) = newest_commit(&mut self.page_file)
+            .ok_or_else(|| invalid_data("no valid superblock found"))?;
+        self.catalog_root = newest.catalog_root;
+        self.generation = newest.generation;
+        self.page_file
+            .attach_wal(crate::wal::Writer::open(&wal_path)?);
+        Ok(())
+    }
+
+    /// Writes the branch at `branch`, along with the pages it reads from its
+    /// base, to the new file `out` as a standalone store of the same format.
+    pub fn export_branch(branch: &Path, out: &Path) -> Result<(), MqdbError> {
+        let mut from = Self::open(branch)?;
+        if from.page_file.branch_record().is_none() {
+            return Err(invalid_data(format!(
+                "{} is not a branch",
+                branch.display()
+            )));
+        }
+
+        let (newest, slot, image) = newest_commit(&mut from.page_file)
+            .ok_or_else(|| invalid_data("no valid superblock found"))?;
+        // Fails if `out` exists, and keeps the branch's permissions.
+        crate::fsio::create_like(out, branch)?;
+        let written = from
+            .page_file
+            .write_standalone(out, newest.committed_pages, slot, &image);
+        if written.is_err() {
+            let _ = crate::fsio::remove_file(out);
+        }
+        written
     }
 
     /// Publishes the branch at `branch`'s commits on its base when the base
@@ -1324,7 +1453,7 @@ impl Storage {
         if own_end == record.pages {
             return Err(invalid_data("the branch has no commits to merge"));
         }
-        let mut into = Self::open(&record.base)?;
+        let mut into = Self::open_merge_base(&record.base)?;
         let (_, slot, image) = newest_superblock(&mut into.page_file)
             .ok_or_else(|| invalid_data("no valid superblock found"))?;
         let base_end = Superblock::decode(slot, &image, u32::MAX)
@@ -1569,13 +1698,24 @@ impl Storage {
         replacement.rotate_wal()
     }
 
-    /// Write one document's blocks to the page file. Returns the first_block_page.
-    pub fn write_document(&mut self, doc: &Document) -> Result<PageId, MqdbError> {
+    /// Writes documents the way format v9 did from here on, to merge into a v9
+    /// base and to make v9 stores for tests.
+    pub(crate) fn write_as_v9(&mut self) -> Result<(), MqdbError> {
+        self.writes_v9 = true;
+        self.page_file.set_version(FormatVersion::V9)
+    }
+
+    /// Write one document's blocks to the page file and return where they are.
+    pub fn write_document(&mut self, doc: &Document) -> Result<BlobRef, MqdbError> {
         self.check_commit_certain()?;
         let mut bytes = Vec::new();
 
         for block in &doc.blocks {
             bytes.extend_from_slice(&encode_block(block));
+        }
+
+        if self.page_file.version.has_packed_records() {
+            return self.write_packed(&bytes);
         }
 
         let chunks: Vec<&[u8]> = if bytes.is_empty() {
@@ -1601,29 +1741,32 @@ impl Storage {
         page_ids
             .first()
             .copied()
+            .map(BlobRef::Chain)
             .ok_or_else(|| invalid_data("document page chain is empty"))
     }
 
-    /// Read all blocks for a document given its first_block_page and num_blocks.
+    /// Read all blocks for a document given where they are and how many there are.
     pub fn read_blocks(
         &mut self,
-        first_page: Option<PageId>,
+        at: Option<BlobRef>,
         num_blocks: u32,
     ) -> Result<Vec<Block>, MqdbError> {
         if num_blocks == 0 {
             return Ok(Vec::new());
         }
 
-        decode_blocks(&self.read_block_chain(first_page)?, num_blocks)
+        decode_blocks(&self.read_block_bytes(at)?, num_blocks)
     }
 
     /// The undecoded blocks starting at `first_page`, for [`decode_blocks`].
-    pub(crate) fn read_block_chain(
-        &mut self,
-        first_page: Option<PageId>,
-    ) -> Result<Vec<u8>, MqdbError> {
-        let first_page =
-            first_page.ok_or_else(|| invalid_data("a document with blocks has no block page"))?;
+    pub(crate) fn read_block_bytes(&mut self, at: Option<BlobRef>) -> Result<Vec<u8>, MqdbError> {
+        match at.ok_or_else(|| invalid_data("a document with blocks has no block page"))? {
+            BlobRef::Chain(first_page) => self.read_block_chain(first_page),
+            BlobRef::Packed { page, offset, len } => self.read_packed(page, offset, len),
+        }
+    }
+
+    fn read_block_chain(&mut self, first_page: PageId) -> Result<Vec<u8>, MqdbError> {
         let mut bytes = Vec::new();
         let mut page_id = first_page;
         let mut visited = HashSet::new();
@@ -1675,13 +1818,15 @@ impl Storage {
         self.check_commit_certain()?;
         let version = self.page_file.version;
 
-        if version.has_superblocks() && !version.is_current() {
+        if version.has_superblocks() && !version.is_current() && !self.writes_v9 {
             return Err(invalid_data(format!(
                 "store file is format v{version}; migrate it before writing"
             )));
         }
 
-        if !version.is_current() {
+        self.flush_records()?;
+
+        if !version.has_superblocks() {
             write_catalog(&mut self.page_file, catalog)?;
             return self.page_file.sync_header();
         }
@@ -1801,6 +1946,24 @@ impl Storage {
             .first()
             .copied()
             .ok_or_else(|| invalid_data("empty index page chain"))
+    }
+
+    /// Writes a document's secondary index, packed with other records.
+    pub(crate) fn write_document_index(&mut self, bytes: &[u8]) -> Result<BlobRef, MqdbError> {
+        self.check_commit_certain()?;
+
+        if self.page_file.version.has_packed_records() {
+            self.write_packed(bytes)
+        } else {
+            self.write_index(bytes).map(BlobRef::Chain)
+        }
+    }
+
+    pub(crate) fn read_document_index(&mut self, at: BlobRef) -> Result<Vec<u8>, MqdbError> {
+        match at {
+            BlobRef::Chain(first_page) => self.read_index_bytes(first_page),
+            BlobRef::Packed { page, offset, len } => self.read_packed(page, offset, len),
+        }
     }
 
     /// Read all bytes from an index page chain starting at `first_page`.

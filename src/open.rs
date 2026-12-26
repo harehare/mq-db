@@ -29,6 +29,15 @@ pub(crate) fn maybe_migrate(db: &Path) -> anyhow::Result<()> {
         return Ok(());
     }
 
+    let is_branch = mq_db::storage::Storage::branch_base(db)?.is_some();
+    if is_branch {
+        eprintln!(
+            "'{}' is a branch: migrating makes it a standalone store that can no \
+             longer be merged. To keep that option, merge it before migrating.",
+            db.display()
+        );
+    }
+
     if policy == 0 {
         eprint!(
             "'{}' uses mq-db file format v{version}; the current format is v{}.\n\
@@ -55,7 +64,12 @@ pub(crate) fn maybe_migrate(db: &Path) -> anyhow::Result<()> {
         );
     }
 
-    std::fs::copy(db, &backup)?;
+    // A copy of a branch file alone is unreadable once its base is rewritten.
+    if is_branch {
+        mq_db::storage::Storage::export_branch(db, &backup)?;
+    } else {
+        std::fs::copy(db, &backup)?;
+    }
     sync_backup(&backup)?;
 
     let replay = REPLAY_LEGACY_WAL.load(std::sync::atomic::Ordering::SeqCst);
@@ -72,6 +86,12 @@ pub(crate) fn maybe_migrate(db: &Path) -> anyhow::Result<()> {
                 mq_db::storage::page::FILE_VERSION,
                 backup.display()
             );
+            if is_branch {
+                eprintln!(
+                    "The backup includes the pages shared with the base. It is a standalone \
+                     v{version} store, not a branch, and cannot be merged."
+                );
+            }
             Ok(())
         }
         Err(e) => {

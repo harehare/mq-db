@@ -1,7 +1,7 @@
 use std::{collections::HashSet, path::PathBuf};
 
 use crate::block::{Block, BlockType, DocumentId, PropertyValue};
-use crate::storage::page::PageId;
+use crate::storage::record::BlobRef;
 
 /// Per-document statistics (zone maps) used to skip documents.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -35,10 +35,10 @@ pub struct Document {
     /// Authoritative block count, valid even when `blocks` is empty (lazy mode).
     pub block_count: u32,
     pub zone_maps: ZoneMaps,
-    /// First page of this document's block chain. Used for on-demand block loading.
-    pub(crate) first_block_page: Option<PageId>,
-    /// First page of the persisted secondary index, if stored.
-    pub(crate) index_start_page: Option<PageId>,
+    /// Where this document's blocks are stored. Used for on-demand block loading.
+    pub(crate) blocks_at: Option<BlobRef>,
+    /// The persisted secondary index, if stored.
+    pub(crate) index_at: Option<BlobRef>,
 }
 
 impl Document {
@@ -60,8 +60,8 @@ impl Document {
             blocks,
             block_count,
             zone_maps,
-            first_block_page: None,
-            index_start_page: None,
+            blocks_at: None,
+            index_at: None,
         }
     }
 
@@ -78,19 +78,19 @@ impl Document {
             blocks: Vec::new(),
             block_count,
             zone_maps,
-            first_block_page: None,
-            index_start_page: None,
+            blocks_at: None,
+            index_at: None,
         }
     }
 
-    /// [`Self::from_catalog`] with the block chain's first page, for lazy loading.
+    /// [`Self::from_catalog`] with the block location, for lazy loading.
     pub(crate) fn from_catalog_lazy(
         id: DocumentId,
         path: Option<PathBuf>,
         block_count: u32,
         zone_maps: ZoneMaps,
-        first_block_page: Option<PageId>,
-        index_start_page: Option<PageId>,
+        blocks_at: Option<BlobRef>,
+        index_at: Option<BlobRef>,
     ) -> Self {
         Self {
             id,
@@ -98,8 +98,8 @@ impl Document {
             blocks: Vec::new(),
             block_count,
             zone_maps,
-            first_block_page,
-            index_start_page,
+            blocks_at,
+            index_at,
         }
     }
 

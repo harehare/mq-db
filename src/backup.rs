@@ -1163,6 +1163,15 @@ mod tests {
         s.upsert_document(Path::new("a.md"), "# A\n").unwrap();
         s.save(&db).unwrap();
         let info = take_backup(&db, &bk).unwrap();
+        // As a v8 release would have laid it out, which takes more pages.
+        let base = bk.join(&info.file);
+        s.save_as_v9(&base).unwrap();
+        let written = Storage::peek_commit(&base).unwrap();
+        let info = BackupInfo {
+            committed_pages: written.committed_pages,
+            bytes: fs::metadata(&base).unwrap().len(),
+            ..info
+        };
         demote_base_to_v8(&bk, &info);
 
         let out = dir.path().join("r.mq-db");
@@ -1179,14 +1188,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("s.mq-db");
         let bk = dir.path().join("bk");
+        // Without documents, v8 and the current format lay a store out alike.
         let mut s = DocumentStore::new();
-        s.upsert_document(Path::new("a.md"), "# A\n").unwrap();
+        s.register_table("a", vec!["v".into()], vec![]);
         s.save(&db).unwrap();
         let mut live = DocumentStore::open(&db).unwrap();
         live.enable_wal().unwrap();
         let info = take_backup(&db, &bk).unwrap();
         assert!(info.timeline.is_some());
-        live.upsert_document(Path::new("b.md"), "# B\n").unwrap();
+        live.execute_sql_mut("CREATE TABLE b (v TEXT)").unwrap();
         archive_wal(&db, &bk).unwrap();
         demote_base_to_v8(&bk, &info);
 
@@ -1194,6 +1204,9 @@ mod tests {
         let rep = restore(&bk, Target::Latest, &out).unwrap();
         assert_eq!(rep.applied_commits, 1);
         assert_eq!(DocumentStore::file_version(&out).unwrap(), 8);
-        assert_eq!(texts(&out), ["a.md", "b.md"]);
+        let restored = DocumentStore::load(&out).unwrap();
+        let engine = crate::SqlEngine::new(&restored).unwrap();
+        assert!(engine.execute("SELECT * FROM a").is_ok());
+        assert!(engine.execute("SELECT * FROM b").is_ok());
     }
 }

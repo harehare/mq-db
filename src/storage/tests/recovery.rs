@@ -11,10 +11,10 @@ fn recovery_uses_previous_superblock_when_latest_commit_is_torn() {
     let entry = CatalogEntry {
         document_id: crate::block::DocumentId::new(42),
         path: None,
-        first_block_page: None,
+        blocks_at: None,
         num_blocks: 0,
         zone_map_bytes: vec![],
-        index_start_page: None,
+        index_at: None,
     };
     // Generation 3 is published through superblock A.
     storage
@@ -81,10 +81,10 @@ fn writable_open_after_partial_tail_does_not_corrupt_next_commit() {
     let entry = CatalogEntry {
         document_id: crate::block::DocumentId::new(7),
         path: None,
-        first_block_page: None,
+        blocks_at: None,
         num_blocks: 0,
         zone_map_bytes: vec![],
-        index_start_page: None,
+        index_at: None,
     };
     storage
         .flush_catalog(&CatalogRef {

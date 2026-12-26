@@ -121,11 +121,31 @@ fn a_truncated_file_is_a_problem() {
     );
 }
 
+/// Patches the last page holding document records, where only indexes are.
+fn patch_an_index(db: &Path, from: &[u8], to: &[u8]) {
+    let mut bytes = std::fs::read(db).unwrap();
+    let page = bytes
+        .as_chunks_mut::<PAGE_SIZE>()
+        .0
+        .iter_mut()
+        .rev()
+        .find(|p| p[..4] == 9u32.to_le_bytes() && p.windows(from.len()).any(|w| w == from))
+        .expect("an index holds the term");
+
+    while let Some(at) = page.windows(from.len()).position(|w| w == from) {
+        page[at..at + to.len()].copy_from_slice(to);
+    }
+
+    let sum = compute_checksum(page);
+    page[4..8].copy_from_slice(&sum.to_le_bytes());
+    std::fs::write(db, bytes).unwrap();
+}
+
 #[test]
 fn an_index_that_disagrees_with_its_document_is_a_problem() {
     let dir = tempfile::tempdir().unwrap();
     let db = store(dir.path());
-    patch(&db, 5, b"zebra", b"zebrb");
+    patch_an_index(&db, b"zebra", b"zebrb");
     assert_problem(&db, "does not match its blocks");
     assert!(DocumentStore::verify(&db).is_err());
 }
@@ -186,7 +206,7 @@ fn pragma_reports_damage_and_needs_a_file() {
     let dir = tempfile::tempdir().unwrap();
     let db = store(dir.path());
     let open = DocumentStore::open_lazy(&db).unwrap();
-    patch(&db, 5, b"zebra", b"zebrb");
+    patch_an_index(&db, b"zebra", b"zebrb");
     let rows = pragma(&open);
     assert!(rows.iter().all(|r| r[0] == "error"), "{rows:?}");
 

@@ -2,7 +2,7 @@
 
 ## Overview
 
-`mq-db` persists documents in a page file of 8192-byte pages. This page describes format **v9**. Page 0 is the file header, pages 1 and 2 are the two superblocks, and every later page holds catalog data, document blocks, secondary indexes, custom-table rows, or overflow chunks.
+`mq-db` persists documents in a page file of 8192-byte pages. This page describes format **v10**. Page 0 is the file header, pages 1 and 2 are the two superblocks, and every later page holds catalog data, document blocks, secondary indexes, custom-table rows, or overflow chunks.
 
 ```text
 +-----------+-------------+-------------+--------------------------------------+
@@ -21,9 +21,8 @@ Multi-page values are stored as singly linked page chains using the `next_page` 
 | ------- | ------ | ---------------------- |
 | 4 to 7  | Catalog rewritten in place at page 1 | Read only |
 | 8       | Shadow paging with two superblocks and generations | Read only |
-| 9       | Segmented catalogs | Read only |
-| 10      | Table constraints | Read only |
-| 11      | Secondary indexes store content keys as 64-bit hashes | Read and write |
+| 9       | Segmented catalogs, table constraints, content keys stored as 64-bit hashes | Read only |
+| 10      | Documents packed into shared record pages | Read and write |
 
 A store in an older format has to be [migrated](../start/backup.md#migrating-old-stores) before it can be written.
 
@@ -35,7 +34,7 @@ Each page is exactly 8192 bytes.
 
 | Offset | Size | Field       | Type     | Description                                                         |
 | ------ | ---- | ----------- | -------- | -------------------------------------------------------------------- |
-| 0      | 4    | `page_type` | `u32 LE` | `0=Free`, `1=FileHeader`, `2=Catalog`, `3=BlockData`, `4=Overflow`, `5=Index`, `6=TableData`, `7=Superblock` (pages 1 and 2) or `TableDir` (any later page) |
+| 0      | 4    | `page_type` | `u32 LE` | `0=Free`, `1=FileHeader`, `2=Catalog`, `3=BlockData`, `4=Overflow`, `5=Index`, `6=TableData`, `7=TableDir`, `8=Superblock` (pages 1 and 2; older files used `7`), `9=Packed` |
 | 4      | 4    | `checksum`  | `u32 LE` | Wrapping sum of all page bytes except bytes `4..8`                  |
 | 8      | 4    | `page_id`   | `u32 LE` | Zero-based page index                                               |
 | 12     | 4    | `next_page` | `u32 LE` | `0` means end of chain; otherwise next page index                   |
@@ -55,7 +54,7 @@ Page 0 always has `page_type = 1` and `page_id = 0`.
 | Offset in body | Size | Field                | Type         | Value                          |
 | -------------- | ---- | --------------------- | ------------ | ------------------------------- |
 | 0               | 4    | `magic`               | `u32 LE`     | `0x4D514442` (`"MQDB"`)         |
-| 4               | 4    | `version`             | `u32 LE`     | `9` (readers also accept `4` to `8`) |
+| 4               | 4    | `version`             | `u32 LE`     | `10` (readers also accept `4` to `9`) |
 | 8               | 4    | `page_size`           | `u32 LE`     | `8192`                          |
 | 12              | 4    | `num_pages`           | `u32 LE`     | Page count when the header was written |
 | 16              | 4    | `catalog_start_page`  | `u32 LE`     | Always `1`                      |
@@ -77,7 +76,7 @@ Since v8 a commit does not rewrite page 0. `num_pages` stays at its initial valu
 
 ## Superblocks and Generations (pages 1 and 2)
 
-A superblock is the commit record. It has `page_type = 7`, `page_id` `1` (A) or `2` (B) and `next_page = 0`.
+A superblock is the commit record. It has `page_type = 8`, `page_id` `1` (A) or `2` (B) and `next_page = 0`.
 
 | Offset in body | Size | Field             | Type     | Description |
 | -------------- | ---- | ----------------- | -------- | ----------- |
@@ -131,7 +130,7 @@ The catalog holds document entries, custom tables, content hashes, view definiti
 
 | Section         | Fields                                                                                          |
 | ---------------- | ------------------------------------------------------------------------------------------------ |
-| Document entries | `num_entries: u32`, then per entry: `document_id: u32`, `path_present: u8`, `path_len: u16` + `path` (only if present), `first_block_page: u32`, `num_blocks: u32`, `zone_map_len: u32` + `zone_map` bytes, `index_start_page: u32` |
+| Document entries | `num_entries: u32`, then per entry: `document_id: u32`, `path_present: u8`, `path_len: u16` + `path` (only if present), `blocks: ref`, `num_blocks: u32`, `zone_map_len: u32` + `zone_map` bytes, `index: ref` |
 | Custom tables    | `num_tables: u32`, then per table: `name_len: u16` + `name`, `num_columns: u16`, then per column `col_len: u16` + `col`, `first_row_page: u32`, `last_row_page: u32`, `num_rows: u32` |
 | Content hashes   | `num_hashes: u32`, then per entry: `document_id: u32`, `hash: u64`                                |
 | Views            | `num_views: u32`, then per view: `name_len: u16` + `name`, `sql_len: u16` + `sql`                |
@@ -139,7 +138,9 @@ The catalog holds document entries, custom tables, content hashes, view definiti
 | Vector indexes   | `num_indexes: u32`, then per index: `name`, `table`, `column` (each `len: u16` + bytes), `first_page: u32`, `table_rows: u32`. Only written when at least one index or constraint exists. |
 | Constraints      | `num_tables: u32`, then per table: `name` (`len: u16` + bytes), the `NOT NULL` columns, `num_unique_groups: u16` and each group's columns. A column list is `len: u16` + `u16` positions. Only written when a table has a constraint. |
 
-`index_start_page` is `0` when no secondary index is persisted for that document. Every trailing section (custom tables onward) is optional: a catalog blob written by an older `mq-db` version simply ends early, and readers default the missing sections to empty (tokenizer defaults to `Word`). A reader that predates a section stops before it, and drops it the next time it writes the catalog. A section that can be rebuilt, such as the vector indexes, can be added without a version bump; one that must survive, such as constraints, needs one.
+A `ref` says where bytes are stored: `page: u32`, then, unless `page` is `0` (nothing stored), `offset: u16` and `len: u32`. See [Record pages](#record-pages). Before v10 it is the `page: u32` alone, the first page of a chain that holds nothing else.
+
+`index` is `0` when no secondary index is persisted for that document. Every trailing section (custom tables onward) is optional: a catalog blob written by an older `mq-db` version simply ends early, and readers default the missing sections to empty (tokenizer defaults to `Word`). A reader that predates a section stops before it, and drops it the next time it writes the catalog. A section that can be rebuilt, such as the vector indexes, can be added without a version bump; one that must survive, such as constraints, needs one.
 
 ### Vector index blob
 
@@ -147,25 +148,22 @@ Each vector index is one blob in its own page chain (an `Index` page followed by
 
 `table_rows` is the table's row count when the index was built. If the table has a different number of rows later, the index is stale and `vector_search()` ignores it.
 
-## Block Data Pages
+## Record Pages
 
-A document is serialized as concatenated encoded blocks. The byte stream is cut into 8176-byte chunks.
+Each document has two records: its blocks, encoded and concatenated, and its secondary index. Records are written back to back into pages with `page_type = 9` (`Packed`), so that small documents share pages.
 
-- The first chunk is stored in a page with `page_type = 3` (`BlockData`).
-- Continuation chunks are stored in pages with `page_type = 4` (`Overflow`).
-- The last page in the chain has `next_page = 0`.
+- A record starts `offset` bytes into the body of `page` and is `len` bytes long.
+- A record that does not fit continues at the start of the body of the page's `next_page`.
+- A commit never adds to a page that an earlier commit wrote, so each commit that changes a document takes at least one new page. [`vacuum`](../start/cli.md#vacuum) packs the records together again.
+- A damaged page affects every document with a record on it.
 
 ```text
-first_block_page
-      |
-      v
-+-------------------+    +-------------------+    +-------------------+
-| type=BlockData    | -> | type=Overflow     | -> | type=Overflow     |
-| body bytes 0..8175|    | next chunk        |    | final chunk       |
-+-------------------+    +-------------------+    +-------------------+
+        +------------------------------------+    +----------------------+
+ Packed | doc 1 blocks | doc 2 blocks | doc 3 | -> | 3, cont. | doc 4 ... |
+        +------------------------------------+    +----------------------+
 ```
 
-Unused bytes at the end of the final page body are zero-filled.
+In v4 to v9, a document's blocks are a chain of their own starting with a `page_type = 3` (`BlockData`) page, and its index is one starting with a `page_type = 5` (`Index`) page. Continuation pages are `page_type = 4` (`Overflow`).
 
 ## Block Wire Format
 
@@ -225,12 +223,10 @@ Each property value starts with a one-byte type tag.
 
 Arrays are recursive: each element is another complete `PropertyValue`.
 
-## Index Pages
+## Secondary Index
 
-A document's secondary index (zone maps aside) is serialized separately from its blocks and stored in its own page chain, pointed to by the catalog entry's `index_start_page`.
+A document's secondary index (zone maps aside) is serialized separately from its blocks, as a record of its own.
 
-- The first chunk is stored in a page with `page_type = 5` (`Index`).
-- Continuation chunks use `page_type = 4` (`Overflow`), same as block chains.
 - The encoded bytes are opaque to the page layer; only `DocumentIndex` interprets them.
 - The content lookup is keyed by the 64-bit FNV-1a hash of the lowercased block content (`u64 LE`), not by the text. Queries recheck the matched blocks, so a collision cannot change a result.
 
@@ -288,7 +284,7 @@ Verification recomputes the checksum and compares it to the stored `checksum` fi
 
 ## Multi-Page Chains
 
-Catalog payloads, document block streams, index blobs, and table-row batches are all stored as chains.
+Catalog payloads, vector indexes and table-row batches are stored as chains, as are document blocks and indexes before v10.
 
 ```text
 +---------+      +---------+      +---------+
@@ -303,7 +299,7 @@ The body bytes of each page are concatenated in chain order to reconstruct the o
 
 A writer updates the store file in place:
 
-1. Append the new block, index and table pages, then the new catalog segments and root.
+1. Append the new record and table pages, then the new catalog segments and root.
 2. `fsync` the file.
 3. If the write-ahead log is enabled, append the commit record to it and make it durable.
 4. Write the superblock for the next generation into its slot.
@@ -320,7 +316,7 @@ Superseded pages are not reused, so the file grows until [`vacuum`](../start/cli
 `save()`, `vacuum` and migration build a new file instead of updating the old one:
 
 1. Create `path.tmp` with a file header, two superblocks and an empty catalog (generation `1`).
-2. Write every document's blocks and secondary index, every custom table and every vector index.
+2. Write every document's blocks, then every secondary index, every custom table and every vector index.
 3. Commit the final catalog (generation `2`).
 4. Rename `path.tmp` to `path` and `fsync` the directory.
 
