@@ -246,7 +246,7 @@ impl DocumentStore {
     ///
     /// The writer lock is briefly released, and any open transaction is dropped.
     pub fn reopen_if_uncertain(&mut self) -> Result<bool, MqdbError> {
-        let path = match self.storage.get_mut().unwrap().as_mut() {
+        let path = match self.storage.lock().unwrap().as_mut() {
             Some(storage) if storage.must_reopen() => {
                 storage.release_lock();
                 storage.path().to_path_buf()
@@ -255,7 +255,7 @@ impl DocumentStore {
         };
         let mut fresh = Self::open(&path)?;
 
-        if let Some(storage) = fresh.storage.get_mut().unwrap().as_mut() {
+        if let Some(storage) = fresh.storage.lock().unwrap().as_mut() {
             storage.settle_commit()?;
         }
 
@@ -543,7 +543,7 @@ impl DocumentStore {
             store_spans: true,
             tokenizer,
             must_reopen: storage.reopen_flag(),
-            storage: Mutex::new(Some(storage)),
+            storage: Arc::new(Mutex::new(Some(storage))),
             source: Some(path.to_path_buf()),
             doc_indexes: vec![None; cap],
             lazy: None,
@@ -552,7 +552,7 @@ impl DocumentStore {
                 views,
                 vector_indexes,
             })),
-            attached: RwLock::new(FxHashMap::default()),
+            attached: Arc::default(),
             content_hashes: content_hashes.into_iter().collect(),
             transaction: Mutex::new(None),
             catalog_commit: Mutex::new(()),
@@ -568,9 +568,9 @@ impl DocumentStore {
     pub fn open_deferred(path: impl AsRef<Path>) -> Result<Self, MqdbError> {
         let mut store = Self::open(path.as_ref())?;
 
-        store.lazy = Some(super::lazy::LazySource::new(Storage::open_read_only(
-            path.as_ref(),
-        )?));
+        store.lazy = Some(Arc::new(super::lazy::LazySource::new(
+            Storage::open_read_only(path.as_ref())?,
+        )));
         Ok(store)
     }
 
@@ -666,7 +666,7 @@ impl DocumentStore {
             store_spans: true,
             tokenizer,
             must_reopen: Default::default(),
-            storage: Mutex::new(None),
+            storage: Arc::default(),
             source: Some(path.to_path_buf()),
             doc_indexes: vec![None; cap],
             catalog: RwLock::new(Arc::new(Catalog {
@@ -674,8 +674,8 @@ impl DocumentStore {
                 views,
                 vector_indexes: vector_states,
             })),
-            lazy: lazy.then(|| super::lazy::LazySource::new(storage)),
-            attached: RwLock::new(FxHashMap::default()),
+            lazy: lazy.then(|| Arc::new(super::lazy::LazySource::new(storage))),
+            attached: Arc::default(),
             content_hashes: content_hashes.into_iter().collect(),
             transaction: Mutex::new(None),
             catalog_commit: Mutex::new(()),
@@ -723,12 +723,12 @@ impl DocumentStore {
             store_spans: true,
             tokenizer,
             must_reopen: Default::default(),
-            storage: Mutex::new(None),
+            storage: Arc::default(),
             source: Some(path.as_ref().to_path_buf()),
             doc_indexes: vec![None; cap],
             lazy: None,
             catalog: RwLock::default(),
-            attached: RwLock::new(FxHashMap::default()),
+            attached: Arc::default(),
             content_hashes: content_hashes.into_iter().collect(),
             transaction: Mutex::new(None),
             catalog_commit: Mutex::new(()),

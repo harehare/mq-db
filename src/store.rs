@@ -219,7 +219,7 @@ pub struct DocumentStore {
     /// Full-text tokenizer strategy, fixed at creation (see `set_tokenizer`).
     tokenizer: TokenizerKind,
     /// Storage file kept for lazy loading; `None` for in-memory or `load()`ed stores.
-    pub(crate) storage: Mutex<Option<Storage>>,
+    pub(crate) storage: Arc<Mutex<Option<Storage>>>,
     /// The flag of `storage`, readable while a write holds that lock.
     pub(crate) must_reopen: Arc<AtomicBool>,
     pub(crate) source: Option<PathBuf>,
@@ -227,12 +227,12 @@ pub struct DocumentStore {
     pub(crate) doc_indexes: Vec<Option<Arc<DocumentIndex>>>,
     /// Set by [`DocumentStore::open_lazy`]: documents with no blocks in
     /// memory are read from here on demand.
-    pub(crate) lazy: Option<lazy::LazySource>,
+    pub(crate) lazy: Option<Arc<lazy::LazySource>>,
     /// The last committed tables, views and vector indexes. Locked only to swap or
     /// clone the `Arc`, so DDL works with `&DocumentStore`.
     pub(crate) catalog: RwLock<Arc<Catalog>>,
     /// `ATTACH`ed stores; never persisted.
-    pub(crate) attached: RwLock<FxHashMap<DatabaseAlias, DocumentStore>>,
+    pub(crate) attached: Arc<RwLock<FxHashMap<DatabaseAlias, DocumentStore>>>,
     /// Source content hashes for [`reindex_paths`](DocumentStore::reindex_paths);
     /// a missing entry means "always reindex".
     pub(crate) content_hashes: FxHashMap<DocumentId, u64>,
@@ -257,12 +257,12 @@ impl Default for DocumentStore {
             store_spans: true,
             tokenizer: TokenizerKind::Word,
             must_reopen: Default::default(),
-            storage: Mutex::new(None),
+            storage: Arc::default(),
             source: None,
             doc_indexes: Vec::new(),
             lazy: None,
             catalog: RwLock::default(),
-            attached: RwLock::new(FxHashMap::default()),
+            attached: Arc::default(),
             content_hashes: FxHashMap::default(),
             transaction: Mutex::new(None),
             catalog_commit: Mutex::new(()),
@@ -389,6 +389,33 @@ impl DocumentStore {
         existed
     }
 
+    /// A copy to change while this store goes on being read. It shares the documents
+    /// and the open file, so once it is changed this store must only be read, and
+    /// neither may be vacuumed or reopened until the other is dropped. An open
+    /// transaction is not copied.
+    #[doc(hidden)]
+    pub fn next_version(&self) -> Self {
+        Self {
+            documents: self.documents.clone(),
+            next_doc_id: self.next_doc_id,
+            store_spans: self.store_spans,
+            tokenizer: self.tokenizer,
+            storage: Arc::clone(&self.storage),
+            must_reopen: Arc::clone(&self.must_reopen),
+            source: self.source.clone(),
+            doc_indexes: self.doc_indexes.clone(),
+            lazy: self.lazy.clone(),
+            catalog: RwLock::new(self.committed()),
+            attached: Arc::clone(&self.attached),
+            content_hashes: self.content_hashes.clone(),
+            transaction: Mutex::new(None),
+            catalog_commit: Mutex::new(()),
+            write_session: self.write_session,
+            write_roots: self.write_roots.clone(),
+            auto_vacuum: self.auto_vacuum,
+        }
+    }
+
     /// Attach another `.mq-db` store under `alias`, queryable as
     /// `<alias>.<table>`. Session-scoped; not persisted.
     pub fn attach(&self, alias: DatabaseAlias, path: &Path) -> Result<(), MqdbError> {
@@ -473,7 +500,7 @@ impl DocumentStore {
     ///
     /// No-op when the store was built in memory or fully loaded via `load()`.
     pub fn load_all_blocks(&mut self) -> Result<(), MqdbError> {
-        match self.storage.get_mut().unwrap() {
+        match self.storage.lock().unwrap().as_mut() {
             Some(storage) => persist::load_missing_blocks(storage, &mut self.documents),
             None => Ok(()),
         }
@@ -482,7 +509,7 @@ impl DocumentStore {
     /// Builds or loads and caches every document's index. Call after
     /// [`load_all_blocks`](DocumentStore::load_all_blocks).
     pub fn load_all_indexes(&mut self) -> Result<(), MqdbError> {
-        if let Some(storage) = self.storage.get_mut().unwrap()
+        if let Some(storage) = self.storage.lock().unwrap().as_mut()
             && storage.file_version().has_current_index()
         {
             let (positions, pages): (Vec<usize>, Vec<BlobRef>) = self

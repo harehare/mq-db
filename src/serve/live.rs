@@ -56,9 +56,9 @@ pub(crate) fn start(
             }
 
             let (c, b) = (cfg.clone(), batch);
-            let guard = store.exclusive().await;
-            let result = guard
-                .change(recovering.clone(), move |s| apply(s, &c, &b))
+            let guard = store.for_documents(store.turn().await).await;
+            let result = store
+                .change(guard, recovering.clone(), move |s| apply(s, &c, &b))
                 .await;
             match result {
                 Ok(Ok(report)) => {

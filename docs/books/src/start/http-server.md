@@ -55,7 +55,7 @@ mq-db index docs/ -r -o store.mq-db
 mq-db serve --writable --watch docs --watch-recursive
 ```
 
-Instead of running `index` again, the server can follow the files itself. Once the store has loaded it compares the watched files with it, which catches up with edits made while it was down. After that each burst of file changes is one write: an edit replaces the document, a new file is added, a deleted file or directory is removed. Writes take the same lock as `PUT /documents`, so queries wait only for that moment.
+Instead of running `index` again, the server can follow the files itself. Once the store has loaded it compares the watched files with it, which catches up with edits made while it was down. After that each burst of file changes is one write: an edit replaces the document, a new file is added, a deleted file or directory is removed. Like `PUT /documents`, a write holds up no queries.
 
 - Paths must be written as they were given to `index` (`docs`, not `./docs` or an absolute path), because stored documents are matched by path.
 - Only documents under a `--watch` path are ever removed. Documents added through `PUT /documents` or `INSERT` are left alone.
@@ -132,7 +132,7 @@ A change that a browser sends from another site's page (`Sec-Fetch-Site`) withou
 
 `/sql` returns values with their JSON types (numbers, strings, booleans, `null`). It rejects with `403` any statement that reads or writes files on the server: `read_markdown()`, `read_csv()`, `read_json()`, `COPY ... TO 'file'` and `ATTACH`.
 
-`path` is only a name inside the store: it must be relative, with no `..`, `.`, empty parts, backslashes or control characters (otherwise `400`). Nothing is written to the server's file system, and the change is durable when the request returns. Writes are one at a time; queries wait for the short write to finish. Changes to your own tables, views and vector indexes hold up no queries, except the first change after a start, which loads all documents, and an automatic vacuum after a change.
+`path` is only a name inside the store: it must be relative, with no `..`, `.`, empty parts, backslashes or control characters (otherwise `400`). Nothing is written to the server's file system, and the change is durable when the request returns. Changes are one at a time and hold up no queries: a query that is already running goes on with the documents and tables it started with, and later ones see the change. Only an automatic vacuum after a change, and reopening the store after a failed commit, make queries wait. The first change after a start loads all documents, so it takes longer.
 
 ### Parameters
 

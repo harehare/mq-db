@@ -30,7 +30,7 @@ use serde::Deserialize;
 
 use super::keys::{Access, Scope};
 use super::security::{KeyId, RequestTimeout};
-use super::shared::{SharedStore, TableGuard};
+use super::shared::{ChangeGuard, SharedStore};
 
 #[derive(Clone)]
 pub(crate) struct ServeState {
@@ -285,7 +285,7 @@ pub(crate) async fn serve_sql(
         .and_then(|p| p.bind(&req.params))
         .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     let class = parsed.class();
-    // `DETACH` and changes to documents affect running reads.
+    // `DETACH` affects running reads.
     let can_share = parsed.can_roll_back();
 
     require_for_statement(&access, &parsed)?;
@@ -372,9 +372,7 @@ pub(crate) async fn serve_sql(
         let run = Arc::new(run);
         let read = || async {
             let permit = slot().await?;
-            let guard = before(deadline, store.read_owned())
-                .await
-                .ok_or_else(timed_out)?;
+            let guard = before(deadline, store.read()).await.ok_or_else(timed_out)?;
             let run = Arc::clone(&run);
             let task = tokio::task::spawn_blocking(move || run(&guard, permit));
 
@@ -402,7 +400,7 @@ pub(crate) async fn serve_sql(
         if can_share {
             store.for_tables(turn).await
         } else {
-            TableGuard::Exclusive(store.exclusive_in(turn).await)
+            ChangeGuard::Exclusive(store.exclusive_in(turn).await)
         }
     })
     .await
@@ -655,12 +653,15 @@ async fn change_within<T: Send + 'static>(
     change: impl FnOnce(&mut DocumentStore) -> Result<T, MqdbError> + Send + 'static,
 ) -> Result<Result<T, MqdbError>, (StatusCode, Json<serde_json::Value>)> {
     let deadline = timeout.map(|d| Instant::now() + d);
-    let guard = before(deadline, state.store.exclusive())
-        .await
-        .ok_or_else(|| err(StatusCode::REQUEST_TIMEOUT, "Request timed out"))?;
+    let store = state.store;
+    let guard = before(deadline, async {
+        store.for_documents(store.turn().await).await
+    })
+    .await
+    .ok_or_else(|| err(StatusCode::REQUEST_TIMEOUT, "Request timed out"))?;
 
-    guard
-        .change(state.recovering, change)
+    store
+        .change(guard, state.recovering, change)
         .await
         .map_err(panicked)
 }
@@ -939,10 +940,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_document_change_waiting_for_the_store_times_out_and_is_not_applied() {
+    async fn a_document_change_waiting_for_its_turn_times_out_and_is_not_applied() {
         let store = SharedStore::default();
         let state = serving(&store);
-        let held = store.read_owned().await;
+        let held = store.turn().await;
         let (status, _) = put(&state, Some(50)).await.unwrap_err();
         assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
         drop(held);
@@ -950,10 +951,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn document_changes_and_reads_do_not_wait_for_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.mq-db");
+        let mut saved = DocumentStore::new();
+        saved.add_str("# one").unwrap();
+        saved.save(&path).unwrap();
+        let store = SharedStore::default();
+        // The first change loads the documents, beside the reads as well.
+        *store.exclusive().await = DocumentStore::open_deferred(&path).unwrap();
+        let state = serving(&store);
+        let before = store.read().await;
+
+        let _ = put(&state, None).await.unwrap();
+        let after = store.read().await;
+        assert_eq!((before.len(), after.len()), (1, 2));
+
+        for version in [&before, &after] {
+            let engine = SqlEngine::new(version).unwrap();
+            let out = engine
+                .execute("SELECT count(DISTINCT document_id) FROM blocks")
+                .unwrap();
+            assert_eq!(out.text_rows()[0][0], version.len().to_string());
+        }
+
+        // A change that is still running holds up no reads either.
+        let (started, running) = std::sync::mpsc::channel();
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let guard = store.for_documents(store.turn().await).await;
+        let change = tokio::spawn({
+            let store = store.clone();
+            async move {
+                store
+                    .change(guard, Default::default(), move |s| {
+                        started.send(()).unwrap();
+                        finished.recv().unwrap();
+                        s.upsert_document(std::path::Path::new("late.md"), "# late")
+                    })
+                    .await
+            }
+        });
+        tokio::task::spawn_blocking(move || running.recv().unwrap())
+            .await
+            .unwrap();
+        sql(&state, "SELECT count(*) FROM blocks", Some(5000))
+            .await
+            .unwrap();
+        assert_eq!(store.read().await.len(), 2);
+        finish.send(()).unwrap();
+        change.await.unwrap().unwrap().unwrap();
+        assert_eq!(store.read().await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn the_file_is_vacuumed_after_document_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.mq-db");
+        DocumentStore::new().save(&path).unwrap();
+        let mut opened = DocumentStore::open(&path).unwrap();
+        opened.set_auto_vacuum(mq_db::AutoVacuum::new(1, 100));
+        let store = SharedStore::default();
+        *store.exclusive().await = opened;
+
+        for i in 0..100 {
+            let guard = store.for_documents(store.turn().await).await;
+            let text = format!("# {i}");
+            store
+                .change(guard, Default::default(), move |s| {
+                    s.upsert_document(std::path::Path::new("a.md"), &text)
+                })
+                .await
+                .unwrap()
+                .unwrap();
+        }
+
+        // Waits for the cleanup after the last change.
+        let guard = store.exclusive().await;
+        assert!(!guard.auto_vacuum_due());
+        assert_eq!(guard.len(), 1);
+        let pages =
+            std::fs::metadata(&path).unwrap().len() / mq_db::storage::page::PAGE_SIZE as u64;
+        assert!(pages < 100, "{pages} pages");
+    }
+
+    #[tokio::test]
     async fn table_changes_do_not_wait_for_reads() {
         let store = SharedStore::default();
         let state = serving(&store);
-        let _reading = store.read_owned().await;
+        let _reading = store.read().await;
 
         sql(&state, "CREATE TABLE t (a TEXT)", None).await.unwrap();
         let _ = bounded(serve_transaction(
@@ -976,7 +1061,7 @@ mod tests {
         let store = SharedStore::default();
         let state = serving(&store);
         let running = store.for_tables(store.turn().await).await;
-        assert!(matches!(running, TableGuard::Shared(..)));
+        assert!(matches!(running, ChangeGuard::InPlace(..)));
 
         let queued = |sql_text: &'static str| {
             let state = state.clone();
