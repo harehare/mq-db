@@ -103,7 +103,7 @@ ORDER BY v.score DESC;
 - **`ef`** is the number of candidates examined per search (default `max(8 * k, 64)`). Raise it for better recall at the cost of speed.
 - **Build options**: `CREATE INDEX … USING hnsw (col) WITH (m = 16, ef_construction = 200)`. Larger values give better recall and a bigger, slower build. Leaving the name out names the index `<table>_<column>_hnsw`; `IF NOT EXISTS` and `DROP INDEX [IF EXISTS] name` work as usual, and `SHOW INDEXES` lists them.
 - **Cosine similarity only.** Vectors are normalised when indexed, so the index ignores their length. Rows whose value is not a JSON array of numbers, or whose length differs from the first vector's, are left out of the index (the `CREATE INDEX` result says how many).
-- **`INSERT` extends the index; other writes drop it.** Rows appended to the table are added to its index in place. An `UPDATE`, `DELETE`, `DROP TABLE` or `CREATE OR REPLACE TABLE` cannot be applied that way, so it drops the table's indexes; re-run `CREATE INDEX` afterwards (`mq-db embed` does this for you).
+- **`INSERT` extends the index; other writes drop it.** Rows appended to the table are found at once: a search compares the newest ones directly, and once there are many of them an `INSERT` takes them all into the index, which makes that one slower. An `UPDATE`, `DELETE`, `DROP TABLE` or `CREATE OR REPLACE TABLE` cannot be applied that way, so it drops the table's indexes; re-run `CREATE INDEX` afterwards (`mq-db embed` does this for you).
 - The index is saved in the `.mq-db` file and read the first time it is needed. Older versions of `mq-db` open such a file normally; they just don't see the index.
 
 ### Accuracy and speed

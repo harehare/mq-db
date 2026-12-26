@@ -45,8 +45,7 @@ impl Storage {
     /// earlier records, so it closes this handle.
     pub(crate) fn write_packed(&mut self, bytes: &[u8]) -> Result<BlobRef, MqdbError> {
         let len = u32::try_from(bytes.len()).map_err(|_| invalid_data("record is too large"))?;
-        self.append_record(bytes, len)
-            .inspect_err(|_| self.must_reopen = true)
+        self.append_record(bytes, len).inspect_err(|_| self.close())
     }
 
     fn append_record(&mut self, bytes: &[u8], len: u32) -> Result<BlobRef, MqdbError> {
@@ -88,7 +87,7 @@ impl Storage {
         match self.open_page.take() {
             Some(open) => self
                 .write_open_page(&open, None)
-                .inspect_err(|_| self.must_reopen = true),
+                .inspect_err(|_| self.close()),
             None => Ok(()),
         }
     }

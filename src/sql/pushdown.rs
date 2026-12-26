@@ -430,10 +430,10 @@ impl SqlEngine<'_> {
             "blocks" => Some(qualified_columns(alias, BLOCK_COLUMNS)),
             "documents" => Some(qualified_columns(alias, DOCUMENT_COLUMNS)),
             "links" => Some(qualified_columns(alias, LINK_COLUMNS)),
-            _ if self.store.views.read().unwrap().contains_key(name) => None,
+            _ if self.catalog().views.contains_key(name) => None,
             _ => {
-                let guard = self.store.custom_tables.read().unwrap();
-                let columns = &guard.get(name)?.columns;
+                let catalog = self.catalog();
+                let columns = &catalog.tables.get(name)?.columns;
                 Some(qualified_columns(alias, columns))
             }
         }

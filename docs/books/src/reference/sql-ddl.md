@@ -60,6 +60,26 @@ Comparing two text columns compares them as text; declare numbers as `INTEGER` o
 
 `BEGIN`, `COMMIT` and `ROLLBACK` group statements in one session (the REPL, or one `execute_sql_mut` caller). Nothing a transaction changes is written to the store file until `COMMIT`, which publishes all of it at once. If the process exits or crashes before `COMMIT`, the store is left as it was at `BEGIN`; `ROLLBACK` does the same deliberately. A statement outside a transaction is committed on its own as soon as it finishes.
 
+`SAVEPOINT name` marks a point inside a transaction. `ROLLBACK TO name` undoes what came after it and keeps the transaction open and the savepoint in place, so it can be used again; `RELEASE name` forgets the savepoint and keeps the changes. Both also forget the savepoints set after `name`. A name used twice refers to the newest one. Names ignore case, and all three fail outside a transaction. As with `ROLLBACK`, [Markdown files already written](write-back.md) stay written.
+
+```sql
+BEGIN;
+INSERT INTO notes VALUES ('kept');
+SAVEPOINT before_import;
+INSERT INTO notes VALUES ('dropped');
+ROLLBACK TO before_import;
+COMMIT;
+```
+
+One session at a time can have a transaction open. This matters when a program shares one `DocumentStore` between several `SqlEngine`s, each of which is its own session:
+
+- **Changes by other sessions are refused** until the transaction ends, with `MqdbError::Busy` ("the store is busy"). Nothing was changed, so retry later. This covers SQL, `BEGIN`, and changes to documents; `vacuum` is refused too.
+- **Only the session that ran `BEGIN` can `COMMIT` or `ROLLBACK`.** If its engine is dropped first, the transaction is rolled back. A session made with `DocumentStore::new_session_id` can outlive its engines, so its transaction stays open until that session ends it.
+- **Reads do not wait for changes and never see uncommitted tables, views or vector indexes.** Outside a transaction, each statement reads the last commit as of its start, whatever is committed while it runs (read committed). Inside one, a session sees the state at `BEGIN` plus its own changes; as nobody else can write meanwhile, transactions are serializable. The one wait: the first search with a vector index after opening a store reads it from the file, after any write in progress.
+- **Documents are the exception.** Write-back changes the Markdown file at once, so changes to `blocks` made by `execute_sql_mut` in an open transaction are visible to other sessions of the same `DocumentStore`.
+
+A separate process, or a store opened separately, only ever sees committed data. The HTTP server runs each change alone, so its requests never see uncommitted data either.
+
 ## Examples
 
 ```bash

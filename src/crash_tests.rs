@@ -46,17 +46,16 @@ fn describe(db: &Path) -> Result<String, crate::MqdbError> {
         out += &format!("doc {} {:?} {:?}\n", d.id, d.path, d.blocks);
     }
 
-    let tables: BTreeMap<_, _> = s
-        .custom_tables
-        .read()
-        .unwrap()
+    let catalog = s.committed();
+    let tables: BTreeMap<_, _> = catalog
+        .tables
         .iter()
         .map(|(n, t)| (n.clone(), (t.columns.clone(), t.rows.clone())))
         .collect();
     out += &format!("tables {tables:?}\n");
-    let views: BTreeMap<_, _> = s.views.read().unwrap().clone().into_iter().collect();
+    let views: BTreeMap<_, _> = catalog.views.iter().collect();
     out += &format!("views {views:?}\n");
-    let mut indexes: Vec<_> = s.vector_indexes.read().unwrap().keys().cloned().collect();
+    let mut indexes: Vec<_> = catalog.vector_indexes.keys().cloned().collect();
     indexes.sort();
 
     for name in &indexes {

@@ -26,9 +26,10 @@ mod limits;
 #[cfg(feature = "watch")]
 mod live;
 mod security;
+mod shared;
 mod tls;
 
-use self::{handlers::*, limits::*, security::*};
+use self::{handlers::*, limits::*, security::*, shared::SharedStore};
 
 /// Print the bound address as the first stdout line, machine-readable, so a
 /// supervisor can start with `--port 0`.
@@ -77,7 +78,7 @@ async fn start_up(
         Ok(Err(e)) => return e,
         Err(e) => return e.into(),
     };
-    *store.write().await = loaded;
+    *store.exclusive().await = loaded;
     ready.store(true, Ordering::SeqCst);
     announce(addr, tls);
     std::future::pending().await
@@ -118,7 +119,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         watch_debounce_ms,
     } = args;
     // Empty until `start_up` fills it; requests are refused until then.
-    let store: SharedStore = Arc::new(tokio::sync::RwLock::new(DocumentStore::new()));
+    let store = SharedStore::default();
     let ready = Arc::new(AtomicBool::new(false));
     let metrics = Arc::new(mq_db::metrics::Metrics::new());
     let recovering = Arc::new(AtomicBool::new(false));
@@ -378,7 +379,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
     if let Some(at) = at {
         // Blocking work can outlive its request; it holds the store lock until done,
         // and the runtime would wait for it without a limit.
-        if at.elapsed() >= grace || before(Some(at + grace), idle.write()).await.is_none() {
+        if at.elapsed() >= grace || before(Some(at + grace), idle.exclusive()).await.is_none() {
             eprintln!(
                 "mq-db: running work did not finish within {}s; exiting",
                 shutdown_timeout

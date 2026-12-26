@@ -7,9 +7,10 @@ use super::engine::SqlEngine;
 use super::limits;
 use super::output::QueryOutput;
 use super::plan::{expr_int_val, expr_str_val};
-use super::rows::{Cell, row_values};
+use super::rows::row_values;
 use super::value::{Row, Value};
 use crate::MqdbError;
+use crate::storage::rows::Rows;
 use crate::vector::{HnswParams, normalized, parse_vector_text};
 use sqlparser::ast::{
     BinaryOperator, CreateIndex, Expr, FunctionArg, FunctionArgExpr, IndexType, ObjectName,
@@ -108,9 +109,9 @@ impl SqlEngine<'_> {
         };
         let params = index_params(&ci.with)?;
 
-        let _catalog_guard = self.store.catalog_commit.lock().unwrap();
+        let (_guard, mut next) = self.start_change()?;
 
-        if self.store.has_vector_index(&name) {
+        if next.vector_indexes.contains_key(&name) {
             if ci.if_not_exists {
                 return Ok(QueryOutput {
                     columns: vec!["result".to_string()],
@@ -121,8 +122,7 @@ impl SqlEngine<'_> {
             return Err(err(format!("index '{name}' already exists")));
         }
 
-        let (index, skipped, table_rows) =
-            self.store.build_vector_index(&table, &column, params)?;
+        let (index, skipped, table_rows) = next.build_vector_index(&table, &column, params)?;
         let summary = format!(
             "ok ({} vectors, {} dimensions{})",
             index.len(),
@@ -134,14 +134,9 @@ impl SqlEngine<'_> {
             }
         );
         limits::commit_point()?;
-        self.store
-            .put_vector_index(name.clone(), table, column, table_rows, index);
-        if let Err(e) = self.store.flush_catalog_for(self.session_id) {
-            self.store.drop_vector_index(&name);
-            return Err(e);
-        }
+        next.put_vector_index(name, table, column, table_rows, index);
+        self.store_change(next)?;
 
-        self.store.note_catalog_mutation(self.session_id);
         Ok(QueryOutput {
             columns: vec!["result".to_string()],
             rows: vec![vec![Value::str(summary)]],
@@ -157,22 +152,22 @@ impl SqlEngine<'_> {
             .iter()
             .map(require_unqualified)
             .collect::<Result<_, _>>()?;
-        let _catalog_guard = self.store.catalog_commit.lock().unwrap();
-        if !if_exists && let Some(missing) = names.iter().find(|n| !self.store.has_vector_index(n))
+        let (_guard, mut next) = self.start_change()?;
+
+        if !if_exists
+            && let Some(missing) = names.iter().find(|n| !next.vector_indexes.contains_key(*n))
         {
             return Err(err(format!("index '{missing}' does not exist")));
         }
+
         limits::commit_point()?;
-        let removed = self.store.take_vector_indexes(&names);
-        let dropped = removed.len();
+        let dropped = names
+            .iter()
+            .filter(|n| next.vector_indexes.remove(*n).is_some())
+            .count();
 
         if dropped > 0 {
-            if let Err(e) = self.store.flush_catalog_for(self.session_id) {
-                self.store.restore_vector_indexes(removed);
-                return Err(e);
-            }
-
-            self.store.note_catalog_mutation(self.session_id);
+            self.store_change(next)?;
         }
 
         Ok(QueryOutput {
@@ -250,15 +245,9 @@ impl SqlEngine<'_> {
         prefix: &str,
     ) -> Result<Vec<Row>, MqdbError> {
         let ef = ef.unwrap_or_else(|| (k * 8).max(64));
-        // Load before the table lock: `INSERT` holds the storage lock while waiting
-        // for it.
-        let index = match self.store.find_vector_index(table, column) {
-            Some(name) => self.store.get_vector_index(&name)?.map(|i| (name, i)),
-            None => None,
-        };
-
-        let tables = self.store.custom_tables.read().unwrap();
-        let state = tables
+        let catalog = self.catalog();
+        let state = catalog
+            .tables
             .get(table)
             .ok_or_else(|| err(format!("vector_search: unknown table '{table}'")))?;
         if state
@@ -280,22 +269,10 @@ impl SqlEngine<'_> {
                 ))
             })?;
 
-        // Recheck: writers drop indexes under the table's write lock.
-        let index = index.and_then(|(name, index)| {
-            self.store
-                .vector_index_matches(&name, &index, state.rows.len())
-                .then_some(index)
-        });
-
-        let hits: Vec<(usize, f32)> = match index {
-            Some(index) if index.dim() == query.len() => index
-                .search(query, k, ef)
-                .into_iter()
-                .map(|(row, score)| (row as usize, score))
-                .filter(|(row, _)| *row < state.rows.len())
-                .collect(),
-            // A query of another length can never match this index.
-            Some(_) => Vec::new(),
+        let hits: Vec<(usize, f32)> = match catalog.find_vector_index(table, column) {
+            Some(name) => self
+                .store
+                .search_vector_index(&catalog, name, query, k, ef)?,
             None => exact_search(&state.rows, col, query, k),
         };
 
@@ -321,7 +298,7 @@ impl SqlEngine<'_> {
                 .map(String::from)
                 .to_vec(),
             rows: self
-                .store
+                .catalog()
                 .vector_index_list()
                 .into_iter()
                 .map(|(name, table, column, current)| {
@@ -344,7 +321,7 @@ fn ident_value_of(id: &sqlparser::ast::Ident) -> String {
 
 /// Brute-force top-`k` by cosine similarity; rows whose value is not a
 /// vector of the query's length are skipped.
-fn exact_search(rows: &[Vec<Cell>], col: usize, query: &[f32], k: usize) -> Vec<(usize, f32)> {
+fn exact_search(rows: &Rows, col: usize, query: &[f32], k: usize) -> Vec<(usize, f32)> {
     let Some(q) = normalized(query) else {
         return Vec::new();
     };
@@ -471,14 +448,10 @@ mod tests {
         e.execute("CREATE INDEX emb_hnsw ON emb USING hnsw (v)")
             .unwrap();
         // Bypass SQL so no hook drops the index: only the row count differs.
-        store
-            .custom_tables
-            .write()
-            .unwrap()
-            .get_mut("emb")
-            .unwrap()
-            .rows
-            .push(vec![Some("extra".into()), Some("[0.3, 0.3, 0.3]".into())]);
+        store.push_row_for_test(
+            "emb",
+            vec![Some("extra".into()), Some("[0.3, 0.3, 0.3]".into())],
+        );
         assert_eq!(indexes(&e)[0][4], "stale");
         let hits = e
             .execute("SELECT id FROM vector_search('emb', 'v', '[0.3, 0.3, 0.3]', 1)")
@@ -636,10 +609,14 @@ mod tests {
         e.execute("INSERT INTO emb VALUES ('new', '[0.9, 0.1, 0.9]'), ('bad', 'oops'), ('short', '[1,2]')")
             .unwrap();
         assert_eq!(indexes(&e)[0][4], "ready", "still current after an INSERT");
-        let idx = store.get_vector_index("emb_hnsw").unwrap().unwrap();
-        assert_eq!(idx.len(), 61, "only the valid vector was added");
+        let findable = || {
+            e.execute("SELECT id FROM vector_search('emb', 'v', '[0.9, 0.1, 0.9]', 100)")
+                .unwrap()
+                .text_rows()
+                .len()
+        };
+        assert_eq!(findable(), 61, "only the valid vector was added");
 
-        // The new row is found through the index.
         let hit = e
             .execute("SELECT id FROM vector_search('emb', 'v', '[0.9, 0.1, 0.9]', 1)")
             .unwrap();
@@ -648,29 +625,11 @@ mod tests {
         // And a later INSERT keeps extending it.
         e.execute("INSERT INTO emb VALUES ('newer', '[-0.5, 0.7, 0.2]')")
             .unwrap();
-        assert_eq!(
-            store.get_vector_index("emb_hnsw").unwrap().unwrap().len(),
-            62
-        );
+        assert_eq!(findable(), 62);
         let hit = e
             .execute("SELECT id FROM vector_search('emb', 'v', '[-0.5, 0.7, 0.2]', 1)")
             .unwrap();
         assert_eq!(hit.text_rows()[0][0], "newer");
-    }
-
-    #[test]
-    fn a_captured_index_is_rejected_once_an_update_changed_the_rows() {
-        let store = store_with_vectors(60);
-        let e = SqlEngine::new(&store).unwrap();
-        e.execute("CREATE INDEX emb_hnsw ON emb USING hnsw (v)")
-            .unwrap();
-        let captured = store.get_vector_index("emb_hnsw").unwrap().unwrap();
-        assert!(store.vector_index_matches("emb_hnsw", &captured, 60));
-
-        // Same row count, so only the identity check can catch this.
-        e.execute("UPDATE emb SET v = '[0, 0, 1]' WHERE id = '1'")
-            .unwrap();
-        assert!(!store.vector_index_matches("emb_hnsw", &captured, 60));
     }
 
     #[test]
@@ -701,14 +660,7 @@ mod tests {
         e.execute("CREATE INDEX emb_hnsw ON emb USING hnsw (v)")
             .unwrap();
         // Changed behind the index's back, so its row numbers are off.
-        store
-            .custom_tables
-            .write()
-            .unwrap()
-            .get_mut("emb")
-            .unwrap()
-            .rows
-            .push(vec![Some("sneaky".into()), Some("[1,1,1]".into())]);
+        store.push_row_for_test("emb", vec![Some("sneaky".into()), Some("[1,1,1]".into())]);
         e.execute("INSERT INTO emb VALUES ('x', '[0,1,0]')")
             .unwrap();
         assert!(indexes(&e).is_empty());
@@ -736,22 +688,21 @@ mod tests {
         let s = DocumentStore::open(&path).unwrap();
         let e = SqlEngine::new(&s).unwrap();
         assert_eq!(indexes(&e)[0][4], "ready");
-        assert!(s.vector_indexes.read().unwrap()["emb_hnsw"].index.is_none());
+        assert!(!s.committed().vector_indexes["emb_hnsw"].is_loaded());
         assert_eq!(search(&e, 33, 1), vec!["33"]);
         assert!(
-            s.vector_indexes.read().unwrap()["emb_hnsw"].index.is_some(),
+            s.committed().vector_indexes["emb_hnsw"].is_loaded(),
             "the persisted index was loaded and used"
         );
 
-        // An INSERT extends it, and the extended index is what gets saved.
+        // An INSERT leaves it current, also after a reopen.
         e.execute("INSERT INTO emb VALUES ('z', '[1, 1, 1]')")
             .unwrap();
         drop(e);
         drop(s);
         let s = DocumentStore::open(&path).unwrap();
         let e = SqlEngine::new(&s).unwrap();
-        assert_eq!(indexes(&e)[0][4], "ready", "the extension was persisted");
-        assert_eq!(s.get_vector_index("emb_hnsw").unwrap().unwrap().len(), 81);
+        assert_eq!(indexes(&e)[0][4], "ready");
         let hit = e
             .execute("SELECT id FROM vector_search('emb', 'v', '[1, 1, 1]', 1)")
             .unwrap();
@@ -790,13 +741,21 @@ mod tests {
 
     #[test]
     fn a_failed_drop_index_keeps_the_index() {
-        let store = store_with_vectors(10);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.mq-db");
+        store_with_vectors(10).save(&path).unwrap();
+        let store = DocumentStore::open(&path).unwrap();
         let e = SqlEngine::new(&store).unwrap();
         e.execute("CREATE INDEX emb_hnsw ON emb USING hnsw (v)")
             .unwrap();
-        let removed = store.take_vector_indexes(&["emb_hnsw".to_string()]);
-        assert!(indexes(&e).is_empty());
-        store.restore_vector_indexes(removed);
+        store
+            .storage
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .force_publish_failure_for_test();
+        assert!(e.execute("DROP INDEX emb_hnsw").is_err());
         assert_eq!(indexes(&e).len(), 1);
     }
 

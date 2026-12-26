@@ -1,9 +1,11 @@
 //! `EXPLAIN [ANALYZE]` plan description.
 
+use super::analysis::ident_value;
 use super::column::Columns;
 use super::engine::SqlEngine;
+use super::expand::{expansion_columns, is_expansion};
 use super::external::table_factor_ident;
-use super::join::combined_columns;
+use super::join::{combined_columns, merge_using, natural_keys, using_predicate};
 use super::limits;
 use super::output::QueryOutput;
 use super::plan::{
@@ -17,8 +19,8 @@ use crate::MqdbError;
 use crate::block::BlockType;
 use crate::indexes::IndexHint;
 use sqlparser::ast::{
-    BinaryOperator, Expr, GroupByExpr, JoinConstraint, JoinOperator, OrderByKind, OrderBySort,
-    Query, Select, SetExpr, Statement,
+    BinaryOperator, Expr, GroupByExpr, Join, JoinConstraint, JoinOperator, OrderByKind,
+    OrderBySort, Query, Select, SetExpr, Statement,
 };
 
 pub(super) fn describe_hint(hint: &IndexHint) -> String {
@@ -117,6 +119,60 @@ fn describe_join_strategy(on: &Expr, left: &Columns, right: &Columns) -> String 
     } else {
         format!("hash join on {}", keys.join(" AND "))
     }
+}
+
+/// How `join` runs, and the columns after it; none if either side's are unknown.
+fn describe_join(
+    join: &Join,
+    left: &Columns,
+    right: &Columns,
+) -> Result<(String, Columns), MqdbError> {
+    let unknown = left.is_empty() || right.is_empty();
+    let combined = || {
+        if unknown {
+            Vec::new().into()
+        } else {
+            combined_columns(left, right)
+        }
+    };
+
+    if is_expansion(&join.relation) {
+        return Ok(("expanded for each left row".into(), combined()));
+    }
+
+    let constraint = match &join.join_operator {
+        JoinOperator::Inner(c)
+        | JoinOperator::Join(c)
+        | JoinOperator::Left(c)
+        | JoinOperator::LeftOuter(c)
+        | JoinOperator::Right(c)
+        | JoinOperator::RightOuter(c)
+        | JoinOperator::FullOuter(c)
+        | JoinOperator::CrossJoin(c) => c,
+        _ => return Ok(("unsupported join type".into(), combined())),
+    };
+    let keys: Vec<String> = match constraint {
+        JoinConstraint::On(on) => return Ok((describe_join_strategy(on, left, right), combined())),
+        JoinConstraint::None => return Ok(("cross join".into(), combined())),
+        JoinConstraint::UsingAlias(..) => {
+            return Ok(("unsupported join type".into(), combined()));
+        }
+        JoinConstraint::Using(_) | JoinConstraint::Natural if unknown => {
+            return Ok((
+                "hash join if the sides share a column, else nested loop".into(),
+                combined(),
+            ));
+        }
+        JoinConstraint::Using(names) => names
+            .iter()
+            .filter_map(|n| n.0.last().map(ident_value).map(String::from))
+            .collect(),
+        JoinConstraint::Natural => natural_keys(left, right),
+    };
+    let (predicate, pairs) = using_predicate(&keys, left, right)?;
+    let (_, columns, _) = merge_using(Vec::new(), &keys, &pairs, left, right, 0);
+
+    Ok((describe_join_strategy(&predicate, left, right), columns))
 }
 
 impl<'a> SqlEngine<'a> {
@@ -234,6 +290,16 @@ impl<'a> SqlEngine<'a> {
             ));
         } else {
             let twj = &select.from[0];
+            let pushdown = self.plan_pushdown(&select.from, select.selection.as_ref());
+            // How each pre-filtered table is read, in `FROM` then `JOIN` order.
+            let mut pushed_hints: Vec<Option<IndexHint>> = Vec::new();
+
+            for table in pushdown.iter().flat_map(|p| &p.tables) {
+                pushed_hints.push(match table.filter {
+                    Some(_) => Some(self.pushed_hint(table)?),
+                    None => None,
+                });
+            }
 
             match table_factor_ident(&twj.relation) {
                 Some(table_name) => {
@@ -245,11 +311,7 @@ impl<'a> SqlEngine<'a> {
                             "blocks" => "blocks",
                             "documents" => "documents",
                             "links" => "links",
-                            other
-                                if self.store.custom_tables.read().unwrap().contains_key(other) =>
-                            {
-                                "custom table"
-                            }
+                            other if self.catalog().tables.contains_key(other) => "custom table",
                             _ => "unknown",
                         }
                     };
@@ -258,14 +320,12 @@ impl<'a> SqlEngine<'a> {
                     let single_unjoined_from = select.from.len() == 1 && twj.joins.is_empty();
                     let is_plain_blocks = kind == "blocks";
 
-                    let pushdown = self.plan_pushdown(&select.from, select.selection.as_ref());
-
-                    for table in pushdown.iter().flat_map(|p| &p.tables) {
-                        if let Some(filter) = &table.filter {
-                            let hint = self.pushed_hint(table)?;
+                    for (table, hint) in pushdown.iter().flat_map(|p| &p.tables).zip(&pushed_hints)
+                    {
+                        if let (Some(filter), Some(hint)) = (&table.filter, hint) {
                             out.push((
                                 format!("{label}:pushdown"),
-                                format!("{}: {filter} ({})", table.alias, describe_hint(&hint)),
+                                format!("{}: {filter} ({})", table.alias, describe_hint(hint)),
                             ));
                         }
                     }
@@ -357,27 +417,25 @@ impl<'a> SqlEngine<'a> {
             let mut columns = self.schema(&twj.relation);
 
             for (i, join) in twj.joins.iter().enumerate() {
-                let right = self.schema(&join.relation);
+                let right = if is_expansion(&join.relation) {
+                    expansion_columns(&join.relation)?
+                } else {
+                    self.schema(&join.relation)
+                };
                 let jname = table_factor_ident(&join.relation).unwrap_or_else(|| "?".to_string());
-                let strategy = match &join.join_operator {
-                    JoinOperator::Inner(JoinConstraint::On(on))
-                    | JoinOperator::Join(JoinConstraint::On(on))
-                    | JoinOperator::Left(JoinConstraint::On(on))
-                    | JoinOperator::LeftOuter(JoinConstraint::On(on)) => {
-                        describe_join_strategy(on, &columns, &right)
+                let (strategy, joined) = describe_join(join, &columns, &right)?;
+                let input = match pushed_hints.get(i + 1) {
+                    _ if is_expansion(&join.relation) => String::new(),
+                    Some(Some(hint)) => {
+                        format!(" — {}, filtered before the join", describe_hint(hint))
                     }
-                    _ => "cross join (no ON, or unsupported join type)".to_string(),
+                    _ => " — full scan".to_string(),
                 };
                 out.push((
                     format!("{label}:join[{i}]"),
-                    format!("{jname}: {strategy} — join partner always full-scanned"),
+                    format!("{jname}: {strategy}{input}"),
                 ));
-                // One unknown schema leaves those after it unknown.
-                columns = if columns.is_empty() || right.is_empty() {
-                    Vec::new().into()
-                } else {
-                    combined_columns(&columns, &right)
-                };
+                columns = joined;
             }
 
             for twj_extra in select.from.iter().skip(1) {

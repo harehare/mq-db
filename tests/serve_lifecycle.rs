@@ -1529,8 +1529,8 @@ fn a_disconnect_cancels_the_read_and_frees_the_store() {
     std::thread::sleep(Duration::from_millis(500));
     drop(s);
 
-    // A write needs the lock the read holds; `post_sql` gives up after a timeout.
-    let (code, out) = post_sql(&srv.addr, "CREATE TABLE t (a TEXT)");
+    // This needs the lock the read holds; `put_doc` gives up after a timeout.
+    let (code, out) = put_doc(&srv.addr, "a.md", "# a");
     assert_eq!(code, 200, "{out}");
     stop(&mut srv);
 }

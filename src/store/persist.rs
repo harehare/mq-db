@@ -106,7 +106,7 @@ impl DocumentStore {
             for (i, doc) in self.documents.iter().enumerate() {
                 // Writing a lazy document's empty block list would erase it.
                 let doc = if doc.blocks.is_empty() && doc.block_count > 0 {
-                    let mut full = doc.clone();
+                    let mut full = Document::clone(doc);
                     let mut guard = self.storage.lock().unwrap();
                     let source = guard.as_mut().ok_or_else(|| {
                         MqdbError::Storage(format!("document {} is not loaded", doc.id))
@@ -114,7 +114,7 @@ impl DocumentStore {
                     full.blocks = source.read_blocks(doc.blocks_at, doc.block_count)?;
                     std::borrow::Cow::Owned(full)
                 } else {
-                    std::borrow::Cow::Borrowed(doc)
+                    std::borrow::Cow::Borrowed(doc.as_ref())
                 };
                 let blocks_at = storage.write_document(&doc)?;
 
@@ -134,7 +134,7 @@ impl DocumentStore {
 
             // Phase 2: write secondary indexes
             for (i, doc) in self.documents.iter().enumerate() {
-                let idx = if let Some(cached) = self.doc_indexes.get(i).and_then(|o| o.as_ref()) {
+                let idx = if let Some(cached) = self.doc_indexes.get(i).and_then(|o| o.as_deref()) {
                     std::borrow::Cow::Borrowed(cached)
                 } else {
                     let blocks = unloaded.get(&i).unwrap_or(&doc.blocks);
@@ -147,11 +147,11 @@ impl DocumentStore {
             }
 
             // Rows are written fresh: `first_row_page` points into the old file.
-            let ct_guard = self.custom_tables.read().unwrap();
-            let mut custom = Vec::with_capacity(ct_guard.len());
-            let mut tables = Vec::with_capacity(ct_guard.len());
+            let catalog = self.committed();
+            let mut custom = Vec::with_capacity(catalog.tables.len());
+            let mut tables = Vec::with_capacity(catalog.tables.len());
 
-            for (name, state) in ct_guard.iter() {
+            for (name, state) in &catalog.tables {
                 let (first_row_page, segments) = storage.write_table_segments(&state.rows, &[])?;
                 let last_row_page = first_row_page;
 
@@ -168,32 +168,21 @@ impl DocumentStore {
                 });
             }
 
-            drop(ct_guard);
-
             // Likewise for vector indexes.
             let mut vector_entries = Vec::new();
             let mut vectors = Vec::new();
-            let states: Vec<(String, VectorIndexState)> = self
-                .vector_indexes
-                .read()
-                .unwrap()
-                .iter()
-                .map(|(n, s)| (n.clone(), s.clone()))
-                .collect();
 
-            for (name, state) in states {
-                let Some(index) = self.get_vector_index(&name)? else {
-                    continue;
-                };
+            for (name, state) in catalog.current_vector_indexes() {
+                let index = self.load_vector_index(name, state)?;
                 let first_page = storage.write_index(&index.to_bytes())?;
 
                 vectors.push((name.clone(), first_page));
                 vector_entries.push(crate::storage::catalog::VectorIndexEntry {
-                    name,
-                    table: state.table,
-                    column: state.column,
+                    name: name.clone(),
+                    table: state.table.clone(),
+                    column: state.column.clone(),
                     first_page,
-                    table_rows: state.table_rows,
+                    table_rows: state.indexed_rows,
                 });
             }
 
@@ -203,7 +192,7 @@ impl DocumentStore {
                 entries: &entries,
                 custom_tables: &custom,
                 content_hashes: &self.content_hash_pairs(),
-                views: &self.views_entries(),
+                views: &self.committed_view_entries(),
                 tokenizer: self.tokenizer,
                 vector_indexes: &vector_entries,
             })?;
@@ -247,11 +236,7 @@ impl DocumentStore {
 
     /// Whether a commit that failed midway has closed the store until it is reopened.
     pub fn needs_reopen(&self) -> bool {
-        self.storage
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(Storage::must_reopen)
+        self.check_commit_certain().is_err()
     }
 
     /// Once [`needs_reopen`](Self::needs_reopen), loads the store again from its file,
@@ -261,7 +246,7 @@ impl DocumentStore {
     ///
     /// The writer lock is briefly released, and any open transaction is dropped.
     pub fn reopen_if_uncertain(&mut self) -> Result<bool, MqdbError> {
-        let path = match self.storage.get_mut().unwrap().as_mut() {
+        let path = match self.storage.lock().unwrap().as_mut() {
             Some(storage) if storage.must_reopen() => {
                 storage.release_lock();
                 storage.path().to_path_buf()
@@ -270,7 +255,7 @@ impl DocumentStore {
         };
         let mut fresh = Self::open(&path)?;
 
-        if let Some(storage) = fresh.storage.get_mut().unwrap().as_mut() {
+        if let Some(storage) = fresh.storage.lock().unwrap().as_mut() {
             storage.settle_commit()?;
         }
 
@@ -286,8 +271,17 @@ impl DocumentStore {
     }
 
     /// Rewrites the backing file at `path`, reclaiming dead pages. Requires a
-    /// store from [`open`](Self::open).
+    /// store from [`open`](Self::open) with no transaction open.
     pub fn vacuum(&mut self, path: impl AsRef<Path>) -> Result<VacuumReport, MqdbError> {
+        self.discard_abandoned();
+
+        // The rewrite would publish the uncommitted changes.
+        if self.transaction.lock().unwrap().is_some() {
+            return Err(MqdbError::Storage(
+                "cannot vacuum while a transaction is open".into(),
+            ));
+        }
+
         let path = path.as_ref();
         let pages_before = {
             let guard = self.storage.lock().unwrap();
@@ -335,36 +329,34 @@ impl DocumentStore {
             .expect("vacuum checked that storage was open");
         let (adopted, adopt_error) = Storage::adopt_replacement(previous, storage);
         let pages_after = adopted.num_pages();
+        self.must_reopen = adopted.reopen_flag();
         *self.storage.lock().unwrap() = Some(adopted);
 
         for doc in &mut self.documents {
             if let Some((blocks, index)) = documents.get(&doc.id) {
+                let doc = Arc::make_mut(doc);
                 doc.blocks_at = *blocks;
                 doc.index_at = *index;
             }
         }
 
         // Point each table and vector index at its pages in the new file.
-        {
-            let mut ct = self.custom_tables.write().unwrap();
-
-            for (name, first, segments) in tables {
-                if let Some(state) = ct.get_mut(&name) {
-                    state.first_row_page = first;
-                    state.last_row_page = first;
-                    state.segments = segments;
+        self.edit_in_memory(|catalog| {
+            for (name, first, segments) in &tables {
+                if let Some(state) = catalog.tables.get_mut(name).map(Arc::make_mut) {
+                    state.first_row_page = *first;
+                    state.last_row_page = *first;
+                    state.segments = segments.clone();
                 }
             }
-        }
-        {
-            let mut vi = self.vector_indexes.write().unwrap();
 
-            for (name, first_page) in vectors {
-                if let Some(state) = vi.get_mut(&name) {
-                    state.first_page = Some(first_page);
-                }
-            }
-        }
+            // A stale index was not copied.
+            catalog.vector_indexes.retain(|name, state| {
+                let copied = vectors.iter().find(|(n, _)| n == name);
+                state.first_page = copied.map(|(_, page)| *page);
+                copied.is_some()
+            });
+        });
 
         self.auto_vacuum.baseline_pages = pages_after;
 
@@ -392,22 +384,31 @@ impl DocumentStore {
     /// Vacuums the backing file if the policy says it has bloated. Skipped
     /// inside a transaction and for stores without a backing file.
     pub fn auto_vacuum(&mut self) -> Result<Option<VacuumReport>, MqdbError> {
-        if self.tx_snapshot.lock().unwrap().is_some() {
-            return Ok(None);
+        match self.auto_vacuum_target() {
+            Some(path) => self.vacuum(&path).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Whether [`auto_vacuum`](Self::auto_vacuum) would vacuum now.
+    pub fn auto_vacuum_due(&self) -> bool {
+        self.auto_vacuum_target().is_some()
+    }
+
+    fn auto_vacuum_target(&self) -> Option<PathBuf> {
+        self.discard_abandoned();
+
+        if self.transaction.lock().unwrap().is_some() {
+            return None;
         }
 
-        let (path, pages) = match self.storage.lock().unwrap().as_ref() {
-            Some(s) if s.wal_header().is_none() && s.check_commit_certain().is_ok() => {
-                (s.path().to_path_buf(), s.num_pages())
-            }
-            _ => return Ok(None),
-        };
+        let storage = self.storage.lock().unwrap();
+        let s = storage.as_ref()?;
+        let due = s.wal_header().is_none()
+            && s.check_commit_certain().is_ok()
+            && self.auto_vacuum.due(s.num_pages());
 
-        if !self.auto_vacuum.due(pages) {
-            return Ok(None);
-        }
-
-        self.vacuum(&path).map(Some)
+        due.then(|| s.path().to_path_buf())
     }
 
     /// Starts logging commits to `<db>.wal` (crash redo, point-in-time recovery).
@@ -493,14 +494,14 @@ impl DocumentStore {
             let document_id = entry.document_id;
             let path = entry.path.map(PathBuf::from);
 
-            documents.push(Document::from_catalog_lazy(
+            documents.push(Arc::new(Document::from_catalog_lazy(
                 document_id,
                 path,
                 entry.num_blocks,
                 zone_maps,
                 entry.blocks_at,
                 entry.index_at,
-            ));
+            )));
             max_doc_id =
                 Some(max_doc_id.map_or(document_id, |cur: DocumentId| cur.max(document_id)));
         }
@@ -513,16 +514,16 @@ impl DocumentStore {
 
             custom_tables.insert(
                 ct.name,
-                CustomTableState {
+                Arc::new(CustomTableState {
                     columns: ct.columns,
-                    rows,
+                    rows: rows.into(),
                     first_row_page: ct.first_row_page,
                     last_row_page: ct.last_row_page,
                     segments,
                     not_null: ct.not_null,
                     unique: ct.unique,
                     types: ct.types,
-                },
+                }),
             );
         }
 
@@ -533,21 +534,27 @@ impl DocumentStore {
             baseline_pages: storage.num_pages(),
             ..AutoVacuum::default()
         };
+        let vector_indexes =
+            states_from_entries(vector_index_entries, &custom_tables, storage.file_version());
+
         Ok(Self {
             documents,
             next_doc_id: max_doc_id.map_or(DocumentId::new(0), DocumentId::next),
             store_spans: true,
             tokenizer,
-            storage: Mutex::new(Some(storage)),
+            must_reopen: storage.reopen_flag(),
+            storage: Arc::new(Mutex::new(Some(storage))),
             source: Some(path.to_path_buf()),
             doc_indexes: vec![None; cap],
             lazy: None,
-            custom_tables: RwLock::new(custom_tables),
-            views: RwLock::new(views),
-            vector_indexes: RwLock::new(states_from_entries(vector_index_entries)),
-            attached: RwLock::new(FxHashMap::default()),
+            catalog: RwLock::new(Arc::new(Catalog {
+                tables: custom_tables,
+                views,
+                vector_indexes,
+            })),
+            attached: Arc::default(),
             content_hashes: content_hashes.into_iter().collect(),
-            tx_snapshot: Mutex::new(None),
+            transaction: Mutex::new(None),
             catalog_commit: Mutex::new(()),
             write_session: DocumentStore::new_session_id(),
             write_roots: None,
@@ -561,9 +568,9 @@ impl DocumentStore {
     pub fn open_deferred(path: impl AsRef<Path>) -> Result<Self, MqdbError> {
         let mut store = Self::open(path.as_ref())?;
 
-        store.lazy = Some(super::lazy::LazySource::new(Storage::open_read_only(
-            path.as_ref(),
-        )?));
+        store.lazy = Some(Arc::new(super::lazy::LazySource::new(
+            Storage::open_read_only(path.as_ref())?,
+        )));
         Ok(store)
     }
 
@@ -595,14 +602,14 @@ impl DocumentStore {
             let zone_maps = zone_maps.next().expect("one zone map per entry");
             let document_id = entry.document_id;
             let path = entry.path.map(PathBuf::from);
-            documents.push(Document::from_catalog_lazy(
+            documents.push(Arc::new(Document::from_catalog_lazy(
                 document_id,
                 path,
                 entry.num_blocks,
                 zone_maps,
                 entry.blocks_at,
                 entry.index_at,
-            ));
+            )));
             max_doc_id =
                 Some(max_doc_id.map_or(document_id, |cur: DocumentId| cur.max(document_id)));
         }
@@ -611,6 +618,7 @@ impl DocumentStore {
             load_missing_blocks(&mut storage, &mut documents)?;
 
             for doc in &mut documents {
+                let doc = Arc::make_mut(doc);
                 doc.blocks_at = None;
             }
         }
@@ -623,32 +631,33 @@ impl DocumentStore {
 
             custom_tables.insert(
                 ct.name,
-                CustomTableState {
+                Arc::new(CustomTableState {
                     columns: ct.columns,
-                    rows,
+                    rows: rows.into(),
                     first_row_page: ct.first_row_page,
                     last_row_page: ct.last_row_page,
                     segments,
                     not_null: ct.not_null,
                     unique: ct.unique,
                     types: ct.types,
-                },
+                }),
             );
         }
 
         let views: FxHashMap<String, String> =
             view_entries.into_iter().map(|v| (v.name, v.sql)).collect();
         // A read-only load drops the file handle, so read the indexes now.
-        let mut vector_states = states_from_entries(vector_index_entries);
+        let mut vector_states =
+            states_from_entries(vector_index_entries, &custom_tables, storage.file_version());
 
         for state in vector_states.values_mut() {
             let first_page = state
                 .first_page
                 .ok_or_else(|| MqdbError::Storage("vector index has no stored pages".into()))?;
 
-            state.index = Some(std::sync::Arc::new(crate::vector::HnswIndex::from_bytes(
+            state.set_index(crate::vector::HnswIndex::from_bytes(
                 &storage.read_index_bytes(first_page)?,
-            )?));
+            )?);
         }
 
         Ok(Self {
@@ -656,16 +665,19 @@ impl DocumentStore {
             next_doc_id: max_doc_id.map_or(DocumentId::new(0), DocumentId::next),
             store_spans: true,
             tokenizer,
-            storage: Mutex::new(None),
+            must_reopen: Default::default(),
+            storage: Arc::default(),
             source: Some(path.to_path_buf()),
             doc_indexes: vec![None; cap],
-            custom_tables: RwLock::new(custom_tables),
-            views: RwLock::new(views),
-            vector_indexes: RwLock::new(vector_states),
-            lazy: lazy.then(|| super::lazy::LazySource::new(storage)),
-            attached: RwLock::new(FxHashMap::default()),
+            catalog: RwLock::new(Arc::new(Catalog {
+                tables: custom_tables,
+                views,
+                vector_indexes: vector_states,
+            })),
+            lazy: lazy.then(|| Arc::new(super::lazy::LazySource::new(storage))),
+            attached: Arc::default(),
             content_hashes: content_hashes.into_iter().collect(),
-            tx_snapshot: Mutex::new(None),
+            transaction: Mutex::new(None),
             catalog_commit: Mutex::new(()),
             write_session: DocumentStore::new_session_id(),
             write_roots: None,
@@ -695,12 +707,12 @@ impl DocumentStore {
             let document_id = entry.document_id;
             let path = entry.path.map(PathBuf::from);
 
-            documents.push(Document::from_catalog(
+            documents.push(Arc::new(Document::from_catalog(
                 document_id,
                 path,
                 entry.num_blocks,
                 zone_maps,
-            ));
+            )));
             max_doc_id =
                 Some(max_doc_id.map_or(document_id, |cur: DocumentId| cur.max(document_id)));
         }
@@ -710,16 +722,15 @@ impl DocumentStore {
             next_doc_id: max_doc_id.map_or(DocumentId::new(0), DocumentId::next),
             store_spans: true,
             tokenizer,
-            storage: Mutex::new(None),
+            must_reopen: Default::default(),
+            storage: Arc::default(),
             source: Some(path.as_ref().to_path_buf()),
             doc_indexes: vec![None; cap],
             lazy: None,
-            custom_tables: RwLock::new(FxHashMap::default()),
-            views: RwLock::new(FxHashMap::default()),
-            vector_indexes: RwLock::new(FxHashMap::default()),
-            attached: RwLock::new(FxHashMap::default()),
+            catalog: RwLock::default(),
+            attached: Arc::default(),
             content_hashes: content_hashes.into_iter().collect(),
-            tx_snapshot: Mutex::new(None),
+            transaction: Mutex::new(None),
             catalog_commit: Mutex::new(()),
             write_session: DocumentStore::new_session_id(),
             write_roots: None,
@@ -839,11 +850,12 @@ fn decode_in_batches<M: Send, R: Send>(
 /// Reads the blocks of every document that has none in memory yet.
 pub(super) fn load_missing_blocks(
     storage: &mut Storage,
-    documents: &mut [Document],
+    documents: &mut [Arc<Document>],
 ) -> Result<(), MqdbError> {
     let mut missing: Vec<&mut Document> = documents
         .iter_mut()
         .filter(|d| d.blocks.is_empty() && d.block_count > 0)
+        .map(Arc::make_mut)
         .collect();
     let decoded = decode_in_batches(
         missing.len(),

@@ -23,6 +23,11 @@ pub enum MqdbError {
     #[error("an earlier commit failed with an unknown outcome or lost pages; reopen the store")]
     ReopenRequired,
 
+    /// Another session's transaction is open. Nothing was changed; retry once it
+    /// has ended.
+    #[error("the store is busy: another session has a transaction open")]
+    Busy,
+
     #[error("Document not found: id={0}")]
     DocumentNotFound(u32),
 

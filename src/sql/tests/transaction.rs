@@ -1,90 +1,236 @@
 use super::*;
+use crate::MqdbError;
 use crate::sql::ParsedStatement;
 
+fn column(engine: &SqlEngine, sql: &str) -> Vec<String> {
+    let out = engine.execute(sql).unwrap();
+    out.text_rows().into_iter().map(|r| r[0].clone()).collect()
+}
+
+#[rstest::rstest]
+#[case("CREATE TABLE audit (id TEXT)")]
+#[case("CREATE TABLE audit AS SELECT * FROM t")]
+#[case("CREATE TABLE IF NOT EXISTS t (x INT)")]
+#[case("CREATE VIEW w AS SELECT * FROM t")]
+#[case("INSERT INTO t VALUES (9, '[1,0]')")]
+#[case("UPDATE t SET x = 9")]
+#[case("DELETE FROM t")]
+#[case("DROP TABLE t")]
+#[case("DROP VIEW v")]
+#[case("CREATE INDEX j ON t USING hnsw (e)")]
+#[case("DROP INDEX i")]
+#[case("BEGIN")]
+fn a_change_by_another_session_is_busy_until_the_transaction_ends(#[case] sql: &str) {
+    let (_dir, path) = empty_store_file();
+    let store = DocumentStore::open(&path).unwrap();
+    let a = SqlEngine::new(&store).unwrap();
+    let b = SqlEngine::new(&store).unwrap();
+    a.execute("CREATE TABLE t (x INT, e TEXT)").unwrap();
+    a.execute("INSERT INTO t VALUES (1, '[1,0]')").unwrap();
+    a.execute("CREATE VIEW v AS SELECT * FROM t").unwrap();
+    a.execute("CREATE INDEX i ON t USING hnsw (e)").unwrap();
+
+    a.execute("BEGIN").unwrap();
+    a.execute("UPDATE t SET x = 2").unwrap();
+    assert!(matches!(b.execute(sql), Err(MqdbError::Busy)));
+    // The refused change published nothing of the open transaction.
+    let on_disk = DocumentStore::load(&path).unwrap();
+    assert_eq!(
+        column(&SqlEngine::new(&on_disk).unwrap(), "SELECT x FROM t"),
+        ["1"]
+    );
+    a.execute("ROLLBACK").unwrap();
+    assert_eq!(column(&a, "SELECT x FROM t"), ["1"]);
+
+    b.execute(sql).unwrap();
+}
+
 #[test]
-fn rollback_does_not_delete_a_table_committed_by_another_session_mid_transaction() {
+fn uncommitted_changes_are_visible_to_their_session_only() {
+    let (dir, path) = empty_store_file();
+    let store = DocumentStore::open(&path).unwrap();
+    let a = SqlEngine::new(&store).unwrap();
+    let b = SqlEngine::new(&store).unwrap();
+    let count = "SELECT count(*) FROM t";
+    a.execute("CREATE TABLE t (x INT, e TEXT)").unwrap();
+    a.execute("INSERT INTO t VALUES (1, '[1,0]')").unwrap();
+
+    a.execute("BEGIN").unwrap();
+    a.execute("INSERT INTO t VALUES (2, '[0,1]')").unwrap();
+    a.execute("CREATE TABLE u (y INT)").unwrap();
+    a.execute("CREATE VIEW v AS SELECT * FROM t").unwrap();
+    a.execute("CREATE INDEX i ON t USING hnsw (e)").unwrap();
+    assert_eq!(column(&a, count), ["2"]);
+    assert_eq!(column(&a, "SELECT count(*) FROM v"), ["2"]);
+    assert_eq!(column(&a, "SHOW INDEXES"), ["i"]);
+
+    let later = SqlEngine::new(&store).unwrap();
+
+    for other in [&b, &later] {
+        assert_eq!(column(other, count), ["1"]);
+        assert!(other.execute("SELECT * FROM u").is_err());
+        assert!(other.execute("SELECT * FROM v").is_err());
+        assert!(column(other, "SHOW INDEXES").is_empty());
+        let nearest = "SELECT x FROM vector_search('t', 'e', '[0,1]', 5)";
+        assert_eq!(column(other, nearest), ["1"]);
+    }
+
+    let copy = dir.path().join("copy.mq-db");
+    store.save(&copy).unwrap();
+    assert_eq!(on_disk_count(&copy, "t"), "1");
+
+    a.execute("COMMIT").unwrap();
+    assert_eq!(column(&b, count), ["2"]);
+    assert_eq!(column(&b, "SELECT count(*) FROM v"), ["2"]);
+    assert_eq!(column(&b, "SHOW INDEXES"), ["i"]);
+}
+
+#[test]
+fn a_statement_reads_one_version_while_another_session_commits() {
     let store = DocumentStore::new();
-    let began = std::sync::Barrier::new(2);
-    let committed = std::sync::Barrier::new(2);
+    let setup = SqlEngine::new(&store).unwrap();
+
+    for t in ["a", "b"] {
+        setup.execute(&format!("CREATE TABLE {t} (n INT)")).unwrap();
+        setup
+            .execute(&format!("INSERT INTO {t} VALUES (0)"))
+            .unwrap();
+    }
+
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let start = std::sync::Barrier::new(2);
 
     std::thread::scope(|scope| {
-        let engine_a_handle = scope.spawn(|| {
-            let engine_a = SqlEngine::new(&store).unwrap();
-            engine_a.execute("BEGIN").unwrap();
-            began.wait();
-            // Wait for the other session's CREATE TABLE to land before
-            // rolling back.
-            committed.wait();
-            engine_a.execute("ROLLBACK").unwrap_err()
+        scope.spawn(|| {
+            let writer = SqlEngine::new(&store).unwrap();
+            start.wait();
+
+            for _ in 0..500 {
+                for sql in [
+                    "BEGIN",
+                    "UPDATE a SET n = n + 1",
+                    "UPDATE b SET n = n + 1",
+                    "COMMIT",
+                ] {
+                    writer.execute(sql).unwrap();
+                }
+            }
+
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
         });
-        let engine_b_handle = scope.spawn(|| {
-            began.wait();
-            let engine_b = SqlEngine::new(&store).unwrap();
-            engine_b.execute("CREATE TABLE audit (id TEXT)").unwrap();
-            committed.wait();
-        });
-        let err = engine_a_handle.join().unwrap();
-        engine_b_handle.join().unwrap();
-        assert!(
-            err.to_string().contains("another session"),
-            "unexpected error: {err}"
-        );
+
+        let reader = SqlEngine::new(&store).unwrap();
+        start.wait();
+
+        while !done.load(std::sync::atomic::Ordering::Relaxed) {
+            let gap = column(&reader, "SELECT (SELECT n FROM a) - (SELECT n FROM b)");
+            assert_eq!(gap, ["0"]);
+        }
     });
 
-    // The concurrently committed table must survive the rollback.
-    let engine = SqlEngine::new(&store).unwrap();
-    let out = engine.execute("SHOW TABLES").unwrap();
-    assert!(
-        out.text_rows().iter().any(|r| r[0] == "audit"),
-        "table 'audit' was deleted by an unrelated transaction's rollback"
-    );
+    assert_eq!(column(&setup, "SELECT n FROM b"), ["500"]);
 }
 
 #[test]
-fn rollback_ignores_noop_ddl_from_another_session() {
+fn write_back_subqueries_see_their_own_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let md = dir.path().join("a.md");
+    std::fs::write(&md, "# One\n\ntext\n").unwrap();
+    let mut store = DocumentStore::new();
+    store.add_file(&md).unwrap();
+    store.execute_sql_mut("BEGIN").unwrap();
+    store.execute_sql_mut("CREATE TABLE pick (c TEXT)").unwrap();
+    store
+        .execute_sql_mut("INSERT INTO pick VALUES ('One')")
+        .unwrap();
+    store
+        .execute_sql_mut("UPDATE blocks SET content = 'Two' WHERE content IN (SELECT c FROM pick)")
+        .unwrap();
+    store.execute_sql_mut("COMMIT").unwrap();
+    assert_eq!(std::fs::read_to_string(&md).unwrap(), "# Two\n\ntext\n");
+}
+
+#[test]
+fn only_the_session_that_began_a_transaction_can_end_it() {
     let store = DocumentStore::new();
-    let engine_a = SqlEngine::new(&store).unwrap();
-    let engine_b = SqlEngine::new(&store).unwrap();
-    engine_a.execute("CREATE TABLE notes (id TEXT)").unwrap();
+    let a = SqlEngine::new(&store).unwrap();
+    let b = SqlEngine::new(&store).unwrap();
+    a.execute("CREATE TABLE t (x INT)").unwrap();
+    a.execute("BEGIN").unwrap();
+    a.execute("INSERT INTO t VALUES (1)").unwrap();
 
-    engine_a.execute("BEGIN").unwrap();
-    engine_a.execute("INSERT INTO notes VALUES ('1')").unwrap();
-    engine_b.execute("DROP TABLE IF EXISTS missing").unwrap();
-    engine_b.execute("DROP VIEW IF EXISTS missing").unwrap();
-    engine_b
-        .execute("CREATE TABLE IF NOT EXISTS notes (id TEXT)")
-        .unwrap();
-    engine_b
-        .execute("INSERT INTO notes SELECT * FROM notes WHERE 1 = 0")
-        .unwrap();
-    engine_a.execute("ROLLBACK").unwrap();
+    for sql in ["COMMIT", "ROLLBACK"] {
+        let err = b.execute(sql).unwrap_err();
+        assert!(err.to_string().contains("no transaction"), "{err}");
+    }
 
-    assert_eq!(
-        engine_a
-            .execute("SELECT * FROM notes")
+    assert_eq!(column(&a, "SELECT x FROM t"), ["1"]);
+    a.execute("ROLLBACK").unwrap();
+    assert!(column(&a, "SELECT x FROM t").is_empty());
+}
+
+#[test]
+fn a_transaction_left_by_a_dropped_engine_is_rolled_back() {
+    let (_dir, path) = empty_store_file();
+    let store = DocumentStore::open(&path).unwrap();
+    // Built before the transaction is abandoned.
+    let b = SqlEngine::new(&store).unwrap();
+    b.execute("CREATE TABLE t (x INT)").unwrap();
+
+    for new_engine in [false, true] {
+        let a = SqlEngine::new(&store).unwrap();
+        a.execute("BEGIN").unwrap();
+        a.execute("INSERT INTO t VALUES (1)").unwrap();
+        drop(a);
+
+        if new_engine {
+            let c = SqlEngine::new(&store).unwrap();
+            assert!(column(&c, "SELECT x FROM t").is_empty());
+        } else {
+            b.execute("CREATE TABLE u (y INT)").unwrap();
+            assert!(column(&b, "SELECT x FROM t").is_empty());
+        }
+    }
+
+    assert_eq!(on_disk_count(&path, "t"), "0");
+}
+
+#[test]
+fn document_changes_are_busy_during_another_sessions_transaction() {
+    let (dir, path) = empty_store_file();
+    let md = dir.path().join("a.md");
+    std::fs::write(&md, "# One\n").unwrap();
+    let mut store = DocumentStore::open(&path).unwrap();
+    store.append_file(&md).unwrap();
+    let session = DocumentStore::new_session_id();
+    let run = |store: &DocumentStore, sql: &str| {
+        SqlEngine::with_session(store, session)
             .unwrap()
-            .text_rows()
-            .len(),
-        0
-    );
-}
+            .execute(sql)
+            .unwrap();
+    };
+    run(&store, "BEGIN");
+    run(&store, "CREATE TABLE t (x INT)");
 
-#[test]
-fn rollback_does_not_delete_a_commit_from_another_engine_on_the_same_thread() {
-    let store = DocumentStore::new();
-    let engine_a = SqlEngine::new(&store).unwrap();
-    let engine_b = SqlEngine::new(&store).unwrap();
+    let edit = "UPDATE blocks SET content = 'Two'";
+    let new = std::path::Path::new("b.md");
+    assert!(matches!(store.execute_sql_mut(edit), Err(MqdbError::Busy)));
+    assert_eq!(std::fs::read_to_string(&md).unwrap(), "# One\n");
+    assert!(matches!(
+        store.upsert_document(new, "# B\n"),
+        Err(MqdbError::Busy)
+    ));
+    assert!(matches!(store.remove_document(&md), Err(MqdbError::Busy)));
+    assert!(store.vacuum(&path).is_err());
+    assert_eq!(store.documents().len(), 1);
+    assert!(!on_disk_tables(&path).contains(&"t".to_string()));
 
-    engine_a.execute("BEGIN").unwrap();
-    engine_b.execute("CREATE TABLE audit (id TEXT)").unwrap();
-    let err = engine_a.execute("ROLLBACK").unwrap_err();
-    assert!(
-        err.to_string().contains("another session"),
-        "unexpected error: {err}"
-    );
-
-    let out = engine_a.execute("SHOW TABLES").unwrap();
-    assert!(out.text_rows().iter().any(|r| r[0] == "audit"));
+    run(&store, "COMMIT");
+    assert!(on_disk_tables(&path).contains(&"t".to_string()));
+    store.execute_sql_mut(edit).unwrap();
+    assert_eq!(std::fs::read_to_string(&md).unwrap(), "# Two\n");
+    store.upsert_document(new, "# B\n").unwrap();
+    store.vacuum(&path).unwrap();
 }
 
 #[test]
@@ -200,7 +346,11 @@ fn test_sql_update_delete_roll_back_with_transaction() {
     engine
         .execute("UPDATE p SET name = 'zz' WHERE id = 2")
         .unwrap();
-    assert_eq!(names(&store), vec!["zz", "cy"]);
+    assert_eq!(
+        column(&engine, "SELECT name FROM p ORDER BY id"),
+        ["zz", "cy"]
+    );
+    assert_eq!(names(&store), vec!["ann", "bob", "cy"]);
     engine.execute("ROLLBACK").unwrap();
     assert_eq!(names(&store), vec!["ann", "bob", "cy"]);
 }
@@ -301,18 +451,6 @@ fn rollback_leaves_file_unchanged_and_later_commits_still_land() {
         out.text_rows(),
         vec![vec!["1".to_string()], vec!["5".to_string()]]
     );
-}
-
-#[test]
-fn another_sessions_commit_is_durable_while_a_transaction_is_open() {
-    let (_dir, path) = empty_store_file();
-    let store = DocumentStore::open(&path).unwrap();
-    let engine_a = SqlEngine::new(&store).unwrap();
-    let engine_b = SqlEngine::new(&store).unwrap();
-    engine_a.execute("BEGIN").unwrap();
-    engine_b.execute("CREATE TABLE audit (id TEXT)").unwrap();
-    assert!(on_disk_tables(&path).contains(&"audit".to_string()));
-    engine_a.execute("ROLLBACK").unwrap_err();
 }
 
 fn parsed(statements: &[&str]) -> Vec<ParsedStatement> {
@@ -433,4 +571,132 @@ fn a_bounded_transaction_cannot_read_files_through_a_view() {
         )
         .unwrap_err();
     assert!(refused.to_string().contains("file access"), "{refused}");
+}
+
+#[test]
+fn reads_do_not_wait_for_a_write_to_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.mq-db");
+    DocumentStore::new().save(&path).unwrap();
+    let store = DocumentStore::open(&path).unwrap();
+    SqlEngine::new(&store)
+        .unwrap()
+        .execute("CREATE TABLE t (n INT)")
+        .unwrap();
+
+    std::thread::scope(|scope| {
+        let writing = store.storage.lock().unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        scope.spawn(|| {
+            let done = done;
+            let out = SqlEngine::new(&store).unwrap().execute("SELECT * FROM t");
+            done.send(out.is_ok()).unwrap();
+        });
+        let read = finished.recv_timeout(std::time::Duration::from_secs(10));
+
+        drop(writing);
+        assert_eq!(read, Ok(true));
+    });
+}
+
+#[test]
+fn rolling_back_to_a_savepoint_undoes_only_what_came_after_it() {
+    let (_dir, path) = empty_store_file();
+    let store = DocumentStore::open(&path).unwrap();
+    let engine = SqlEngine::new(&store).unwrap();
+    let run = |statements: &[&str]| {
+        for sql in statements {
+            engine.execute(sql).unwrap();
+        }
+    };
+    let rows = || column(&engine, "SELECT n FROM t ORDER BY n");
+    run(&["CREATE TABLE t (n INT, e TEXT)", "BEGIN"]);
+    run(&["INSERT INTO t VALUES (1, '[1,0]')", "SAVEPOINT a"]);
+    run(&["INSERT INTO t VALUES (2, '[0,1]')", "SAVEPOINT b"]);
+    run(&[
+        "CREATE VIEW v AS SELECT 1",
+        "CREATE INDEX i ON t USING hnsw (e)",
+    ]);
+    run(&["DELETE FROM t", "ROLLBACK TO SAVEPOINT B"]);
+    assert_eq!(rows(), ["1", "2"]);
+    assert!(engine.execute("SELECT * FROM v").is_err());
+    assert!(
+        store
+            .catalog_for(engine.session_id)
+            .vector_indexes
+            .is_empty()
+    );
+
+    // The savepoint stays, and those after it go.
+    run(&["DELETE FROM t", "ROLLBACK TO b", "ROLLBACK TO a"]);
+    assert_eq!(rows(), ["1"]);
+    let gone = engine.execute("ROLLBACK TO b").unwrap_err().to_string();
+    assert!(gone.contains("no such savepoint: b"), "{gone}");
+
+    run(&["INSERT INTO t VALUES (3, NULL)", "COMMIT"]);
+    drop(engine);
+    drop(store);
+
+    let store = DocumentStore::open(&path).unwrap();
+    let engine = SqlEngine::new(&store).unwrap();
+    assert_eq!(column(&engine, "SELECT n FROM t ORDER BY n"), ["1", "3"]);
+}
+
+#[test]
+fn releasing_a_savepoint_keeps_the_changes_and_shows_a_hidden_one_again() {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    let run = |statements: &[&str]| {
+        for sql in statements {
+            engine.execute(sql).unwrap();
+        }
+    };
+    let rows = || column(&engine, "SELECT n FROM t ORDER BY n");
+    run(&["CREATE TABLE t (n INT)", "BEGIN", "SAVEPOINT s"]);
+    run(&["INSERT INTO t VALUES (1)", "SAVEPOINT s"]);
+    run(&["INSERT INTO t VALUES (2)", "RELEASE SAVEPOINT s"]);
+    assert_eq!(rows(), ["1", "2"]);
+    run(&["ROLLBACK TO s"]);
+    assert_eq!(rows(), [""; 0]);
+    run(&["RELEASE s"]);
+    assert!(engine.execute("RELEASE s").is_err());
+    run(&["COMMIT"]);
+}
+
+#[rstest::rstest]
+#[case("SAVEPOINT s")]
+#[case("ROLLBACK TO s")]
+#[case("RELEASE s")]
+fn savepoints_need_the_sessions_own_transaction(#[case] sql: &str) {
+    let store = DocumentStore::new();
+    let owner = SqlEngine::new(&store).unwrap();
+    let other = SqlEngine::new(&store).unwrap();
+    assert!(owner.execute(sql).is_err());
+
+    owner.execute("BEGIN").unwrap();
+    owner.execute("SAVEPOINT s").unwrap();
+    assert!(other.execute(sql).is_err());
+    owner.execute(sql).unwrap();
+}
+
+#[test]
+fn rolling_back_to_a_savepoint_puts_documents_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.md");
+    std::fs::write(&file, "# A\n\none\n").unwrap();
+    let mut store = DocumentStore::new();
+    store.reindex_paths(&[file], false).unwrap();
+    let mut run = |sql: &str| store.execute_sql_mut(sql).unwrap();
+    let set = |s: &str| format!("UPDATE blocks SET content = '{s}' WHERE block_type = 'paragraph'");
+    let read = "SELECT content FROM blocks WHERE block_type = 'paragraph'";
+
+    run("BEGIN");
+    run(&set("two"));
+    run("SAVEPOINT s");
+    run(&set("three"));
+    let note = run("ROLLBACK TO s").text_rows()[0][0].clone();
+    assert!(note.contains("a.md"), "{note}");
+    assert_eq!(run(read).text_rows()[0][0], "two");
+    run("ROLLBACK");
+    assert_eq!(run(read).text_rows()[0][0], "one");
 }

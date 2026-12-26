@@ -36,7 +36,6 @@ use super::*;
 )]
 #[case("INSERT OR ABORT INTO t VALUES (1)", "INSERT OR")]
 #[case("DROP TABLE t CASCADE", "CASCADE")]
-#[case("ROLLBACK TO SAVEPOINT s", "SAVEPOINT")]
 fn unimplemented_sql_is_an_error(#[case] sql: &str, #[case] expected: &str) {
     let store = DocumentStore::new();
     let err = SqlEngine::new(&store)

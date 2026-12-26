@@ -4,10 +4,12 @@ pub(crate) mod integrity;
 pub mod page;
 mod read_ahead;
 pub mod record;
+pub(crate) mod rows;
 #[cfg(test)]
 pub(crate) mod testutil;
 pub(crate) mod wire;
 
+use self::rows::Rows;
 use crate::{
     block::Block,
     document::Document,
@@ -31,6 +33,10 @@ use std::{
     collections::HashSet,
     fs::{File, OpenOptions},
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 /// Usable bytes per table-row page, reserving 2 bytes for the page's real
@@ -43,34 +49,6 @@ const TABLE_ROW_PAGE_CAPACITY: usize = PAGE_BODY_SIZE - 2;
 pub(crate) struct RowSegment {
     pub first_page: Option<PageId>,
     pub len: u32,
-}
-
-impl RowSegment {
-    /// Drop segments past `rows`; a cut one becomes dirty.
-    pub(crate) fn truncate(segments: &mut Vec<RowSegment>, rows: usize) {
-        let mut covered = 0usize;
-        let mut keep = 0usize;
-
-        for seg in segments.iter_mut() {
-            if covered >= rows {
-                break;
-            }
-
-            let end = covered + seg.len as usize;
-
-            if end > rows {
-                *seg = RowSegment {
-                    first_page: None,
-                    len: (rows - covered) as u32,
-                };
-            }
-
-            covered = end.min(rows);
-            keep += 1;
-        }
-
-        segments.truncate(keep);
-    }
 }
 
 /// Encoded size at which a new row segment is closed.
@@ -88,7 +66,8 @@ pub struct Storage {
     catalog_segments: Vec<CatalogSegment>,
     /// A write whose fate is unknown closed this handle: a commit that may or may
     /// not be durable, or pages a failed sync or record write may have lost.
-    must_reopen: bool,
+    /// Shared with the store, whose readers check it without locking the storage.
+    must_reopen: Arc<AtomicBool>,
     /// Records not yet committed; see [`record`].
     open_page: Option<record::OpenPage>,
     writes_v9: bool,
@@ -882,7 +861,7 @@ impl Storage {
     }
 
     pub(crate) fn check_commit_certain(&self) -> Result<(), MqdbError> {
-        if self.must_reopen {
+        if self.must_reopen() {
             return Err(MqdbError::ReopenRequired);
         }
 
@@ -890,13 +869,22 @@ impl Storage {
     }
 
     pub(crate) fn must_reopen(&self) -> bool {
-        self.must_reopen
+        self.must_reopen.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn reopen_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.must_reopen)
+    }
+
+    /// Refuses further use of this handle.
+    fn close(&self) {
+        self.must_reopen.store(true, Ordering::SeqCst);
     }
 
     /// Gives up the writer lock so the file can be opened again. Only for a
     /// handle that can no longer write.
     pub(crate) fn release_lock(&mut self) {
-        debug_assert!(self.must_reopen);
+        debug_assert!(self.must_reopen());
         self._lock = None;
     }
 
@@ -1071,7 +1059,7 @@ impl Storage {
             catalog_root,
             generation,
             catalog_segments: Vec::new(),
-            must_reopen: false,
+            must_reopen: Arc::default(),
             open_page: None,
             writes_v9: false,
             #[cfg(test)]
@@ -1116,7 +1104,7 @@ impl Storage {
             catalog_root,
             generation: Generation::FIRST,
             catalog_segments: Vec::new(),
-            must_reopen: false,
+            must_reopen: Arc::default(),
             open_page: None,
             writes_v9: false,
             #[cfg(test)]
@@ -1256,7 +1244,7 @@ impl Storage {
             catalog_root: root,
             generation,
             catalog_segments: Vec::new(),
-            must_reopen: false,
+            must_reopen: Arc::default(),
             open_page: None,
             writes_v9: false,
             #[cfg(test)]
@@ -1293,7 +1281,7 @@ impl Storage {
         }
         .encode(slot);
         if let Err(e) = storage.write_commit(None, slot, &commit) {
-            storage.must_reopen = true;
+            storage.close();
             return Err(MqdbError::CommitUncertain(e.to_string()));
         }
         // Only now that the fork point is the newest commit may its successors
@@ -1486,7 +1474,7 @@ impl Storage {
             .page_file
             .wal_record(generation, own_root, slot, &commit)?;
         if let Err(e) = into.write_commit(wal, slot, &commit) {
-            into.must_reopen = true;
+            into.close();
             return Err(MqdbError::CommitUncertain(e.to_string()));
         }
         Ok((generation, own_end - record.pages))
@@ -1851,7 +1839,7 @@ impl Storage {
             .wal_record(generation, catalog_root, slot, &commit)?;
         // From here a failure leaves the commit possibly durable.
         if let Err(e) = self.write_commit(record, slot, &commit) {
-            self.must_reopen = true;
+            self.close();
             return Err(MqdbError::CommitUncertain(e.to_string()));
         }
 
@@ -1866,13 +1854,11 @@ impl Storage {
     fn sync_pages(&mut self) -> Result<(), MqdbError> {
         #[cfg(test)]
         if std::mem::take(&mut self.fail_page_sync) {
-            self.must_reopen = true;
+            self.close();
             return Err(std::io::Error::other("injected page sync failure").into());
         }
 
-        self.page_file
-            .sync_all()
-            .inspect_err(|_| self.must_reopen = true)
+        self.page_file.sync_all().inspect_err(|_| self.close())
     }
 
     fn write_commit(
@@ -2092,7 +2078,7 @@ impl Storage {
     /// directory page (`None` if empty) and the segments.
     pub(crate) fn write_table_segments(
         &mut self,
-        rows: &[Vec<Cell>],
+        rows: &Rows,
         old: &[RowSegment],
     ) -> Result<(Option<PageId>, Vec<RowSegment>), MqdbError> {
         if rows.is_empty() {
@@ -2115,7 +2101,7 @@ impl Storage {
                 run_start.get_or_insert(pos);
             } else {
                 if let Some(start) = run_start.take() {
-                    self.write_segment_run(&rows[start..pos], &mut out)?;
+                    self.write_segment_run(rows, start..pos, &mut out)?;
                 }
 
                 out.push(*seg);
@@ -2136,7 +2122,7 @@ impl Storage {
         }
 
         if let Some(start) = run_start {
-            self.write_segment_run(&rows[start..], &mut out)?;
+            self.write_segment_run(rows, start..rows.len(), &mut out)?;
         }
 
         let mut dir = Vec::with_capacity(out.len() * 8);
@@ -2150,25 +2136,26 @@ impl Storage {
         Ok((Some(dir_first), out))
     }
 
-    /// Cut `rows` into segments of about `SEGMENT_TARGET_BYTES` and write each.
+    /// Cut `range` of `rows` into segments of about `SEGMENT_TARGET_BYTES` and write each.
     fn write_segment_run(
         &mut self,
-        rows: &[Vec<Cell>],
+        rows: &Rows,
+        range: std::ops::Range<usize>,
         out: &mut Vec<RowSegment>,
     ) -> Result<(), MqdbError> {
-        let mut start = 0usize;
+        let mut start = range.start;
         let mut bytes = 0usize;
 
-        for (i, row) in rows.iter().enumerate() {
-            bytes += row
+        for i in range.clone() {
+            bytes += rows[i]
                 .iter()
                 .map(|c| c.as_ref().map_or(0, String::len) + 4)
                 .sum::<usize>();
             let count = i + 1 - start;
 
-            if bytes >= SEGMENT_TARGET_BYTES || count >= MAX_SEGMENT_ROWS || i + 1 == rows.len() {
+            if bytes >= SEGMENT_TARGET_BYTES || count >= MAX_SEGMENT_ROWS || i + 1 == range.end {
                 let (first, _) = self.write_len_prefixed_chain(
-                    &encode_table_rows(&rows[start..=i]),
+                    &encode_table_rows((start..=i).map(|i| rows[i].as_slice())),
                     PageType::TableData,
                 )?;
                 out.push(RowSegment {

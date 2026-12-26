@@ -128,6 +128,8 @@ fn highlighted_spans(
 
 struct App {
     store: DocumentStore,
+    /// Lets a transaction span queries.
+    session: u64,
     mode: QueryMode,
     input: String,
     cursor_pos: usize,
@@ -176,6 +178,7 @@ impl App {
             .collect();
         Self {
             store,
+            session: DocumentStore::new_session_id(),
             doc_labels,
             doc_offset: 0,
             detail_doc: None,
@@ -202,7 +205,7 @@ impl App {
         self.detail_doc = None;
 
         match self.mode {
-            QueryMode::Sql => match SqlEngine::new(&self.store) {
+            QueryMode::Sql => match SqlEngine::with_session(&self.store, self.session) {
                 Ok(engine) => match engine.execute(&code) {
                     Ok(out) => {
                         self.result_lines = out.to_table().lines().map(ResultLine::plain).collect();
