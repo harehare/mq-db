@@ -404,7 +404,7 @@ impl<'a> SqlEngine<'a> {
                 })
                 .collect();
             limits::commit_point()?;
-            self.store.drop_vector_indexes_for_table(&table_name);
+            let indexes = self.store.take_vector_indexes_for_table(&table_name);
             let previous = self.store.custom_tables.write().unwrap().insert(
                 table_name.clone(),
                 CustomTableState {
@@ -429,6 +429,7 @@ impl<'a> SqlEngine<'a> {
                         tables.remove(&table_name);
                     }
                 }
+                self.store.restore_vector_indexes(indexes);
 
                 return Err(err);
             }
@@ -876,6 +877,7 @@ impl<'a> SqlEngine<'a> {
             return Ok(());
         }
 
+        let indexes = self.store.stored_vector_indexes_for_table(table_name);
         // Appended rows only add to what an index describes.
         self.store
             .extend_vector_indexes(table_name, first_new_row, new_rows);
@@ -886,8 +888,9 @@ impl<'a> SqlEngine<'a> {
         {
             self.store
                 .rollback_appended_rows(table_name, new_rows.len());
-            // The index already includes the rows that were just rolled back.
+            // The indexes already include the rows that were just rolled back.
             self.store.drop_vector_indexes_for_table(table_name);
+            self.store.restore_vector_indexes(indexes);
             return Err(err);
         }
 
@@ -969,9 +972,10 @@ impl<'a> SqlEngine<'a> {
 
             dropped
         }; // write lock released before flush
-        for (name, _) in &removed {
-            self.store.drop_vector_indexes_for_table(name);
-        }
+        let indexes: Vec<_> = removed
+            .iter()
+            .flat_map(|(name, _)| self.store.take_vector_indexes_for_table(name))
+            .collect();
 
         if let Err(err) = self.store.flush_catalog_for(self.session_id) {
             let mut guard = self.store.custom_tables.write().unwrap();
@@ -979,6 +983,7 @@ impl<'a> SqlEngine<'a> {
             for (name, state) in removed {
                 guard.insert(name, state);
             }
+            self.store.restore_vector_indexes(indexes);
 
             return Err(err);
         }

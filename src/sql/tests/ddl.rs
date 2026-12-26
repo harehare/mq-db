@@ -546,3 +546,39 @@ fn a_name_too_long_to_store_is_an_error_and_changes_nothing() {
     assert_eq!(engine.execute("SELECT * FROM e").unwrap().rows.len(), 2);
     assert!(engine.execute("SELECT * FROM t").is_err());
 }
+
+#[rstest::rstest]
+#[case::replace(&format!("CREATE OR REPLACE TABLE e AS SELECT 1 AS {}", "n".repeat(70_000)), false)]
+#[case::drop("DROP TABLE e", true)]
+#[case::update("UPDATE e SET id = 2", true)]
+#[case::delete("DELETE FROM e", true)]
+#[case::insert("INSERT INTO e VALUES (2, '[0,1]')", true)]
+fn a_failed_write_keeps_the_vector_index(#[case] sql: &str, #[case] block_flush: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("s.mq-db");
+    DocumentStore::new().save(&db).unwrap();
+    let mut store = DocumentStore::open(&db).unwrap();
+
+    for setup in [
+        "CREATE TABLE e (id INTEGER, emb TEXT)",
+        "INSERT INTO e VALUES (1, '[1,0]')",
+        "CREATE INDEX i ON e USING hnsw (emb)",
+    ] {
+        store.execute_sql_mut(setup).unwrap();
+    }
+
+    if block_flush {
+        store.register_table("bad", vec!["n".repeat(70_000)], vec![]);
+    }
+
+    assert!(store.execute_sql_mut(sql).is_err());
+    assert_eq!(store.find_vector_index("e", "emb").as_deref(), Some("i"));
+
+    store.unregister_table("bad");
+    store
+        .execute_sql_mut("CREATE TABLE other (a TEXT)")
+        .unwrap();
+    drop(store);
+    let store = DocumentStore::open(&db).unwrap();
+    assert_eq!(store.find_vector_index("e", "emb").as_deref(), Some("i"));
+}

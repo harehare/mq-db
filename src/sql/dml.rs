@@ -227,7 +227,7 @@ impl SqlEngine<'_> {
         new_rows: Vec<Vec<Cell>>,
         new_segments: Vec<RowSegment>,
     ) -> Result<(), MqdbError> {
-        let previous = {
+        let (previous, indexes) = {
             let mut guard = self.store.custom_tables.write().unwrap();
             let state = guard
                 .get_mut(table)
@@ -242,8 +242,8 @@ impl SqlEngine<'_> {
             );
             // Dropped under the write lock so a search never pairs a
             // surviving index with the changed rows.
-            self.store.drop_vector_indexes_for_table(table);
-            previous
+            let indexes = self.store.take_vector_indexes_for_table(table);
+            (previous, indexes)
         }; // write lock released before flush
         if let Err(err) = self
             .store
@@ -258,6 +258,7 @@ impl SqlEngine<'_> {
                     state.last_row_page,
                     state.segments,
                 ) = previous;
+                self.store.restore_vector_indexes(indexes);
             }
 
             return Err(err);
