@@ -1,90 +1,131 @@
 use super::*;
+use crate::MqdbError;
 use crate::sql::ParsedStatement;
 
-#[test]
-fn rollback_does_not_delete_a_table_committed_by_another_session_mid_transaction() {
-    let store = DocumentStore::new();
-    let began = std::sync::Barrier::new(2);
-    let committed = std::sync::Barrier::new(2);
-
-    std::thread::scope(|scope| {
-        let engine_a_handle = scope.spawn(|| {
-            let engine_a = SqlEngine::new(&store).unwrap();
-            engine_a.execute("BEGIN").unwrap();
-            began.wait();
-            // Wait for the other session's CREATE TABLE to land before
-            // rolling back.
-            committed.wait();
-            engine_a.execute("ROLLBACK").unwrap_err()
-        });
-        let engine_b_handle = scope.spawn(|| {
-            began.wait();
-            let engine_b = SqlEngine::new(&store).unwrap();
-            engine_b.execute("CREATE TABLE audit (id TEXT)").unwrap();
-            committed.wait();
-        });
-        let err = engine_a_handle.join().unwrap();
-        engine_b_handle.join().unwrap();
-        assert!(
-            err.to_string().contains("another session"),
-            "unexpected error: {err}"
-        );
-    });
-
-    // The concurrently committed table must survive the rollback.
-    let engine = SqlEngine::new(&store).unwrap();
-    let out = engine.execute("SHOW TABLES").unwrap();
-    assert!(
-        out.text_rows().iter().any(|r| r[0] == "audit"),
-        "table 'audit' was deleted by an unrelated transaction's rollback"
-    );
+fn column(engine: &SqlEngine, sql: &str) -> Vec<String> {
+    let out = engine.execute(sql).unwrap();
+    out.text_rows().into_iter().map(|r| r[0].clone()).collect()
 }
 
-#[test]
-fn rollback_ignores_noop_ddl_from_another_session() {
-    let store = DocumentStore::new();
-    let engine_a = SqlEngine::new(&store).unwrap();
-    let engine_b = SqlEngine::new(&store).unwrap();
-    engine_a.execute("CREATE TABLE notes (id TEXT)").unwrap();
+#[rstest::rstest]
+#[case("CREATE TABLE audit (id TEXT)")]
+#[case("CREATE TABLE audit AS SELECT * FROM t")]
+#[case("CREATE TABLE IF NOT EXISTS t (x INT)")]
+#[case("CREATE VIEW w AS SELECT * FROM t")]
+#[case("INSERT INTO t VALUES (9, '[1,0]')")]
+#[case("UPDATE t SET x = 9")]
+#[case("DELETE FROM t")]
+#[case("DROP TABLE t")]
+#[case("DROP VIEW v")]
+#[case("CREATE INDEX j ON t USING hnsw (e)")]
+#[case("DROP INDEX i")]
+#[case("BEGIN")]
+fn a_change_by_another_session_is_busy_until_the_transaction_ends(#[case] sql: &str) {
+    let (_dir, path) = empty_store_file();
+    let store = DocumentStore::open(&path).unwrap();
+    let a = SqlEngine::new(&store).unwrap();
+    let b = SqlEngine::new(&store).unwrap();
+    a.execute("CREATE TABLE t (x INT, e TEXT)").unwrap();
+    a.execute("INSERT INTO t VALUES (1, '[1,0]')").unwrap();
+    a.execute("CREATE VIEW v AS SELECT * FROM t").unwrap();
+    a.execute("CREATE INDEX i ON t USING hnsw (e)").unwrap();
 
-    engine_a.execute("BEGIN").unwrap();
-    engine_a.execute("INSERT INTO notes VALUES ('1')").unwrap();
-    engine_b.execute("DROP TABLE IF EXISTS missing").unwrap();
-    engine_b.execute("DROP VIEW IF EXISTS missing").unwrap();
-    engine_b
-        .execute("CREATE TABLE IF NOT EXISTS notes (id TEXT)")
-        .unwrap();
-    engine_b
-        .execute("INSERT INTO notes SELECT * FROM notes WHERE 1 = 0")
-        .unwrap();
-    engine_a.execute("ROLLBACK").unwrap();
-
+    a.execute("BEGIN").unwrap();
+    a.execute("UPDATE t SET x = 2").unwrap();
+    assert!(matches!(b.execute(sql), Err(MqdbError::Busy)));
+    // The refused change published nothing of the open transaction.
+    let on_disk = DocumentStore::load(&path).unwrap();
     assert_eq!(
-        engine_a
-            .execute("SELECT * FROM notes")
-            .unwrap()
-            .text_rows()
-            .len(),
-        0
+        column(&SqlEngine::new(&on_disk).unwrap(), "SELECT x FROM t"),
+        ["1"]
     );
+    a.execute("ROLLBACK").unwrap();
+    assert_eq!(column(&a, "SELECT x FROM t"), ["1"]);
+
+    b.execute(sql).unwrap();
 }
 
 #[test]
-fn rollback_does_not_delete_a_commit_from_another_engine_on_the_same_thread() {
+fn only_the_session_that_began_a_transaction_can_end_it() {
     let store = DocumentStore::new();
-    let engine_a = SqlEngine::new(&store).unwrap();
-    let engine_b = SqlEngine::new(&store).unwrap();
+    let a = SqlEngine::new(&store).unwrap();
+    let b = SqlEngine::new(&store).unwrap();
+    a.execute("CREATE TABLE t (x INT)").unwrap();
+    a.execute("BEGIN").unwrap();
+    a.execute("INSERT INTO t VALUES (1)").unwrap();
 
-    engine_a.execute("BEGIN").unwrap();
-    engine_b.execute("CREATE TABLE audit (id TEXT)").unwrap();
-    let err = engine_a.execute("ROLLBACK").unwrap_err();
-    assert!(
-        err.to_string().contains("another session"),
-        "unexpected error: {err}"
-    );
+    for sql in ["COMMIT", "ROLLBACK"] {
+        let err = b.execute(sql).unwrap_err();
+        assert!(err.to_string().contains("no transaction"), "{err}");
+    }
 
-    let out = engine_a.execute("SHOW TABLES").unwrap();
-    assert!(out.text_rows().iter().any(|r| r[0] == "audit"));
+    assert_eq!(column(&a, "SELECT x FROM t"), ["1"]);
+    a.execute("ROLLBACK").unwrap();
+    assert!(column(&a, "SELECT x FROM t").is_empty());
+}
+
+#[test]
+fn a_transaction_left_by_a_dropped_engine_is_rolled_back() {
+    let (_dir, path) = empty_store_file();
+    let store = DocumentStore::open(&path).unwrap();
+    // Built before the transaction is abandoned.
+    let b = SqlEngine::new(&store).unwrap();
+    b.execute("CREATE TABLE t (x INT)").unwrap();
+
+    for new_engine in [false, true] {
+        let a = SqlEngine::new(&store).unwrap();
+        a.execute("BEGIN").unwrap();
+        a.execute("INSERT INTO t VALUES (1)").unwrap();
+        drop(a);
+
+        if new_engine {
+            let c = SqlEngine::new(&store).unwrap();
+            assert!(column(&c, "SELECT x FROM t").is_empty());
+        } else {
+            b.execute("CREATE TABLE u (y INT)").unwrap();
+            assert!(column(&b, "SELECT x FROM t").is_empty());
+        }
+    }
+
+    assert_eq!(on_disk_count(&path, "t"), "0");
+}
+
+#[test]
+fn document_changes_are_busy_during_another_sessions_transaction() {
+    let (dir, path) = empty_store_file();
+    let md = dir.path().join("a.md");
+    std::fs::write(&md, "# One\n").unwrap();
+    let mut store = DocumentStore::open(&path).unwrap();
+    store.append_file(&md).unwrap();
+    let session = DocumentStore::new_session_id();
+    let run = |store: &DocumentStore, sql: &str| {
+        SqlEngine::with_session(store, session)
+            .unwrap()
+            .execute(sql)
+            .unwrap();
+    };
+    run(&store, "BEGIN");
+    run(&store, "CREATE TABLE t (x INT)");
+
+    let edit = "UPDATE blocks SET content = 'Two'";
+    let new = std::path::Path::new("b.md");
+    assert!(matches!(store.execute_sql_mut(edit), Err(MqdbError::Busy)));
+    assert_eq!(std::fs::read_to_string(&md).unwrap(), "# One\n");
+    assert!(matches!(
+        store.upsert_document(new, "# B\n"),
+        Err(MqdbError::Busy)
+    ));
+    assert!(matches!(store.remove_document(&md), Err(MqdbError::Busy)));
+    assert!(store.vacuum(&path).is_err());
+    assert_eq!(store.documents().len(), 1);
+    assert!(!on_disk_tables(&path).contains(&"t".to_string()));
+
+    run(&store, "COMMIT");
+    assert!(on_disk_tables(&path).contains(&"t".to_string()));
+    store.execute_sql_mut(edit).unwrap();
+    assert_eq!(std::fs::read_to_string(&md).unwrap(), "# Two\n");
+    store.upsert_document(new, "# B\n").unwrap();
+    store.vacuum(&path).unwrap();
 }
 
 #[test]
@@ -301,18 +342,6 @@ fn rollback_leaves_file_unchanged_and_later_commits_still_land() {
         out.text_rows(),
         vec![vec!["1".to_string()], vec!["5".to_string()]]
     );
-}
-
-#[test]
-fn another_sessions_commit_is_durable_while_a_transaction_is_open() {
-    let (_dir, path) = empty_store_file();
-    let store = DocumentStore::open(&path).unwrap();
-    let engine_a = SqlEngine::new(&store).unwrap();
-    let engine_b = SqlEngine::new(&store).unwrap();
-    engine_a.execute("BEGIN").unwrap();
-    engine_b.execute("CREATE TABLE audit (id TEXT)").unwrap();
-    assert!(on_disk_tables(&path).contains(&"audit".to_string()));
-    engine_a.execute("ROLLBACK").unwrap_err();
 }
 
 fn parsed(statements: &[&str]) -> Vec<ParsedStatement> {

@@ -1,7 +1,69 @@
 use super::vector_indexes::persist_unsaved_vector_indexes;
 use super::*;
+use std::sync::{Arc, MutexGuard};
+
+fn no_transaction() -> MqdbError {
+    MqdbError::SqlExec("no transaction is in progress in this session".into())
+}
 
 impl DocumentStore {
+    /// Fails with [`MqdbError::Busy`] while another session's transaction is open:
+    /// a flush publishes the whole catalog, its uncommitted changes included.
+    pub(crate) fn check_not_busy(&self, session: u64) -> Result<(), MqdbError> {
+        self.try_reap_abandoned();
+
+        match self.tx_snapshot.lock().unwrap().as_ref() {
+            Some(tx) if tx.owner != session => Err(MqdbError::Busy),
+            _ => Ok(()),
+        }
+    }
+
+    /// Serializes `session`'s change with other writers. Hold until it is flushed
+    /// or undone.
+    pub(crate) fn lock_catalog(&self, session: u64) -> Result<MutexGuard<'_, ()>, MqdbError> {
+        let guard = self.catalog_commit.lock().unwrap();
+
+        self.reap_abandoned(&guard);
+        self.check_not_busy(session)?;
+        Ok(guard)
+    }
+
+    fn take_snapshot_of(&self, session: u64) -> Result<TxSnapshot, MqdbError> {
+        self.tx_snapshot
+            .lock()
+            .unwrap()
+            .take_if(|tx| tx.owner == session)
+            .ok_or_else(no_transaction)
+    }
+
+    /// Rolls back a transaction whose engine is gone, as nobody can end it. The
+    /// caller holds `catalog_commit`.
+    fn reap_abandoned(&self, _held: &MutexGuard<'_, ()>) {
+        let abandoned = self.tx_snapshot.lock().unwrap().take_if(|tx| {
+            tx.owner_alive
+                .as_ref()
+                .is_some_and(|alive| alive.strong_count() == 0)
+        });
+
+        if let Some(snapshot) = abandoned {
+            self.restore_tables(snapshot);
+        }
+    }
+
+    /// [`reap_abandoned`](Self::reap_abandoned), unless a writer is at work.
+    pub(crate) fn try_reap_abandoned(&self) {
+        if let Ok(guard) = self.catalog_commit.try_lock() {
+            self.reap_abandoned(&guard);
+        }
+    }
+
+    fn restore_tables(&self, snapshot: TxSnapshot) {
+        // Nothing of the transaction was published, so disk needs no undo.
+        *self.custom_tables.write().unwrap() = snapshot.custom_tables;
+        *self.views.write().unwrap() = snapshot.views;
+        *self.vector_indexes.write().unwrap() = snapshot.vector_indexes;
+    }
+
     pub(crate) fn check_commit_certain(&self) -> Result<(), MqdbError> {
         match self.storage.lock().unwrap().as_ref() {
             Some(storage) => storage.check_commit_certain(),
@@ -10,28 +72,49 @@ impl DocumentStore {
     }
 
     /// Snapshots state for rollback. Errors if a transaction is already open.
-    pub(crate) fn begin_transaction(&self, session: u64) -> Result<(), MqdbError> {
-        self.snapshot_for(session, self.documents.clone(), self.content_hashes.clone())
+    pub(crate) fn begin_transaction(
+        &self,
+        session: u64,
+        alive: Option<&Arc<()>>,
+    ) -> Result<(), MqdbError> {
+        self.snapshot_for(
+            session,
+            alive,
+            self.documents.clone(),
+            self.content_hashes.clone(),
+        )
     }
 
-    pub(crate) fn begin_table_transaction(&self, session: u64) -> Result<(), MqdbError> {
-        self.snapshot_for(session, Vec::new(), FxHashMap::default())
+    pub(crate) fn begin_table_transaction(
+        &self,
+        session: u64,
+        alive: Option<&Arc<()>>,
+    ) -> Result<(), MqdbError> {
+        self.snapshot_for(session, alive, Vec::new(), FxHashMap::default())
     }
 
     fn snapshot_for(
         &self,
         session: u64,
+        alive: Option<&Arc<()>>,
         documents: Vec<Document>,
         content_hashes: FxHashMap<DocumentId, u64>,
     ) -> Result<(), MqdbError> {
         // Snapshot must not observe a writer's half-applied mutation.
-        let _catalog_guard = self.catalog_commit.lock().unwrap();
+        let catalog_guard = self.catalog_commit.lock().unwrap();
+
+        self.reap_abandoned(&catalog_guard);
+
         let mut guard = self.tx_snapshot.lock().unwrap();
 
-        if guard.is_some() {
-            return Err(MqdbError::SqlExec(
-                "a transaction is already in progress".into(),
-            ));
+        match guard.as_ref() {
+            Some(tx) if tx.owner == session => {
+                return Err(MqdbError::SqlExec(
+                    "a transaction is already in progress".into(),
+                ));
+            }
+            Some(_) => return Err(MqdbError::Busy),
+            None => {}
         }
 
         *guard = Some(TxSnapshot {
@@ -41,7 +124,7 @@ impl DocumentStore {
             vector_indexes: self.vector_indexes.read().unwrap().clone(),
             content_hashes,
             owner: session,
-            external_write: false,
+            owner_alive: alive.map(Arc::downgrade),
             flush_pending: false,
         });
         Ok(())
@@ -49,11 +132,11 @@ impl DocumentStore {
 
     /// Publishes deferred changes; on failure the transaction stays open,
     /// except after [`MqdbError::CommitUncertain`].
-    pub(crate) fn commit_transaction(&self) -> Result<(), MqdbError> {
+    pub(crate) fn commit_transaction(&self, session: u64) -> Result<(), MqdbError> {
         let _catalog_guard = self.catalog_commit.lock().unwrap();
         let pending = match self.tx_snapshot.lock().unwrap().as_ref() {
-            Some(tx) => tx.flush_pending,
-            None => return Err(MqdbError::SqlExec("no transaction is in progress".into())),
+            Some(tx) if tx.owner == session => tx.flush_pending,
+            _ => return Err(no_transaction()),
         };
 
         if pending && let Err(e) = self.write_catalog(true) {
@@ -80,69 +163,20 @@ impl DocumentStore {
         }
     }
 
-    /// Call after flushing a catalog change, still holding `catalog_commit`. Marks
-    /// another session's open transaction so its rollback refuses to overwrite.
-    pub(crate) fn note_catalog_mutation(&self, session: u64) {
-        if let Some(tx) = self.tx_snapshot.lock().unwrap().as_mut()
-            && tx.owner != session
-        {
-            tx.external_write = true;
-        }
-    }
-
-    pub(crate) fn rollback_transaction_tables_only(&self) -> Result<(), MqdbError> {
+    pub(crate) fn rollback_transaction_tables_only(&self, session: u64) -> Result<(), MqdbError> {
         // Hold across snapshot take and restore, or a concurrent commit is lost.
         let _catalog_guard = self.catalog_commit.lock().unwrap();
-        let snapshot = self
-            .tx_snapshot
-            .lock()
-            .unwrap()
-            .take()
-            .ok_or_else(|| MqdbError::SqlExec("no transaction is in progress".into()))?;
+        let snapshot = self.take_snapshot_of(session)?;
 
-        if snapshot.external_write {
-            // Not reverted, so publish what is still deferred.
-            if snapshot.flush_pending {
-                self.write_catalog(true)?;
-            }
-
-            return Err(MqdbError::SqlExec(
-                "rollback aborted: another session committed catalog changes during this transaction; \
-                 the transaction has been closed without reverting the catalog to avoid discarding them"
-                    .into(),
-            ));
-        }
-
-        // Nothing of the transaction was published, so disk needs no undo.
-        *self.custom_tables.write().unwrap() = snapshot.custom_tables;
-        *self.views.write().unwrap() = snapshot.views;
-        *self.vector_indexes.write().unwrap() = snapshot.vector_indexes;
+        self.restore_tables(snapshot);
 
         Ok(())
     }
 
-    pub(crate) fn rollback_transaction(&mut self) -> Result<Vec<String>, MqdbError> {
+    pub(crate) fn rollback_transaction(&mut self, session: u64) -> Result<Vec<String>, MqdbError> {
         // Guarded as in `rollback_transaction_tables_only`.
         let _catalog_guard = self.catalog_commit.lock().unwrap();
-        let snapshot = self
-            .tx_snapshot
-            .lock()
-            .unwrap()
-            .take()
-            .ok_or_else(|| MqdbError::SqlExec("no transaction is in progress".into()))?;
-
-        if snapshot.external_write {
-            // Not reverted, so publish what is still deferred.
-            if snapshot.flush_pending {
-                self.write_catalog(true)?;
-            }
-
-            return Err(MqdbError::SqlExec(
-                "rollback aborted: another session committed catalog changes during this transaction; \
-                 the transaction has been closed without reverting to avoid discarding them"
-                    .into(),
-            ));
-        }
+        let snapshot = self.take_snapshot_of(session)?;
 
         let unrevertable_paths = diff_written_paths(&snapshot.documents, &self.documents);
 
@@ -164,6 +198,7 @@ impl DocumentStore {
     }
 
     pub(crate) fn flush_catalog_for(&self, session: u64) -> Result<(), MqdbError> {
+        self.check_not_busy(session)?;
         let publish = !self.defer_to_commit(session);
         self.write_catalog(publish)
     }
@@ -204,6 +239,7 @@ impl DocumentStore {
         _new_rows: &[Vec<crate::storage::codec::Cell>],
         session: u64,
     ) -> Result<(), MqdbError> {
+        self.check_not_busy(session)?;
         let publish = !self.defer_to_commit(session);
         let mut guard = self.storage.lock().unwrap();
         let storage = match guard.as_mut() {

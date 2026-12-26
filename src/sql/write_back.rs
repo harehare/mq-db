@@ -517,6 +517,7 @@ fn commit_patches(store: &mut DocumentStore, patches: &[Patch]) -> Result<(), Mq
         }
     }
 
+    store.check_not_busy(store.write_session)?;
     // The last chance to abort: files are written from here on.
     limits::commit_point()?;
     let restore = |patches: &[Patch]| -> Vec<String> {
@@ -1138,7 +1139,7 @@ impl DocumentStore {
                 }
             }
             Statement::Rollback { .. } => {
-                let unrevertable = self.rollback_transaction()?;
+                let unrevertable = self.rollback_transaction(self.write_session)?;
 
                 if unrevertable.is_empty() {
                     Ok(ok_result())

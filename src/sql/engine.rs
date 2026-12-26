@@ -78,21 +78,30 @@ pub struct SqlEngine<'a> {
     /// Identifies this engine as a transaction owner; `ThreadId` can't, since
     /// engines may share a thread or a session may move between threads.
     pub(super) session_id: u64,
+    /// Set by [`Self::new`], whose session ends with the engine. Not a `Drop` impl,
+    /// which would extend every caller's borrow of the store.
+    pub(super) alive: Option<Arc<()>>,
     deny_files: bool,
     pub(super) limits: Option<QueryLimits>,
     pub(super) cancel: Option<Arc<AtomicBool>>,
 }
 
 impl<'a> SqlEngine<'a> {
-    /// Builds the engine, reusing cached indexes where available.
+    /// Builds the engine, reusing cached indexes where available. It has a session
+    /// of its own: a transaction left open when it is dropped is rolled back.
     pub fn new(store: &'a DocumentStore) -> Result<Self, MqdbError> {
-        Self::with_session(store, DocumentStore::new_session_id())
+        let mut engine = Self::with_session(store, DocumentStore::new_session_id())?;
+        engine.alive = Some(Arc::new(()));
+
+        Ok(engine)
     }
 
     /// Like [`new`](Self::new), but runs as an existing session (see
     /// [`DocumentStore::new_session_id`]), so a transaction opened by one
-    /// engine can be continued or rolled back by a later one.
+    /// engine can be continued or rolled back by a later one. While it is open,
+    /// changes by other sessions fail with [`MqdbError::Busy`].
     pub fn with_session(store: &'a DocumentStore, session_id: u64) -> Result<Self, MqdbError> {
+        store.try_reap_abandoned();
         let indexes = store
             .documents()
             .iter()
@@ -120,6 +129,7 @@ impl<'a> SqlEngine<'a> {
             subquery_memos: Default::default(),
             read_docs: Default::default(),
             session_id,
+            alive: None,
             deny_files: false,
             limits: None,
             cancel: None,
@@ -282,15 +292,15 @@ impl<'a> SqlEngine<'a> {
                 "VACUUM is a CLI command, not a SQL statement here — run `mq-db vacuum --db <path>`".into(),
             )),
             Statement::StartTransaction { .. } => {
-                self.store.begin_transaction(self.session_id)?;
+                self.store.begin_transaction(self.session_id, self.alive.as_ref())?;
                 Ok(ok_result())
             }
             Statement::Commit { .. } => {
-                self.store.commit_transaction()?;
+                self.store.commit_transaction(self.session_id)?;
                 Ok(ok_result())
             }
             Statement::Rollback { .. } => {
-                self.store.rollback_transaction_tables_only()?;
+                self.store.rollback_transaction_tables_only(self.session_id)?;
                 Ok(ok_result())
             }
             Statement::AttachDatabase {

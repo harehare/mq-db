@@ -95,7 +95,7 @@ impl SqlEngine<'_> {
     ) -> Result<Vec<QueryOutput>, TransactionError> {
         let at = |statement, error| TransactionError { statement, error };
         self.store
-            .begin_table_transaction(self.session_id)
+            .begin_table_transaction(self.session_id, self.alive.as_ref())
             .map_err(|e| at(None, e))?;
         let applied = statements
             .iter()
@@ -104,14 +104,14 @@ impl SqlEngine<'_> {
             .collect::<Result<Vec<_>, _>>()
             .and_then(|out| {
                 limits::check()
-                    .and_then(|()| self.store.commit_transaction())
+                    .and_then(|()| self.store.commit_transaction(self.session_id))
                     .map_err(|e| at(None, e))?;
                 Ok(out)
             });
         applied.map_err(|mut failed| {
             // An uncertain commit has already closed the transaction.
             if !matches!(failed.error, MqdbError::CommitUncertain(_))
-                && let Err(e) = self.store.rollback_transaction_tables_only()
+                && let Err(e) = self.store.rollback_transaction_tables_only(self.session_id)
             {
                 failed.error =
                     MqdbError::SqlExec(format!("{}; rollback failed: {e}", failed.error));

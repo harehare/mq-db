@@ -286,8 +286,17 @@ impl DocumentStore {
     }
 
     /// Rewrites the backing file at `path`, reclaiming dead pages. Requires a
-    /// store from [`open`](Self::open).
+    /// store from [`open`](Self::open) with no transaction open.
     pub fn vacuum(&mut self, path: impl AsRef<Path>) -> Result<VacuumReport, MqdbError> {
+        self.try_reap_abandoned();
+
+        // The rewrite would publish the uncommitted changes.
+        if self.tx_snapshot.lock().unwrap().is_some() {
+            return Err(MqdbError::Storage(
+                "cannot vacuum while a transaction is open".into(),
+            ));
+        }
+
         let path = path.as_ref();
         let pages_before = {
             let guard = self.storage.lock().unwrap();
@@ -392,6 +401,8 @@ impl DocumentStore {
     /// Vacuums the backing file if the policy says it has bloated. Skipped
     /// inside a transaction and for stores without a backing file.
     pub fn auto_vacuum(&mut self) -> Result<Option<VacuumReport>, MqdbError> {
+        self.try_reap_abandoned();
+
         if self.tx_snapshot.lock().unwrap().is_some() {
             return Ok(None);
         }

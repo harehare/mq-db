@@ -361,7 +361,7 @@ impl<'a> SqlEngine<'a> {
         }
 
         // Guard the cross-kind check too, or a concurrent CREATE VIEW can slip in.
-        let _catalog_guard = self.store.catalog_commit.lock().unwrap();
+        let _catalog_guard = self.store.lock_catalog(self.session_id)?;
 
         if self.store.views.read().unwrap().contains_key(&table_name) {
             return Err(MqdbError::SqlExec(format!(
@@ -434,7 +434,6 @@ impl<'a> SqlEngine<'a> {
                 return Err(err);
             }
 
-            self.store.note_catalog_mutation(self.session_id);
             return Ok(QueryOutput {
                 columns: vec!["rows".to_string()],
                 rows: vec![vec![Value::Int(n as i64)]],
@@ -493,7 +492,6 @@ impl<'a> SqlEngine<'a> {
             return Err(err);
         }
 
-        self.store.note_catalog_mutation(self.session_id);
         Ok(QueryOutput {
             columns: vec!["result".to_string()],
             rows: vec![vec![Value::str("ok".to_string())]],
@@ -510,7 +508,7 @@ impl<'a> SqlEngine<'a> {
         }
 
         // Guard the cross-kind check too, or a concurrent CREATE TABLE can slip in.
-        let _catalog_guard = self.store.catalog_commit.lock().unwrap();
+        let _catalog_guard = self.store.lock_catalog(self.session_id)?;
         if self
             .store
             .custom_tables
@@ -592,7 +590,6 @@ impl<'a> SqlEngine<'a> {
             return Err(err);
         }
 
-        self.store.note_catalog_mutation(self.session_id);
         Ok(QueryOutput {
             columns: vec!["result".to_string()],
             rows: vec![vec![Value::str("ok".to_string())]],
@@ -619,7 +616,7 @@ impl<'a> SqlEngine<'a> {
         }
 
         // Serialize mutate+flush+rollback against other catalog writers.
-        let _catalog_guard = self.store.catalog_commit.lock().unwrap();
+        let _catalog_guard = self.store.lock_catalog(self.session_id)?;
 
         limits::commit_point()?;
         let mut removed = Vec::new();
@@ -657,10 +654,6 @@ impl<'a> SqlEngine<'a> {
             return Err(err);
         }
 
-        if dropped > 0 {
-            self.store.note_catalog_mutation(self.session_id);
-        }
-
         Ok(QueryOutput {
             columns: vec!["result".to_string()],
             rows: vec![vec![Value::str(format!("{dropped} view(s) dropped"))]],
@@ -680,7 +673,7 @@ impl<'a> SqlEngine<'a> {
         let values_out = self.exec_query(source)?;
 
         // Serialize mutate+flush+rollback against other catalog writers.
-        let _catalog_guard = self.store.catalog_commit.lock().unwrap();
+        let _catalog_guard = self.store.lock_catalog(self.session_id)?;
 
         let col_indices: Option<Vec<usize>> = if ins.columns.is_empty() {
             None // positional
@@ -894,7 +887,6 @@ impl<'a> SqlEngine<'a> {
             return Err(err);
         }
 
-        self.store.note_catalog_mutation(self.session_id);
         Ok(())
     }
 
@@ -944,7 +936,7 @@ impl<'a> SqlEngine<'a> {
         }
 
         // Serialize mutate+flush+rollback against other catalog writers.
-        let _catalog_guard = self.store.catalog_commit.lock().unwrap();
+        let _catalog_guard = self.store.lock_catalog(self.session_id)?;
 
         limits::commit_point()?;
         let mut removed = Vec::new();
@@ -986,10 +978,6 @@ impl<'a> SqlEngine<'a> {
             self.store.restore_vector_indexes(indexes);
 
             return Err(err);
-        }
-
-        if dropped > 0 {
-            self.store.note_catalog_mutation(self.session_id);
         }
 
         Ok(QueryOutput {

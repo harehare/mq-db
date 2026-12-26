@@ -108,7 +108,7 @@ impl SqlEngine<'_> {
         };
         let params = index_params(&ci.with)?;
 
-        let _catalog_guard = self.store.catalog_commit.lock().unwrap();
+        let _catalog_guard = self.store.lock_catalog(self.session_id)?;
 
         if self.store.has_vector_index(&name) {
             if ci.if_not_exists {
@@ -141,7 +141,6 @@ impl SqlEngine<'_> {
             return Err(e);
         }
 
-        self.store.note_catalog_mutation(self.session_id);
         Ok(QueryOutput {
             columns: vec!["result".to_string()],
             rows: vec![vec![Value::str(summary)]],
@@ -157,7 +156,7 @@ impl SqlEngine<'_> {
             .iter()
             .map(require_unqualified)
             .collect::<Result<_, _>>()?;
-        let _catalog_guard = self.store.catalog_commit.lock().unwrap();
+        let _catalog_guard = self.store.lock_catalog(self.session_id)?;
         if !if_exists && let Some(missing) = names.iter().find(|n| !self.store.has_vector_index(n))
         {
             return Err(err(format!("index '{missing}' does not exist")));
@@ -166,13 +165,11 @@ impl SqlEngine<'_> {
         let removed = self.store.take_vector_indexes(&names);
         let dropped = removed.len();
 
-        if dropped > 0 {
-            if let Err(e) = self.store.flush_catalog_for(self.session_id) {
-                self.store.restore_vector_indexes(removed);
-                return Err(e);
-            }
-
-            self.store.note_catalog_mutation(self.session_id);
+        if dropped > 0
+            && let Err(e) = self.store.flush_catalog_for(self.session_id)
+        {
+            self.store.restore_vector_indexes(removed);
+            return Err(e);
         }
 
         Ok(QueryOutput {

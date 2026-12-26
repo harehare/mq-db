@@ -60,6 +60,14 @@ Comparing two text columns compares them as text; declare numbers as `INTEGER` o
 
 `BEGIN`, `COMMIT` and `ROLLBACK` group statements in one session (the REPL, or one `execute_sql_mut` caller). Nothing a transaction changes is written to the store file until `COMMIT`, which publishes all of it at once. If the process exits or crashes before `COMMIT`, the store is left as it was at `BEGIN`; `ROLLBACK` does the same deliberately. A statement outside a transaction is committed on its own as soon as it finishes.
 
+One session at a time can have a transaction open. This matters when a program shares one `DocumentStore` between several `SqlEngine`s, each of which is its own session:
+
+- **Changes by other sessions are refused** until the transaction ends, with `MqdbError::Busy` ("the store is busy"). Nothing was changed, so retry later. This covers SQL, `BEGIN`, and changes to documents; `vacuum` is refused too.
+- **Only the session that ran `BEGIN` can `COMMIT` or `ROLLBACK`.** If its engine is dropped first, the transaction is rolled back. A session made with `DocumentStore::new_session_id` can outlive its engines, so its transaction stays open until that session ends it.
+- **Reads are not isolated.** Another session reading the same `DocumentStore` sees changes that are not committed yet (read uncommitted). A separate process, or a store opened separately, only ever sees committed data.
+
+The HTTP server runs each change alone, so its requests never see uncommitted data.
+
 ## Examples
 
 ```bash

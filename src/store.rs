@@ -3,7 +3,7 @@ use std::{
     collections::HashSet,
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
-    sync::{Mutex, RwLock},
+    sync::{Mutex, RwLock, Weak},
 };
 
 use rustc_hash::FxHashMap;
@@ -33,8 +33,8 @@ pub(crate) struct TxSnapshot {
     pub content_hashes: FxHashMap<DocumentId, u64>,
     /// Session that ran `BEGIN`.
     pub owner: u64,
-    /// Another session mutated the catalog, so rollback must refuse.
-    pub external_write: bool,
+    /// Dead once the only engine of `owner` is gone; `None` if others may continue it.
+    pub owner_alive: Option<Weak<()>>,
     /// The owner changed something whose catalog flush waits for `COMMIT`.
     pub flush_pending: bool,
 }

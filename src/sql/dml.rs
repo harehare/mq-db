@@ -143,7 +143,7 @@ impl SqlEngine<'_> {
         edit: impl Fn(&Row, &mut Vec<Cell>) -> bool,
     ) -> Result<Vec<Vec<Cell>>, MqdbError> {
         // Serialize mutate+flush+rollback against other catalog writers.
-        let _catalog_guard = self.store.catalog_commit.lock().unwrap();
+        let _catalog_guard = self.store.lock_catalog(self.session_id)?;
 
         let (columns, types, old_rows, old_segments) = {
             let guard = self.store.custom_tables.read().unwrap();
@@ -263,7 +263,7 @@ impl SqlEngine<'_> {
 
             return Err(err);
         }
-        self.store.note_catalog_mutation(self.session_id);
+
         Ok(())
     }
 }

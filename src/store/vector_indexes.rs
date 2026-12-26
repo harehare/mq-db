@@ -557,13 +557,13 @@ mod tests {
     fn rollback_restores_the_index_set() {
         let (_dir, _path, mut s) = store_with_table(20);
         index_it(&s, "keep");
-        s.begin_transaction(s.write_session).unwrap();
+        s.begin_transaction(s.write_session, None).unwrap();
         s.drop_vector_index("keep");
         let (index, _, rows) = s
             .build_vector_index("emb", "v", HnswParams::default())
             .unwrap();
         s.put_vector_index("temp".into(), "emb".into(), "v".into(), rows, index);
-        s.rollback_transaction().unwrap();
+        s.rollback_transaction(s.write_session).unwrap();
         let names: Vec<String> = s.vector_index_list().into_iter().map(|t| t.0).collect();
         assert_eq!(names, vec!["keep".to_string()]);
         assert_eq!(nearest(&s, "keep", 3), 3);
