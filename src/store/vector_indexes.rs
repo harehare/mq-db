@@ -3,8 +3,9 @@
 
 use super::*;
 use crate::storage::catalog::VectorIndexEntry;
+use std::sync::OnceLock;
+
 use crate::vector::{HnswIndex, HnswParams, normalized, parse_vector_text};
-use std::sync::Arc;
 
 /// One named index; `index` is loaded lazily, `first_page` of `None` means unwritten.
 #[derive(Clone)]
@@ -14,26 +15,36 @@ pub(crate) struct VectorIndexState {
     /// Row count of the table when the index was built.
     pub table_rows: u32,
     pub first_page: Option<PageId>,
-    pub index: Option<Arc<HnswIndex>>,
+    /// Shared by every version, so one loading it serves all.
+    index: Arc<OnceLock<Arc<HnswIndex>>>,
+}
+
+impl VectorIndexState {
+    pub(super) fn set_index(&mut self, index: HnswIndex) {
+        self.index = Arc::new(OnceLock::from(Arc::new(index)));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_loaded(&self) -> bool {
+        self.index.get().is_some()
+    }
 }
 
 /// Writes every index blob not yet in `storage`, then returns the catalog
 /// entries for all indexes.
 pub(super) fn persist_unsaved_vector_indexes(
     storage: &mut Storage,
-    indexes: &RwLock<FxHashMap<String, VectorIndexState>>,
+    indexes: &mut FxHashMap<String, VectorIndexState>,
 ) -> Result<Vec<VectorIndexEntry>, MqdbError> {
-    let mut guard = indexes.write().unwrap();
-
-    for state in guard.values_mut() {
+    for state in indexes.values_mut() {
         if state.first_page.is_none()
-            && let Some(index) = &state.index
+            && let Some(index) = state.index.get()
         {
             state.first_page = Some(storage.write_index(&index.to_bytes())?);
         }
     }
 
-    Ok(entries_of(&guard))
+    Ok(entries_of(indexes))
 }
 
 fn entries_of(map: &FxHashMap<String, VectorIndexState>) -> Vec<VectorIndexEntry> {
@@ -67,83 +78,26 @@ pub(super) fn states_from_entries(
                     column: e.column,
                     table_rows: e.table_rows,
                     first_page: Some(e.first_page),
-                    index: None,
+                    index: Arc::default(),
                 },
             )
         })
         .collect()
 }
 
-impl DocumentStore {
-    /// Loads the index named `name`, reading it from the backing file the
-    /// first time. `Ok(None)` if there is no such index.
-    pub(crate) fn get_vector_index(&self, name: &str) -> Result<Option<Arc<HnswIndex>>, MqdbError> {
-        let first_page = {
-            let guard = self.vector_indexes.read().unwrap();
-            let Some(state) = guard.get(name) else {
-                return Ok(None);
-            };
-            if let Some(index) = &state.index {
-                return Ok(Some(index.clone()));
-            }
-
-            state.first_page.ok_or_else(|| {
-                MqdbError::Storage(format!("vector index '{name}' has no stored pages"))
-            })?
-        };
-        let mut storage_guard = self.storage.lock().unwrap();
-        let storage = storage_guard.as_mut().ok_or_else(|| {
-            MqdbError::Storage(format!(
-                "vector index '{name}' is not loaded and the store has no backing file"
-            ))
-        })?;
-        let index = Arc::new(HnswIndex::from_bytes(
-            &storage.read_index_bytes(first_page)?,
-        )?);
-        if let Some(state) = self.vector_indexes.write().unwrap().get_mut(name) {
-            state.index = Some(index.clone());
-        }
-
-        Ok(Some(index))
-    }
-
+impl Catalog {
     /// Name of a non-stale index on `table.column`.
-    pub(crate) fn find_vector_index(&self, table: &str, column: &str) -> Option<String> {
-        let rows = self.custom_tables.read().unwrap().get(table)?.rows.len();
+    pub(crate) fn find_vector_index(&self, table: &str, column: &str) -> Option<&str> {
+        let rows = self.tables.get(table)?.rows.len();
         self.vector_indexes
-            .read()
-            .unwrap()
             .iter()
             .filter(|(_, s)| {
                 s.table == table
                     && s.column.eq_ignore_ascii_case(column)
                     && s.table_rows as usize == rows
             })
-            .map(|(name, _)| name.clone())
+            .map(|(name, _)| name.as_str())
             .min()
-    }
-
-    /// Whether `index` is still the one registered as `name` and describes
-    /// exactly `rows` rows. Call with the table's lock held.
-    pub(crate) fn vector_index_matches(
-        &self,
-        name: &str,
-        index: &Arc<HnswIndex>,
-        rows: usize,
-    ) -> bool {
-        self.vector_indexes
-            .read()
-            .unwrap()
-            .get(name)
-            .is_some_and(|s| {
-                s.table_rows as usize == rows
-                    && s.index.as_ref().is_some_and(|i| Arc::ptr_eq(i, index))
-            })
-    }
-
-    /// Whether an index called `name` exists, stale or not.
-    pub(crate) fn has_vector_index(&self, name: &str) -> bool {
-        self.vector_indexes.read().unwrap().contains_key(name)
     }
 
     /// Builds an index over JSON-array values. The first valid vector fixes the
@@ -154,10 +108,7 @@ impl DocumentStore {
         column: &str,
         params: HnswParams,
     ) -> Result<(HnswIndex, usize, u32), MqdbError> {
-        let tables = self.custom_tables.read().unwrap();
-        let state = tables
-            .get(table)
-            .ok_or_else(|| MqdbError::SqlExec(format!("unknown table: {table}")))?;
+        let state = self.table(table)?;
         let col = state
             .columns
             .iter()
@@ -198,158 +149,41 @@ impl DocumentStore {
         Ok((index, skipped, state.rows.len() as u32))
     }
 
-    /// Registers a built index. It is written to the backing file, if any,
-    /// by the next catalog flush.
+    /// Registers a built index. It is written to the backing file, if any, when
+    /// this version is stored.
     pub(crate) fn put_vector_index(
-        &self,
+        &mut self,
         name: String,
         table: String,
         column: String,
         table_rows: u32,
         index: HnswIndex,
     ) {
-        self.vector_indexes.write().unwrap().insert(
+        self.vector_indexes.insert(
             name,
             VectorIndexState {
                 table,
                 column,
                 table_rows,
                 first_page: None,
-                index: Some(Arc::new(index)),
+                index: Arc::new(OnceLock::from(Arc::new(index))),
             },
         );
     }
 
-    /// Inserts appended rows into the table's indexes; stale or unloadable ones are
-    /// dropped, as a wrong index is worse than none.
-    pub(crate) fn extend_vector_indexes(
-        &self,
-        table: &str,
-        first_new_row: usize,
-        new_rows: &[Vec<crate::storage::codec::Cell>],
-    ) {
-        let targets: Vec<(String, String, u32)> = self
-            .vector_indexes
-            .read()
-            .unwrap()
-            .iter()
-            .filter(|(_, s)| s.table == table)
-            .map(|(n, s)| (n.clone(), s.column.clone(), s.table_rows))
-            .collect();
-        for (name, column, built_rows) in targets {
-            let col = self.custom_tables.read().unwrap().get(table).and_then(|t| {
-                t.columns
-                    .iter()
-                    .position(|c| c.eq_ignore_ascii_case(&column))
-            });
-            let loaded = match (built_rows as usize == first_new_row, col) {
-                (true, Some(_)) => self.get_vector_index(&name).ok().flatten(),
-                _ => None,
-            };
-            let (Some(col), Some(loaded)) = (col, loaded) else {
-                self.drop_vector_index(&name);
-                continue;
-            };
-            drop(loaded);
-
-            let mut guard = self.vector_indexes.write().unwrap();
-            let Some(state) = guard.get_mut(&name) else {
-                continue;
-            };
-            let Some(mut index) = state.index.take() else {
-                guard.remove(&name);
-                continue;
-            };
-            // Cheap unless a search is holding the index right now.
-            let idx = Arc::make_mut(&mut index);
-
-            for (offset, row) in new_rows.iter().enumerate() {
-                if let Some(vec) = row.get(col).and_then(|v| parse_vector_text(v.as_deref()?)) {
-                    // A vector of the wrong length or with no direction is
-                    // skipped, as when the index was built.
-                    idx.insert((first_new_row + offset) as u32, &vec);
-                }
-            }
-
-            state.index = Some(index);
-            state.table_rows = (first_new_row + new_rows.len()) as u32;
-            state.first_page = None;
-        }
-    }
-
-    /// Removes the index `name`. Returns whether it existed.
-    pub(crate) fn drop_vector_index(&self, name: &str) -> bool {
-        self.vector_indexes.write().unwrap().remove(name).is_some()
-    }
-
-    /// Removes the indexes called `names` and returns them, so a failed
-    /// catalog flush can put them back.
-    pub(crate) fn take_vector_indexes(&self, names: &[String]) -> Vec<(String, VectorIndexState)> {
-        let mut guard = self.vector_indexes.write().unwrap();
-        names
-            .iter()
-            .filter_map(|n| guard.remove(n).map(|s| (n.clone(), s)))
-            .collect()
-    }
-
-    pub(crate) fn restore_vector_indexes(&self, removed: Vec<(String, VectorIndexState)>) {
-        self.vector_indexes.write().unwrap().extend(removed);
-    }
-
-    pub(crate) fn take_vector_indexes_for_table(
-        &self,
-        table: &str,
-    ) -> Vec<(String, VectorIndexState)> {
-        let mut guard = self.vector_indexes.write().unwrap();
-        let names: Vec<String> = guard
-            .iter()
-            .filter(|(_, s)| s.table == table)
-            .map(|(n, _)| n.clone())
-            .collect();
-        names
-            .into_iter()
-            .filter_map(|n| guard.remove(&n).map(|s| (n, s)))
-            .collect()
-    }
-
-    pub(crate) fn stored_vector_indexes_for_table(
-        &self,
-        table: &str,
-    ) -> Vec<(String, VectorIndexState)> {
-        self.vector_indexes
-            .read()
-            .unwrap()
-            .iter()
-            .filter(|(_, s)| s.table == table && s.first_page.is_some())
-            .map(|(n, s)| {
-                let state = VectorIndexState {
-                    index: None,
-                    ..s.clone()
-                };
-                (n.clone(), state)
-            })
-            .collect()
-    }
-
-    /// Removes every index on `table` (its rows changed or it was dropped).
-    /// Returns whether any existed.
-    pub(crate) fn drop_vector_indexes_for_table(&self, table: &str) -> bool {
-        let mut guard = self.vector_indexes.write().unwrap();
-        let before = guard.len();
-        guard.retain(|_, s| s.table != table);
-        guard.len() != before
+    /// Removes every index on `table`, as its rows changed or it was dropped.
+    pub(crate) fn drop_vector_indexes_of(&mut self, table: &str) {
+        self.vector_indexes.retain(|_, s| s.table != table);
     }
 
     /// `(name, table, column, current)` of every index, sorted by name.
     pub(crate) fn vector_index_list(&self) -> Vec<(String, String, String, bool)> {
-        let tables = self.custom_tables.read().unwrap();
         let mut list: Vec<_> = self
             .vector_indexes
-            .read()
-            .unwrap()
             .iter()
             .map(|(n, s)| {
-                let current = tables
+                let current = self
+                    .tables
                     .get(&s.table)
                     .is_some_and(|t| t.rows.len() == s.table_rows as usize);
                 (n.clone(), s.table.clone(), s.column.clone(), current)
@@ -357,6 +191,104 @@ impl DocumentStore {
             .collect();
         list.sort();
         list
+    }
+}
+
+impl DocumentStore {
+    /// Name of a non-stale committed index on `table.column`.
+    pub(crate) fn find_vector_index(&self, table: &str, column: &str) -> Option<String> {
+        self.committed()
+            .find_vector_index(table, column)
+            .map(str::to_string)
+    }
+
+    /// The committed index `name`, or `None` if there is none.
+    #[cfg(test)]
+    pub(crate) fn get_vector_index(&self, name: &str) -> Result<Option<Arc<HnswIndex>>, MqdbError> {
+        self.committed()
+            .vector_indexes
+            .get(name)
+            .map(|state| self.load_vector_index(name, state))
+            .transpose()
+    }
+
+    /// The index of `state`, read from the backing file the first time.
+    pub(crate) fn load_vector_index(
+        &self,
+        name: &str,
+        state: &VectorIndexState,
+    ) -> Result<Arc<HnswIndex>, MqdbError> {
+        if let Some(index) = state.index.get() {
+            return Ok(Arc::clone(index));
+        }
+
+        let first_page = state.first_page.ok_or_else(|| {
+            MqdbError::Storage(format!("vector index '{name}' has no stored pages"))
+        })?;
+        let mut storage_guard = self.storage.lock().unwrap();
+        let storage = storage_guard.as_mut().ok_or_else(|| {
+            MqdbError::Storage(format!(
+                "vector index '{name}' is not loaded and the store has no backing file"
+            ))
+        })?;
+        let index = Arc::new(HnswIndex::from_bytes(
+            &storage.read_index_bytes(first_page)?,
+        )?);
+
+        Ok(Arc::clone(state.index.get_or_init(|| index)))
+    }
+
+    /// Inserts the rows of `table` from `first_new_row` on into its indexes; stale or
+    /// unloadable ones are dropped, as a wrong index is worse than none.
+    pub(crate) fn extend_vector_indexes(
+        &self,
+        catalog: &mut Catalog,
+        table: &str,
+        first_new_row: usize,
+    ) {
+        let Catalog {
+            tables,
+            vector_indexes,
+            ..
+        } = catalog;
+        let Some(rows) = tables.get(table) else {
+            return;
+        };
+
+        vector_indexes.retain(|name, state| {
+            if state.table != table {
+                return true;
+            }
+
+            let col = rows
+                .columns
+                .iter()
+                .position(|c| c.eq_ignore_ascii_case(&state.column));
+            let (true, Some(col)) = (state.table_rows as usize == first_new_row, col) else {
+                return false;
+            };
+            let Ok(loaded) = self.load_vector_index(name, state) else {
+                return false;
+            };
+            // Readers of the earlier version keep theirs.
+            let mut index = HnswIndex::clone(&loaded);
+
+            for row in first_new_row..rows.rows.len() {
+                if let Some(vec) = rows.rows[row]
+                    .get(col)
+                    .and_then(|v| parse_vector_text(v.as_deref()?))
+                {
+                    // A vector of the wrong length or with no direction is
+                    // skipped, as when the index was built.
+                    index.insert(row as u32, &vec);
+                }
+            }
+
+            state.set_index(index);
+            state.table_rows = rows.rows.len() as u32;
+            state.first_page = None;
+            true
+        });
     }
 }
 
@@ -394,12 +326,10 @@ mod tests {
     }
 
     fn index_it(s: &DocumentStore, name: &str) {
-        let (index, skipped, rows) = s
-            .build_vector_index("emb", "v", HnswParams::default())
+        SqlEngine::new(s)
+            .unwrap()
+            .execute(&format!("CREATE INDEX {name} ON emb USING hnsw (v)"))
             .unwrap();
-        assert_eq!(skipped, 0);
-        s.put_vector_index(name.into(), "emb".into(), "v".into(), rows, index);
-        s.flush_catalog_to_storage().unwrap();
     }
 
     fn nearest(s: &DocumentStore, name: &str, i: usize) -> u32 {
@@ -416,15 +346,15 @@ mod tests {
 
         let r = DocumentStore::open(&path).unwrap();
         assert_eq!(
-            r.vector_index_list(),
+            r.committed().vector_index_list(),
             vec![("emb_hnsw".into(), "emb".into(), "v".into(), true)]
         );
         assert!(
-            r.vector_indexes.read().unwrap()["emb_hnsw"].index.is_none(),
+            !r.committed().vector_indexes["emb_hnsw"].is_loaded(),
             "not read until used"
         );
         assert_eq!(nearest(&r, "emb_hnsw", 17), 17);
-        assert!(r.vector_indexes.read().unwrap()["emb_hnsw"].index.is_some());
+        assert!(r.committed().vector_indexes["emb_hnsw"].is_loaded());
         assert_eq!(r.find_vector_index("emb", "V").as_deref(), Some("emb_hnsw"));
     }
 
@@ -443,16 +373,16 @@ mod tests {
         index_it(&s, "emb_hnsw");
         assert!(s.find_vector_index("emb", "v").is_some());
         // Changed behind the store's back (no SQL hook drops the index).
-        s.custom_tables
-            .write()
-            .unwrap()
-            .get_mut("emb")
-            .unwrap()
-            .rows
-            .push(vec![Some("x".into()), Some("[1,0,0,0]".into())]);
+        s.push_row_for_test("emb", vec![Some("x".into()), Some("[1,0,0,0]".into())]);
         assert_eq!(s.find_vector_index("emb", "v"), None);
-        assert!(s.has_vector_index("emb_hnsw"), "still listed until dropped");
-        assert!(!s.vector_index_list()[0].3, "reported as not current");
+        assert!(
+            s.committed().vector_indexes.contains_key("emb_hnsw"),
+            "still listed until dropped"
+        );
+        assert!(
+            !s.committed().vector_index_list()[0].3,
+            "reported as not current"
+        );
     }
 
     #[test]
@@ -464,7 +394,10 @@ mod tests {
             let (_dir, _path, s) = store_with_table(20);
             index_it(&s, "emb_hnsw");
             SqlEngine::new(&s).unwrap().execute(sql).unwrap();
-            assert!(!s.has_vector_index("emb_hnsw"), "{sql}");
+            assert!(
+                !s.committed().vector_indexes.contains_key("emb_hnsw"),
+                "{sql}"
+            );
         }
     }
 
@@ -474,7 +407,7 @@ mod tests {
         index_it(&s, "emb_hnsw");
         drop(s);
         let r = DocumentStore::open(&path).unwrap();
-        assert!(r.vector_indexes.read().unwrap()["emb_hnsw"].index.is_none());
+        assert!(!r.committed().vector_indexes["emb_hnsw"].is_loaded());
         SqlEngine::new(&r)
             .unwrap()
             .execute("INSERT INTO emb VALUES ('x', '[0.2, 0.9, 0.5, 0.25]')")
@@ -490,22 +423,26 @@ mod tests {
         e.execute("INSERT INTO emb VALUES ('a', '[1,0]'), ('b', 'oops'), ('c', '[1,0,0]'), ('d', '[0,0]'), ('e', '[0,1]')")
             .unwrap();
         let (index, skipped, rows) = s
+            .committed()
             .build_vector_index("emb", "v", HnswParams::default())
             .unwrap();
         assert_eq!((index.len(), skipped, rows), (2, 3, 5));
         assert_eq!(index.dim(), 2);
 
         let err = s
+            .committed()
             .build_vector_index("emb", "id", HnswParams::default())
             .err()
             .unwrap();
         assert!(err.to_string().contains("no vectors"));
         assert!(
-            s.build_vector_index("emb", "nope", HnswParams::default())
+            s.committed()
+                .build_vector_index("emb", "nope", HnswParams::default())
                 .is_err()
         );
         assert!(
-            s.build_vector_index("nope", "v", HnswParams::default())
+            s.committed()
+                .build_vector_index("nope", "v", HnswParams::default())
                 .is_err()
         );
     }
@@ -518,6 +455,7 @@ mod tests {
             .execute("INSERT INTO emb VALUES ('e', '[]'), ('z', '[0,0]'), ('v', '[1,0]')")
             .unwrap();
         let (index, skipped, _) = s
+            .committed()
             .build_vector_index("emb", "v", HnswParams::default())
             .unwrap();
         assert_eq!((index.len(), index.dim(), skipped), (1, 2, 2));
@@ -557,14 +495,21 @@ mod tests {
     fn rollback_restores_the_index_set() {
         let (_dir, _path, mut s) = store_with_table(20);
         index_it(&s, "keep");
-        s.begin_transaction(s.write_session, None).unwrap();
-        s.drop_vector_index("keep");
-        let (index, _, rows) = s
-            .build_vector_index("emb", "v", HnswParams::default())
-            .unwrap();
-        s.put_vector_index("temp".into(), "emb".into(), "v".into(), rows, index);
-        s.rollback_transaction(s.write_session).unwrap();
-        let names: Vec<String> = s.vector_index_list().into_iter().map(|t| t.0).collect();
+        for sql in [
+            "BEGIN",
+            "DROP INDEX keep",
+            "CREATE INDEX temp ON emb USING hnsw (v)",
+            "ROLLBACK",
+        ] {
+            s.execute_sql_mut(sql).unwrap();
+        }
+
+        let names: Vec<String> = s
+            .committed()
+            .vector_index_list()
+            .into_iter()
+            .map(|t| t.0)
+            .collect();
         assert_eq!(names, vec!["keep".to_string()]);
         assert_eq!(nearest(&s, "keep", 3), 3);
     }
@@ -573,10 +518,12 @@ mod tests {
     fn dropping_a_table_removes_its_indexes_only() {
         let (_dir, _path, s) = store_with_table(10);
         index_it(&s, "emb_hnsw");
-        assert!(!s.drop_vector_indexes_for_table("other"));
-        assert!(s.drop_vector_indexes_for_table("emb"));
-        assert!(s.vector_index_list().is_empty());
-        assert!(!s.drop_vector_index("emb_hnsw"));
+        let e = SqlEngine::new(&s).unwrap();
+        e.execute("CREATE TABLE other (x INT)").unwrap();
+        e.execute("DROP TABLE other").unwrap();
+        assert_eq!(s.committed().vector_index_list().len(), 1);
+        e.execute("DROP TABLE emb").unwrap();
+        assert!(s.committed().vector_index_list().is_empty());
     }
 
     #[test]
@@ -589,6 +536,7 @@ mod tests {
         assert!(
             DocumentStore::open(&path)
                 .unwrap()
+                .committed()
                 .vector_index_list()
                 .is_empty()
         );

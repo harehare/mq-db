@@ -245,11 +245,7 @@ impl<'a> SqlEngine<'a> {
                             "blocks" => "blocks",
                             "documents" => "documents",
                             "links" => "links",
-                            other
-                                if self.store.custom_tables.read().unwrap().contains_key(other) =>
-                            {
-                                "custom table"
-                            }
+                            other if self.catalog().tables.contains_key(other) => "custom table",
                             _ => "unknown",
                         }
                     };

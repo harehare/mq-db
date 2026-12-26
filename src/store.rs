@@ -3,7 +3,7 @@ use std::{
     collections::HashSet,
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
-    sync::{Mutex, RwLock, Weak},
+    sync::{Arc, Mutex, RwLock, Weak},
 };
 
 use rustc_hash::FxHashMap;
@@ -25,22 +25,9 @@ pub(crate) struct CustomTableState {
     pub types: Vec<crate::storage::catalog::ColumnType>,
 }
 
-pub(crate) struct TxSnapshot {
-    pub documents: Vec<Document>,
-    pub custom_tables: FxHashMap<String, CustomTableState>,
-    pub views: FxHashMap<String, String>,
-    pub vector_indexes: FxHashMap<String, VectorIndexState>,
-    pub content_hashes: FxHashMap<DocumentId, u64>,
-    /// Session that ran `BEGIN`.
-    pub owner: u64,
-    /// Dead once the only engine of `owner` is gone; `None` if others may continue it.
-    pub owner_alive: Option<Weak<()>>,
-    /// The owner changed something whose catalog flush waits for `COMMIT`.
-    pub flush_pending: bool,
-}
-
 use mq_markdown::Markdown;
 
+mod catalog;
 mod ingest;
 mod merge;
 pub use ingest::DocumentChange;
@@ -48,6 +35,8 @@ pub use merge::{MergeReport, RevertReport};
 pub(crate) mod lazy;
 mod persist;
 mod transaction;
+pub(crate) use catalog::Catalog;
+use transaction::Transaction;
 mod vector_indexes;
 pub(crate) use vector_indexes::VectorIndexState;
 
@@ -108,37 +97,6 @@ use crate::{
         rows::Rows,
     },
 };
-
-/// Writes rows of tables not yet persisted, then builds all catalog entries.
-fn persist_unsaved_table_rows(
-    storage: &mut Storage,
-    custom_tables: &RwLock<FxHashMap<String, CustomTableState>>,
-) -> Result<Vec<CustomTableEntry>, MqdbError> {
-    let mut guard = custom_tables.write().unwrap();
-
-    for state in guard.values_mut() {
-        if state.first_row_page.is_none() && !state.rows.is_empty() {
-            let (first, segments) = storage.write_table_segments(&state.rows, &state.segments)?;
-            state.first_row_page = first;
-            state.last_row_page = first;
-            state.segments = segments;
-        }
-    }
-
-    Ok(guard
-        .iter()
-        .map(|(name, state)| CustomTableEntry {
-            name: name.clone(),
-            columns: state.columns.clone(),
-            first_row_page: state.first_row_page,
-            last_row_page: state.last_row_page,
-            num_rows: state.rows.len() as u32,
-            not_null: state.not_null.clone(),
-            unique: state.unique.clone(),
-            types: state.types.clone(),
-        })
-        .collect())
-}
 
 /// Summary of a [`DocumentStore::reindex_paths`] run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -266,20 +224,17 @@ pub struct DocumentStore {
     /// Set by [`DocumentStore::open_lazy`]: documents with no blocks in
     /// memory are read from here on demand.
     pub(crate) lazy: Option<lazy::LazySource>,
-    /// User tables by name. `RwLock` so DDL works with `&DocumentStore`.
-    pub(crate) custom_tables: RwLock<FxHashMap<String, CustomTableState>>,
-    /// Views: name → `SELECT` text, run on every reference.
-    pub(crate) views: RwLock<FxHashMap<String, String>>,
-    /// Vector (HNSW) indexes over custom-table columns, keyed by index name.
-    pub(crate) vector_indexes: RwLock<FxHashMap<String, VectorIndexState>>,
+    /// The last committed tables, views and vector indexes. Locked only to swap or
+    /// clone the `Arc`, so DDL works with `&DocumentStore`.
+    pub(crate) catalog: RwLock<Arc<Catalog>>,
     /// `ATTACH`ed stores; never persisted.
     pub(crate) attached: RwLock<FxHashMap<DatabaseAlias, DocumentStore>>,
     /// Source content hashes for [`reindex_paths`](DocumentStore::reindex_paths);
     /// a missing entry means "always reindex".
     pub(crate) content_hashes: FxHashMap<DocumentId, u64>,
-    pub(crate) tx_snapshot: Mutex<Option<TxSnapshot>>,
-    /// Serializes DDL/DML with flush or rollback, so a failed flush can't undo
-    /// another thread's commit.
+    pub(crate) transaction: Mutex<Option<Transaction>>,
+    /// Held by a change from reading the version it starts from until its own is
+    /// stored, so none is lost.
     pub(crate) catalog_commit: Mutex<()>,
     /// Fixed session for [`execute_sql_mut`](DocumentStore::execute_sql_mut).
     pub(crate) write_session: u64,
@@ -301,12 +256,10 @@ impl Default for DocumentStore {
             source: None,
             doc_indexes: Vec::new(),
             lazy: None,
-            custom_tables: RwLock::new(FxHashMap::default()),
-            views: RwLock::new(FxHashMap::default()),
-            vector_indexes: RwLock::new(FxHashMap::default()),
+            catalog: RwLock::default(),
             attached: RwLock::new(FxHashMap::default()),
             content_hashes: FxHashMap::default(),
-            tx_snapshot: Mutex::new(None),
+            transaction: Mutex::new(None),
             catalog_commit: Mutex::new(()),
             write_session: DocumentStore::new_session_id(),
             write_roots: None,
@@ -402,29 +355,33 @@ impl DocumentStore {
         rows: Vec<Vec<String>>,
     ) {
         let name = name.into();
-        self.drop_vector_indexes_for_table(&name);
-        self.custom_tables.write().unwrap().insert(
-            name,
-            CustomTableState {
-                columns,
-                rows: rows
-                    .into_iter()
-                    .map(|r| r.into_iter().map(Some).collect::<Vec<_>>())
-                    .collect(),
-                first_row_page: None,
-                last_row_page: None,
-                segments: vec![],
-                not_null: vec![],
-                unique: vec![],
-                types: vec![],
-            },
-        );
+        let state = Arc::new(CustomTableState {
+            columns,
+            rows: rows
+                .into_iter()
+                .map(|r| r.into_iter().map(Some).collect::<Vec<_>>())
+                .collect(),
+            first_row_page: None,
+            last_row_page: None,
+            segments: vec![],
+            not_null: vec![],
+            unique: vec![],
+            types: vec![],
+        });
+        self.edit_in_memory(|c| {
+            c.drop_vector_indexes_of(&name);
+            c.tables.insert(name.clone(), Arc::clone(&state));
+        });
     }
 
     /// Remove a previously registered custom table. Returns `true` if it existed.
     pub fn unregister_table(&mut self, name: &str) -> bool {
-        self.drop_vector_indexes_for_table(name);
-        self.custom_tables.write().unwrap().remove(name).is_some()
+        let existed = self.committed().tables.contains_key(name);
+        self.edit_in_memory(|c| {
+            c.drop_vector_indexes_of(name);
+            c.tables.remove(name);
+        });
+        existed
     }
 
     /// Attach another `.mq-db` store under `alias`, queryable as
@@ -588,18 +545,6 @@ impl DocumentStore {
 
     fn content_hash_pairs(&self) -> Vec<(DocumentId, u64)> {
         self.content_hashes.iter().map(|(k, v)| (*k, *v)).collect()
-    }
-
-    fn views_entries(&self) -> Vec<ViewEntry> {
-        self.views
-            .read()
-            .unwrap()
-            .iter()
-            .map(|(name, sql)| ViewEntry {
-                name: name.clone(),
-                sql: sql.clone(),
-            })
-            .collect()
     }
 }
 

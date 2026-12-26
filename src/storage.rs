@@ -47,34 +47,6 @@ pub(crate) struct RowSegment {
     pub len: u32,
 }
 
-impl RowSegment {
-    /// Drop segments past `rows`; a cut one becomes dirty.
-    pub(crate) fn truncate(segments: &mut Vec<RowSegment>, rows: usize) {
-        let mut covered = 0usize;
-        let mut keep = 0usize;
-
-        for seg in segments.iter_mut() {
-            if covered >= rows {
-                break;
-            }
-
-            let end = covered + seg.len as usize;
-
-            if end > rows {
-                *seg = RowSegment {
-                    first_page: None,
-                    len: (rows - covered) as u32,
-                };
-            }
-
-            covered = end.min(rows);
-            keep += 1;
-        }
-
-        segments.truncate(keep);
-    }
-}
-
 /// Encoded size at which a new row segment is closed.
 const SEGMENT_TARGET_BYTES: usize = 32 * 1024;
 const MAX_SEGMENT_ROWS: usize = 256;

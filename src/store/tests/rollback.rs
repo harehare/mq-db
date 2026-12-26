@@ -1,7 +1,7 @@
 use crate::store::*;
 
 #[test]
-fn failed_append_publish_restores_page_pointers() {
+fn a_failed_append_changes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("store.mq-db");
     let mut store = DocumentStore::new();
@@ -12,84 +12,27 @@ fn failed_append_publish_restores_page_pointers() {
     );
     store.save(&db_path).unwrap();
     let store = DocumentStore::open(&db_path).unwrap();
-    let before = {
-        let g = store.custom_tables.read().unwrap();
-        (g["t"].first_row_page, g["t"].last_row_page)
-    };
-    let segments_before = store.custom_tables.read().unwrap()["t"].segments.clone();
+    let engine = crate::SqlEngine::new(&store).unwrap();
+    let before = store.committed();
+    let with_storage = |f: fn(&mut Storage)| f(store.storage.lock().unwrap().as_mut().unwrap());
 
-    store
-        .storage
-        .lock()
-        .unwrap()
-        .as_mut()
-        .unwrap()
-        .force_publish_failure_for_test();
-    store
-        .custom_tables
-        .write()
-        .unwrap()
-        .get_mut("t")
-        .unwrap()
-        .rows
-        .push(vec![Some("c".to_string())]);
-    assert!(store.append_table_rows_to_storage("t", &[], 0).is_err());
-    store.rollback_appended_rows("t", 1);
-    store
-        .storage
-        .lock()
-        .unwrap()
-        .as_mut()
-        .unwrap()
-        .restore_publish_for_test();
+    with_storage(Storage::force_publish_failure_for_test);
+    assert!(engine.execute("INSERT INTO t VALUES ('c')").is_err());
+    with_storage(Storage::restore_publish_for_test);
 
-    {
-        let g = store.custom_tables.read().unwrap();
-        assert_eq!((g["t"].first_row_page, g["t"].last_row_page), before);
-        assert_eq!(g["t"].segments, segments_before);
-    }
-    store.flush_catalog_to_storage().unwrap();
+    assert!(Arc::ptr_eq(&before, &store.committed()));
+    engine.execute("INSERT INTO t VALUES ('d')").unwrap();
+    drop(engine);
     drop(store);
     let reopened = DocumentStore::open(&db_path).unwrap();
     assert_eq!(
-        reopened.custom_tables.read().unwrap()["t"].rows,
-        [[Some("a".to_string())], [Some("b".to_string())]]
+        reopened.committed().tables["t"].rows,
+        [
+            [Some("a".to_string())],
+            [Some("b".to_string())],
+            [Some("d".to_string())]
+        ]
     );
-}
-
-#[test]
-fn rollback_appended_rows_truncates_the_tail() {
-    let store = DocumentStore::new();
-    store.custom_tables.write().unwrap().insert(
-        "t".to_string(),
-        CustomTableState {
-            columns: vec!["x".to_string()],
-            rows: vec![
-                vec![Some("a".to_string())],
-                vec![Some("b".to_string())],
-                vec![Some("c".to_string())],
-            ]
-            .into(),
-            first_row_page: None,
-            last_row_page: None,
-            segments: vec![],
-            not_null: vec![],
-            unique: vec![],
-            types: vec![],
-        },
-    );
-
-    store.rollback_appended_rows("t", 2);
-
-    let rows = store.custom_tables.read().unwrap()["t"].rows.clone();
-    assert_eq!(rows, [[Some("a".to_string())]]);
-}
-
-#[test]
-fn rollback_appended_rows_ignores_unknown_table_and_zero_count() {
-    let store = DocumentStore::new();
-    store.rollback_appended_rows("missing", 3);
-    store.rollback_appended_rows("missing", 0);
 }
 
 #[test]
@@ -117,7 +60,6 @@ fn a_commit_that_reached_the_log_is_not_rolled_back() {
         matches!(failed.error, MqdbError::CommitUncertain(_)),
         "{failed}"
     );
-    assert_eq!(store.custom_tables.read().unwrap()["t"].rows.len(), 2);
     let lengths =
         || ["s.mq-db", "s.mq-db.wal"].map(|f| std::fs::metadata(dir.path().join(f)).unwrap().len());
     let before = lengths();
@@ -131,7 +73,7 @@ fn a_commit_that_reached_the_log_is_not_rolled_back() {
 
     let reopened = DocumentStore::open(&db).unwrap();
     assert_eq!(
-        reopened.custom_tables.read().unwrap()["t"].rows,
+        reopened.committed().tables["t"].rows,
         [[Some("a".to_string())], [Some("b".to_string())]]
     );
 }
@@ -206,7 +148,7 @@ fn reopening_clears_an_uncertain_commit_and_can_be_retried() {
     assert!(store.reopen_if_uncertain().unwrap());
     store.execute_sql_mut("INSERT INTO t VALUES ('b')").unwrap();
     assert_eq!(
-        store.custom_tables.read().unwrap()["t"].rows,
+        store.committed().tables["t"].rows,
         [[Some("b".to_string())]]
     );
     assert!(
@@ -267,7 +209,7 @@ fn reopening_rewrites_a_commit_whose_sync_failed() {
             "superblock synced"
         );
         assert_eq!(
-            store.custom_tables.read().unwrap()["t"].rows,
+            store.committed().tables["t"].rows,
             [[Some("a".to_string())]]
         );
     }
@@ -311,7 +253,7 @@ fn constraints_survive_reopening_whether_or_not_the_commit_applied() {
         ] {
             assert!(store.execute_sql_mut(sql).is_err(), "{sql}");
         }
-        let tables = store.custom_tables.read().unwrap();
+        let tables = &store.committed().tables;
         assert_eq!(tables.contains_key("u"), applied);
 
         if applied {
@@ -353,7 +295,7 @@ fn a_failed_page_sync_closes_the_store_until_it_is_reopened() {
     drop(store);
     let reopened = DocumentStore::open(&db).unwrap();
     assert_eq!(
-        reopened.custom_tables.read().unwrap()["t"].rows,
+        reopened.committed().tables["t"].rows,
         [[Some("b".to_string())]]
     );
 }

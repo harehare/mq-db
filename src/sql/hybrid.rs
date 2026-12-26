@@ -135,8 +135,9 @@ impl SqlEngine<'_> {
     }
 
     fn has_rows(&self, table: &str) -> bool {
-        let tables = self.store.custom_tables.read().unwrap();
-        tables
+        let catalog = self.catalog();
+        catalog
+            .tables
             .get(&table.to_lowercase())
             .is_some_and(|t| !t.rows.is_empty())
     }

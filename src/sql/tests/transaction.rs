@@ -46,6 +46,111 @@ fn a_change_by_another_session_is_busy_until_the_transaction_ends(#[case] sql: &
 }
 
 #[test]
+fn uncommitted_changes_are_visible_to_their_session_only() {
+    let (dir, path) = empty_store_file();
+    let store = DocumentStore::open(&path).unwrap();
+    let a = SqlEngine::new(&store).unwrap();
+    let b = SqlEngine::new(&store).unwrap();
+    let count = "SELECT count(*) FROM t";
+    a.execute("CREATE TABLE t (x INT, e TEXT)").unwrap();
+    a.execute("INSERT INTO t VALUES (1, '[1,0]')").unwrap();
+
+    a.execute("BEGIN").unwrap();
+    a.execute("INSERT INTO t VALUES (2, '[0,1]')").unwrap();
+    a.execute("CREATE TABLE u (y INT)").unwrap();
+    a.execute("CREATE VIEW v AS SELECT * FROM t").unwrap();
+    a.execute("CREATE INDEX i ON t USING hnsw (e)").unwrap();
+    assert_eq!(column(&a, count), ["2"]);
+    assert_eq!(column(&a, "SELECT count(*) FROM v"), ["2"]);
+    assert_eq!(column(&a, "SHOW INDEXES"), ["i"]);
+
+    let later = SqlEngine::new(&store).unwrap();
+
+    for other in [&b, &later] {
+        assert_eq!(column(other, count), ["1"]);
+        assert!(other.execute("SELECT * FROM u").is_err());
+        assert!(other.execute("SELECT * FROM v").is_err());
+        assert!(column(other, "SHOW INDEXES").is_empty());
+        let nearest = "SELECT x FROM vector_search('t', 'e', '[0,1]', 5)";
+        assert_eq!(column(other, nearest), ["1"]);
+    }
+
+    let copy = dir.path().join("copy.mq-db");
+    store.save(&copy).unwrap();
+    assert_eq!(on_disk_count(&copy, "t"), "1");
+
+    a.execute("COMMIT").unwrap();
+    assert_eq!(column(&b, count), ["2"]);
+    assert_eq!(column(&b, "SELECT count(*) FROM v"), ["2"]);
+    assert_eq!(column(&b, "SHOW INDEXES"), ["i"]);
+}
+
+#[test]
+fn a_statement_reads_one_version_while_another_session_commits() {
+    let store = DocumentStore::new();
+    let setup = SqlEngine::new(&store).unwrap();
+
+    for t in ["a", "b"] {
+        setup.execute(&format!("CREATE TABLE {t} (n INT)")).unwrap();
+        setup
+            .execute(&format!("INSERT INTO {t} VALUES (0)"))
+            .unwrap();
+    }
+
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let start = std::sync::Barrier::new(2);
+
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let writer = SqlEngine::new(&store).unwrap();
+            start.wait();
+
+            for _ in 0..500 {
+                for sql in [
+                    "BEGIN",
+                    "UPDATE a SET n = n + 1",
+                    "UPDATE b SET n = n + 1",
+                    "COMMIT",
+                ] {
+                    writer.execute(sql).unwrap();
+                }
+            }
+
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+
+        let reader = SqlEngine::new(&store).unwrap();
+        start.wait();
+
+        while !done.load(std::sync::atomic::Ordering::Relaxed) {
+            let gap = column(&reader, "SELECT (SELECT n FROM a) - (SELECT n FROM b)");
+            assert_eq!(gap, ["0"]);
+        }
+    });
+
+    assert_eq!(column(&setup, "SELECT n FROM b"), ["500"]);
+}
+
+#[test]
+fn write_back_subqueries_see_their_own_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let md = dir.path().join("a.md");
+    std::fs::write(&md, "# One\n\ntext\n").unwrap();
+    let mut store = DocumentStore::new();
+    store.add_file(&md).unwrap();
+    store.execute_sql_mut("BEGIN").unwrap();
+    store.execute_sql_mut("CREATE TABLE pick (c TEXT)").unwrap();
+    store
+        .execute_sql_mut("INSERT INTO pick VALUES ('One')")
+        .unwrap();
+    store
+        .execute_sql_mut("UPDATE blocks SET content = 'Two' WHERE content IN (SELECT c FROM pick)")
+        .unwrap();
+    store.execute_sql_mut("COMMIT").unwrap();
+    assert_eq!(std::fs::read_to_string(&md).unwrap(), "# Two\n\ntext\n");
+}
+
+#[test]
 fn only_the_session_that_began_a_transaction_can_end_it() {
     let store = DocumentStore::new();
     let a = SqlEngine::new(&store).unwrap();
@@ -241,7 +346,11 @@ fn test_sql_update_delete_roll_back_with_transaction() {
     engine
         .execute("UPDATE p SET name = 'zz' WHERE id = 2")
         .unwrap();
-    assert_eq!(names(&store), vec!["zz", "cy"]);
+    assert_eq!(
+        column(&engine, "SELECT name FROM p ORDER BY id"),
+        ["zz", "cy"]
+    );
+    assert_eq!(names(&store), vec!["ann", "bob", "cy"]);
     engine.execute("ROLLBACK").unwrap();
     assert_eq!(names(&store), vec!["ann", "bob", "cy"]);
 }

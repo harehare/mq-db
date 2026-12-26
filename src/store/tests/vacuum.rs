@@ -197,7 +197,7 @@ fn save_rejects_targeting_its_own_open_backing_file() {
     // The original handle must still be able to commit.
     opened.execute_sql_mut("CREATE TABLE t (x TEXT)").unwrap();
     let reloaded = DocumentStore::load(&db_path).unwrap();
-    assert!(reloaded.custom_tables.read().unwrap().contains_key("t"));
+    assert!(reloaded.committed().tables.contains_key("t"));
 }
 
 #[test]

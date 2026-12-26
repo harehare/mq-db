@@ -12,13 +12,13 @@ use super::plan::expr_str_val;
 use super::rows::{ColumnNeeds, QUERY_COLUMNS, QUERY_NEEDS, ReferencedColumns};
 use crate::indexes::{DocumentIndex, TokenizerKind};
 use crate::stats;
-use crate::store::DatabaseAlias;
 use crate::store::lazy::DocView;
+use crate::store::{Catalog, DatabaseAlias};
 use crate::{DocumentStore, MqdbError};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sqlparser::ast::{ObjectType, Statement};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, MutexGuard};
 
 /// Restores the query tokenizer on drop, so a nested engine (e.g.
 /// `read_markdown()`'s scratch store) doesn't leak its own to the outer query.
@@ -58,6 +58,15 @@ impl Drop for QueryColumnsScope {
     }
 }
 
+/// Lets go of the statement's version on drop.
+struct PinScope<'e>(&'e std::cell::RefCell<Option<Arc<Catalog>>>);
+
+impl Drop for PinScope<'_> {
+    fn drop(&mut self) {
+        self.0.take();
+    }
+}
+
 /// SQL engine over a [`DocumentStore`]; secondary indexes are built once.
 pub struct SqlEngine<'a> {
     pub(super) store: &'a DocumentStore,
@@ -81,6 +90,8 @@ pub struct SqlEngine<'a> {
     /// Set by [`Self::new`], whose session ends with the engine. Not a `Drop` impl,
     /// which would extend every caller's borrow of the store.
     pub(super) alive: Option<Arc<()>>,
+    /// The version the running statement reads throughout.
+    pinned: std::cell::RefCell<Option<Arc<Catalog>>>,
     deny_files: bool,
     pub(super) limits: Option<QueryLimits>,
     pub(super) cancel: Option<Arc<AtomicBool>>,
@@ -101,7 +112,6 @@ impl<'a> SqlEngine<'a> {
     /// engine can be continued or rolled back by a later one. While it is open,
     /// changes by other sessions fail with [`MqdbError::Busy`].
     pub fn with_session(store: &'a DocumentStore, session_id: u64) -> Result<Self, MqdbError> {
-        store.try_reap_abandoned();
         let indexes = store
             .documents()
             .iter()
@@ -130,6 +140,7 @@ impl<'a> SqlEngine<'a> {
             read_docs: Default::default(),
             session_id,
             alive: None,
+            pinned: Default::default(),
             deny_files: false,
             limits: None,
             cancel: None,
@@ -194,6 +205,28 @@ impl<'a> SqlEngine<'a> {
         }
     }
 
+    /// The tables, views and vector indexes the statement reads.
+    pub(super) fn catalog(&self) -> Arc<Catalog> {
+        let pinned = self.pinned.borrow().clone();
+        pinned.unwrap_or_else(|| self.store.catalog_for(self.session_id))
+    }
+
+    /// Starts a change: keeps other writers out while the guard lives, and returns
+    /// the version to change and pass to [`DocumentStore::store_catalog`]. The rest
+    /// of the statement reads the version it was copied from.
+    pub(super) fn start_change(&self) -> Result<(MutexGuard<'a, ()>, Catalog), MqdbError> {
+        let guard = self.store.lock_catalog(self.session_id)?;
+        let current = self.store.catalog_for(self.session_id);
+        let next = Catalog::clone(&current);
+
+        *self.pinned.borrow_mut() = Some(current);
+        Ok((guard, next))
+    }
+
+    pub(super) fn store_change(&self, next: Catalog) -> Result<(), MqdbError> {
+        self.store.store_catalog(self.session_id, next)
+    }
+
     /// Execute a SQL statement against the store.
     pub fn execute(&self, sql: &str) -> Result<QueryOutput, MqdbError> {
         self.execute_parsed(&ParsedStatement::parse(sql)?)
@@ -201,6 +234,14 @@ impl<'a> SqlEngine<'a> {
 
     /// [`execute`](Self::execute) for an already parsed statement.
     pub fn execute_parsed(&self, parsed: &ParsedStatement) -> Result<QueryOutput, MqdbError> {
+        // A statement run by another one shares its version.
+        let outermost = self.pinned.borrow().is_none();
+
+        if outermost {
+            *self.pinned.borrow_mut() = Some(self.store.catalog_for(self.session_id));
+        }
+
+        let _pin = outermost.then_some(PinScope(&self.pinned));
         self.read_docs.borrow_mut().clear();
         let _commit_scope = CommitScope::enter();
         let _cancel_scope = self

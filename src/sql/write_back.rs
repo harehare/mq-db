@@ -106,7 +106,8 @@ fn collect_matched_edits(
         )));
     }
 
-    let engine = SqlEngine::new(store)?;
+    // Subqueries see what the transaction changed.
+    let engine = SqlEngine::with_session(store, store.write_session)?;
     let columns = engine.schema(&target.relation);
 
     for expr in selection.into_iter().chain(set_value) {

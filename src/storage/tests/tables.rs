@@ -132,40 +132,6 @@ fn table_segments_rewrite_only_what_changed() {
 }
 
 #[test]
-fn segment_truncate_marks_cut_segment_dirty() {
-    let mut segs = vec![
-        RowSegment {
-            first_page: Some(PageId::new(3)),
-            len: 4,
-        },
-        RowSegment {
-            first_page: Some(PageId::new(9)),
-            len: 4,
-        },
-        RowSegment {
-            first_page: Some(PageId::new(12)),
-            len: 4,
-        },
-    ];
-    RowSegment::truncate(&mut segs, 6);
-    assert_eq!(
-        segs,
-        vec![
-            RowSegment {
-                first_page: Some(PageId::new(3)),
-                len: 4
-            },
-            RowSegment {
-                first_page: None,
-                len: 2
-            },
-        ]
-    );
-    RowSegment::truncate(&mut segs, 0);
-    assert!(segs.is_empty());
-}
-
-#[test]
 fn sql_dml_on_segmented_table_round_trips() {
     let path = test_file_path("segmented-dml");
     cleanup(&path);

@@ -12,14 +12,14 @@ use super::upsert::{self, Fate, Merged, OnClash};
 use super::value::Value;
 use super::wildcard::Wildcard;
 use crate::MqdbError;
-use crate::storage::RowSegment;
 use crate::storage::catalog::ColumnType;
 use crate::storage::rows::Rows;
-use crate::store::CustomTableState;
+use crate::store::{Catalog, CustomTableState};
 use sqlparser::ast::{
     ColumnDef, ColumnOption, CreateTable, CreateView, Expr, IndexColumn, Insert, ObjectName, Query,
     SelectItem, SetExpr, SqliteOnConflict, TableConstraint, TableFactor, TableObject,
 };
+use std::sync::Arc;
 
 /// Table name for DDL/DML targets, which must be unqualified; writes
 /// through an ATTACHed database's `<alias>.<table>` are not supported.
@@ -174,8 +174,8 @@ impl<'a> SqlEngine<'a> {
         }
 
         let table = ident_value(&name.0[0]).to_lowercase();
-        let tables = self.store.custom_tables.read().unwrap();
-        let Some(state) = tables.get(&table) else {
+        let catalog = self.catalog();
+        let Some(state) = catalog.tables.get(&table) else {
             return unknown;
         };
         let type_at = |i: usize| state.types.get(i).copied().unwrap_or_default();
@@ -288,9 +288,9 @@ impl<'a> SqlEngine<'a> {
             });
         }
 
-        let guard = self.store.custom_tables.read().unwrap();
+        let catalog = self.catalog();
 
-        if let Some(state) = guard.get(table_name) {
+        if let Some(state) = catalog.tables.get(table_name) {
             let rows = state
                 .columns
                 .iter()
@@ -310,10 +310,8 @@ impl<'a> SqlEngine<'a> {
             });
         }
 
-        drop(guard);
-
-        if let Some(sql_text) = self.store.views.read().unwrap().get(table_name).cloned() {
-            let out = self.exec_view_query(table_name, &sql_text)?;
+        if let Some(sql_text) = catalog.views.get(table_name) {
+            let out = self.exec_view_query(table_name, sql_text)?;
             let rows = out
                 .columns
                 .iter()
@@ -334,15 +332,12 @@ impl<'a> SqlEngine<'a> {
             vec!["documents".to_string(), "built-in".to_string()],
             vec!["links".to_string(), "built-in".to_string()],
         ];
-        let guard = self.store.custom_tables.read().unwrap();
-        let mut custom: Vec<String> = guard.keys().cloned().collect();
-        drop(guard);
+        let catalog = self.catalog();
+        let mut custom: Vec<String> = catalog.tables.keys().cloned().collect();
         custom.sort();
         rows.extend(custom.into_iter().map(|n| vec![n, "custom".to_string()]));
 
-        let guard = self.store.views.read().unwrap();
-        let mut views: Vec<String> = guard.keys().cloned().collect();
-        drop(guard);
+        let mut views: Vec<String> = catalog.views.keys().cloned().collect();
         views.sort();
         rows.extend(views.into_iter().map(|n| vec![n, "view".to_string()]));
 
@@ -362,21 +357,17 @@ impl<'a> SqlEngine<'a> {
         }
 
         // Guard the cross-kind check too, or a concurrent CREATE VIEW can slip in.
-        let _catalog_guard = self.store.lock_catalog(self.session_id)?;
+        let (_guard, mut next) = self.start_change()?;
 
-        if self.store.views.read().unwrap().contains_key(&table_name) {
+        if next.views.contains_key(&table_name) {
             return Err(MqdbError::SqlExec(format!(
                 "'{table_name}' is already defined as a view"
             )));
         }
 
         if let Some(query) = &ct.query {
-            let already_exists = self
-                .store
-                .custom_tables
-                .read()
-                .unwrap()
-                .contains_key(&table_name);
+            let already_exists = next.tables.contains_key(&table_name);
+
             if already_exists && !ct.or_replace {
                 if ct.if_not_exists {
                     return Ok(QueryOutput {
@@ -405,10 +396,10 @@ impl<'a> SqlEngine<'a> {
                 })
                 .collect();
             limits::commit_point()?;
-            let indexes = self.store.take_vector_indexes_for_table(&table_name);
-            let previous = self.store.custom_tables.write().unwrap().insert(
-                table_name.clone(),
-                CustomTableState {
+            next.drop_vector_indexes_of(&table_name);
+            next.tables.insert(
+                table_name,
+                Arc::new(CustomTableState {
                     rows: rows.into(),
                     columns: result.columns,
                     first_row_page: None,
@@ -417,23 +408,9 @@ impl<'a> SqlEngine<'a> {
                     not_null: vec![],
                     unique: vec![],
                     types,
-                },
+                }),
             );
-            if let Err(err) = self.store.flush_catalog_for(self.session_id) {
-                let mut tables = self.store.custom_tables.write().unwrap();
-
-                match previous {
-                    Some(previous_state) => {
-                        tables.insert(table_name, previous_state);
-                    }
-                    None => {
-                        tables.remove(&table_name);
-                    }
-                }
-                self.store.restore_vector_indexes(indexes);
-
-                return Err(err);
-            }
+            self.store_change(next)?;
 
             return Ok(QueryOutput {
                 columns: vec!["rows".to_string()],
@@ -449,13 +426,7 @@ impl<'a> SqlEngine<'a> {
             ));
         }
 
-        let already_exists = self
-            .store
-            .custom_tables
-            .read()
-            .unwrap()
-            .contains_key(&table_name);
-        if already_exists {
+        if next.tables.contains_key(&table_name) {
             if ct.if_not_exists {
                 return Ok(QueryOutput {
                     columns: vec!["result".to_string()],
@@ -471,9 +442,9 @@ impl<'a> SqlEngine<'a> {
         let types = declared_types(&ct.columns);
         let (not_null, unique) = table_constraints(&columns, &ct.columns, &ct.constraints);
         limits::commit_point()?;
-        self.store.custom_tables.write().unwrap().insert(
-            table_name.clone(),
-            CustomTableState {
+        next.tables.insert(
+            table_name,
+            Arc::new(CustomTableState {
                 columns,
                 rows: Rows::default(),
                 first_row_page: None,
@@ -482,16 +453,9 @@ impl<'a> SqlEngine<'a> {
                 not_null,
                 unique,
                 types,
-            },
+            }),
         );
-        if let Err(err) = self.store.flush_catalog_for(self.session_id) {
-            self.store
-                .custom_tables
-                .write()
-                .unwrap()
-                .remove(&table_name);
-            return Err(err);
-        }
+        self.store_change(next)?;
 
         Ok(QueryOutput {
             columns: vec!["result".to_string()],
@@ -509,20 +473,15 @@ impl<'a> SqlEngine<'a> {
         }
 
         // Guard the cross-kind check too, or a concurrent CREATE TABLE can slip in.
-        let _catalog_guard = self.store.lock_catalog(self.session_id)?;
-        if self
-            .store
-            .custom_tables
-            .read()
-            .unwrap()
-            .contains_key(&view_name)
-        {
+        let (_guard, mut next) = self.start_change()?;
+
+        if next.tables.contains_key(&view_name) {
             return Err(MqdbError::SqlExec(format!(
                 "'{view_name}' is already defined as a table"
             )));
         }
 
-        let already_exists = self.store.views.read().unwrap().contains_key(&view_name);
+        let already_exists = next.views.contains_key(&view_name);
 
         if already_exists && !cv.or_replace {
             if cv.if_not_exists {
@@ -570,26 +529,8 @@ impl<'a> SqlEngine<'a> {
         }
 
         limits::commit_point()?;
-        let previous = self
-            .store
-            .views
-            .write()
-            .unwrap()
-            .insert(view_name.clone(), sql_text);
-        if let Err(err) = self.store.flush_catalog_for(self.session_id) {
-            let mut views = self.store.views.write().unwrap();
-
-            match previous {
-                Some(previous_sql) => {
-                    views.insert(view_name, previous_sql);
-                }
-                None => {
-                    views.remove(&view_name);
-                }
-            }
-
-            return Err(err);
-        }
+        next.views.insert(view_name, sql_text);
+        self.store_change(next)?;
 
         Ok(QueryOutput {
             columns: vec!["result".to_string()],
@@ -616,44 +557,28 @@ impl<'a> SqlEngine<'a> {
             view_names.push(view_name);
         }
 
-        // Serialize mutate+flush+rollback against other catalog writers.
-        let _catalog_guard = self.store.lock_catalog(self.session_id)?;
+        let (_guard, mut next) = self.start_change()?;
 
         limits::commit_point()?;
-        let mut removed = Vec::new();
-        let dropped = {
-            let mut guard = self.store.views.write().unwrap();
-            // Validate all targets first to avoid partial drops.
-            if !if_exists {
-                for view_name in &view_names {
-                    if !guard.contains_key(view_name) {
-                        return Err(MqdbError::SqlExec(format!(
-                            "view '{view_name}' does not exist"
-                        )));
-                    }
-                }
-            }
 
-            let mut dropped = 0usize;
-
-            for view_name in view_names {
-                if let Some(sql) = guard.remove(&view_name) {
-                    removed.push((view_name, sql));
-                    dropped += 1;
-                }
-            }
-
-            dropped
-        };
-        if let Err(err) = self.store.flush_catalog_for(self.session_id) {
-            let mut guard = self.store.views.write().unwrap();
-
-            for (name, sql) in removed {
-                guard.insert(name, sql);
-            }
-
-            return Err(err);
+        // All targets first, to avoid partial drops.
+        if !if_exists
+            && let Some(missing) = view_names.iter().find(|n| !next.views.contains_key(*n))
+        {
+            return Err(MqdbError::SqlExec(format!(
+                "view '{missing}' does not exist"
+            )));
         }
+
+        let mut dropped = 0usize;
+
+        for name in &view_names {
+            if next.views.remove(name).is_some() {
+                dropped += 1;
+            }
+        }
+
+        self.store_change(next)?;
 
         Ok(QueryOutput {
             columns: vec!["result".to_string()],
@@ -671,26 +596,25 @@ impl<'a> SqlEngine<'a> {
             .source
             .as_ref()
             .ok_or_else(|| MqdbError::SqlExec("INSERT requires VALUES or SELECT".into()))?;
+        let (_guard, next) = self.start_change()?;
         let values_out = self.exec_query(source)?;
-
-        // Serialize mutate+flush+rollback against other catalog writers.
-        let _catalog_guard = self.store.lock_catalog(self.session_id)?;
+        let state = Arc::clone(next.table(&table_name)?);
+        let CustomTableState {
+            columns,
+            unique,
+            types,
+            ..
+        } = state.as_ref();
 
         let col_indices: Option<Vec<usize>> = if ins.columns.is_empty() {
             None // positional
         } else {
-            let guard = self.store.custom_tables.read().unwrap();
-            let table_cols = guard
-                .get(&table_name)
-                .map(|state| state.columns.clone())
-                .ok_or_else(|| MqdbError::SqlExec(format!("unknown table: {table_name}")))?;
-            drop(guard);
             let indices: Result<Vec<usize>, _> = ins
                 .columns
                 .iter()
                 .map(|col_name| {
                     let name = col_name.0.last().map(ident_value).unwrap_or("");
-                    table_cols
+                    columns
                         .iter()
                         .position(|c| c.eq_ignore_ascii_case(name))
                         .ok_or_else(|| MqdbError::SqlExec(format!("unknown column '{name}'")))
@@ -699,76 +623,112 @@ impl<'a> SqlEngine<'a> {
             Some(indices?)
         };
 
-        let (clash, columns, unique, types) = {
-            let guard = self.store.custom_tables.read().unwrap();
-            let state = guard
-                .get(&table_name)
-                .ok_or_else(|| MqdbError::SqlExec(format!("unknown table: {table_name}")))?;
-            let clash = OnClash::of(ins, &table_name, &state.columns, &state.unique)?;
-            (
-                clash,
-                state.columns.clone(),
-                state.unique.clone(),
-                state.types.clone(),
-            )
-        };
+        let clash = OnClash::of(ins, &table_name, columns, unique)?;
         // Checked before anything is written.
         if let Some(items) = &ins.returning {
-            upsert::returning(items, &table_name, &columns, &types, &[])?;
+            upsert::returning(items, &table_name, columns, types, &[])?;
         }
 
-        let (new_rows, first_new_row) = {
-            let mut guard = self.store.custom_tables.write().unwrap();
-            let state = guard
-                .get_mut(&table_name)
-                .ok_or_else(|| MqdbError::SqlExec(format!("unknown table: {table_name}")))?;
-            let ncols = state.columns.len();
+        let ncols = state.columns.len();
 
-            let mut new_rows = Vec::with_capacity(values_out.rows.len());
+        let mut new_rows = Vec::with_capacity(values_out.rows.len());
 
-            for src_row in &values_out.rows {
+        for src_row in &values_out.rows {
+            if limits::stop() {
+                limits::check()?;
+            }
+
+            let mut row: Vec<Cell> = vec![None; ncols];
+
+            match &col_indices {
+                None => {
+                    if src_row.len() != ncols {
+                        return Err(MqdbError::SqlExec(format!(
+                            "expected {ncols} columns, got {}",
+                            src_row.len()
+                        )));
+                    }
+
+                    row = src_row
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| typed_cell(v, types.get(i).copied().unwrap_or_default()))
+                        .collect();
+                }
+                Some(idx_map) => {
+                    for (dst_idx, &src_idx) in idx_map.iter().enumerate() {
+                        if let Some(v) = src_row.get(dst_idx) {
+                            let ty = types.get(src_idx).copied().unwrap_or_default();
+                            row[src_idx] = typed_cell(v, ty);
+                        }
+                    }
+                }
+            }
+
+            new_rows.push(row);
+        }
+
+        // SQLite's OR IGNORE also skips these; ON CONFLICT DO NOTHING does not.
+        if matches!(ins.or, Some(SqliteOnConflict::Ignore)) || ins.ignore {
+            new_rows.retain(|row| {
+                !state
+                    .not_null
+                    .iter()
+                    .any(|&idx| cell_is_missing(row.get(idx)))
+            });
+        }
+
+        for row in &new_rows {
+            if limits::stop() {
+                limits::check()?;
+            }
+
+            for &idx in &state.not_null {
+                if cell_is_missing(row.get(idx)) {
+                    return Err(MqdbError::SqlExec(format!(
+                        "NOT NULL constraint failed: {}.{}",
+                        table_name, state.columns[idx]
+                    )));
+                }
+            }
+        }
+
+        if !matches!(clash, OnClash::Fail) {
+            let merged = upsert::merge(
+                &table_name,
+                columns,
+                types,
+                unique,
+                &state.rows,
+                new_rows,
+                &clash,
+            )?;
+            let output = match &ins.returning {
+                Some(items) => {
+                    upsert::returning(items, &table_name, columns, types, &merged.written)?
+                }
+                None => upsert::affected(merged.written.len()),
+            };
+            self.store_merged(next, &table_name, merged)?;
+            return Ok(output);
+        }
+
+        for group in &state.unique {
+            // NULLs are distinct from each other, so a key holding one never clashes.
+            let key = |row: &[Cell]| -> Option<Vec<Cell>> {
+                let key: Vec<Cell> = group.iter().map(|&i| row[i].clone()).collect();
+                (!key.iter().any(|c| c.is_none())).then_some(key)
+            };
+            let mut seen = std::collections::HashSet::with_capacity(state.rows.len());
+
+            for row in state.rows.iter() {
                 if limits::stop() {
                     limits::check()?;
                 }
 
-                let mut row: Vec<Cell> = vec![None; ncols];
-
-                match &col_indices {
-                    None => {
-                        if src_row.len() != ncols {
-                            return Err(MqdbError::SqlExec(format!(
-                                "expected {ncols} columns, got {}",
-                                src_row.len()
-                            )));
-                        }
-
-                        row = src_row
-                            .iter()
-                            .enumerate()
-                            .map(|(i, v)| typed_cell(v, types.get(i).copied().unwrap_or_default()))
-                            .collect();
-                    }
-                    Some(idx_map) => {
-                        for (dst_idx, &src_idx) in idx_map.iter().enumerate() {
-                            if let Some(v) = src_row.get(dst_idx) {
-                                let ty = types.get(src_idx).copied().unwrap_or_default();
-                                row[src_idx] = typed_cell(v, ty);
-                            }
-                        }
-                    }
+                if let Some(k) = key(row) {
+                    seen.insert(k);
                 }
-
-                new_rows.push(row);
-            }
-
-            // SQLite's OR IGNORE also skips these; ON CONFLICT DO NOTHING does not.
-            if matches!(ins.or, Some(SqliteOnConflict::Ignore)) || ins.ignore {
-                new_rows.retain(|row| {
-                    !state
-                        .not_null
-                        .iter()
-                        .any(|&idx| cell_is_missing(row.get(idx)))
-                });
             }
 
             for row in &new_rows {
@@ -776,147 +736,72 @@ impl<'a> SqlEngine<'a> {
                     limits::check()?;
                 }
 
-                for &idx in &state.not_null {
-                    if cell_is_missing(row.get(idx)) {
-                        return Err(MqdbError::SqlExec(format!(
-                            "NOT NULL constraint failed: {}.{}",
-                            table_name, state.columns[idx]
-                        )));
-                    }
+                if let Some(k) = key(row)
+                    && !seen.insert(k)
+                {
+                    let cols: Vec<&str> =
+                        group.iter().map(|&i| state.columns[i].as_str()).collect();
+                    return Err(MqdbError::SqlExec(format!(
+                        "UNIQUE constraint failed: {}.{}",
+                        table_name,
+                        cols.join(", ")
+                    )));
                 }
             }
+        }
 
-            if !matches!(clash, OnClash::Fail) {
-                let old_rows = state.rows.clone();
-                let segments = state.segments.clone();
-                drop(guard);
-                let merged = upsert::merge(
-                    &table_name,
-                    &columns,
-                    &types,
-                    &unique,
-                    &old_rows,
-                    new_rows,
-                    &clash,
-                )?;
-                let output = match &ins.returning {
-                    Some(items) => {
-                        upsert::returning(items, &table_name, &columns, &types, &merged.written)?
-                    }
-                    None => upsert::affected(merged.written.len()),
-                };
-                self.store_merged(&table_name, merged, old_rows.len(), &segments)?;
-                return Ok(output);
-            }
-
-            for group in &state.unique {
-                // NULLs are distinct from each other, so a key holding one never clashes.
-                let key = |row: &[Cell]| -> Option<Vec<Cell>> {
-                    let key: Vec<Cell> = group.iter().map(|&i| row[i].clone()).collect();
-                    (!key.iter().any(|c| c.is_none())).then_some(key)
-                };
-                let mut seen = std::collections::HashSet::with_capacity(state.rows.len());
-
-                for row in state.rows.iter() {
-                    if limits::stop() {
-                        limits::check()?;
-                    }
-
-                    if let Some(k) = key(row) {
-                        seen.insert(k);
-                    }
-                }
-
-                for row in &new_rows {
-                    if limits::stop() {
-                        limits::check()?;
-                    }
-
-                    if let Some(k) = key(row)
-                        && !seen.insert(k)
-                    {
-                        let cols: Vec<&str> =
-                            group.iter().map(|&i| state.columns[i].as_str()).collect();
-                        return Err(MqdbError::SqlExec(format!(
-                            "UNIQUE constraint failed: {}.{}",
-                            table_name,
-                            cols.join(", ")
-                        )));
-                    }
-                }
-            }
-
-            limits::commit_point()?;
-            let first_new_row = state.rows.len();
-            state.rows.extend(new_rows.iter().cloned());
-            (new_rows, first_new_row)
-        }; // write lock released before flush
+        limits::commit_point()?;
         let output = match &ins.returning {
-            Some(items) => upsert::returning(items, &table_name, &columns, &types, &new_rows)?,
+            Some(items) => upsert::returning(items, &table_name, columns, types, &new_rows)?,
             None => upsert::affected(new_rows.len()),
         };
-        self.persist_appended(&table_name, first_new_row, &new_rows)?;
+        self.append_rows(next, &table_name, new_rows)?;
 
         Ok(output)
     }
 
-    /// Persists rows just appended to `table_name`, undoing them on failure.
-    fn persist_appended(
+    /// Stores `next` with `new_rows` added to the table.
+    fn append_rows(
         &self,
+        mut next: Catalog,
         table_name: &str,
-        first_new_row: usize,
-        new_rows: &[Vec<Cell>],
+        new_rows: impl IntoIterator<Item = impl Into<Arc<Vec<Cell>>>>,
     ) -> Result<(), MqdbError> {
-        if new_rows.is_empty() {
+        let state = next.table_mut(table_name)?;
+        let first_new_row = state.rows.len();
+        state.rows.extend(new_rows);
+
+        if state.rows.len() == first_new_row {
             return Ok(());
         }
 
-        let indexes = self.store.stored_vector_indexes_for_table(table_name);
         // Appended rows only add to what an index describes.
         self.store
-            .extend_vector_indexes(table_name, first_new_row, new_rows);
-
-        if let Err(err) =
-            self.store
-                .append_table_rows_to_storage(table_name, new_rows, self.session_id)
-        {
-            self.store
-                .rollback_appended_rows(table_name, new_rows.len());
-            // The indexes already include the rows that were just rolled back.
-            self.store.drop_vector_indexes_for_table(table_name);
-            self.store.restore_vector_indexes(indexes);
-            return Err(err);
-        }
-
-        Ok(())
+            .extend_vector_indexes(&mut next, table_name, first_new_row);
+        self.store_change(next)
     }
 
-    /// Writes the outcome of a conflict clause; the caller holds `catalog_commit`.
+    /// Stores the outcome of a conflict clause.
     fn store_merged(
         &self,
+        next: Catalog,
         table_name: &str,
         merged: Merged,
-        old_len: usize,
-        segments: &[RowSegment],
     ) -> Result<(), MqdbError> {
+        let state = Arc::clone(next.table(table_name)?);
+
         if merged.fates.iter().any(|f| *f != Fate::Same) {
-            let segments = surviving_segments(segments, &merged.fates);
-            return self.replace_rows(table_name, merged.rows, segments);
+            let segments = surviving_segments(&state.segments, &merged.fates);
+            return self.replace_rows(next, table_name, merged.rows, segments);
         }
 
-        let new_rows: Vec<Vec<Cell>> = (old_len..merged.rows.len())
-            .map(|i| Vec::clone(&merged.rows[i]))
-            .collect();
-        {
-            let mut guard = self.store.custom_tables.write().unwrap();
-            let state = guard
-                .get_mut(table_name)
-                .ok_or_else(|| MqdbError::SqlExec(format!("unknown table: {table_name}")))?;
-            check_constraints(table_name, state, &merged.rows)?;
-            limits::commit_point()?;
-            state.rows.extend(new_rows.iter().cloned());
-        }
-        self.persist_appended(table_name, old_len, &new_rows)
+        check_constraints(table_name, &state, &merged.rows)?;
+        limits::commit_point()?;
+        self.append_rows(
+            next,
+            table_name,
+            merged.rows.iter().skip(state.rows.len()).cloned(),
+        )
     }
 
     pub(super) fn exec_drop_tables(
@@ -938,50 +823,29 @@ impl<'a> SqlEngine<'a> {
             table_names.push(table_name);
         }
 
-        // Serialize mutate+flush+rollback against other catalog writers.
-        let _catalog_guard = self.store.lock_catalog(self.session_id)?;
+        let (_guard, mut next) = self.start_change()?;
 
         limits::commit_point()?;
-        let mut removed = Vec::new();
-        let dropped = {
-            let mut guard = self.store.custom_tables.write().unwrap();
-            // Validate all targets first to avoid partial drops.
-            if !if_exists {
-                for table_name in &table_names {
-                    if !guard.contains_key(table_name) {
-                        return Err(MqdbError::SqlExec(format!(
-                            "table '{table_name}' does not exist"
-                        )));
-                    }
-                }
-            }
 
-            let mut dropped = 0usize;
-
-            for table_name in table_names {
-                if let Some(state) = guard.remove(&table_name) {
-                    removed.push((table_name, state));
-                    dropped += 1;
-                }
-            }
-
-            dropped
-        }; // write lock released before flush
-        let indexes: Vec<_> = removed
-            .iter()
-            .flat_map(|(name, _)| self.store.take_vector_indexes_for_table(name))
-            .collect();
-
-        if let Err(err) = self.store.flush_catalog_for(self.session_id) {
-            let mut guard = self.store.custom_tables.write().unwrap();
-
-            for (name, state) in removed {
-                guard.insert(name, state);
-            }
-            self.store.restore_vector_indexes(indexes);
-
-            return Err(err);
+        // All targets first, to avoid partial drops.
+        if !if_exists
+            && let Some(missing) = table_names.iter().find(|n| !next.tables.contains_key(*n))
+        {
+            return Err(MqdbError::SqlExec(format!(
+                "table '{missing}' does not exist"
+            )));
         }
+
+        let mut dropped = 0usize;
+
+        for name in &table_names {
+            if next.tables.remove(name).is_some() {
+                next.drop_vector_indexes_of(name);
+                dropped += 1;
+            }
+        }
+
+        self.store_change(next)?;
 
         Ok(QueryOutput {
             columns: vec!["result".to_string()],
