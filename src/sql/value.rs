@@ -265,7 +265,8 @@ fn exact_int(f: f64) -> Option<i64> {
     (f.fract() == 0.0 && f >= i64::MIN as f64 && f < i64::MAX as f64).then_some(f as i64)
 }
 
-/// Hash key matching [`Value::sql_eq`]; `NULL` has none, as it equals nothing.
+/// Hash key for [`Value::sql_eq`]: equal values share one, and unequal ones may,
+/// so a match must be confirmed. `NULL` has none, as it equals nothing.
 #[derive(PartialEq, Eq, Hash)]
 pub(super) enum JoinKey {
     Str(String),
@@ -277,13 +278,13 @@ pub(super) enum JoinKey {
 pub(super) fn value_join_key(v: &Value) -> Option<JoinKey> {
     match v {
         Value::Str(s) => Some(match canonical_int(s) {
-            Some(i) => JoinKey::Int(i),
+            Some(i) => float_join_key(i as f64),
             None => match canonical_float(s) {
                 Some(f) => float_join_key(f),
                 None => JoinKey::Str(s.to_string()),
             },
         }),
-        Value::Int(i) => Some(JoinKey::Int(*i)),
+        Value::Int(i) => Some(float_join_key(*i as f64)),
         Value::Bool(b) => Some(JoinKey::Bool(*b)),
         Value::Null => None,                   // NULL matches nothing
         Value::Float(f) if f.is_nan() => None, // NaN matches nothing
@@ -291,7 +292,6 @@ pub(super) fn value_join_key(v: &Value) -> Option<JoinKey> {
     }
 }
 
-/// A float equal to an integer shares its key.
 fn float_join_key(f: f64) -> JoinKey {
     match exact_int(f) {
         Some(i) => JoinKey::Int(i),
@@ -464,11 +464,37 @@ pub(super) fn eval_sql_value(v: &sqlparser::ast::Value) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::Value;
+    use super::{Value, value_join_key};
     use std::cmp::Ordering::*;
 
     fn s(x: &str) -> Value {
         Value::Str(x.into())
+    }
+
+    #[test]
+    fn values_that_are_sql_equal_share_a_join_key() {
+        let ints = [
+            0,
+            1,
+            (1 << 53) - 1,
+            1 << 53,
+            (1 << 53) + 1,
+            1 << 60,
+            i64::MAX,
+            i64::MIN,
+        ];
+        let floats = [0.0, -0.0, 1.0, 1.5, 9007199254740992.0, 1e19, 1e300];
+        let mut values: Vec<Value> = ints.map(Value::Int).into();
+        values.extend(floats.map(Value::Float));
+        values.extend(ints.iter().map(|&i| Value::Float(i as f64)));
+        let texts: Vec<Value> = values.iter().map(|v| s(&v.display())).collect();
+        values.extend(texts);
+
+        for a in &values {
+            for b in values.iter().filter(|b| a.sql_eq(b)) {
+                assert!(value_join_key(a) == value_join_key(b), "{a:?} = {b:?}");
+            }
+        }
     }
 
     #[test]

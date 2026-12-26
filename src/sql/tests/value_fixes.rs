@@ -255,3 +255,26 @@ fn common_aggregate_spellings(#[case] call: &str, #[case] expected: &str) {
 
     assert_eq!(out.text_rows(), [[expected]], "{call}");
 }
+
+/// 2^60 is displayed as `1152921504606847000`, which is not the integer it holds.
+#[rstest::rstest]
+#[case::join("SELECT count(*) FROM f JOIN t ON f.x = t.x")]
+#[case::long_in_list(&format!(
+    "SELECT count(*) FROM f WHERE x IN ('1152921504606847000'{})",
+    ", 'other'".repeat(31)
+))]
+fn a_large_float_matches_the_text_it_displays_as(#[case] sql: &str) {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+
+    for setup in [
+        "CREATE TABLE f (x REAL)",
+        "INSERT INTO f VALUES (1152921504606846976.0)",
+        "CREATE TABLE t (x TEXT)",
+        "INSERT INTO t VALUES ('1152921504606847000')",
+    ] {
+        engine.execute(setup).unwrap();
+    }
+
+    assert_eq!(engine.execute(sql).unwrap().text_rows()[0][0], "1");
+}
