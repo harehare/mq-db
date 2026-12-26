@@ -238,6 +238,12 @@ impl DocumentStore {
         self.lazy.is_some()
     }
 
+    /// Whether every document is in memory, as changes need. See
+    /// [`make_resident`](Self::make_resident).
+    pub fn is_resident(&self) -> bool {
+        !self.is_lazy()
+    }
+
     /// Bounds how many lazily loaded documents stay in memory. Ignored by
     /// stores that are not lazy. Defaults to unbounded.
     pub fn set_doc_cache_capacity(&self, capacity: usize) {

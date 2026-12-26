@@ -1,6 +1,6 @@
 //! `--watch`: keeps the writable store in step with Markdown files on disk.
 
-use super::handlers::{SharedStore, change_store};
+use super::shared::SharedStore;
 use mq_db::watch::{Batch, Poll, WatchConfig, Watcher, apply};
 use std::sync::{
     Arc,
@@ -56,8 +56,10 @@ pub(crate) fn start(
             }
 
             let (c, b) = (cfg.clone(), batch);
-            let result =
-                change_store(store.clone(), recovering.clone(), move |s| apply(s, &c, &b)).await;
+            let guard = store.exclusive().await;
+            let result = guard
+                .change(recovering.clone(), move |s| apply(s, &c, &b))
+                .await;
             match result {
                 Ok(Ok(report)) => {
                     for p in &report.added {

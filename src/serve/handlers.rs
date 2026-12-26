@@ -11,7 +11,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use axum::{
     Extension,
@@ -30,8 +30,7 @@ use serde::Deserialize;
 
 use super::keys::{Access, Scope};
 use super::security::{KeyId, RequestTimeout};
-
-pub(crate) type SharedStore = Arc<tokio::sync::RwLock<DocumentStore>>;
+use super::shared::{SharedStore, TableGuard};
 
 #[derive(Clone)]
 pub(crate) struct ServeState {
@@ -66,35 +65,6 @@ impl Drop for CancelOnDrop {
     }
 }
 
-/// Exits if a change panics, since the store may be half updated.
-struct AbortOnPanic;
-
-impl Drop for AbortOnPanic {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            eprintln!("mq-db: panic while changing the store; aborting");
-            std::process::abort();
-        }
-    }
-}
-
-/// Reloads a store left unusable by a failed commit; a no-op otherwise.
-fn recover(store: &mut DocumentStore, recovering: &AtomicBool) {
-    if !store.needs_reopen() {
-        return;
-    }
-
-    recovering.store(true, Ordering::SeqCst);
-
-    match store.reopen_if_uncertain() {
-        Ok(_) => {
-            recovering.store(false, Ordering::SeqCst);
-            eprintln!("mq-db: reopened the store after a failed commit");
-        }
-        Err(e) => eprintln!("mq-db: cannot reopen the store after a failed commit: {e}"),
-    }
-}
-
 /// Retries a failed reopen, as an unready server may get no more requests.
 pub(crate) async fn retry_recovery(store: SharedStore, recovering: Arc<AtomicBool>) {
     const FIRST: Duration = Duration::from_secs(1);
@@ -109,8 +79,9 @@ pub(crate) async fn retry_recovery(store: SharedStore, recovering: Arc<AtomicBoo
             continue;
         }
 
-        let change = |_: &mut DocumentStore| Ok::<_, MqdbError>(());
-        let _ = change_store(store.clone(), Arc::clone(&recovering), change).await;
+        let guard = store.exclusive().await;
+        let nothing = |_: &mut DocumentStore| Ok::<_, MqdbError>(());
+        let _ = guard.change(Arc::clone(&recovering), nothing).await;
 
         delay = (delay * 2).min(MAX);
     }
@@ -122,12 +93,6 @@ pub(crate) async fn before<F: Future>(deadline: Option<Instant>, future: F) -> O
         Some(d) => tokio::time::timeout_at(d.into(), future).await.ok(),
         None => Some(future.await),
     }
-}
-
-/// The store lock, taken before the blocking work starts.
-enum StoreGuard {
-    Read(OwnedRwLockReadGuard<DocumentStore>),
-    Write(OwnedRwLockWriteGuard<DocumentStore>),
 }
 
 /// The response to a task that panicked. The message stays in the server log.
@@ -258,11 +223,15 @@ pub(crate) async fn serve_transaction(
 
     let deadline = timeout.map(|d| Instant::now() + d);
     let timed_out = || err(StatusCode::REQUEST_TIMEOUT, "Request timed out");
+    // Before the slot, so changes waiting for each other leave slots to reads.
+    let turn = before(deadline, state.store.turn())
+        .await
+        .ok_or_else(timed_out)?;
     let permit = before(deadline, state.sql_slots.acquire_owned())
         .await
         .ok_or_else(timed_out)?
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let mut guard = before(deadline, state.store.write_owned())
+    let guard = before(deadline, state.store.for_tables(turn))
         .await
         .ok_or_else(timed_out)?;
     let limits = QueryLimits {
@@ -272,23 +241,23 @@ pub(crate) async fn serve_transaction(
     let cancel = CancelOnDrop::default();
     let flag = Arc::clone(&cancel.0);
     let metrics = state.metrics;
-    let recovering = state.recovering;
-    let task = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let _abort = AbortOnPanic;
-        let started = Instant::now();
-        let out = guard
-            .make_resident()
-            .map_err(|error| TransactionError {
-                statement: None,
-                error,
-            })
-            .and_then(|()| guard.execute_transaction_bounded(&statements, limits, flag));
+    let task = state
+        .store
+        .change_tables(guard, state.recovering, move |store| {
+            let _permit = permit;
+            let started = Instant::now();
+            let out = SqlEngine::new(store)
+                .map_err(TransactionError::from)
+                .and_then(|e| {
+                    e.deny_files()
+                        .with_limits(limits)
+                        .cancel_on(flag)
+                        .execute_transaction(&statements)
+                });
 
-        recover(&mut guard, &recovering);
-        metrics.observe_query("transaction", started.elapsed());
-        out
-    });
+            metrics.observe_query("transaction", started.elapsed());
+            out
+        });
     let results = task.await.map_err(panicked)?.map_err(|e| {
         if e.error.is_timeout() {
             statement_err(
@@ -316,6 +285,8 @@ pub(crate) async fn serve_sql(
         .and_then(|p| p.bind(&req.params))
         .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     let class = parsed.class();
+    // `DETACH` and changes to documents affect running reads.
+    let can_share = parsed.can_roll_back();
 
     require_for_statement(&access, &parsed)?;
 
@@ -338,23 +309,6 @@ pub(crate) async fn serve_sql(
 
     let deadline = timeout.map(|d| Instant::now() + d);
     let timed_out = || err(StatusCode::REQUEST_TIMEOUT, "Request timed out");
-    let check_permit = if parsed.is_integrity_check() {
-        require(&access, Scope::Metrics)?;
-        static SLOT: Semaphore = Semaphore::const_new(1);
-
-        let permit = before(deadline, SLOT.acquire())
-            .await
-            .ok_or_else(timed_out)?;
-
-        Some(permit.map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?)
-    } else {
-        None
-    };
-    // Nothing has started while waiting, so a change may give up here too.
-    let permit = before(deadline, state.sql_slots.acquire_owned())
-        .await
-        .ok_or_else(timed_out)?
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let limits = QueryLimits {
         deadline,
         max_intermediate_rows: state.max_intermediate_rows,
@@ -363,8 +317,23 @@ pub(crate) async fn serve_sql(
     let cancel = CancelOnDrop::default();
     let flag = Arc::clone(&cancel.0);
     let metrics = state.metrics;
+    let slot = || async {
+        before(deadline, Arc::clone(&state.sql_slots).acquire_owned())
+            .await
+            .ok_or_else(timed_out)?
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))
+    };
 
-    if let Some(check_permit) = check_permit {
+    if parsed.is_integrity_check() {
+        require(&access, Scope::Metrics)?;
+        static SLOT: Semaphore = Semaphore::const_new(1);
+
+        let permit = before(deadline, SLOT.acquire())
+            .await
+            .ok_or_else(timed_out)?;
+
+        let check_permit = permit.map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        let permit = slot().await?;
         let db = before(deadline, store.read())
             .await
             .ok_or_else(timed_out)?
@@ -384,58 +353,65 @@ pub(crate) async fn serve_sql(
         return respond(joined.map_err(panicked)?, &headers);
     }
 
-    // Changes take the exclusive guard so they don't interleave.
-    let guard = if class == StatementClass::Read {
-        before(deadline, store.read_owned())
-            .await
-            .map(StoreGuard::Read)
-    } else {
-        before(deadline, store.write_owned())
-            .await
-            .map(StoreGuard::Write)
-    }
-    .ok_or_else(timed_out)?;
-    let recovering = state.recovering;
-    let task = tokio::task::spawn_blocking(move || {
-        // Held until the work ends, not just until the client is answered.
+    // Held by the work until it ends, not just until the client is answered.
+    let run = move |store: &DocumentStore, permit: OwnedSemaphorePermit| {
         let _permit = permit;
         let started = Instant::now();
-        let out = match guard {
-            StoreGuard::Read(guard) => SqlEngine::new(&guard).and_then(|e| {
-                e.deny_files()
-                    .with_limits(limits)
-                    .cancel_on(flag)
-                    .execute_parsed(&parsed)
-            }),
-            StoreGuard::Write(mut guard) => {
-                let _abort = AbortOnPanic;
-                let out = guard
-                    .make_resident()
-                    .and_then(|()| SqlEngine::new(&guard))
-                    .and_then(|e| {
-                        e.deny_files()
-                            .with_limits(limits)
-                            .cancel_on(flag)
-                            .execute_parsed(&parsed)
-                    });
+        let out = SqlEngine::new(store).and_then(|e| {
+            e.deny_files()
+                .with_limits(limits)
+                .cancel_on(Arc::clone(&flag))
+                .execute_parsed(&parsed)
+        });
 
-                recover(&mut guard, &recovering);
-
-                if out.is_ok() {
-                    let _ = guard.auto_vacuum();
-                }
-
-                out
-            }
-        };
         metrics.observe_query(parsed.type_label(), started.elapsed());
         out
-    });
-    // A change is awaited, as only the engine knows whether it committed.
-    let joined = before(deadline.filter(|_| class == StatementClass::Read), task)
+    };
+
+    if class == StatementClass::Read {
+        let run = Arc::new(run);
+        let read = || async {
+            let permit = slot().await?;
+            let guard = before(deadline, store.read_owned())
+                .await
+                .ok_or_else(timed_out)?;
+            let run = Arc::clone(&run);
+            let task = tokio::task::spawn_blocking(move || run(&guard, permit));
+
+            before(deadline, task)
+                .await
+                .ok_or_else(timed_out)?
+                .map_err(panicked)
+        };
+        let mut out = read().await?;
+
+        // A commit has just failed: read again once the store is reopened.
+        if matches!(out, Err(MqdbError::ReopenRequired)) {
+            before(deadline, store.turn()).await.ok_or_else(timed_out)?;
+            out = read().await?;
+        }
+
+        return respond(out, &headers);
+    }
+
+    // Before the slot, so changes waiting for each other leave slots to reads.
+    // Nothing has started while waiting, so a change may give up here too.
+    let turn = before(deadline, store.turn()).await.ok_or_else(timed_out)?;
+    let permit = slot().await?;
+    let guard = before(deadline, async {
+        if can_share {
+            store.for_tables(turn).await
+        } else {
+            TableGuard::Exclusive(store.exclusive_in(turn).await)
+        }
+    })
+    .await
+    .ok_or_else(timed_out)?;
+    // Awaited past the deadline, as only the engine knows whether it committed.
+    let out = store
+        .change_tables(guard, state.recovering, move |s| run(s, permit))
         .await
-        .ok_or_else(timed_out)?;
-    let out = joined.map_err(panicked)?;
+        .map_err(panicked)?;
 
     respond(out, &headers)
 }
@@ -671,15 +647,6 @@ pub(crate) fn require(
     }
 }
 
-/// Applies a change once the store is free, however long that takes.
-pub(crate) async fn change_store<T: Send + 'static, E: From<MqdbError> + Send + 'static>(
-    store: SharedStore,
-    recovering: Arc<AtomicBool>,
-    change: impl FnOnce(&mut DocumentStore) -> Result<T, E> + Send + 'static,
-) -> Result<Result<T, E>, tokio::task::JoinError> {
-    apply_change(store.write_owned().await, recovering, change).await
-}
-
 /// Applies a change unless the request times out before the store is free. Once
 /// begun it runs to the end, as only its result says whether it was committed.
 async fn change_within<T: Send + 'static>(
@@ -688,38 +655,14 @@ async fn change_within<T: Send + 'static>(
     change: impl FnOnce(&mut DocumentStore) -> Result<T, MqdbError> + Send + 'static,
 ) -> Result<Result<T, MqdbError>, (StatusCode, Json<serde_json::Value>)> {
     let deadline = timeout.map(|d| Instant::now() + d);
-    let guard = before(deadline, state.store.write_owned())
+    let guard = before(deadline, state.store.exclusive())
         .await
         .ok_or_else(|| err(StatusCode::REQUEST_TIMEOUT, "Request timed out"))?;
 
-    apply_change(guard, state.recovering, change)
+    guard
+        .change(state.recovering, change)
         .await
         .map_err(panicked)
-}
-
-/// The guard is awaited by the caller, as a blocking thread waiting for it could
-/// starve the job that holds it.
-async fn apply_change<T: Send + 'static, E: From<MqdbError> + Send + 'static>(
-    mut guard: OwnedRwLockWriteGuard<DocumentStore>,
-    recovering: Arc<AtomicBool>,
-    change: impl FnOnce(&mut DocumentStore) -> Result<T, E> + Send + 'static,
-) -> Result<Result<T, E>, tokio::task::JoinError> {
-    tokio::task::spawn_blocking(move || {
-        let _abort = AbortOnPanic;
-        let out = guard
-            .make_resident()
-            .map_err(E::from)
-            .and_then(|()| change(&mut guard));
-
-        recover(&mut guard, &recovering);
-
-        if out.is_ok() {
-            let _ = guard.auto_vacuum();
-        }
-
-        out
-    })
-    .await
 }
 
 pub(crate) async fn serve_put_document(
@@ -930,39 +873,67 @@ pub(crate) fn err(
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn a_change_waiting_for_the_store_times_out_and_is_not_applied() {
-        let store = SharedStore::default();
-        let state = ServeState {
-            store: Arc::clone(&store),
+    fn serving(store: &SharedStore) -> ServeState {
+        ServeState {
+            store: store.clone(),
             writable: true,
             sql_slots: Arc::new(Semaphore::new(1)),
             max_intermediate_rows: None,
             metrics: Default::default(),
             recovering: Default::default(),
             db: PathBuf::from("test.mq-db"),
-        };
-        let held = Arc::clone(&store).read_owned().await;
-        let request = serve_sql(
-            State(state),
-            Extension(Access::full("test")),
-            Extension(RequestTimeout(Some(Duration::from_millis(50)))),
-            HeaderMap::new(),
-            Json(SqlRequest {
-                query: "CREATE TABLE t (a TEXT)".into(),
-                params: Vec::new(),
-            }),
-        );
-        // Bounded, so that waiting for the lock regardless fails the test.
-        let (status, _) = tokio::time::timeout(Duration::from_secs(10), request)
+        }
+    }
+
+    type Refusal = (StatusCode, Json<serde_json::Value>);
+
+    /// Bounded, so that waiting for a lock regardless fails the test.
+    async fn bounded<T>(request: impl Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(10), request)
             .await
             .expect("the request outlived its deadline")
+    }
+
+    async fn sql(state: &ServeState, sql: &str, timeout: Option<u64>) -> Result<Response, Refusal> {
+        bounded(serve_sql(
+            State(state.clone()),
+            Extension(Access::full("test")),
+            Extension(RequestTimeout(timeout.map(Duration::from_millis))),
+            HeaderMap::new(),
+            Json(SqlRequest {
+                query: sql.into(),
+                params: Vec::new(),
+            }),
+        ))
+        .await
+    }
+
+    async fn put(state: &ServeState, timeout: Option<u64>) -> ApiResult {
+        bounded(serve_put_document(
+            State(state.clone()),
+            Extension(Access::full("test")),
+            Extension(RequestTimeout(timeout.map(Duration::from_millis))),
+            Json(PutDocument {
+                path: "a.md".into(),
+                content: "# a".into(),
+            }),
+        ))
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_change_waiting_for_its_turn_times_out_and_is_not_applied() {
+        let store = SharedStore::default();
+        let state = serving(&store);
+        let held = store.turn().await;
+        let (status, _) = sql(&state, "CREATE TABLE t (a TEXT)", Some(50))
+            .await
             .unwrap_err();
         assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
         drop(held);
 
         // Queues behind any write the request might have left.
-        let guard = store.write().await;
+        let guard = store.exclusive().await;
         let engine = SqlEngine::new(&guard).unwrap();
         assert!(engine.execute("SELECT * FROM t").is_err());
     }
@@ -970,32 +941,93 @@ mod tests {
     #[tokio::test]
     async fn a_document_change_waiting_for_the_store_times_out_and_is_not_applied() {
         let store = SharedStore::default();
-        let state = ServeState {
-            store: Arc::clone(&store),
-            writable: true,
-            sql_slots: Arc::new(Semaphore::new(1)),
-            max_intermediate_rows: None,
-            metrics: Default::default(),
-            recovering: Default::default(),
-            db: PathBuf::from("test.mq-db"),
-        };
-        let held = Arc::clone(&store).read_owned().await;
-        let request = serve_put_document(
-            State(state),
-            Extension(Access::full("test")),
-            Extension(RequestTimeout(Some(Duration::from_millis(50)))),
-            Json(PutDocument {
-                path: "a.md".into(),
-                content: "# a".into(),
-            }),
-        );
-        let (status, _) = tokio::time::timeout(Duration::from_secs(10), request)
-            .await
-            .expect("the request outlived its deadline")
-            .unwrap_err();
+        let state = serving(&store);
+        let held = store.read_owned().await;
+        let (status, _) = put(&state, Some(50)).await.unwrap_err();
         assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
         drop(held);
-        assert!(store.write().await.is_empty());
+        assert!(store.exclusive().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn table_changes_do_not_wait_for_reads() {
+        let store = SharedStore::default();
+        let state = serving(&store);
+        let _reading = store.read_owned().await;
+
+        sql(&state, "CREATE TABLE t (a TEXT)", None).await.unwrap();
+        let _ = bounded(serve_transaction(
+            State(state.clone()),
+            Extension(Access::full("test")),
+            Extension(RequestTimeout(None)),
+            Json(TransactionRequest {
+                statements: vec![TransactionStatement::Sql(
+                    "INSERT INTO t VALUES ('x')".into(),
+                )],
+            }),
+        ))
+        .await
+        .unwrap();
+        sql(&state, "SELECT * FROM t", None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reads_do_not_wait_for_a_table_change_or_those_behind_it() {
+        let store = SharedStore::default();
+        let state = serving(&store);
+        let running = store.for_tables(store.turn().await).await;
+        assert!(matches!(running, TableGuard::Shared(..)));
+
+        let queued = |sql_text: &'static str| {
+            let state = state.clone();
+            tokio::spawn(async move { sql(&state, sql_text, None).await.is_ok() })
+        };
+        // More than there are slots, which must stay free for reads.
+        let changes = [
+            queued("CREATE TABLE a (n INT)"),
+            queued("CREATE TABLE b (n INT)"),
+        ];
+        let document = tokio::spawn({
+            let state = state.clone();
+            async move { put(&state, None).await.is_ok() }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        sql(&state, "SELECT count(*) FROM documents", Some(5000))
+            .await
+            .unwrap();
+        assert!(!document.is_finished());
+        drop(running);
+
+        for change in changes {
+            assert!(change.await.unwrap());
+        }
+
+        assert!(document.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_file_is_vacuumed_after_table_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.mq-db");
+        DocumentStore::new().save(&path).unwrap();
+        let mut opened = DocumentStore::open(&path).unwrap();
+        opened.set_auto_vacuum(mq_db::AutoVacuum::new(1, 100));
+        let store = SharedStore::default();
+        *store.exclusive().await = opened;
+        let state = serving(&store);
+        sql(&state, "CREATE TABLE t (n INT)", None).await.unwrap();
+
+        for _ in 0..100 {
+            sql(&state, "INSERT INTO t VALUES (1)", None).await.unwrap();
+        }
+
+        // Waits for the cleanup after the last change.
+        let guard = store.exclusive().await;
+        assert!(!guard.auto_vacuum_due());
+        let pages =
+            std::fs::metadata(&path).unwrap().len() / mq_db::storage::page::PAGE_SIZE as u64;
+        assert!(pages < 100, "{pages} pages");
     }
 
     #[test]
@@ -1007,17 +1039,9 @@ mod tests {
             .unwrap();
         let finished = runtime.block_on(async {
             let store = SharedStore::default();
-            let state = ServeState {
-                store: Arc::clone(&store),
-                writable: true,
-                sql_slots: Arc::new(Semaphore::new(1)),
-                max_intermediate_rows: None,
-                metrics: Default::default(),
-                recovering: Default::default(),
-                db: PathBuf::from("test.mq-db"),
-            };
-            let held = Arc::clone(&store).write_owned().await;
-            // The statement queues for the lock ahead of the document changes.
+            let state = serving(&store);
+            let held = store.exclusive().await;
+            // The statement queues for its turn ahead of the document changes.
             let sql = tokio::spawn(serve_sql(
                 State(state.clone()),
                 Extension(Access::full("test")),

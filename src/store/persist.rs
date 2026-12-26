@@ -236,11 +236,7 @@ impl DocumentStore {
 
     /// Whether a commit that failed midway has closed the store until it is reopened.
     pub fn needs_reopen(&self) -> bool {
-        self.storage
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(Storage::must_reopen)
+        self.check_commit_certain().is_err()
     }
 
     /// Once [`needs_reopen`](Self::needs_reopen), loads the store again from its file,
@@ -386,24 +382,31 @@ impl DocumentStore {
     /// Vacuums the backing file if the policy says it has bloated. Skipped
     /// inside a transaction and for stores without a backing file.
     pub fn auto_vacuum(&mut self) -> Result<Option<VacuumReport>, MqdbError> {
+        match self.auto_vacuum_target() {
+            Some(path) => self.vacuum(&path).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Whether [`auto_vacuum`](Self::auto_vacuum) would vacuum now.
+    pub fn auto_vacuum_due(&self) -> bool {
+        self.auto_vacuum_target().is_some()
+    }
+
+    fn auto_vacuum_target(&self) -> Option<PathBuf> {
         self.discard_abandoned();
 
         if self.transaction.lock().unwrap().is_some() {
-            return Ok(None);
+            return None;
         }
 
-        let (path, pages) = match self.storage.lock().unwrap().as_ref() {
-            Some(s) if s.wal_header().is_none() && s.check_commit_certain().is_ok() => {
-                (s.path().to_path_buf(), s.num_pages())
-            }
-            _ => return Ok(None),
-        };
+        let storage = self.storage.lock().unwrap();
+        let s = storage.as_ref()?;
+        let due = s.wal_header().is_none()
+            && s.check_commit_certain().is_ok()
+            && self.auto_vacuum.due(s.num_pages());
 
-        if !self.auto_vacuum.due(pages) {
-            return Ok(None);
-        }
-
-        self.vacuum(&path).map(Some)
+        due.then(|| s.path().to_path_buf())
     }
 
     /// Starts logging commits to `<db>.wal` (crash redo, point-in-time recovery).
