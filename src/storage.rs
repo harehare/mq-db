@@ -1126,11 +1126,25 @@ impl Storage {
     /// it is refused while a branch listed in `<base>.branches` still reads it;
     /// a branch moved elsewhere is no longer known to the base.
     pub fn create_branch(base: &Path, path: &Path) -> Result<Self, MqdbError> {
+        Self::create_branch_of(base, path, FormatVersion::CURRENT)
+    }
+
+    /// [`Self::create_branch`] off a v9 base, for tests of reading and migrating it.
+    #[doc(hidden)]
+    pub fn create_branch_as_v9(base: &Path, path: &Path) -> Result<(), MqdbError> {
+        Self::create_branch_of(base, path, FormatVersion::V9).map(drop)
+    }
+
+    fn create_branch_of(
+        base: &Path,
+        path: &Path,
+        version: FormatVersion,
+    ) -> Result<Self, MqdbError> {
         if path.exists() {
             return Err(invalid_data(format!("{} already exists", path.display())));
         }
         let _registry = BranchRegistryLock::acquire(base)?;
-        let storage = Self::build_branch(base, path)?;
+        let storage = Self::build_branch(base, path, version)?;
         if let Err(e) = register_branch(base, path).and_then(|()| Self::forget_merges(base, path)) {
             drop(storage);
             let _ = crate::fsio::remove_file(path);
@@ -1141,10 +1155,10 @@ impl Storage {
 
     /// Writes the branch file at `path` from the base's newest commit. The
     /// caller holds the base's registry lock and registers the branch.
-    fn build_branch(base: &Path, path: &Path) -> Result<Self, MqdbError> {
+    fn build_branch(base: &Path, path: &Path, version: FormatVersion) -> Result<Self, MqdbError> {
         let mut base_file = PageFile::open_as_branch_base(base, path)?;
 
-        if !base_file.version.is_current() {
+        if base_file.version != version {
             return Err(invalid_data(
                 "a branch needs the current file format; run any command on the base with `--yes` to migrate it first",
             ));
@@ -1315,7 +1329,7 @@ impl Storage {
         std::fs::create_dir(&stage)?;
         let result = (|| -> Result<Self, MqdbError> {
             let tmp = stage.join("b");
-            let fresh = Self::build_branch(&base, &tmp)?;
+            let fresh = Self::build_branch(&base, &tmp, old.page_file.version)?;
             let publish = || -> Result<(), MqdbError> {
                 register_branch(&base, path)?;
                 crate::fsio::rename(&tmp, path)?;

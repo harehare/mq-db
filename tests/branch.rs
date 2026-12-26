@@ -822,3 +822,56 @@ mod cli {
         );
     }
 }
+
+/// A v9 base with a branch off it, each holding a document the fork did not.
+fn v9_branch() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("main.mq-db");
+    let br = dir.path().join("exp.mq-db");
+    let mut s = DocumentStore::new();
+    s.upsert_document(Path::new("base.md"), "# Base\n\ntext\n")
+        .unwrap();
+    s.save_as_v9(&db).unwrap();
+    Storage::create_branch_as_v9(&db, &br).unwrap();
+    DocumentStore::open_as_v9(&br)
+        .unwrap()
+        .upsert_document(Path::new("branch.md"), "# Branch\n")
+        .unwrap();
+    (dir, db, br)
+}
+
+#[test]
+fn a_v9_branch_can_still_be_read() {
+    let (_dir, db, br) = v9_branch();
+    assert_eq!(DocumentStore::file_version(&br).unwrap(), 9);
+    assert_eq!(texts(&db), ["base.md:2"]);
+    assert_eq!(texts(&br), ["base.md:2", "branch.md:1"]);
+}
+
+#[test]
+fn a_v9_branch_can_still_be_merged() {
+    let (_dir, db, br) = v9_branch();
+    Storage::fast_forward_branch(&br).unwrap();
+    assert_eq!(texts(&db), ["base.md:2", "branch.md:1"]);
+    assert_eq!(DocumentStore::file_version(&db).unwrap(), 9);
+}
+
+#[test]
+fn a_v9_branch_and_its_base_can_be_migrated_one_after_the_other() {
+    let (_dir, db, br) = v9_branch();
+    assert!(DocumentStore::migrate(&db).is_err());
+
+    DocumentStore::migrate(&br).unwrap();
+    DocumentStore::migrate(&db).unwrap();
+
+    assert_eq!(texts(&br), ["base.md:2", "branch.md:1"]);
+    assert_eq!(texts(&db), ["base.md:2"]);
+    assert!(Storage::branch_base(&br).unwrap().is_none());
+}
+
+#[test]
+fn a_v9_branch_can_still_be_reset() {
+    let (_dir, db, br) = v9_branch();
+    Storage::reset_branch_to_base(&br).unwrap();
+    assert_eq!(texts(&br), texts(&db));
+}

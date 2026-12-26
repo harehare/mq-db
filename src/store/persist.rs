@@ -730,6 +730,7 @@ impl DocumentStore {
     /// Rewrites an older-format store in the current format, rebuilding indexes.
     /// Returns the previous version; no-op if current. Atomic like [`Self::save`];
     /// copy the file first if you want a backup.
+    /// A branch comes out standalone and can no longer be merged.
     pub fn migrate(path: impl AsRef<Path>) -> Result<u32, MqdbError> {
         Self::migrate_inner(path.as_ref(), false)
     }

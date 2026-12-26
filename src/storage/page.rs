@@ -326,6 +326,11 @@ impl FormatVersion {
         self == Self::CURRENT
     }
 
+    /// Whether page 0 may record a branch's base and a page-layout id.
+    pub fn has_branches(self) -> bool {
+        self >= Self::V9
+    }
+
     /// Whether documents are stored as records in shared pages.
     pub fn has_packed_records(self) -> bool {
         self >= Self::V10
@@ -701,7 +706,7 @@ impl PageFile {
             read_ahead: ReadAhead::default(),
             num_pages: 1,
             header_dirty: false,
-            version: FormatVersion::CURRENT,
+            version: base.version,
             wal: None,
             read_log: None,
             branch: Some((record, Box::new(base))),
@@ -862,11 +867,12 @@ impl PageFile {
 
         let body = &page[PAGE_HEADER_SIZE..];
         let header = FileHeader::decode(body)?;
-        let record = if header.version == FILE_VERSION {
-            BranchRecord::decode(body)?
-        } else {
-            None
-        };
+        let record =
+            if FormatVersion::from_raw(header.version).is_some_and(FormatVersion::has_branches) {
+                BranchRecord::decode(body)?
+            } else {
+                None
+            };
 
         header.check_magic()?;
         let FileHeader {
@@ -913,7 +919,7 @@ impl PageFile {
         // Use the physical length: a crash may leave pages past the last commit.
         let physical_pages = u32::try_from(file_len / PAGE_SIZE as u64)
             .map_err(|_| invalid_data("database file has too many pages"))?;
-        let layout = if version == FormatVersion::CURRENT {
+        let layout = if version.has_branches() {
             Layout::new(u64::from_le_bytes(
                 body[LAYOUT_AT..]
                     .try_into()
@@ -1081,6 +1087,10 @@ impl PageFile {
 
     /// Declares the file to be in `version`, for writing fixtures in an older format.
     pub(crate) fn set_version(&mut self, version: FormatVersion) -> Result<(), MqdbError> {
+        // A branch's header must keep the page count it was created with.
+        if self.version == version {
+            return Ok(());
+        }
         self.version = version;
         self.write_file_header()
     }

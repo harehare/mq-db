@@ -29,6 +29,14 @@ pub(crate) fn maybe_migrate(db: &Path) -> anyhow::Result<()> {
         return Ok(());
     }
 
+    if mq_db::storage::Storage::branch_base(db)?.is_some() {
+        eprintln!(
+            "'{}' is a branch: migrating makes it a standalone store that can no \
+             longer be merged. To keep that option, merge it before migrating.",
+            db.display()
+        );
+    }
+
     if policy == 0 {
         eprint!(
             "'{}' uses mq-db file format v{version}; the current format is v{}.\n\
