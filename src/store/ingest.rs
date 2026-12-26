@@ -11,12 +11,17 @@ pub(super) fn check_document_encodable(doc: &Document) -> Result<(), MqdbError> 
 enum Undo {
     Replaced(
         DocumentId,
-        Box<Document>,
-        Option<DocumentIndex>,
+        Arc<Document>,
+        Option<Arc<DocumentIndex>>,
         Option<u64>,
     ),
     Added(DocumentId),
-    Removed(usize, Box<Document>, Option<DocumentIndex>, Option<u64>),
+    Removed(
+        usize,
+        Arc<Document>,
+        Option<Arc<DocumentIndex>>,
+        Option<u64>,
+    ),
 }
 
 impl DocumentStore {
@@ -68,7 +73,7 @@ impl DocumentStore {
 
     fn push_in_memory(&mut self, doc: Document) -> DocumentId {
         let doc_id = doc.id;
-        self.documents.push(doc);
+        self.documents.push(Arc::new(doc));
         self.doc_indexes.push(None);
         doc_id
     }
@@ -155,13 +160,13 @@ impl DocumentStore {
                 let index_at = storage.write_document_index(&idx.to_bytes())?;
 
                 doc.index_at = Some(index_at);
-                Some(idx)
+                Some(Arc::new(idx))
             } else {
                 None
             }
         };
         self.doc_indexes.push(idx_opt);
-        self.documents.push(doc);
+        self.documents.push(Arc::new(doc));
 
         if flush && let Err(err) = self.flush_catalog_to_storage() {
             self.documents.pop();
@@ -302,13 +307,13 @@ impl DocumentStore {
                 let index_at = storage.write_document_index(&idx.to_bytes())?;
 
                 doc.index_at = Some(index_at);
-                Some(idx)
+                Some(Arc::new(idx))
             } else {
                 None
             }
         };
 
-        let previous_doc = std::mem::replace(&mut self.documents[pos], doc);
+        let previous_doc = std::mem::replace(&mut self.documents[pos], Arc::new(doc));
         let previous_idx = std::mem::replace(&mut self.doc_indexes[pos], idx_opt);
 
         if flush && let Err(err) = self.flush_catalog_to_storage() {
@@ -525,7 +530,7 @@ impl DocumentStore {
                     let idx = self.doc_indexes.remove(pos);
                     let hash = self.content_hashes.remove(&doc.id);
                     report.removed.push(path.clone());
-                    undo.push(Undo::Removed(pos, Box::new(doc), idx, hash));
+                    undo.push(Undo::Removed(pos, doc, idx, hash));
                 }
 
                 continue;
@@ -547,7 +552,7 @@ impl DocumentStore {
                         let old_hash = self.content_hashes.get(&id).copied();
                         self.do_replace_at(pos, id, &content, Some(path.clone()), false)?;
                         self.content_hashes.insert(id, hash);
-                        undo.push(Undo::Replaced(id, Box::new(old_doc), old_idx, old_hash));
+                        undo.push(Undo::Replaced(id, old_doc, old_idx, old_hash));
                         report.updated.push(path.clone());
                     }
                     None => {
@@ -578,7 +583,7 @@ impl DocumentStore {
                 match step {
                     Undo::Replaced(id, doc, idx, hash) => {
                         if let Some(pos) = self.documents.iter().position(|d| d.id == id) {
-                            self.documents[pos] = *doc;
+                            self.documents[pos] = doc;
                             self.doc_indexes[pos] = idx;
                         }
 
@@ -594,7 +599,7 @@ impl DocumentStore {
                     }
                     Undo::Removed(pos, doc, idx, hash) => {
                         restore_hash(&mut self.content_hashes, doc.id, hash);
-                        self.documents.insert(pos, *doc);
+                        self.documents.insert(pos, doc);
                         self.doc_indexes.insert(pos, idx);
                     }
                 }
@@ -679,7 +684,7 @@ impl DocumentStore {
                 self.doc_indexes.remove(i);
                 self.content_hashes.remove(&doc_id);
 
-                if let Some(p) = removed_doc.path {
+                if let Some(p) = removed_doc.path.clone() {
                     report.removed.push(p);
                 }
             }

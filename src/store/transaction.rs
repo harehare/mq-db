@@ -6,7 +6,7 @@ use std::sync::{Arc, MutexGuard};
 /// read the committed catalog.
 pub(crate) struct Transaction {
     /// As of `BEGIN`; documents change in place, so `ROLLBACK` puts these back.
-    documents: Vec<Document>,
+    documents: Vec<Arc<Document>>,
     content_hashes: FxHashMap<DocumentId, u64>,
     /// The version its owner sees and changes.
     pub(super) catalog: Arc<Catalog>,
@@ -86,7 +86,7 @@ impl DocumentStore {
         &self,
         session: u64,
         alive: Option<&Arc<()>>,
-        documents: Vec<Document>,
+        documents: Vec<Arc<Document>>,
         content_hashes: FxHashMap<DocumentId, u64>,
     ) -> Result<(), MqdbError> {
         // Not while another session is between its check and its commit.

@@ -210,7 +210,8 @@ impl AutoVacuum {
 /// assert_eq!(store.len(), 1);
 /// ```
 pub struct DocumentStore {
-    documents: Vec<Document>,
+    /// Shared with copies of this store until changed.
+    documents: Vec<Arc<Document>>,
     next_doc_id: DocumentId,
     /// When `false`, source line/column spans are discarded after parsing.
     store_spans: bool,
@@ -222,7 +223,7 @@ pub struct DocumentStore {
     pub(crate) must_reopen: Arc<AtomicBool>,
     pub(crate) source: Option<PathBuf>,
     /// Index cache, parallel to `documents`; `None` = not built yet.
-    pub(crate) doc_indexes: Vec<Option<DocumentIndex>>,
+    pub(crate) doc_indexes: Vec<Option<Arc<DocumentIndex>>>,
     /// Set by [`DocumentStore::open_lazy`]: documents with no blocks in
     /// memory are read from here on demand.
     pub(crate) lazy: Option<lazy::LazySource>,
@@ -290,7 +291,7 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
     hasher.finish()
 }
 
-fn diff_written_paths(before: &[Document], after: &[Document]) -> Vec<String> {
+fn diff_written_paths(before: &[Arc<Document>], after: &[Arc<Document>]) -> Vec<String> {
     after
         .iter()
         .filter_map(|a| {
@@ -413,13 +414,13 @@ impl DocumentStore {
     }
 
     /// All documents.
-    pub fn documents(&self) -> &[Document] {
+    pub fn documents(&self) -> &[Arc<Document>] {
         &self.documents
     }
 
     /// Looks up a document by ID.
     pub fn get_document(&self, id: DocumentId) -> Option<&Document> {
-        self.documents.iter().find(|d| d.id == id)
+        self.documents.iter().find(|d| d.id == id).map(Arc::as_ref)
     }
 
     /// Number of documents.
@@ -495,7 +496,7 @@ impl DocumentStore {
                 .into_iter()
                 .zip(persist::load_indexes(storage, &pages)?)
             {
-                self.doc_indexes[i] = Some(index);
+                self.doc_indexes[i] = Some(Arc::new(index));
             }
         }
 
@@ -507,14 +508,14 @@ impl DocumentStore {
         });
 
         for (i, index) in missing.into_iter().zip(built) {
-            self.doc_indexes[i] = Some(index);
+            self.doc_indexes[i] = Some(Arc::new(index));
         }
 
         Ok(())
     }
 
     pub(crate) fn get_doc_index(&self, i: usize) -> Option<&DocumentIndex> {
-        self.doc_indexes.get(i).and_then(|o| o.as_ref())
+        self.doc_indexes.get(i)?.as_deref()
     }
 
     fn catalog_entries(&self) -> Vec<CatalogEntry> {

@@ -272,8 +272,8 @@ impl DocumentStore {
 
             if doc.blocks.is_empty() && doc.block_count > 0 {
                 let (blocks, index) = lazy.take(doc, self.tokenizer)?;
-                self.doc_indexes[i] = Some(index);
-                self.documents[i].blocks = blocks;
+                self.doc_indexes[i] = Some(Arc::new(index));
+                Arc::make_mut(&mut self.documents[i]).blocks = blocks;
             }
         }
 

@@ -106,7 +106,7 @@ impl DocumentStore {
             for (i, doc) in self.documents.iter().enumerate() {
                 // Writing a lazy document's empty block list would erase it.
                 let doc = if doc.blocks.is_empty() && doc.block_count > 0 {
-                    let mut full = doc.clone();
+                    let mut full = Document::clone(doc);
                     let mut guard = self.storage.lock().unwrap();
                     let source = guard.as_mut().ok_or_else(|| {
                         MqdbError::Storage(format!("document {} is not loaded", doc.id))
@@ -114,7 +114,7 @@ impl DocumentStore {
                     full.blocks = source.read_blocks(doc.blocks_at, doc.block_count)?;
                     std::borrow::Cow::Owned(full)
                 } else {
-                    std::borrow::Cow::Borrowed(doc)
+                    std::borrow::Cow::Borrowed(doc.as_ref())
                 };
                 let blocks_at = storage.write_document(&doc)?;
 
@@ -134,7 +134,7 @@ impl DocumentStore {
 
             // Phase 2: write secondary indexes
             for (i, doc) in self.documents.iter().enumerate() {
-                let idx = if let Some(cached) = self.doc_indexes.get(i).and_then(|o| o.as_ref()) {
+                let idx = if let Some(cached) = self.doc_indexes.get(i).and_then(|o| o.as_deref()) {
                     std::borrow::Cow::Borrowed(cached)
                 } else {
                     let blocks = unloaded.get(&i).unwrap_or(&doc.blocks);
@@ -334,6 +334,7 @@ impl DocumentStore {
 
         for doc in &mut self.documents {
             if let Some((blocks, index)) = documents.get(&doc.id) {
+                let doc = Arc::make_mut(doc);
                 doc.blocks_at = *blocks;
                 doc.index_at = *index;
             }
@@ -492,14 +493,14 @@ impl DocumentStore {
             let document_id = entry.document_id;
             let path = entry.path.map(PathBuf::from);
 
-            documents.push(Document::from_catalog_lazy(
+            documents.push(Arc::new(Document::from_catalog_lazy(
                 document_id,
                 path,
                 entry.num_blocks,
                 zone_maps,
                 entry.blocks_at,
                 entry.index_at,
-            ));
+            )));
             max_doc_id =
                 Some(max_doc_id.map_or(document_id, |cur: DocumentId| cur.max(document_id)));
         }
@@ -597,14 +598,14 @@ impl DocumentStore {
             let zone_maps = zone_maps.next().expect("one zone map per entry");
             let document_id = entry.document_id;
             let path = entry.path.map(PathBuf::from);
-            documents.push(Document::from_catalog_lazy(
+            documents.push(Arc::new(Document::from_catalog_lazy(
                 document_id,
                 path,
                 entry.num_blocks,
                 zone_maps,
                 entry.blocks_at,
                 entry.index_at,
-            ));
+            )));
             max_doc_id =
                 Some(max_doc_id.map_or(document_id, |cur: DocumentId| cur.max(document_id)));
         }
@@ -613,6 +614,7 @@ impl DocumentStore {
             load_missing_blocks(&mut storage, &mut documents)?;
 
             for doc in &mut documents {
+                let doc = Arc::make_mut(doc);
                 doc.blocks_at = None;
             }
         }
@@ -700,12 +702,12 @@ impl DocumentStore {
             let document_id = entry.document_id;
             let path = entry.path.map(PathBuf::from);
 
-            documents.push(Document::from_catalog(
+            documents.push(Arc::new(Document::from_catalog(
                 document_id,
                 path,
                 entry.num_blocks,
                 zone_maps,
-            ));
+            )));
             max_doc_id =
                 Some(max_doc_id.map_or(document_id, |cur: DocumentId| cur.max(document_id)));
         }
@@ -843,11 +845,12 @@ fn decode_in_batches<M: Send, R: Send>(
 /// Reads the blocks of every document that has none in memory yet.
 pub(super) fn load_missing_blocks(
     storage: &mut Storage,
-    documents: &mut [Document],
+    documents: &mut [Arc<Document>],
 ) -> Result<(), MqdbError> {
     let mut missing: Vec<&mut Document> = documents
         .iter_mut()
         .filter(|d| d.blocks.is_empty() && d.block_count > 0)
+        .map(Arc::make_mut)
         .collect();
     let decoded = decode_in_batches(
         missing.len(),
