@@ -871,3 +871,22 @@ fn exclude_of_an_unknown_column_is_an_error() {
 
     assert!(error.to_string().contains("nope"), "{error}");
 }
+
+#[test]
+fn test_to_table_aligns_wide_characters() {
+    let out = QueryOutput {
+        columns: vec!["content".to_string()],
+        rows: vec![
+            vec![Value::str("日本語の見出し")],
+            vec![Value::str("あ".repeat(80))],
+            vec![Value::str("plain")],
+        ],
+    };
+    let table = out.to_table();
+    let widths: std::collections::HashSet<usize> = table
+        .lines()
+        .filter(|l| !l.starts_with('('))
+        .map(unicode_width::UnicodeWidthStr::width)
+        .collect();
+    assert_eq!(widths.len(), 1, "every line has the same display width");
+}

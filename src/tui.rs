@@ -20,15 +20,17 @@ use crate::{
     DocumentStore, MqdbError, SqlEngine,
     block::{Block as DocBlock, BlockType},
     document::Document,
+    sql::{QueryOutput, Value, table_rule},
 };
 
 // Theme: mirrors the navy and orange palette of docs/index.html
-
 mod theme {
     use ratatui::style::Color;
 
     pub const PAPER: Color = Color::Rgb(13, 18, 32);
     pub const PAPER_ALT: Color = Color::Rgb(20, 27, 45);
+    pub const RAISED: Color = Color::Rgb(26, 35, 56);
+    pub const NUM: Color = Color::Rgb(125, 211, 252);
     pub const PAPER_DEEP: Color = Color::Rgb(39, 49, 74);
     pub const INK: Color = Color::Rgb(244, 244, 245);
     pub const INK_DIM: Color = Color::Rgb(165, 173, 194);
@@ -126,6 +128,48 @@ fn highlighted_spans(
     spans
 }
 
+// Lines above the first data row of a table; they stay put while scrolling.
+const TABLE_HEADER: usize = 3;
+
+fn table_lines(out: &QueryOutput) -> Vec<ResultLine> {
+    let dim = Style::default().fg(theme::INK_DIM);
+
+    if out.columns.is_empty() || out.rows.is_empty() {
+        return vec![ResultLine::styled(out.to_table().trim_end(), dim)];
+    }
+
+    let table = out.table_cells(true);
+    let line = Style::default().fg(theme::PAPER_DEEP);
+    let row = |cells: &[String], style: &dyn Fn(usize) -> Style| {
+        let mut spans = vec![("│".to_string(), line)];
+
+        for (i, cell) in cells.iter().enumerate() {
+            spans.push((format!(" {cell} "), style(i)));
+            spans.push(("│".to_string(), line));
+        }
+
+        ResultLine::spans(spans)
+    };
+    let rule = |l, m, r| ResultLine::styled(table_rule(&table.widths, l, m, r), line);
+
+    let mut lines = vec![
+        rule('┌', '┬', '┐'),
+        row(&table.header, &|_| dim.bg(theme::RAISED)),
+        rule('├', '┼', '┤'),
+    ];
+
+    for (cells, values) in table.rows.iter().zip(&out.rows) {
+        lines.push(row(cells, &|i| match values.get(i) {
+            Some(Value::Int(_) | Value::Float(_)) => Style::default().fg(theme::NUM),
+            Some(Value::Null) => dim,
+            _ => Style::default().fg(theme::INK),
+        }));
+    }
+
+    lines.push(rule('└', '┴', '┘'));
+    lines
+}
+
 struct App {
     store: DocumentStore,
     mode: QueryMode,
@@ -140,6 +184,11 @@ struct App {
     detail_doc: Option<usize>,
     input_focused: bool,
     result_scroll: usize,
+    hscroll: usize,
+    // Leading `result_lines` that don't scroll vertically.
+    pinned: usize,
+    // Prose wraps; tables and the block listing pan sideways instead.
+    wrap: bool,
     status_msg: Option<String>,
 }
 
@@ -186,6 +235,9 @@ impl App {
             doc_list_state,
             input_focused: false,
             result_scroll: 0,
+            hscroll: 0,
+            pinned: 0,
+            wrap: false,
             status_msg: None,
         }
     }
@@ -198,6 +250,9 @@ impl App {
         }
 
         self.result_scroll = 0;
+        self.hscroll = 0;
+        self.pinned = 0;
+        self.wrap = true;
         self.status_msg = None;
         self.detail_doc = None;
 
@@ -205,7 +260,9 @@ impl App {
             QueryMode::Sql => match SqlEngine::new(&self.store) {
                 Ok(engine) => match engine.execute(&code) {
                     Ok(out) => {
-                        self.result_lines = out.to_table().lines().map(ResultLine::plain).collect();
+                        self.result_lines = table_lines(&out);
+                        self.pinned = if out.rows.is_empty() { 0 } else { TABLE_HEADER };
+                        self.wrap = false;
                         self.status_msg = Some(format!(
                             "{} row{}",
                             out.rows.len(),
@@ -292,13 +349,16 @@ impl App {
 
         self.detail_doc = Some(idx);
         self.result_scroll = 0;
+        self.hscroll = 0;
+        self.pinned = 0;
+        self.wrap = false;
         self.status_msg = None;
     }
 
     fn result_len(&self) -> usize {
         match self.detail_doc.and_then(|i| self.store.documents().get(i)) {
             Some(doc) => detail_header(doc).len() + doc.blocks.len(),
-            None => self.result_lines.len(),
+            None => self.result_lines.len() - self.pinned,
         }
     }
 
@@ -306,10 +366,10 @@ impl App {
     fn result_window(&self, take: usize) -> Vec<ResultLine> {
         let skip = self.result_scroll;
         let Some(doc) = self.detail_doc.and_then(|i| self.store.documents().get(i)) else {
-            return self
-                .result_lines
+            let (header, body) = self.result_lines.split_at(self.pinned);
+            return header
                 .iter()
-                .skip(skip)
+                .chain(body.iter().skip(skip))
                 .take(take)
                 .cloned()
                 .collect();
@@ -584,6 +644,8 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
             KeyCode::Tab => app.mode = app.mode.toggle(),
             KeyCode::Char('j') | KeyCode::Down => app.select_next(),
             KeyCode::Char('k') | KeyCode::Up => app.select_prev(),
+            KeyCode::Char('h') | KeyCode::Left => app.hscroll = app.hscroll.saturating_sub(8),
+            KeyCode::Char('l') | KeyCode::Right => app.hscroll += 8,
             KeyCode::Char('g') => {
                 app.result_scroll = 0;
             }
@@ -641,26 +703,24 @@ fn ui(f: &mut Frame, app: &mut App) {
 }
 
 fn render_title_bar(f: &mut Frame, app: &App, area: Rect) {
-    let mode_indicator = match app.mode {
-        QueryMode::Sql => "SQL",
-        QueryMode::Find => "find",
+    let help = if app.input_focused {
+        "Tab:switch  Enter:run  Esc:blur  Ctrl+C:quit"
+    } else {
+        "Tab:switch  i:input  j/k:nav  d/u:scroll  h/l:pan  q:quit"
     };
-    let text = format!(
-        " mq-db  {}  {}",
-        mode_indicator,
-        if app.input_focused {
-            "Tab:switch  Enter:run  Esc:blur  Ctrl+C:quit"
-        } else {
-            "Tab:switch  i:input  j/k:nav  d/u:scroll  q:quit"
-        }
-    );
-    f.render_widget(
-        Paragraph::new(text).style(
-            Style::default()
-                .bg(theme::ACCENT)
-                .fg(theme::PAPER)
-                .add_modifier(Modifier::BOLD),
+    let accent = Style::default()
+        .fg(theme::ACCENT)
+        .add_modifier(Modifier::BOLD);
+    let line = Line::from(vec![
+        Span::styled(" mq-db  ", accent),
+        Span::styled(
+            format!("{}  ", app.mode.label()),
+            Style::default().fg(theme::MARK),
         ),
+        Span::styled(help, Style::default().fg(theme::INK_DIM)),
+    ]);
+    f.render_widget(
+        Paragraph::new(line).style(Style::default().bg(theme::PAPER_ALT)),
         area,
     );
 }
@@ -784,6 +844,22 @@ fn render_input(f: &mut Frame, app: &App, area: Rect) {
         )]
     };
 
+    // One row that pans to keep the cursor in view; columns, not chars, as CJK is two wide.
+    let inner = area.width.saturating_sub(2) as usize;
+    let cursor = Line::from(app.input.chars().take(app.cursor_pos).collect::<String>()).width();
+    let cursor_width = Line::from(
+        app.input
+            .chars()
+            .nth(app.cursor_pos)
+            .map_or(" ".to_string(), String::from),
+    )
+    .width();
+    let scroll = if app.input_focused {
+        (cursor + cursor_width).saturating_sub(inner)
+    } else {
+        0
+    };
+
     let widget = Paragraph::new(Line::from(spans))
         .block(
             Block::default()
@@ -791,17 +867,16 @@ fn render_input(f: &mut Frame, app: &App, area: Rect) {
                 .title(Span::styled(title, title_style))
                 .border_style(border_style),
         )
-        .wrap(Wrap { trim: false });
+        .scroll((0, scroll.min(u16::MAX as usize) as u16));
     f.render_widget(widget, area);
 
     if app.input_focused {
-        let max_x = area.x + area.width.saturating_sub(2);
-        let cursor_x = (area.x + 1 + app.cursor_pos as u16).min(max_x);
-        f.set_cursor_position((cursor_x, area.y + 1));
+        let x = cursor.saturating_sub(scroll).min(inner) as u16;
+        f.set_cursor_position((area.x + 1 + x, area.y + 1));
     }
 }
 
-fn render_results(f: &mut Frame, app: &App, area: Rect) {
+fn render_results(f: &mut Frame, app: &mut App, area: Rect) {
     // Build only the lines that can be on screen.
     let lines: Vec<Line> = app
         .result_window(area.height as usize)
@@ -816,19 +891,37 @@ fn render_results(f: &mut Frame, app: &App, area: Rect) {
         })
         .collect();
 
-    let widget = Paragraph::new(lines)
+    let inner = area.width.saturating_sub(2) as usize;
+    let widest = lines.iter().map(Line::width).max().unwrap_or(0);
+    app.hscroll = if app.wrap {
+        0
+    } else {
+        app.hscroll.min(widest.saturating_sub(inner))
+    };
+    let title = if !app.wrap && widest > inner {
+        " Results  ◀ h/l ▶ "
+    } else {
+        " Results "
+    };
+
+    let mut widget = Paragraph::new(lines)
         .block(
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(theme::PAPER_DEEP))
                 .title(Span::styled(
-                    " Results ",
+                    title,
                     Style::default()
                         .fg(theme::ACCENT)
                         .add_modifier(Modifier::BOLD),
                 )),
         )
-        .wrap(Wrap { trim: false });
+        .scroll((0, app.hscroll.min(u16::MAX as usize) as u16));
+
+    if app.wrap {
+        widget = widget.wrap(Wrap { trim: false });
+    }
+
     f.render_widget(widget, area);
 }
 
@@ -994,6 +1087,55 @@ mod tests {
         handle_key(&mut app, press(KeyCode::Char('g')));
         handle_key(&mut app, press(KeyCode::PageUp));
         assert_eq!(app.result_scroll, 0);
+    }
+
+    #[test]
+    fn wide_table_pans_without_wrapping_and_keeps_its_header() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new(store_with_docs(1, 8));
+        app.input = "SELECT content, content, content, content FROM blocks".to_string();
+        app.run_query();
+        let mut terminal = Terminal::new(TestBackend::new(60, 14)).unwrap();
+        let mut screen = |app: &mut App| {
+            terminal.draw(|f| ui(f, app)).unwrap();
+            let buffer = terminal.backend().buffer();
+            buffer
+                .content
+                .chunks(buffer.area.width as usize)
+                .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+        };
+
+        let before = screen(&mut app);
+        assert!(before[5].contains('┌') && before[6].contains("content"));
+
+        handle_key(&mut app, press(KeyCode::Char('l')));
+        handle_key(&mut app, press(KeyCode::PageDown));
+        let after = screen(&mut app);
+        assert_eq!(app.hscroll, 8);
+        assert!(after[6].contains("content"), "header stays while scrolling");
+        assert_ne!(before[6], after[6], "header pans with the columns");
+    }
+
+    #[test]
+    fn input_cursor_follows_wide_and_long_text() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new(DocumentStore::default());
+        app.input_focused = true;
+        let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+        let mut cursor_after = |app: &mut App, c: char, n: usize| {
+            for _ in 0..n {
+                app.insert_char(c);
+            }
+            terminal.draw(|f| ui(f, app)).unwrap();
+            terminal.get_cursor_position().unwrap()
+        };
+
+        let start = cursor_after(&mut app, 'a', 0);
+        let wide = cursor_after(&mut app, '検', 3);
+        assert_eq!(wide.x, start.x + 6);
+        let long = cursor_after(&mut app, 'a', 100);
+        assert_eq!((long.x, long.y), (58, start.y), "stays inside the box");
     }
 
     #[test]

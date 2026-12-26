@@ -1988,6 +1988,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "unicode-width 0.2.2",
  "ureq",
  "windows-sys 0.101.0",
 ]

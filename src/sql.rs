@@ -111,6 +111,7 @@ mod write_roots;
 pub use analysis::statement_needs_blocks;
 pub use engine::SqlEngine;
 pub use limits::QueryLimits;
+pub(crate) use output::table_rule;
 pub use output::{QueryOutput, html_escape};
 pub use parsed::{ParsedStatement, StatementClass};
 pub use pragma::integrity_check;

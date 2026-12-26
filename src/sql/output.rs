@@ -1,6 +1,46 @@
 //! Query output and its text/JSON/CSV/HTML renderers.
 
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
 use super::value::Value;
+
+const MAX_CELL: usize = 60;
+
+// Box-table cells already truncated, and padded to their column's display width.
+pub(crate) struct TableCells {
+    pub(crate) widths: Vec<usize>,
+    pub(crate) header: Vec<String>,
+    pub(crate) rows: Vec<Vec<String>>,
+}
+
+pub(crate) fn table_rule(widths: &[usize], left: char, mid: char, right: char) -> String {
+    let segments: Vec<String> = widths.iter().map(|w| "─".repeat(w + 2)).collect();
+    format!("{left}{}{right}", segments.join(&mid.to_string()))
+}
+
+fn table_text(cell: &str) -> String {
+    let flat = cell.replace('\r', "").replace(['\n', '\t'], " ");
+
+    if flat.width() <= MAX_CELL {
+        return flat;
+    }
+
+    let mut out = String::new();
+    let mut width = 0;
+
+    for c in flat.chars() {
+        width += c.width().unwrap_or(0);
+
+        if width > MAX_CELL - 1 {
+            break;
+        }
+
+        out.push(c);
+    }
+
+    out.push('…');
+    out
+}
 
 /// Single-row `("ok")` result for statements with no natural row output
 /// (`ATTACH`/`DETACH`).
@@ -276,10 +316,68 @@ impl QueryOutput {
         out
     }
 
-    /// Render as a Unicode box-drawing table. Cells > 60 chars are truncated.
-    pub fn to_table(&self) -> String {
-        const MAX_CELL: usize = 60;
+    pub(crate) fn table_cells(&self, numbers_right: bool) -> TableCells {
+        let header: Vec<String> = self.columns.iter().map(|c| table_text(c)).collect();
+        let rows: Vec<Vec<String>> = self
+            .rows
+            .iter()
+            .map(|r| {
+                (0..self.columns.len())
+                    .map(|i| {
+                        r.get(i)
+                            .map_or_else(String::new, |v| table_text(&v.display()))
+                    })
+                    .collect()
+            })
+            .collect();
+        let widths: Vec<usize> = header
+            .iter()
+            .enumerate()
+            .map(|(i, h)| {
+                rows.iter()
+                    .map(|r| r[i].width())
+                    .fold(h.width(), usize::max)
+            })
+            .collect();
+        // `numbers_right` is the TUI's look; text output stays left-aligned.
+        let pad = |cell: &str, i: usize, right: bool| {
+            let fill = " ".repeat(widths[i] - cell.width());
+            if right {
+                format!("{fill}{cell}")
+            } else {
+                format!("{cell}{fill}")
+            }
+        };
+        let header = header
+            .iter()
+            .enumerate()
+            .map(|(i, h)| pad(h, i, false))
+            .collect();
+        let rows = rows
+            .iter()
+            .zip(&self.rows)
+            .map(|(cells, values)| {
+                cells
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| {
+                        let number = matches!(values.get(i), Some(Value::Int(_) | Value::Float(_)));
+                        let number = numbers_right && number;
+                        pad(c, i, number)
+                    })
+                    .collect()
+            })
+            .collect();
 
+        TableCells {
+            widths,
+            header,
+            rows,
+        }
+    }
+
+    /// Render as a Unicode box-drawing table. Cells wider than 60 columns are truncated.
+    pub fn to_table(&self) -> String {
         if self.columns.is_empty() {
             return "(no columns)\n".to_string();
         }
@@ -288,73 +386,19 @@ impl QueryOutput {
             return "(0 rows)\n".to_string();
         }
 
-        let rows = self.text_rows();
-        let mut widths: Vec<usize> = self.columns.iter().map(|h| h.len()).collect();
-
-        for row in &rows {
-            for (i, cell) in row.iter().enumerate() {
-                if i < widths.len() {
-                    let display_len = cell.replace('\r', "").replace('\n', " ").chars().count();
-                    widths[i] = widths[i].max(display_len.min(MAX_CELL));
-                }
-            }
-        }
-
-        let col_count = self.columns.len();
-        let mut out = String::new();
-
-        out.push('┌');
-
-        for (i, &w) in widths.iter().enumerate() {
-            out.push_str(&"─".repeat(w + 2));
-            out.push(if i + 1 < col_count { '┬' } else { '┐' });
-        }
-
+        let table = self.table_cells(false);
+        let row_line = |cells: &[String]| format!("│ {} │\n", cells.join(" │ "));
+        let mut out = table_rule(&table.widths, '┌', '┬', '┐');
+        out.push('\n');
+        out.push_str(&row_line(&table.header));
+        out.push_str(&table_rule(&table.widths, '├', '┼', '┤'));
         out.push('\n');
 
-        out.push('│');
-
-        for (i, h) in self.columns.iter().enumerate() {
-            out.push_str(&format!(" {:<width$} │", h, width = widths[i]));
+        for row in &table.rows {
+            out.push_str(&row_line(row));
         }
 
-        out.push('\n');
-
-        out.push('├');
-
-        for (i, &w) in widths.iter().enumerate() {
-            out.push_str(&"─".repeat(w + 2));
-            out.push(if i + 1 < col_count { '┼' } else { '┤' });
-        }
-
-        out.push('\n');
-
-        for row in &rows {
-            out.push('│');
-
-            for (i, &w) in widths.iter().enumerate() {
-                let cell = row.get(i).map(String::as_str).unwrap_or("");
-                let cell = cell.replace('\r', "").replace('\n', " ");
-                let truncated: String = if cell.chars().count() > MAX_CELL {
-                    let mut s: String = cell.chars().take(MAX_CELL - 1).collect();
-                    s.push('…');
-                    s
-                } else {
-                    cell
-                };
-                out.push_str(&format!(" {:<width$} │", truncated, width = w));
-            }
-
-            out.push('\n');
-        }
-
-        out.push('└');
-
-        for (i, &w) in widths.iter().enumerate() {
-            out.push_str(&"─".repeat(w + 2));
-            out.push(if i + 1 < col_count { '┴' } else { '┘' });
-        }
-
+        out.push_str(&table_rule(&table.widths, '└', '┴', '┘'));
         out.push('\n');
         out.push_str(&format!(
             "({} row{})\n",
