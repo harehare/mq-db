@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, MutexGuard};
 
 /// The one open transaction. Its changes are invisible to other sessions, which
@@ -50,11 +51,13 @@ impl DocumentStore {
         });
     }
 
+    /// Does not wait for a write in progress.
     pub(crate) fn check_commit_certain(&self) -> Result<(), MqdbError> {
-        match self.storage.lock().unwrap().as_ref() {
-            Some(storage) => storage.check_commit_certain(),
-            None => Ok(()),
+        if self.must_reopen.load(Ordering::SeqCst) {
+            return Err(MqdbError::ReopenRequired);
         }
+
+        Ok(())
     }
 
     /// Errors if a transaction is already open.

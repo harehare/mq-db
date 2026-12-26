@@ -572,3 +572,29 @@ fn a_bounded_transaction_cannot_read_files_through_a_view() {
         .unwrap_err();
     assert!(refused.to_string().contains("file access"), "{refused}");
 }
+
+#[test]
+fn reads_do_not_wait_for_a_write_to_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.mq-db");
+    DocumentStore::new().save(&path).unwrap();
+    let store = DocumentStore::open(&path).unwrap();
+    SqlEngine::new(&store)
+        .unwrap()
+        .execute("CREATE TABLE t (n INT)")
+        .unwrap();
+
+    std::thread::scope(|scope| {
+        let writing = store.storage.lock().unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        scope.spawn(|| {
+            let done = done;
+            let out = SqlEngine::new(&store).unwrap().execute("SELECT * FROM t");
+            done.send(out.is_ok()).unwrap();
+        });
+        let read = finished.recv_timeout(std::time::Duration::from_secs(10));
+
+        drop(writing);
+        assert_eq!(read, Ok(true));
+    });
+}

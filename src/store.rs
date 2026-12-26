@@ -3,7 +3,7 @@ use std::{
     collections::HashSet,
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, RwLock, Weak},
+    sync::{Arc, Mutex, RwLock, Weak, atomic::AtomicBool},
 };
 
 use rustc_hash::FxHashMap;
@@ -218,6 +218,8 @@ pub struct DocumentStore {
     tokenizer: TokenizerKind,
     /// Storage file kept for lazy loading; `None` for in-memory or `load()`ed stores.
     pub(crate) storage: Mutex<Option<Storage>>,
+    /// The flag of `storage`, readable while a write holds that lock.
+    pub(crate) must_reopen: Arc<AtomicBool>,
     pub(crate) source: Option<PathBuf>,
     /// Index cache, parallel to `documents`; `None` = not built yet.
     pub(crate) doc_indexes: Vec<Option<DocumentIndex>>,
@@ -252,6 +254,7 @@ impl Default for DocumentStore {
             next_doc_id: DocumentId::new(0),
             store_spans: true,
             tokenizer: TokenizerKind::Word,
+            must_reopen: Default::default(),
             storage: Mutex::new(None),
             source: None,
             doc_indexes: Vec::new(),

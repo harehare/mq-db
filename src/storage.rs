@@ -33,6 +33,10 @@ use std::{
     collections::HashSet,
     fs::{File, OpenOptions},
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 /// Usable bytes per table-row page, reserving 2 bytes for the page's real
@@ -62,7 +66,8 @@ pub struct Storage {
     catalog_segments: Vec<CatalogSegment>,
     /// A write whose fate is unknown closed this handle: a commit that may or may
     /// not be durable, or pages a failed sync or record write may have lost.
-    must_reopen: bool,
+    /// Shared with the store, whose readers check it without locking the storage.
+    must_reopen: Arc<AtomicBool>,
     /// Records not yet committed; see [`record`].
     open_page: Option<record::OpenPage>,
     writes_v9: bool,
@@ -856,7 +861,7 @@ impl Storage {
     }
 
     pub(crate) fn check_commit_certain(&self) -> Result<(), MqdbError> {
-        if self.must_reopen {
+        if self.must_reopen() {
             return Err(MqdbError::ReopenRequired);
         }
 
@@ -864,13 +869,22 @@ impl Storage {
     }
 
     pub(crate) fn must_reopen(&self) -> bool {
-        self.must_reopen
+        self.must_reopen.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn reopen_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.must_reopen)
+    }
+
+    /// Refuses further use of this handle.
+    fn close(&self) {
+        self.must_reopen.store(true, Ordering::SeqCst);
     }
 
     /// Gives up the writer lock so the file can be opened again. Only for a
     /// handle that can no longer write.
     pub(crate) fn release_lock(&mut self) {
-        debug_assert!(self.must_reopen);
+        debug_assert!(self.must_reopen());
         self._lock = None;
     }
 
@@ -1045,7 +1059,7 @@ impl Storage {
             catalog_root,
             generation,
             catalog_segments: Vec::new(),
-            must_reopen: false,
+            must_reopen: Arc::default(),
             open_page: None,
             writes_v9: false,
             #[cfg(test)]
@@ -1090,7 +1104,7 @@ impl Storage {
             catalog_root,
             generation: Generation::FIRST,
             catalog_segments: Vec::new(),
-            must_reopen: false,
+            must_reopen: Arc::default(),
             open_page: None,
             writes_v9: false,
             #[cfg(test)]
@@ -1230,7 +1244,7 @@ impl Storage {
             catalog_root: root,
             generation,
             catalog_segments: Vec::new(),
-            must_reopen: false,
+            must_reopen: Arc::default(),
             open_page: None,
             writes_v9: false,
             #[cfg(test)]
@@ -1267,7 +1281,7 @@ impl Storage {
         }
         .encode(slot);
         if let Err(e) = storage.write_commit(None, slot, &commit) {
-            storage.must_reopen = true;
+            storage.close();
             return Err(MqdbError::CommitUncertain(e.to_string()));
         }
         // Only now that the fork point is the newest commit may its successors
@@ -1460,7 +1474,7 @@ impl Storage {
             .page_file
             .wal_record(generation, own_root, slot, &commit)?;
         if let Err(e) = into.write_commit(wal, slot, &commit) {
-            into.must_reopen = true;
+            into.close();
             return Err(MqdbError::CommitUncertain(e.to_string()));
         }
         Ok((generation, own_end - record.pages))
@@ -1825,7 +1839,7 @@ impl Storage {
             .wal_record(generation, catalog_root, slot, &commit)?;
         // From here a failure leaves the commit possibly durable.
         if let Err(e) = self.write_commit(record, slot, &commit) {
-            self.must_reopen = true;
+            self.close();
             return Err(MqdbError::CommitUncertain(e.to_string()));
         }
 
@@ -1840,13 +1854,11 @@ impl Storage {
     fn sync_pages(&mut self) -> Result<(), MqdbError> {
         #[cfg(test)]
         if std::mem::take(&mut self.fail_page_sync) {
-            self.must_reopen = true;
+            self.close();
             return Err(std::io::Error::other("injected page sync failure").into());
         }
 
-        self.page_file
-            .sync_all()
-            .inspect_err(|_| self.must_reopen = true)
+        self.page_file.sync_all().inspect_err(|_| self.close())
     }
 
     fn write_commit(

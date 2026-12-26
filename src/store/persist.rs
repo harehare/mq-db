@@ -333,6 +333,7 @@ impl DocumentStore {
             .expect("vacuum checked that storage was open");
         let (adopted, adopt_error) = Storage::adopt_replacement(previous, storage);
         let pages_after = adopted.num_pages();
+        self.must_reopen = adopted.reopen_flag();
         *self.storage.lock().unwrap() = Some(adopted);
 
         for doc in &mut self.documents {
@@ -533,6 +534,7 @@ impl DocumentStore {
             next_doc_id: max_doc_id.map_or(DocumentId::new(0), DocumentId::next),
             store_spans: true,
             tokenizer,
+            must_reopen: storage.reopen_flag(),
             storage: Mutex::new(Some(storage)),
             source: Some(path.to_path_buf()),
             doc_indexes: vec![None; cap],
@@ -653,6 +655,7 @@ impl DocumentStore {
             next_doc_id: max_doc_id.map_or(DocumentId::new(0), DocumentId::next),
             store_spans: true,
             tokenizer,
+            must_reopen: Default::default(),
             storage: Mutex::new(None),
             source: Some(path.to_path_buf()),
             doc_indexes: vec![None; cap],
@@ -709,6 +712,7 @@ impl DocumentStore {
             next_doc_id: max_doc_id.map_or(DocumentId::new(0), DocumentId::next),
             store_spans: true,
             tokenizer,
+            must_reopen: Default::default(),
             storage: Mutex::new(None),
             source: Some(path.as_ref().to_path_buf()),
             doc_indexes: vec![None; cap],
