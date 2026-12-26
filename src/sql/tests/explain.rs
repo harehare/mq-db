@@ -296,3 +296,47 @@ fn explain_names_every_hash_join_key(#[case] on: &str, #[case] expected: &str) {
 
     assert!(detail.contains(expected), "{detail}");
 }
+
+#[rstest::rstest]
+#[case(
+    "RIGHT JOIN blocks b ON a.pre = b.pre",
+    "hash join on a.pre = b.pre — full scan"
+)]
+#[case(
+    "FULL JOIN blocks b ON a.pre = b.pre",
+    "hash join on a.pre = b.pre — full scan"
+)]
+#[case("FULL JOIN blocks b ON a.pre < b.pre", "nested loop")]
+#[case("JOIN blocks b USING (pre)", "hash join on a.pre = b.pre — full scan")]
+#[case("NATURAL JOIN links b", "hash join on a.document_id = b.document_id")]
+#[case("CROSS JOIN blocks b", "cross join — full scan")]
+#[case(
+    "JOIN blocks b ON a.pre = b.pre AND b.lang = 'rust'",
+    "HashIndex(lang = 'rust'), filtered before the join"
+)]
+#[case("CROSS JOIN json_each(a.properties) b", "expanded for each left row")]
+fn explain_describes_each_join_as_it_runs(#[case] join: &str, #[case] expected: &str) {
+    let store = make_store();
+    let engine = SqlEngine::new(&store).unwrap();
+    let query = format!("SELECT count(*) FROM blocks a {join}");
+
+    engine.execute(&query).unwrap();
+    let out = engine.execute(&format!("EXPLAIN {query}")).unwrap();
+    let detail = explain_detail(&out, "query:join[0]");
+
+    assert!(detail.contains(expected), "{detail}");
+}
+
+#[test]
+fn explain_finds_keys_through_an_earlier_using() {
+    let store = make_store();
+    let out = SqlEngine::new(&store)
+        .unwrap()
+        .execute(
+            "EXPLAIN SELECT 1 FROM blocks a JOIN blocks b USING (pre) JOIN blocks c USING (pre)",
+        )
+        .unwrap();
+    let detail = explain_detail(&out, "query:join[1]");
+
+    assert!(detail.contains("hash join on pre = c.pre"), "{detail}");
+}

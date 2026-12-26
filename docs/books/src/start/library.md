@@ -4,7 +4,7 @@
 
 ```toml
 [dependencies]
-mq-db = "0.1"
+mq-db = "0.5"
 ```
 
 ```rust
