@@ -1,12 +1,13 @@
 //! `UPDATE` and `DELETE` on custom tables.
 
-use super::analysis::ident_value;
+use super::analysis::{ident_value, validate_expr_columns};
+use super::column::qualified_columns;
 use super::compiled::{CompiledExpr, eval_once};
 use super::ddl::require_unqualified;
 use super::engine::SqlEngine;
 use super::limits;
 use super::output::QueryOutput;
-use super::rows::{Cell, cell_is_missing, qualify_row, row_values, typed_cell};
+use super::rows::{Cell, cell_is_missing, row_values, typed_cell};
 use super::upsert::{self, Fate};
 use super::value::{Row, Value};
 use crate::MqdbError;
@@ -16,6 +17,7 @@ use crate::store::CustomTableState;
 use sqlparser::ast::{
     Assignment, AssignmentTarget, Delete, Expr, FromTable, TableFactor, TableWithJoins, Update,
 };
+use std::sync::Arc;
 
 const BUILT_IN: [&str; 3] = ["blocks", "documents", "links"];
 
@@ -47,16 +49,6 @@ fn target(twj: &TableWithJoins) -> Result<(String, String), MqdbError> {
     Ok((table, prefix))
 }
 
-fn row_of(columns: &[String], types: &[ColumnType], cells: &[Cell], prefix: &str) -> Row {
-    qualify_row(
-        Row {
-            columns: columns.to_vec().into(),
-            values: row_values(cells, types),
-        },
-        prefix,
-    )
-}
-
 impl SqlEngine<'_> {
     pub(super) fn exec_update(&self, update: &Update) -> Result<QueryOutput, MqdbError> {
         if update.from.is_some() || !update.order_by.is_empty() || update.limit.is_some() {
@@ -67,7 +59,12 @@ impl SqlEngine<'_> {
         let (table, prefix) = target(&update.table)?;
         let (columns, types) = self.table_schema(&table)?;
         let assignments = resolve_assignments(&table, &columns, &update.assignments)?;
-        let row_columns = row_of(&columns, &types, &[], &prefix).columns;
+        let row_columns = qualified_columns(&prefix, &columns);
+
+        for expr in assignments.iter().map(|(_, e)| e).chain(&update.selection) {
+            validate_expr_columns(expr, &row_columns)?;
+        }
+
         let assignments: Vec<(usize, CompiledExpr)> = assignments
             .iter()
             .map(|(idx, expr)| (*idx, CompiledExpr::new(expr, &row_columns)))
@@ -109,6 +106,10 @@ impl SqlEngine<'_> {
         };
         let (table, prefix) = target(twj)?;
         let (columns, types) = self.table_schema(&table)?;
+
+        if let Some(expr) = &delete.selection {
+            validate_expr_columns(expr, &qualified_columns(&prefix, &columns))?;
+        }
 
         if let Some(items) = &delete.returning {
             upsert::returning(items, &prefix, &columns, &types, &[])?;
@@ -161,18 +162,32 @@ impl SqlEngine<'_> {
         let mut new_rows = Vec::with_capacity(old_rows.len());
         let mut fates = vec![Fate::Same; old_rows.len()];
 
+        let columns = qualified_columns(prefix, &columns);
+        // Only a correlated subquery has to run again for each row.
+        let (resolved, correlated) = match selection {
+            Some(expr) if self.is_correlated_with(expr, prefix) => (None, Some(expr)),
+            Some(expr) => (Some(self.resolve_subqueries(expr, None)?), None),
+            None => (None, None),
+        };
+        let predicate = resolved.as_ref().map(|e| CompiledExpr::new(e, &columns));
+        let _memo = self.memoize_subqueries(correlated);
+
         for (i, cells) in old_rows.iter().enumerate() {
             if limits::stop() {
                 limits::check()?;
             }
 
-            let row = row_of(&columns, &types, cells, prefix);
-            let hit = match selection {
-                None => true,
-                Some(expr) => {
+            let row = Row {
+                columns: Arc::clone(&columns),
+                values: row_values(cells, &types),
+            };
+            let hit = match (&predicate, correlated) {
+                (Some(predicate), _) => predicate.is_truthy(&row),
+                (None, Some(expr)) => {
                     let resolved = self.resolve_subqueries(expr, Some(&row))?;
                     eval_once(&resolved, &row).is_truthy()
                 }
+                (None, None) => true,
             };
             if !hit {
                 new_rows.push(cells.clone());
@@ -212,7 +227,7 @@ impl SqlEngine<'_> {
         new_rows: Vec<Vec<Cell>>,
         new_segments: Vec<RowSegment>,
     ) -> Result<(), MqdbError> {
-        let previous = {
+        let (previous, indexes) = {
             let mut guard = self.store.custom_tables.write().unwrap();
             let state = guard
                 .get_mut(table)
@@ -227,8 +242,8 @@ impl SqlEngine<'_> {
             );
             // Dropped under the write lock so a search never pairs a
             // surviving index with the changed rows.
-            self.store.drop_vector_indexes_for_table(table);
-            previous
+            let indexes = self.store.take_vector_indexes_for_table(table);
+            (previous, indexes)
         }; // write lock released before flush
         if let Err(err) = self
             .store
@@ -243,6 +258,7 @@ impl SqlEngine<'_> {
                     state.last_row_page,
                     state.segments,
                 ) = previous;
+                self.store.restore_vector_indexes(indexes);
             }
 
             return Err(err);

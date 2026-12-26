@@ -2,6 +2,7 @@
 
 use crate::sql::limits::{MAX_BUILT_LEN, join_within_limit};
 use crate::sql::value::Value;
+use rustc_hash::FxHashSet;
 
 pub(super) fn json_extract(args: &[Value]) -> Value {
     if args.len() < 2 {
@@ -274,6 +275,102 @@ pub(super) fn array_contains(args: &[Value]) -> Value {
         ),
         _ => Value::Null,
     }
+}
+
+fn parse_array(v: &Value) -> Option<Vec<serde_json::Value>> {
+    match parse_json(v)? {
+        serde_json::Value::Array(items) => Some(items),
+        _ => None,
+    }
+}
+
+/// A JSON array without repeated elements, keeping the first of each.
+pub(super) fn array_distinct(args: &[Value]) -> Value {
+    let Some(mut items) = args.first().and_then(parse_array) else {
+        return Value::Null;
+    };
+    let mut seen = FxHashSet::default();
+    items.retain(|item| seen.insert(item.to_string()));
+    built(items.into())
+}
+
+/// A JSON array in the order `ORDER BY` gives its elements.
+pub(super) fn array_sort(args: &[Value]) -> Value {
+    let Some(items) = args.first().and_then(parse_array) else {
+        return Value::Null;
+    };
+    let mut keyed: Vec<_> = items
+        .into_iter()
+        .map(|item| (json_to_value(item.clone()), item))
+        .collect();
+    keyed.sort_by(|(a, _), (b, _)| a.sort_cmp(b));
+    built(keyed.into_iter().map(|(_, item)| item).collect())
+}
+
+/// Whether two JSON arrays share an element other than `null`.
+pub(super) fn array_overlaps(args: &[Value]) -> Value {
+    let [a, b] = args else {
+        return Value::Null;
+    };
+    let (Some(a), Some(b)) = (parse_array(a), parse_array(b)) else {
+        return Value::Null;
+    };
+    let texts: FxHashSet<String> = a
+        .iter()
+        .filter(|item| !item.is_null())
+        .map(ToString::to_string)
+        .collect();
+    Value::Bool(b.iter().any(|item| texts.contains(&item.to_string())))
+}
+
+/// The place of the first element equal to the value, from 1; `NULL` if none is.
+pub(super) fn array_position(args: &[Value]) -> Value {
+    let [array, wanted] = args else {
+        return Value::Null;
+    };
+    let is_wanted = |item| match json_to_value(item) {
+        Value::Null => wanted.is_null(),
+        item => item.sql_eq(wanted),
+    };
+
+    parse_array(array)
+        .and_then(|items| items.into_iter().position(is_wanted))
+        .map_or(Value::Null, |at| Value::Int(at as i64 + 1))
+}
+
+/// A JSON array with one more element at its end.
+pub(super) fn array_append(args: &[Value]) -> Value {
+    let [array, item] = args else {
+        return Value::Null;
+    };
+    let Some(mut items) = parse_array(array) else {
+        return Value::Null;
+    };
+    items.push(item.to_json());
+    built(items.into())
+}
+
+/// The elements from one place to another, both included. Places count from 1,
+/// or from -1 at the end.
+pub(super) fn array_slice(args: &[Value]) -> Value {
+    let [array, Value::Int(first), Value::Int(last)] = args else {
+        return Value::Null;
+    };
+    let Some(items) = parse_array(array) else {
+        return Value::Null;
+    };
+    let len = items.len() as i64;
+    let place = |n: i64| if n < 0 { n.saturating_add(len + 1) } else { n };
+    let skipped = place(*first).clamp(1, len + 1) - 1;
+    let taken = place(*last).clamp(skipped, len) - skipped;
+
+    built(
+        items
+            .into_iter()
+            .skip(skipped as usize)
+            .take(taken as usize)
+            .collect(),
+    )
 }
 
 /// The elements of a JSON array joined by a separator, skipping `null`s.

@@ -4,6 +4,40 @@ use super::value::Value;
 use sqlparser::ast::DateTimeField;
 use sqlparser::ast::{Expr, Interval, Value as SqlValue};
 
+/// A unit of the date functions, `INTERVAL` and `generate_series`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DateUnit {
+    Year,
+    Quarter,
+    Month,
+    Week,
+    Day,
+    Hour,
+    Minute,
+    Second,
+}
+
+impl DateUnit {
+    pub(super) fn parse(name: &str) -> Option<Self> {
+        Some(match name.to_ascii_lowercase().as_str() {
+            "year" => Self::Year,
+            "quarter" => Self::Quarter,
+            "month" => Self::Month,
+            "week" => Self::Week,
+            "day" => Self::Day,
+            "hour" => Self::Hour,
+            "minute" => Self::Minute,
+            "second" => Self::Second,
+            _ => return None,
+        })
+    }
+
+    /// Whether it is shorter than a day.
+    pub(super) fn is_time(self) -> bool {
+        matches!(self, Self::Hour | Self::Minute | Self::Second)
+    }
+}
+
 /// Current UTC time for `now()`, `current_date` etc.
 pub(super) fn current_datetime_utc(with_date: bool, with_time: bool) -> String {
     let secs = std::time::SystemTime::now()
@@ -216,6 +250,26 @@ pub(super) fn eval_date(s: &str) -> Value {
     parse_or_now(s).map_or(Value::Null, |(days, _)| Value::str(format_date(days)))
 }
 
+pub(super) fn eval_dayname(s: &str) -> Value {
+    parse_datetime(s).map_or(Value::Null, |(days, _)| {
+        Value::str(WEEKDAY_NAMES[weekday_from_days(days) as usize])
+    })
+}
+
+pub(super) fn eval_monthname(s: &str) -> Value {
+    parse_datetime(s).map_or(Value::Null, |(days, _)| {
+        let (_, m, _) = civil_from_days(days);
+        Value::str(MONTH_NAMES[m as usize - 1])
+    })
+}
+
+pub(super) fn eval_last_day(s: &str) -> Value {
+    parse_or_now(s).map_or(Value::Null, |(days, _)| {
+        let (y, m, _) = civil_from_days(days);
+        Value::str(format_date(days_from_civil(y, m, days_in_month(y, m))))
+    })
+}
+
 pub(super) fn eval_datetime(s: &str) -> Value {
     parse_or_now(s).map_or(Value::Null, |(days, secs)| {
         eval_from_unixtime(days * 86_400 + secs)
@@ -307,15 +361,20 @@ impl IntervalSpan {
         }
 
         let unit = unit.to_ascii_lowercase();
-        let (slot, factor) = match unit.strip_suffix('s').unwrap_or(&unit) {
-            "year" => (&mut self.months, 12),
-            "month" => (&mut self.months, 1),
-            "week" => (&mut self.days, 7),
-            "day" => (&mut self.days, 1),
-            "hour" => (&mut self.secs, 3600),
-            "minute" | "min" => (&mut self.secs, 60),
-            "second" | "sec" => (&mut self.secs, 1),
-            _ => return None,
+        let unit = match unit.strip_suffix('s').unwrap_or(&unit) {
+            "min" => DateUnit::Minute,
+            "sec" => DateUnit::Second,
+            name => DateUnit::parse(name)?,
+        };
+        let (slot, factor) = match unit {
+            DateUnit::Year => (&mut self.months, 12),
+            DateUnit::Quarter => return None,
+            DateUnit::Month => (&mut self.months, 1),
+            DateUnit::Week => (&mut self.days, 7),
+            DateUnit::Day => (&mut self.days, 1),
+            DateUnit::Hour => (&mut self.secs, 3600),
+            DateUnit::Minute => (&mut self.secs, 60),
+            DateUnit::Second => (&mut self.secs, 1),
         };
         *slot += amount * factor;
         (slot.abs() <= MAX_AMOUNT * 3600).then_some(())
@@ -350,81 +409,76 @@ impl IntervalSpan {
     }
 }
 
-pub(super) fn eval_date_trunc(unit: &str, date: &str) -> Value {
+pub(super) fn eval_date_trunc(unit: DateUnit, date: &str) -> Value {
     let Some((days, secs)) = parse_datetime(date) else {
         return Value::Null;
     };
     let (y, m, _) = civil_from_days(days);
 
-    match unit.to_lowercase().as_str() {
-        "year" => Value::str(format_date(days_from_civil(y, 1, 1))),
-        "quarter" => Value::str(format_date(days_from_civil(y, (m - 1) / 3 * 3 + 1, 1))),
-        "month" => Value::str(format_date(days_from_civil(y, m, 1))),
-        "week" => Value::str(format_date(monday_of(days))),
-        "day" => Value::str(format_date(days)),
-        "hour" => Value::str(format_datetime(days, (secs / 3600) * 3600)),
-        "minute" => Value::str(format_datetime(days, (secs / 60) * 60)),
-        "second" => Value::str(format_datetime(days, secs)),
-        _ => Value::Null,
+    match unit {
+        DateUnit::Year => Value::str(format_date(days_from_civil(y, 1, 1))),
+        DateUnit::Quarter => Value::str(format_date(days_from_civil(y, (m - 1) / 3 * 3 + 1, 1))),
+        DateUnit::Month => Value::str(format_date(days_from_civil(y, m, 1))),
+        DateUnit::Week => Value::str(format_date(monday_of(days))),
+        DateUnit::Day => Value::str(format_date(days)),
+        DateUnit::Hour => Value::str(format_datetime(days, (secs / 3600) * 3600)),
+        DateUnit::Minute => Value::str(format_datetime(days, (secs / 60) * 60)),
+        DateUnit::Second => Value::str(format_datetime(days, secs)),
     }
 }
 
-pub(super) fn eval_date_diff(unit: &str, date1: &str, date2: &str) -> Value {
+pub(super) fn eval_date_diff(unit: DateUnit, date1: &str, date2: &str) -> Value {
     let (Some((days1, secs1)), Some((days2, secs2))) =
         (parse_datetime(date1), parse_datetime(date2))
     else {
         return Value::Null;
     };
-    match unit.to_lowercase().as_str() {
-        "day" => Value::Int(days2 - days1),
-        "week" => Value::Int((monday_of(days2) - monday_of(days1)) / 7),
-        "hour" => Value::Int((days2 - days1) * 24 + (secs2 / 3600 - secs1 / 3600)),
-        "minute" => Value::Int((days2 - days1) * 1440 + (secs2 / 60 - secs1 / 60)),
-        "second" => Value::Int((days2 - days1) * 86400 + (secs2 - secs1)),
-        "quarter" => {
+    match unit {
+        DateUnit::Day => Value::Int(days2 - days1),
+        DateUnit::Week => Value::Int((monday_of(days2) - monday_of(days1)) / 7),
+        DateUnit::Hour => Value::Int((days2 - days1) * 24 + (secs2 / 3600 - secs1 / 3600)),
+        DateUnit::Minute => Value::Int((days2 - days1) * 1440 + (secs2 / 60 - secs1 / 60)),
+        DateUnit::Second => Value::Int((days2 - days1) * 86400 + (secs2 - secs1)),
+        DateUnit::Quarter => {
             let quarter = |days| {
                 let (y, m, _) = civil_from_days(days);
                 y * 4 + i64::from((m - 1) / 3)
             };
             Value::Int(quarter(days2) - quarter(days1))
         }
-        "month" => {
+        DateUnit::Month => {
             let (y1, m1, _) = civil_from_days(days1);
             let (y2, m2, _) = civil_from_days(days2);
             Value::Int((y2 * 12 + m2 as i64) - (y1 * 12 + m1 as i64))
         }
-        "year" => {
+        DateUnit::Year => {
             let (y1, _, _) = civil_from_days(days1);
             let (y2, _, _) = civil_from_days(days2);
             Value::Int(y2 - y1)
         }
-        _ => Value::Null,
     }
 }
 
-pub(super) fn eval_date_add(date: &str, n: i64, unit: &str) -> Value {
+pub(super) fn eval_date_add(date: &str, n: i64, unit: DateUnit) -> Value {
     let parsed = parse_datetime(date).filter(|_| n.unsigned_abs() <= MAX_ADDEND);
     let Some((days, secs)) = parsed else {
         return Value::Null;
     };
-    let unit = unit.to_lowercase();
-    let (days, added_secs) = match unit.as_str() {
-        "day" => (days + n, 0),
-        "week" => (days + n * 7, 0),
-        "month" => (add_months(days, n), 0),
-        "quarter" => (add_months(days, n * 3), 0),
-        "year" => (add_months(days, n * 12), 0),
-        "hour" => (days, n * 3600),
-        "minute" => (days, n * 60),
-        "second" => (days, n),
-        _ => return Value::Null,
+    let (days, added_secs) = match unit {
+        DateUnit::Day => (days + n, 0),
+        DateUnit::Week => (days + n * 7, 0),
+        DateUnit::Month => (add_months(days, n), 0),
+        DateUnit::Quarter => (add_months(days, n * 3), 0),
+        DateUnit::Year => (add_months(days, n * 12), 0),
+        DateUnit::Hour => (days, n * 3600),
+        DateUnit::Minute => (days, n * 60),
+        DateUnit::Second => (days, n),
     };
     // Whole days in the time of day carry into the date.
     let total = secs + added_secs;
     let (days, secs) = (days + total.div_euclid(86_400), total.rem_euclid(86_400));
-    let timed_unit = matches!(unit.as_str(), "hour" | "minute" | "second");
 
-    if timed_unit || secs != 0 || date.contains([' ', 'T']) {
+    if unit.is_time() || secs != 0 || date.contains([' ', 'T']) {
         Value::str(format_datetime(days, secs))
     } else {
         Value::str(format_date(days))
@@ -481,4 +535,102 @@ pub(super) fn eval_strftime(format: &str, date: &str) -> Value {
     }
 
     Value::str(out)
+}
+
+const TO_CHAR_PATTERNS: [(&str, &str); 19] = [
+    ("MONTH", "%B"),
+    ("YYYY", "%Y"),
+    ("IYYY", "%G"),
+    ("HH24", "%H"),
+    ("HH12", "%I"),
+    ("MON", "%b"),
+    ("DAY", "%A"),
+    ("DDD", "%j"),
+    ("YY", "%y"),
+    ("MM", "%m"),
+    ("DY", "%a"),
+    ("DD", "%d"),
+    ("HH", "%I"),
+    ("MI", "%M"),
+    ("SS", "%S"),
+    ("IW", "%V"),
+    ("ID", "%u"),
+    ("AM", "%p"),
+    ("PM", "%p"),
+];
+
+/// `date` written as `format`; `NULL` for a letter that is no pattern and not
+/// in double quotes. `FM` drops the padding of the pattern after it.
+pub(super) fn eval_to_char(date: &str, format: &str) -> Value {
+    let mut out = String::new();
+    let mut rest = format;
+
+    while let Some(c) = rest.chars().next() {
+        if let Some(quoted) = rest.strip_prefix('"') {
+            let (text, tail) = quoted.split_once('"').unwrap_or((quoted, ""));
+            out.push_str(text);
+            rest = tail;
+            continue;
+        }
+
+        if !c.is_ascii_alphabetic() {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+            continue;
+        }
+
+        let unpadded = strip_prefix_ignore_case(rest, "FM");
+        rest = unpadded.unwrap_or(rest);
+        let found = TO_CHAR_PATTERNS.iter().find_map(|(pattern, strftime)| {
+            let tail = strip_prefix_ignore_case(rest, pattern)?;
+            Some((&rest[..pattern.len()], *strftime, tail))
+        });
+        let Some((pattern, strftime, tail)) = found else {
+            return Value::Null;
+        };
+        let Value::Str(text) = eval_strftime(strftime, date) else {
+            return Value::Null;
+        };
+        let text = match_case(&text, pattern);
+
+        if unpadded.is_some() {
+            let trimmed = text.trim_start_matches('0');
+            out.push_str(if trimmed.is_empty() { "0" } else { trimmed });
+        } else if matches!(strftime, "%A" | "%B") {
+            out.push_str(&format!("{text:<9}"));
+        } else {
+            out.push_str(&text);
+        }
+
+        rest = tail;
+    }
+
+    Value::str(out)
+}
+
+fn strip_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let (head, tail) = s.split_at_checked(prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then_some(tail)
+}
+
+fn match_case(text: &str, pattern: &str) -> String {
+    if pattern.chars().all(|c| !c.is_ascii_lowercase()) {
+        text.to_ascii_uppercase()
+    } else if pattern.starts_with(|c: char| c.is_ascii_lowercase()) {
+        text.to_ascii_lowercase()
+    } else {
+        text.to_string()
+    }
+}
+
+pub(super) fn eval_make_date(y: i64, m: i64, d: i64) -> Value {
+    let (Ok(month @ 1..=12), Ok(day @ 1..)) = (u32::try_from(m), u32::try_from(d)) else {
+        return Value::Null;
+    };
+
+    if !(1..=9999).contains(&y) || day > days_in_month(y, month) {
+        return Value::Null;
+    }
+
+    Value::str(format_date(days_from_civil(y, month, day)))
 }

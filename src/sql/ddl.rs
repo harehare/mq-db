@@ -1,6 +1,7 @@
 //! DDL, custom-table `INSERT` and metadata statements.
 
 use super::analysis::ident_value;
+use super::column::qualified_columns;
 use super::dml::{check_constraints, surviving_segments};
 use super::engine::SqlEngine;
 use super::limits;
@@ -9,6 +10,7 @@ use super::output::{QueryOutput, text_cells};
 use super::rows::{Cell, cell_is_missing, typed_cell};
 use super::upsert::{self, Fate, Merged, OnClash};
 use super::value::Value;
+use super::wildcard::Wildcard;
 use crate::MqdbError;
 use crate::storage::RowSegment;
 use crate::storage::catalog::ColumnType;
@@ -157,7 +159,10 @@ impl<'a> SqlEngine<'a> {
             return unknown;
         };
         let TableFactor::Table {
-            name, args: None, ..
+            name,
+            alias,
+            args: None,
+            ..
         } = &from.relation
         else {
             return unknown;
@@ -173,38 +178,35 @@ impl<'a> SqlEngine<'a> {
             return unknown;
         };
         let type_at = |i: usize| state.types.get(i).copied().unwrap_or_default();
+        let prefix = alias.as_ref().map_or(table.as_str(), |a| &a.name.value);
+        let qualified = qualified_columns(prefix, &state.columns);
+        let mut types = Vec::with_capacity(width);
 
-        if let [SelectItem::Wildcard(_)] = select.projection.as_slice()
-            && state.columns.len() == width
-        {
-            return (0..width).map(|i| Some(type_at(i))).collect();
+        for item in &select.projection {
+            match item {
+                SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => {
+                    let shown = Wildcard::of(item).positions(&qualified);
+                    types.extend(shown.into_iter().map(|i| Some(type_at(i))));
+                }
+                SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+                    let column = match expr {
+                        Expr::Identifier(i) => Some(&i.value),
+                        Expr::CompoundIdentifier(parts) => parts.last().map(|p| &p.value),
+                        _ => None,
+                    };
+                    let at = column.and_then(|column| {
+                        state
+                            .columns
+                            .iter()
+                            .position(|c| c.eq_ignore_ascii_case(column))
+                    });
+                    types.push(at.map(type_at));
+                }
+                _ => return unknown,
+            }
         }
 
-        if select.projection.len() != width {
-            return unknown;
-        }
-
-        select
-            .projection
-            .iter()
-            .map(|item| {
-                let (SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }) = item
-                else {
-                    return None;
-                };
-                let column = match expr {
-                    Expr::Identifier(i) => &i.value,
-                    Expr::CompoundIdentifier(parts) => &parts.last()?.value,
-                    _ => return None,
-                };
-
-                state
-                    .columns
-                    .iter()
-                    .position(|c| c.eq_ignore_ascii_case(column))
-                    .map(type_at)
-            })
-            .collect()
+        if types.len() == width { types } else { unknown }
     }
 
     /// `DETACH [DATABASE] <alias>`: not parsed generically by `sqlparser`
@@ -402,7 +404,7 @@ impl<'a> SqlEngine<'a> {
                 })
                 .collect();
             limits::commit_point()?;
-            self.store.drop_vector_indexes_for_table(&table_name);
+            let indexes = self.store.take_vector_indexes_for_table(&table_name);
             let previous = self.store.custom_tables.write().unwrap().insert(
                 table_name.clone(),
                 CustomTableState {
@@ -427,6 +429,7 @@ impl<'a> SqlEngine<'a> {
                         tables.remove(&table_name);
                     }
                 }
+                self.store.restore_vector_indexes(indexes);
 
                 return Err(err);
             }
@@ -874,6 +877,7 @@ impl<'a> SqlEngine<'a> {
             return Ok(());
         }
 
+        let indexes = self.store.stored_vector_indexes_for_table(table_name);
         // Appended rows only add to what an index describes.
         self.store
             .extend_vector_indexes(table_name, first_new_row, new_rows);
@@ -884,8 +888,9 @@ impl<'a> SqlEngine<'a> {
         {
             self.store
                 .rollback_appended_rows(table_name, new_rows.len());
-            // The index already includes the rows that were just rolled back.
+            // The indexes already include the rows that were just rolled back.
             self.store.drop_vector_indexes_for_table(table_name);
+            self.store.restore_vector_indexes(indexes);
             return Err(err);
         }
 
@@ -967,9 +972,10 @@ impl<'a> SqlEngine<'a> {
 
             dropped
         }; // write lock released before flush
-        for (name, _) in &removed {
-            self.store.drop_vector_indexes_for_table(name);
-        }
+        let indexes: Vec<_> = removed
+            .iter()
+            .flat_map(|(name, _)| self.store.take_vector_indexes_for_table(name))
+            .collect();
 
         if let Err(err) = self.store.flush_catalog_for(self.session_id) {
             let mut guard = self.store.custom_tables.write().unwrap();
@@ -977,6 +983,7 @@ impl<'a> SqlEngine<'a> {
             for (name, state) in removed {
                 guard.insert(name, state);
             }
+            self.store.restore_vector_indexes(indexes);
 
             return Err(err);
         }

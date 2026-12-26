@@ -5,6 +5,7 @@ use crate::sql::limits::{MAX_BUILT_LEN, join_within_limit};
 use crate::sql::links::github_slug;
 use crate::sql::pattern::compile_regex;
 use crate::sql::value::Value;
+use md5::Md5;
 use regex::Regex;
 use sha2::{Digest, Sha256};
 
@@ -25,6 +26,11 @@ pub(super) fn length(args: &[Value]) -> Value {
 
 pub(super) fn trim(args: &[Value]) -> Value {
     str_fn(args, |s| s.trim().to_string())
+}
+
+pub(super) fn btrim(args: &[Value]) -> Value {
+    let chars = trim_char_set(args, 1);
+    str_fn(args, |s| s.trim_matches(|c| chars.contains(&c)).to_string())
 }
 
 pub(super) fn ltrim(args: &[Value]) -> Value {
@@ -455,12 +461,16 @@ pub(super) fn levenshtein(args: &[Value]) -> Value {
 
 /// The SHA-256 of the text, in lowercase hexadecimal.
 pub(super) fn sha256(args: &[Value]) -> Value {
-    str_fn(args, |s| {
-        Sha256::digest(s)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
-    })
+    str_fn(args, |s| hex(&Sha256::digest(s)))
+}
+
+/// The MD5 of the text, in lowercase hexadecimal.
+pub(super) fn md5(args: &[Value]) -> Value {
+    str_fn(args, |s| hex(&Md5::digest(s)))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// The text between the matches, as a JSON array.

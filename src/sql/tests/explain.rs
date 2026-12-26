@@ -88,7 +88,7 @@ fn explain_reports_nested_loop_for_non_equi_join() {
     let out = engine
         .execute(
             "EXPLAIN SELECT h.content FROM blocks h
-             JOIN blocks n ON n.pre = h.pre + 1",
+             JOIN blocks n ON n.pre > h.pre",
         )
         .unwrap();
     assert!(explain_detail(&out, "query:join[0]").contains("nested loop"));
@@ -275,4 +275,24 @@ fn explain_analyze_window_query_reports_project_rows() {
     let project = analyze_rows(&out, "actual:project");
     assert_eq!(project.len(), 1, "{:?}", out.text_rows());
     assert!(project[0].starts_with("rows=2"), "{}", project[0]);
+}
+
+#[rstest::rstest]
+#[case(
+    "a.document_id = b.document_id AND b.pre = a.pre + 1",
+    "hash join on a.document_id = b.document_id AND a.pre + 1 = b.pre"
+)]
+#[case("a.pre = a.post", "nested loop")]
+#[case("a.pre + b.pre = 3", "nested loop")]
+fn explain_names_every_hash_join_key(#[case] on: &str, #[case] expected: &str) {
+    let store = make_store();
+    let out = SqlEngine::new(&store)
+        .unwrap()
+        .execute(&format!(
+            "EXPLAIN SELECT 1 FROM blocks a JOIN blocks b ON {on}"
+        ))
+        .unwrap();
+    let detail = explain_detail(&out, "query:join[0]");
+
+    assert!(detail.contains(expected), "{detail}");
 }

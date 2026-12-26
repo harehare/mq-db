@@ -10,7 +10,7 @@
 //! These work within a document; [`crate::document::ZoneMaps`] skips whole
 //! documents first.
 
-use std::collections::BTreeMap;
+use std::{cmp::Ordering, ops::Range};
 
 use rustc_hash::FxHashMap;
 
@@ -19,6 +19,50 @@ use crate::{
     error::MqdbError,
     storage::wire::{Decoder, PutBytes},
 };
+
+#[derive(Debug, Clone)]
+struct Postings<K> {
+    entries: Vec<(K, Range<usize>)>,
+    positions: Vec<u32>,
+}
+
+impl<K> Default for Postings<K> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            positions: Vec::new(),
+        }
+    }
+}
+
+impl<K> Postings<K> {
+    fn push(&mut self, key: K, positions: impl IntoIterator<Item = u32>) {
+        let start = self.positions.len();
+        self.positions.extend(positions);
+        self.entries.push((key, start..self.positions.len()));
+    }
+
+    fn sort_by(&mut self, mut cmp: impl FnMut(&K, &K) -> Ordering) {
+        if !self
+            .entries
+            .is_sorted_by(|(a, _), (b, _)| cmp(a, b).is_le())
+        {
+            self.entries.sort_by(|(a, _), (b, _)| cmp(a, b));
+        }
+    }
+
+    fn find(&self, mut cmp: impl FnMut(&K) -> Ordering) -> &[u32] {
+        self.entries
+            .binary_search_by(|(key, _)| cmp(key))
+            .map_or(&[], |i| &self.positions[self.entries[i].1.clone()])
+    }
+
+    fn iter(&self) -> impl ExactSizeIterator<Item = (&K, &[u32])> {
+        self.entries
+            .iter()
+            .map(|(key, range)| (key, &self.positions[range.clone()]))
+    }
+}
 
 /// Sorted block positions per [`BlockType`].
 #[derive(Debug, Default, Clone)]
@@ -65,49 +109,58 @@ impl BitmapIndex {
 /// heading scopes, so `blocks[i].pre` is not necessarily `i`.
 #[derive(Debug, Default, Clone)]
 pub struct BTreeIndex {
-    /// pre value → index in `Document::blocks`
-    by_pre: BTreeMap<u32, u32>,
-    /// post value → index in `Document::blocks`
-    by_post: BTreeMap<u32, u32>,
+    /// (pre value, index in `Document::blocks`), sorted
+    by_pre: Vec<(u32, u32)>,
+    /// (post value, index in `Document::blocks`), sorted
+    by_post: Vec<(u32, u32)>,
 }
 
 impl BTreeIndex {
     pub fn build(blocks: &[Block]) -> Self {
-        let mut by_pre = BTreeMap::new();
-        let mut by_post = BTreeMap::new();
+        let sorted = |position: fn(&Block) -> u32| {
+            let mut order: Vec<(u32, u32)> = blocks.iter().map(position).zip(0..).collect();
+            order.sort_unstable();
+            order
+        };
 
-        for (idx, block) in blocks.iter().enumerate() {
-            by_pre.insert(block.pre, idx as u32);
-            by_post.insert(block.post, idx as u32);
+        Self {
+            by_pre: sorted(|b| b.pre),
+            by_post: sorted(|b| b.post),
         }
-
-        Self { by_pre, by_post }
     }
 
     pub fn get_by_pre(&self, pre: u32) -> Option<u32> {
-        self.by_pre.get(&pre).copied()
+        order_range(&self.by_pre, pre, pre).next()
     }
 
     pub fn get_by_post(&self, post: u32) -> Option<u32> {
-        self.by_post.get(&post).copied()
+        order_range(&self.by_post, post, post).next()
     }
 
     /// Positions with `pre` in `[lo, hi]`.
     pub fn range_by_pre(&self, lo: u32, hi: u32) -> impl Iterator<Item = u32> + '_ {
-        self.by_pre.range(lo..=hi).map(|(_, &idx)| idx)
+        order_range(&self.by_pre, lo, hi)
     }
 
     /// Positions with `post` in `[lo, hi]`.
     pub fn range_by_post(&self, lo: u32, hi: u32) -> impl Iterator<Item = u32> + '_ {
-        self.by_post.range(lo..=hi).map(|(_, &idx)| idx)
+        order_range(&self.by_post, lo, hi)
     }
+}
+
+fn order_range(order: &[(u32, u32)], lo: u32, hi: u32) -> impl Iterator<Item = u32> + '_ {
+    let start = order.partition_point(|&(position, _)| position < lo);
+    order[start..]
+        .iter()
+        .take_while(move |&&(position, _)| position <= hi)
+        .map(|&(_, idx)| idx)
 }
 
 /// Equality lookups on `content`, `lang` and heading `depth`.
 #[derive(Debug, Default, Clone)]
 pub struct HashIndex {
     /// [`content_key`](Self::content_key) → block indices; may collide
-    pub by_content: FxHashMap<u64, Vec<u32>>,
+    by_content: Postings<u64>,
     /// lang tag → block indices (code blocks only)
     pub by_lang: FxHashMap<String, Vec<u32>>,
     /// heading depth → block indices
@@ -116,16 +169,13 @@ pub struct HashIndex {
 
 impl HashIndex {
     pub fn build(blocks: &[Block]) -> Self {
-        let mut by_content: FxHashMap<u64, Vec<u32>> = FxHashMap::default();
+        let mut content_keys: Vec<(u64, u32)> = Vec::with_capacity(blocks.len());
         let mut by_lang: FxHashMap<String, Vec<u32>> = FxHashMap::default();
         let mut by_depth: FxHashMap<u8, Vec<u32>> = FxHashMap::default();
 
         for (idx, block) in blocks.iter().enumerate() {
             let i = idx as u32;
-            by_content
-                .entry(Self::content_key(&block.content))
-                .or_default()
-                .push(i);
+            content_keys.push((Self::content_key(&block.content), i));
 
             if let Some(lang) = block.code_lang() {
                 by_lang.entry(lang.to_string()).or_default().push(i);
@@ -134,6 +184,13 @@ impl HashIndex {
             if let Some(depth) = block.heading_depth() {
                 by_depth.entry(depth).or_default().push(i);
             }
+        }
+
+        content_keys.sort_unstable();
+        let mut by_content = Postings::default();
+
+        for same_key in content_keys.chunk_by(|a, b| a.0 == b.0) {
+            by_content.push(same_key[0].0, same_key.iter().map(|&(_, i)| i));
         }
 
         Self {
@@ -155,10 +212,8 @@ impl HashIndex {
 
     /// Case-insensitive content candidates; callers must recheck for collisions.
     pub fn by_content(&self, content: &str) -> &[u32] {
-        self.by_content
-            .get(&Self::content_key(content))
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+        let key = Self::content_key(content);
+        self.by_content.find(|k| k.cmp(&key))
     }
 
     pub fn by_lang(&self, lang: &str) -> &[u32] {
@@ -403,7 +458,8 @@ pub(crate) fn match_ranges(
 /// `block_count`/`total_token_count` are `bm25()` corpus stats.
 #[derive(Debug, Default, Clone)]
 pub struct TermIndex {
-    postings: FxHashMap<String, Vec<u32>>,
+    text: String,
+    postings: Postings<Range<usize>>,
     pub block_count: u32,
     pub total_token_count: u64,
 }
@@ -425,18 +481,46 @@ impl TermIndex {
             }
         }
 
-        Self {
-            postings,
+        let mut index = Self {
             block_count: blocks.len() as u32,
             total_token_count,
+            ..Self::default()
+        };
+
+        for (term, blocks) in postings {
+            index.push(&term, blocks);
         }
+
+        index.sort();
+        index
+    }
+
+    fn push(&mut self, term: &str, blocks: impl IntoIterator<Item = u32>) {
+        let start = self.text.len();
+        self.text.push_str(term);
+        self.postings.push(start..self.text.len(), blocks);
+    }
+
+    fn sort(&mut self) {
+        let text = &self.text;
+        self.postings
+            .sort_by(|a, b| text[a.clone()].cmp(&text[b.clone()]));
+    }
+
+    fn iter(&self) -> impl ExactSizeIterator<Item = (&str, &[u32])> {
+        self.postings
+            .iter()
+            .map(|(term, blocks)| (&self.text[term.clone()], blocks))
+    }
+
+    fn blocks_with(&self, term: &str) -> &[u32] {
+        self.postings.find(|k| self.text[k.clone()].cmp(term))
     }
 
     /// `(term, document frequency)` pairs for this document.
     pub fn document_frequencies(&self) -> impl Iterator<Item = (&str, u32)> {
-        self.postings
-            .iter()
-            .map(|(term, list)| (term.as_str(), list.len() as u32))
+        self.iter()
+            .map(|(term, blocks)| (term, blocks.len() as u32))
     }
 
     /// Blocks containing all `terms`; no terms matches nothing. Intersects the
@@ -449,9 +533,9 @@ impl TermIndex {
         let mut lists: Vec<&[u32]> = Vec::with_capacity(terms.len());
 
         for term in terms {
-            match self.postings.get(term) {
-                Some(list) if !list.is_empty() => lists.push(list),
-                _ => return Vec::new(),
+            match self.blocks_with(term) {
+                [] => return Vec::new(),
+                list => lists.push(list),
             }
         }
 
@@ -478,9 +562,9 @@ fn merge_intersect(a: &[u32], b: &[u32]) -> Vec<u32> {
 
     while i < a.len() && j < b.len() {
         match a[i].cmp(&b[j]) {
-            std::cmp::Ordering::Less => i += 1,
-            std::cmp::Ordering::Greater => j += 1,
-            std::cmp::Ordering::Equal => {
+            Ordering::Less => i += 1,
+            Ordering::Greater => j += 1,
+            Ordering::Equal => {
                 out.push(a[i]);
                 i += 1;
                 j += 1;
@@ -509,24 +593,27 @@ fn put_indices(out: &mut Vec<u8>, indices: &[u32]) {
     }
 }
 
-/// Reads a block-index list; a claimed count can't exceed the bytes left.
-fn read_indices(d: &mut Decoder) -> Result<Vec<u32>, MqdbError> {
-    let count = d.read_count_u32("block index list")?;
-    let mut indices = Vec::with_capacity(count.min(d.remaining() / 4));
-
-    for _ in 0..count {
-        indices.push(d.read_u32()?);
-    }
-
-    Ok(indices)
+fn read_indices<'a>(d: &mut Decoder<'a>) -> Result<impl Iterator<Item = u32> + use<'a>, MqdbError> {
+    Ok(read_u32s(d)?.map(|[idx]| idx))
 }
-fn read_order(d: &mut Decoder) -> Result<BTreeMap<u32, u32>, MqdbError> {
-    let count = d.read_count_u32("order entries")?;
-    let mut order = BTreeMap::new();
 
-    for _ in 0..count {
-        let position = d.read_u32()?;
-        order.insert(position, d.read_u32()?);
+fn read_u32s<'a, const N: usize>(
+    d: &mut Decoder<'a>,
+) -> Result<impl Iterator<Item = [u32; N]> + use<'a, N>, MqdbError> {
+    let count = d.read_count_u32("index list")?;
+    let bytes = d.read_bytes(count.saturating_mul(N * size_of::<u32>()))?;
+    let (groups, _) = bytes.as_chunks::<4>().0.as_chunks::<N>();
+
+    Ok(groups.iter().map(|group| group.map(u32::from_le_bytes)))
+}
+
+fn read_order(d: &mut Decoder) -> Result<Vec<(u32, u32)>, MqdbError> {
+    let mut order: Vec<(u32, u32)> = read_u32s(d)?
+        .map(|[position, idx]| (position, idx))
+        .collect();
+
+    if !order.is_sorted() {
+        order.sort_unstable();
     }
 
     Ok(order)
@@ -576,18 +663,16 @@ impl DocumentIndex {
         for order in [&self.btree.by_pre, &self.btree.by_post] {
             out.put_len_u32(order.len(), "order entries");
 
-            for (&position, &idx) in order {
+            for &(position, idx) in order {
                 out.put_u32(position);
                 out.put_u32(idx);
             }
         }
 
-        let mut content_entries: Vec<(&u64, &Vec<u32>)> = self.hash.by_content.iter().collect();
-        content_entries.sort_by_key(|&(&k, _)| k);
-        out.put_len_u32(content_entries.len(), "content entries");
+        out.put_len_u32(self.hash.by_content.entries.len(), "content entries");
 
-        for (key, indices) in &content_entries {
-            out.put_u64(**key);
+        for (&key, indices) in self.hash.by_content.iter() {
+            out.put_u64(key);
             put_indices(&mut out, indices);
         }
 
@@ -609,11 +694,9 @@ impl DocumentIndex {
             put_indices(&mut out, indices);
         }
 
-        let mut term_entries: Vec<(&String, &Vec<u32>)> = self.term.postings.iter().collect();
-        term_entries.sort_by_key(|(k, _)| k.as_str());
-        out.put_len_u32(term_entries.len(), "term entries");
+        out.put_len_u32(self.term.postings.entries.len(), "term entries");
 
-        for (term, indices) in &term_entries {
+        for (term, indices) in self.term.iter() {
             out.put_str_u32(term, "term");
             put_indices(&mut out, indices);
         }
@@ -632,42 +715,45 @@ impl DocumentIndex {
 
         for _ in 0..d.read_count_u32("bitmap entries")? {
             let bt = block_type_from_ord(d.read_u8()?)?;
-            bitmap_map.insert(bt, read_indices(&mut d)?);
+            bitmap_map.insert(bt, read_indices(&mut d)?.collect());
         }
 
         let by_pre = read_order(&mut d)?;
         let by_post = read_order(&mut d)?;
 
-        let mut by_content: FxHashMap<u64, Vec<u32>> = FxHashMap::default();
+        let mut by_content = Postings::default();
 
         for _ in 0..d.read_count_u32("content entries")? {
             let key = d.read_u64()?;
-            by_content.insert(key, read_indices(&mut d)?);
+            by_content.push(key, read_indices(&mut d)?);
         }
+
+        by_content.sort_by(u64::cmp);
 
         let mut by_lang: FxHashMap<String, Vec<u32>> = FxHashMap::default();
 
         for _ in 0..d.read_count_u32("language entries")? {
             let key = d.read_str_u32()?;
-            by_lang.insert(key, read_indices(&mut d)?);
+            by_lang.insert(key, read_indices(&mut d)?.collect());
         }
 
         let mut by_depth: FxHashMap<u8, Vec<u32>> = FxHashMap::default();
 
         for _ in 0..d.read_count_u32("depth entries")? {
             let depth = d.read_u8()?;
-            by_depth.insert(depth, read_indices(&mut d)?);
+            by_depth.insert(depth, read_indices(&mut d)?.collect());
         }
 
-        let mut postings: FxHashMap<String, Vec<u32>> = FxHashMap::default();
+        let mut term = TermIndex::default();
 
         for _ in 0..d.read_count_u32("term entries")? {
-            let term = d.read_str_u32()?;
-            postings.insert(term, read_indices(&mut d)?);
+            let text = d.read_text_u32()?;
+            term.push(text, read_indices(&mut d)?);
         }
 
-        let block_count = d.read_u32()?;
-        let total_token_count = d.read_u64()?;
+        term.sort();
+        term.block_count = d.read_u32()?;
+        term.total_token_count = d.read_u64()?;
 
         Ok(DocumentIndex {
             bitmap: BitmapIndex { map: bitmap_map },
@@ -677,11 +763,7 @@ impl DocumentIndex {
                 by_lang,
                 by_depth,
             },
-            term: TermIndex {
-                postings,
-                block_count,
-                total_token_count,
-            },
+            term,
         })
     }
 }
@@ -1037,27 +1119,12 @@ mod tests {
         assert_eq!(idx.term.intersect(&query).len(), 1);
     }
 
-    #[test]
-    fn test_document_index_to_bytes_from_bytes_roundtrip_with_trigram() {
-        let blocks = blocks_from("# 日記\n\n今日は良い天気です\n");
-        let idx = DocumentIndex::build(&blocks, TokenizerKind::Trigram);
-        let restored = DocumentIndex::from_bytes(&idx.to_bytes()).unwrap();
-
-        let mut original: Vec<(String, Vec<u32>)> = idx
+    fn terms(index: &DocumentIndex) -> Vec<(String, Vec<u32>)> {
+        index
             .term
-            .postings
             .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let mut round_tripped: Vec<(String, Vec<u32>)> = restored
-            .term
-            .postings
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        original.sort();
-        round_tripped.sort();
-        assert_eq!(original, round_tripped);
+            .map(|(term, blocks)| (term.to_string(), blocks.to_vec()))
+            .collect()
     }
 
     #[test]
@@ -1119,12 +1186,9 @@ mod tests {
         let mut idx = DocumentIndex::build(&blocks, TokenizerKind::Word);
         let alpha = HashIndex::content_key("alpha");
         let beta = HashIndex::content_key("beta");
-        let beta_blocks = idx.hash.by_content.remove(&beta).unwrap();
-        idx.hash
-            .by_content
-            .get_mut(&alpha)
-            .unwrap()
-            .extend(beta_blocks);
+        assert_eq!(idx.hash.by_content.find(|k| k.cmp(&beta)), [2]);
+        idx.hash.by_content = Postings::default();
+        idx.hash.by_content.push(alpha, [1, 2]);
 
         let restored = DocumentIndex::from_bytes(&idx.to_bytes()).unwrap();
         let candidates = restored.hash.by_content("alpha");
@@ -1162,24 +1226,88 @@ mod tests {
             blocks_from("# Title\n\nSome prose here.\n\n```rust\nfn main() { let x = 1; }\n```\n");
         let idx = DocumentIndex::build(&blocks, TokenizerKind::Word);
         let restored = DocumentIndex::from_bytes(&idx.to_bytes()).unwrap();
-
-        let mut original: Vec<(String, Vec<u32>)> = idx
-            .term
-            .postings
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let mut round_tripped: Vec<(String, Vec<u32>)> = restored
-            .term
-            .postings
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        original.sort();
-        round_tripped.sort();
+        let (original, round_tripped) = (terms(&idx), terms(&restored));
 
         assert!(!original.is_empty());
         assert_eq!(original, round_tripped);
+    }
+
+    #[test]
+    fn test_document_index_to_bytes_from_bytes_roundtrip_with_trigram() {
+        let blocks = blocks_from("# 日記\n\n今日は良い天気です\n");
+        let idx = DocumentIndex::build(&blocks, TokenizerKind::Trigram);
+        let restored = DocumentIndex::from_bytes(&idx.to_bytes()).unwrap();
+
+        let (original, round_tripped) = (terms(&idx), terms(&restored));
+
+        assert!(!original.is_empty());
+        assert_eq!(original, round_tripped);
+    }
+
+    #[test]
+    fn pre_and_post_lookups_match_a_scan() {
+        let blocks = blocks_from("# A\n\nx\n\n## B\n\ny\n\n# C\n\nz\n");
+        let index = BTreeIndex::build(&blocks);
+        let last = blocks.iter().map(|b| b.post).max().unwrap() + 1;
+        let scan = |position: fn(&Block) -> u32, lo: u32, hi: u32| -> Vec<u32> {
+            let mut found: Vec<(u32, u32)> = blocks.iter().map(position).zip(0..).collect();
+            found.retain(|&(p, _)| (lo..=hi).contains(&p));
+            found.sort_unstable();
+            found.into_iter().map(|(_, idx)| idx).collect()
+        };
+
+        for lo in 0..=last {
+            assert_eq!(
+                index.get_by_pre(lo),
+                scan(|b| b.pre, lo, lo).first().copied()
+            );
+            assert_eq!(
+                index.get_by_post(lo),
+                scan(|b| b.post, lo, lo).first().copied()
+            );
+
+            for hi in 0..=last {
+                assert_eq!(
+                    index.range_by_pre(lo, hi).collect::<Vec<_>>(),
+                    scan(|b| b.pre, lo, hi)
+                );
+                assert_eq!(
+                    index.range_by_post(lo, hi).collect::<Vec<_>>(),
+                    scan(|b| b.post, lo, hi)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn intersect_keeps_only_blocks_with_every_term() {
+        let blocks = blocks_from("a b\n\na\n\nb c\n\na c\n\na b c\n\nb\n");
+        let index = TermIndex::build(&blocks, TokenizerKind::Word);
+        let find = |terms: &[&str]| {
+            let terms: Vec<String> = terms.iter().map(ToString::to_string).collect();
+            index.intersect(&terms)
+        };
+
+        assert_eq!(find(&["a", "b"]), [0, 4]);
+        assert_eq!(find(&["b", "a"]), [0, 4]);
+        assert_eq!(find(&["a", "c"]), [3, 4]);
+        assert_eq!(find(&["c", "b", "a"]), [4]);
+        assert_eq!(find(&["a"]), [0, 1, 3, 4]);
+    }
+
+    #[test]
+    fn sections_stored_out_of_order_are_sorted_when_read() {
+        let index = |by_pre| DocumentIndex {
+            btree: BTreeIndex {
+                by_pre,
+                by_post: Vec::new(),
+            },
+            ..DocumentIndex::default()
+        };
+        let bytes = index(vec![(5, 0), (1, 1), (3, 2)]).to_bytes();
+        let read = DocumentIndex::from_bytes(&bytes).unwrap();
+
+        assert_eq!(read.btree.by_pre, [(1, 1), (3, 2), (5, 0)]);
     }
 }
 

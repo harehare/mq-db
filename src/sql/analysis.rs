@@ -1,15 +1,17 @@
 //! Static analysis of expressions (column validation, subquery detection).
 
 use super::aggregate::projection_col_name;
+use super::column::{Column, ColumnRef};
 use super::expand::is_expansion;
 use super::parsed::ParsedStatement;
 use super::value::Value;
+use super::wildcard::Wildcard;
 use super::window::visit_own_expressions;
 use crate::MqdbError;
 use sqlparser::ast::{
-    Distinct, Expr, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments,
-    InTarget, ObjectNamePart, OrderByKind, Query, Select, SelectItem, SetExpr, TableFactor,
-    Value as SqlValue, Visit, Visitor, visit_expressions,
+    Distinct, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, InTarget, ObjectNamePart,
+    OrderByKind, Query, Select, SelectItem, SetExpr, TableFactor, Value as SqlValue, Visit,
+    Visitor, visit_expressions,
 };
 use std::ops::ControlFlow;
 
@@ -30,191 +32,48 @@ pub(super) fn value_to_expr(v: &Value) -> Expr {
     }
 }
 
-/// Whether `name` is in `columns`, matched like [`Row::get`].
-fn column_known(columns: &[String], name: &str) -> bool {
-    if columns.iter().any(|c| c.eq_ignore_ascii_case(name)) {
-        return true;
-    }
+/// Whether `names` has `name`.
+fn has_name(names: &[String], name: &str) -> bool {
+    names.iter().any(|n| n.eq_ignore_ascii_case(name))
+}
 
-    let short = name.rsplit('.').next().unwrap_or(name);
-    columns.iter().any(|c| {
-        c.rsplit('.')
-            .next()
-            .unwrap_or(c)
-            .eq_ignore_ascii_case(short)
+/// Rejects a column in `node` that is not among `known`. Subqueries have a scope
+/// of their own, checked when they run.
+pub(super) fn validate_expr_columns<N: Visit>(node: &N, known: &[Column]) -> Result<(), MqdbError> {
+    validate_columns_with(node, |column| column.find(known).is_some())
+}
+
+/// [`validate_expr_columns`], for the names `is_known` accepts.
+pub(super) fn validate_columns_with<N: Visit>(
+    node: &N,
+    is_known: impl Fn(ColumnRef) -> bool,
+) -> Result<(), MqdbError> {
+    let mut unknown = None;
+    let _ = visit_own_expressions(node, |e| match ColumnRef::of(e) {
+        Some(column) if !is_known(column) => {
+            unknown = Some(column.to_string());
+            ControlFlow::Break(())
+        }
+        _ => ControlFlow::Continue(()),
+    });
+
+    unknown.map_or(Ok(()), |name| {
+        Err(MqdbError::SqlExec(format!("unknown column: {name}")))
     })
-}
-
-/// Collects column references. Unhandled variants are just not checked.
-pub(super) fn collect_column_names(expr: &Expr, out: &mut Vec<String>) {
-    match expr {
-        Expr::Identifier(i) => out.push(i.value.clone()),
-        Expr::CompoundIdentifier(parts) => out.push(
-            parts
-                .iter()
-                .map(|i| i.value.as_str())
-                .collect::<Vec<_>>()
-                .join("."),
-        ),
-        Expr::BinaryOp { left, right, .. } => {
-            collect_column_names(left, out);
-            collect_column_names(right, out);
-        }
-        Expr::UnaryOp { expr, .. }
-        | Expr::IsNull(expr)
-        | Expr::IsNotNull(expr)
-        | Expr::Nested(expr)
-        | Expr::Cast { expr, .. }
-        | Expr::Ceil { expr, .. }
-        | Expr::Floor { expr, .. }
-        | Expr::Extract { expr, .. } => collect_column_names(expr, out),
-        Expr::In {
-            expr,
-            target: InTarget::List(list),
-            ..
-        } => {
-            collect_column_names(expr, out);
-
-            for e in list {
-                collect_column_names(e, out);
-            }
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            collect_column_names(expr, out);
-            collect_column_names(low, out);
-            collect_column_names(high, out);
-        }
-        Expr::Like { expr, pattern, .. }
-        | Expr::RLike { expr, pattern, .. }
-        | Expr::SimilarTo { expr, pattern, .. } => {
-            collect_column_names(expr, out);
-            collect_column_names(pattern, out);
-        }
-        Expr::Overlay {
-            expr,
-            overlay_what,
-            overlay_from,
-            overlay_for,
-        } => {
-            let parts = [expr, overlay_what, overlay_from];
-
-            for e in parts.into_iter().chain(overlay_for) {
-                collect_column_names(e, out);
-            }
-        }
-        Expr::Position { expr, r#in } => {
-            collect_column_names(expr, out);
-            collect_column_names(r#in, out);
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            else_result,
-            ..
-        } => {
-            if let Some(o) = operand {
-                collect_column_names(o, out);
-            }
-
-            for w in conditions {
-                collect_column_names(&w.condition, out);
-                collect_column_names(&w.result, out);
-            }
-
-            if let Some(e) = else_result {
-                collect_column_names(e, out);
-            }
-        }
-        Expr::Trim {
-            expr,
-            trim_what,
-            trim_characters,
-            ..
-        } => {
-            collect_column_names(expr, out);
-
-            if let Some(w) = trim_what {
-                collect_column_names(w, out);
-            }
-
-            if let Some(cs) = trim_characters {
-                for c in cs {
-                    collect_column_names(c, out);
-                }
-            }
-        }
-        Expr::Substring {
-            expr,
-            substring_from,
-            substring_for,
-            ..
-        } => {
-            collect_column_names(expr, out);
-
-            if let Some(f) = substring_from {
-                collect_column_names(f, out);
-            }
-
-            if let Some(f) = substring_for {
-                collect_column_names(f, out);
-            }
-        }
-        Expr::Function(f) => {
-            if let FunctionArguments::List(al) = &f.args {
-                for a in &al.args {
-                    if let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) = a {
-                        collect_column_names(e, out);
-                    }
-                }
-            }
-            if let Some(filter) = &f.filter {
-                collect_column_names(filter, out);
-            }
-
-            if let FunctionArguments::List(al) = &f.args {
-                for clause in &al.clauses {
-                    if let FunctionArgumentClause::OrderBy(exprs) = clause {
-                        for order in exprs {
-                            collect_column_names(&order.expr, out);
-                        }
-                    }
-                }
-            }
-
-            for order in &f.within_group {
-                collect_column_names(&order.expr, out);
-            }
-        }
-        // Subqueries carry their own, independently-checked scope.
-        _ => {}
-    }
-}
-
-pub(super) fn validate_expr_columns(expr: &Expr, known: &[String]) -> Result<(), MqdbError> {
-    let mut names = Vec::new();
-    collect_column_names(expr, &mut names);
-
-    for name in names {
-        if !column_known(known, &name) {
-            return Err(MqdbError::SqlExec(format!("unknown column: {name}")));
-        }
-    }
-
-    Ok(())
 }
 
 pub(super) fn validate_projection_columns(
     projection: &[SelectItem],
-    known: &[String],
+    known: &[Column],
 ) -> Result<(), MqdbError> {
     for item in projection {
         match item {
             SelectItem::UnnamedExpr(e)
             | SelectItem::ExprWithAlias { expr: e, .. }
             | SelectItem::ExprWithAliases { expr: e, .. } => validate_expr_columns(e, known)?,
-            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => {}
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => {
+                Wildcard::of(item).validate(known)?;
+            }
         }
     }
 
@@ -307,6 +166,19 @@ struct Scope {
     /// Addresses of the names that refer to the subquery's own output.
     output_refs: Vec<usize>,
     expansions: Vec<Preceding>,
+}
+
+impl Scope {
+    /// Whether `path` is `alias.column` in one pair of quotes, of a table here.
+    fn names_path(&self, path: &str) -> bool {
+        path.match_indices('.').any(|(at, _)| {
+            self.aliases.contains(&path[..at].to_lowercase())
+                && self
+                    .columns
+                    .as_ref()
+                    .is_some_and(|c| has_name(c, &path[at + 1..]))
+        })
+    }
 }
 
 /// What the argument of an `UNNEST` or `json_each` sees: the items before it.
@@ -433,9 +305,8 @@ impl<'l> Scopes<'l> {
                 let address = std::ptr::from_ref(expr).addr();
                 let local = self.stack.iter().any(|s| {
                     s.output_refs.contains(&address)
-                        || s.columns
-                            .as_ref()
-                            .is_none_or(|c| column_known(c, &ident.value))
+                        || s.names_path(&ident.value)
+                        || s.columns.as_ref().is_none_or(|c| has_name(c, &ident.value))
                 });
                 (!local).then(String::new)
             }
@@ -499,11 +370,6 @@ pub(super) fn output_names(query: &Query) -> Option<Vec<String>> {
     Some(names)
 }
 
-/// Whether `name` is one of the SELECT `aliases`, which match only in full.
-fn is_alias(aliases: &[String], name: &str) -> bool {
-    aliases.iter().any(|a| a.eq_ignore_ascii_case(name))
-}
-
 /// Adds the addresses of the names in `body`'s own clauses that are aliases of
 /// its `SELECT`. Nested queries follow their own scopes.
 fn alias_refs(body: &SetExpr, refs: &mut Vec<usize>) {
@@ -518,7 +384,7 @@ fn alias_refs(body: &SetExpr, refs: &mut Vec<usize>) {
             if let Some(Distinct::On(keys)) = &select.distinct {
                 for key in keys {
                     if let Expr::Identifier(i) = key
-                        && is_alias(&aliases, &i.value)
+                        && has_name(&aliases, &i.value)
                     {
                         refs.push(std::ptr::from_ref(key).addr());
                     }
@@ -528,7 +394,7 @@ fn alias_refs(body: &SetExpr, refs: &mut Vec<usize>) {
             if !select.from.is_empty() {
                 let mut add = |e: &Expr| {
                     if let Expr::Identifier(i) = e
-                        && is_alias(&aliases, &i.value)
+                        && has_name(&aliases, &i.value)
                     {
                         refs.push(std::ptr::from_ref(e).addr());
                     }
@@ -551,7 +417,7 @@ fn alias_refs(body: &SetExpr, refs: &mut Vec<usize>) {
                         });
                     }
                     Expr::Identifier(i)
-                        if !in_window.contains(&address) && is_alias(&aliases, &i.value) =>
+                        if !in_window.contains(&address) && has_name(&aliases, &i.value) =>
                     {
                         refs.push(address);
                     }
@@ -593,7 +459,7 @@ fn output_refs(query: &Query) -> Vec<usize> {
                 }
 
                 if let Expr::Identifier(i) = expr
-                    && is_alias(&aliases, &i.value)
+                    && has_name(&aliases, &i.value)
                 {
                     refs.push(std::ptr::from_ref(expr).addr());
                 }
@@ -605,7 +471,7 @@ fn output_refs(query: &Query) -> Vec<usize> {
             for key in keys {
                 let _ = visit_expressions(&key.expr, |e: &Expr| {
                     if let Expr::Identifier(i) = e
-                        && column_known(&names, &i.value)
+                        && has_name(&names, &i.value)
                     {
                         refs.push(std::ptr::from_ref(e).addr());
                     }
@@ -763,9 +629,12 @@ fn factor_alias(factor: &TableFactor) -> Option<String> {
 
 /// Table names/aliases `select` binds itself, as opposed to outer references.
 pub(super) fn select_own_aliases(select: &Select) -> Vec<String> {
-    select
-        .from
-        .iter()
+    from_aliases(&select.from)
+}
+
+/// Table names/aliases that `from` binds.
+pub(super) fn from_aliases(from: &[sqlparser::ast::TableWithJoins]) -> Vec<String> {
+    from.iter()
         .flat_map(|twj| std::iter::once(&twj.relation).chain(twj.joins.iter().map(|j| &j.relation)))
         .filter_map(factor_alias)
         .collect()

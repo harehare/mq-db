@@ -8,6 +8,7 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
+arbitrary = { version = "1", features = ["derive"] }
 libfuzzer-sys = "0.4"
 tempfile = "3"
 mq-db = { path = "..", default-features = false }
@@ -29,6 +30,13 @@ bench = false
 [[bin]]
 name = "db_file"
 path = "fuzz_targets/db_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "reads"
+path = "fuzz_targets/reads.rs"
 test = false
 doc = false
 bench = false

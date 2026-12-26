@@ -107,6 +107,11 @@ fn like(#[case] expr: &str, #[case] expected: &str) {
 #[case("date_diff('quarter', '2023-12-31', '2024-04-01')", "2")]
 #[case("date_add('2024-01-31', 1, 'quarter')", "2024-04-30")]
 #[case("date_add('2024-01-31', 2, 'week')", "2024-02-14")]
+#[case("date_add('2024-01-31', 1, 'fortnight')", "NULL")]
+#[case("date_add('2024-01-31', 1, NULL)", "2024-02-01")]
+#[case("date_sub('2024-01-31', 1, 'WEEK')", "2024-01-24")]
+#[case("date_trunc('fortnight', '2024-01-31')", "NULL")]
+#[case("date_diff('days', '2024-01-01', '2024-01-31')", "NULL")]
 #[case("datetime('2024-01-02')", "2024-01-02 00:00:00")]
 #[case("datetime('x')", "NULL")]
 #[case("from_unixtime(86399)", "1970-01-01 23:59:59")]
@@ -173,4 +178,103 @@ fn bad_aggregates_are_errors(#[case] expr: &str) {
     let engine = SqlEngine::new(&store).unwrap();
 
     assert!(engine.execute(&format!("SELECT {expr}")).is_err(), "{expr}");
+}
+
+#[rstest]
+#[case("('b'), (5), ('a')")]
+#[case("('a'), (5), ('b')")]
+#[case("(5), ('b'), ('a')")]
+#[case("('10'), ('9')")]
+#[case("('9'), ('10')")]
+#[case("(true), (2), (NULL)")]
+fn min_and_max_are_the_ends_of_the_order_by(#[case] values: &str) {
+    let store = DocumentStore::new();
+    let run = |select: &str| {
+        SqlEngine::new(&store)
+            .unwrap()
+            .execute(&format!("WITH t(x) AS (VALUES {values}) {select}"))
+            .unwrap()
+            .rows
+    };
+    let sorted = run("SELECT x FROM t WHERE x IS NOT NULL ORDER BY x").concat();
+    let (first, last) = (sorted[0].clone(), sorted[sorted.len() - 1].clone());
+    let expected = vec![vec![first.clone(), last.clone(), first, last]];
+
+    assert_eq!(
+        run("SELECT min(x), max(x), min_by(x, x), max_by(x, x) FROM t"),
+        expected
+    );
+    assert_eq!(
+        run(
+            "SELECT DISTINCT min(x) OVER (), max(x) OVER (), min_by(x, x) OVER (), max_by(x, x) OVER () FROM t"
+        ),
+        expected
+    );
+}
+
+#[rstest]
+#[case("year('2026-03-15 10:20:30')", "2026")]
+#[case("quarter('2026-03-15')", "1")]
+#[case("month('2026-03-15')", "3")]
+#[case("day('2026-03-15')", "15")]
+#[case("hour('2026-03-15 10:20:30')", "10")]
+#[case("minute('2026-03-15 10:20:30')", "20")]
+#[case("second('2026-03-15 10:20:30')", "30")]
+#[case("year('soon')", "NULL")]
+#[case("dayname('2026-03-15')", "Sunday")]
+#[case("monthname('2026-03-15')", "March")]
+#[case("dayname(NULL)", "NULL")]
+#[case("datediff('day', '2026-01-01', '2026-01-31')", "30")]
+#[case("nvl(NULL, 2)", "2")]
+#[case("if(1 = 1, 'a', 'b')", "a")]
+#[case("unicode('A')", "65")]
+#[case("btrim('  a  ')", "a")]
+#[case("btrim('xxaxx', 'x')", "a")]
+fn common_spellings_from_other_databases(#[case] call: &str, #[case] expected: &str) {
+    let store = DocumentStore::new();
+    let out = SqlEngine::new(&store)
+        .unwrap()
+        .execute(&format!("SELECT {call}"))
+        .unwrap();
+
+    assert_eq!(out.text_rows(), [[expected]], "{call}");
+}
+
+#[rstest]
+#[case("arg_max(k, v)", "a")]
+#[case("arg_min(k, v)", "b")]
+#[case("listagg(k, '/')", "a/b")]
+fn common_aggregate_spellings(#[case] call: &str, #[case] expected: &str) {
+    let store = DocumentStore::new();
+    let out = SqlEngine::new(&store)
+        .unwrap()
+        .execute(&format!(
+            "SELECT {call} FROM (VALUES ('a', 2), ('b', 1)) t(k, v)"
+        ))
+        .unwrap();
+
+    assert_eq!(out.text_rows(), [[expected]], "{call}");
+}
+
+/// 2^60 is displayed as `1152921504606847000`, which is not the integer it holds.
+#[rstest::rstest]
+#[case::join("SELECT count(*) FROM f JOIN t ON f.x = t.x")]
+#[case::long_in_list(&format!(
+    "SELECT count(*) FROM f WHERE x IN ('1152921504606847000'{})",
+    ", 'other'".repeat(31)
+))]
+fn a_large_float_matches_the_text_it_displays_as(#[case] sql: &str) {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+
+    for setup in [
+        "CREATE TABLE f (x REAL)",
+        "INSERT INTO f VALUES (1152921504606846976.0)",
+        "CREATE TABLE t (x TEXT)",
+        "INSERT INTO t VALUES ('1152921504606847000')",
+    ] {
+        engine.execute(setup).unwrap();
+    }
+
+    assert_eq!(engine.execute(sql).unwrap().text_rows()[0][0], "1");
 }

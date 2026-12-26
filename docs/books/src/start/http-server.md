@@ -29,11 +29,11 @@ mq-db serve --db store.mq-db --host 0.0.0.0 \
 | `--max-connections <N>` | Keep at most this many connections open (default 512); further ones, health checks included, are closed immediately. Keep it below the process's open-file limit (env `MQ_DB_MAX_CONNECTIONS`) |
 | `--max-concurrent-queries <N>` | Run at most this many `/sql` statements at once (default: unlimited). Others wait; the wait counts toward `--timeout` (env `MQ_DB_MAX_CONCURRENT_QUERIES`) |
 | `--max-intermediate-rows <N>` | Fail a statement with `400` if a join, `UNNEST` or recursive CTE would produce more rows than this (default: unlimited; env `MQ_DB_MAX_INTERMEDIATE_ROWS`) |
-| `--rate-limit <N>` | Max requests per second per client IP; excess requests get `429`. Health probes are exempt. Behind a reverse proxy every client shares the proxy's IP, so this caps the server as a whole; limit individual clients at the proxy |
+| `--rate-limit <N>` | Max requests per second per client IP (an IPv6 client counts by its /64); excess requests get `429`. Health probes are exempt. Behind a reverse proxy every client shares the proxy's IP, so this caps the server as a whole; limit individual clients at the proxy |
 | `--api-key <KEY>` | Require `Api-Key: <KEY>` or `Authorization: Bearer <KEY>` (env `MQ_DB_API_KEY`) |
 | `--read-api-key <KEY>` | A second key that can only read: it may query but never change data (SQL writes, `PUT`/`DELETE /documents` get `403`). Must differ from `--api-key` and needs it (env `MQ_DB_READ_API_KEY`) |
 | `--keys-file <PATH>` | JSON file of keys, each with its own scopes (below). Reloaded on `SIGHUP`; a file that fails the checks leaves the working keys in place (env `MQ_DB_KEYS_FILE`) |
-| `--basic-auth <USER:PASS>` | Require HTTP Basic auth (env `MQ_DB_BASIC_AUTH`) |
+| `--basic-auth <USER:PASS>` | Require HTTP Basic auth; the password must not be empty (env `MQ_DB_BASIC_AUTH`) |
 | `--tls-cert` / `--tls-key` | PEM certificate/key pair to serve over HTTPS instead of plain HTTP. Reloaded on SIGHUP (Unix); a pair that fails to load (including an invalid intermediate or more than one key) leaves the working one in place |
 | `--tls-client-ca` | PEM file of CA certificates. Clients must present a certificate signed by one of them (mutual TLS). Requires `--tls-cert`; reloaded on SIGHUP, and removing a CA closes all open connections |
 | `--attach <PATH:ALIAS>` | Mount another `.mq-db` store as `alias.<table>` at startup (repeatable; env `MQ_DB_ATTACH`, comma-separated) |
@@ -77,7 +77,7 @@ The secret is shown once and not stored. Put `entry` in the file (`{"keys": [ â€
 |---|---|
 | `read` | `POST /sql` for queries that change nothing |
 | | `POST /sql/transaction` needs the scope of every statement in it |
-| `write` | `INSERT`, `UPDATE`, `DELETE` |
+| `write` | `INSERT`, `UPDATE`, `DELETE`. A statement that also reads rows, such as `UPDATE`, `DELETE` or an `INSERT` with a subquery, needs `read` too |
 | `schema` | `CREATE`, `DROP`, `ALTER` and every other statement (anything not recognised counts as schema) |
 | `documents` | `PUT` and `DELETE /documents` |
 | `metrics` | `GET /metrics` and `/version`; with `read`, also `PRAGMA integrity_check` |
@@ -108,7 +108,9 @@ With `--port 0` the OS picks a free port. The first line on stdout is then a JSO
 
 The port is bound before the store is loaded, so liveness answers during a long recovery while every other request gets `503`. The listening line is printed once the server is ready.
 
-If both `--api-key` and `--basic-auth` are set, either credential grants access. Keys are compared in constant time. Keys are stored and checked as plain SHA-256, which is safe only for long random values: use `mq-db key new` to make them. A `--api-key` or `--read-api-key` shorter than 16 characters prints a warning at startup. `--tls-cert` and `--tls-key` must be provided together. Binding to a non-loopback address without TLS prints a warning at startup.
+If both `--api-key` and `--basic-auth` are set, either credential grants access. Keys are compared in constant time. Keys are stored and checked as plain SHA-256, which is safe only for long random values: use `mq-db key new` to make them. A `--api-key` or `--read-api-key` shorter than 16 characters prints a warning at startup. An empty key stops the server from starting. `--tls-cert` and `--tls-key` must be provided together. Binding to a non-loopback address without TLS prints a warning at startup.
+
+A change that a browser sends from another site's page (`Sec-Fetch-Site`) without a JSON body is refused with `403`.
 
 ## Endpoints
 

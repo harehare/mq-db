@@ -137,7 +137,7 @@ impl Bm25Corpus {
         for i in 0..engine.store.documents().len() {
             limits::check()?;
             let view = engine.doc_view(i)?;
-            let idx = view.index();
+            let idx = view.index()?;
             n += u64::from(idx.term.block_count);
             total_tokens += idx.term.total_token_count;
 

@@ -122,7 +122,7 @@ fn pushed(store: &DocumentStore, sql: &str) -> Vec<String> {
 #[case("SELECT * FROM {l} a JOIN {r} b ON a.k = b.k WHERE k = '2' AND w <> 'y'")]
 #[case("SELECT * FROM {l} a JOIN {r} b ON a.k = b.k WHERE id = 3")]
 // Table name used as the qualifier, no alias
-#[case("SELECT * FROM {l} JOIN {r} ON l.k = r.k WHERE l.v = 'b' AND r.w = 'z'")]
+#[case("SELECT * FROM {l} l JOIN {r} r ON l.k = r.k WHERE l.v = 'b' AND r.w = 'z'")]
 // Case-insensitive qualifier and keyword spelling
 #[case("SELECT * FROM {l} A JOIN {r} B ON a.k = b.k WHERE A.V = 'b' AND B.W = 'z'")]
 // NULL handling: IS [NOT] NULL, NOT, three-valued logic

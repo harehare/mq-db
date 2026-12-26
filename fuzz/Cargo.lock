@@ -108,6 +108,9 @@ name = "arbitrary"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
+dependencies = [
+ "derive_arbitrary",
+]
 
 [[package]]
 name = "arc-swap"
@@ -691,6 +694,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
 
 [[package]]
+name = "derive_arbitrary"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1b034bd7d5f032402a2479444dcc6f74e36a03f31854d41680fb240ef682a1ac"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "derive_more"
 version = "2.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1174,6 +1188,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 
 [[package]]
+name = "humantime"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "15cdd26707701c53297e2fa6afb323d55fbc1d0810c3aec078ae3ef0424c3c15"
+
+[[package]]
 name = "hybrid-array"
 version = "0.4.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1604,6 +1624,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
+name = "md-5"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
+dependencies = [
+ "cfg-if",
+ "digest 0.11.3",
+]
+
+[[package]]
 name = "md5"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1678,7 +1708,7 @@ dependencies = [
 
 [[package]]
 name = "mq-db"
-version = "0.4.2"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -1689,11 +1719,15 @@ dependencies = [
  "fs2",
  "futures-util",
  "getrandom 0.4.4",
+ "humantime",
+ "md-5",
  "mq-lang",
  "mq-markdown",
  "ratatui",
  "regex",
  "rustc-hash",
+ "rustls",
+ "rustls-pki-types",
  "saphyr",
  "serde",
  "serde_json",
@@ -1708,6 +1742,7 @@ dependencies = [
 name = "mq-db-fuzz"
 version = "0.0.0"
 dependencies = [
+ "arbitrary",
  "libfuzzer-sys",
  "mq-db",
  "tempfile",
@@ -1715,9 +1750,9 @@ dependencies = [
 
 [[package]]
 name = "mq-lang"
-version = "0.11.1"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38791a42e94269a0b506f3c7acb1364321b864d39ee5510ab61dd1774bbec7b7"
+checksum = "34f264baecbf66e41f537f77dfedc5befe07fa3dcde62fbb46fcda05e861c398"
 dependencies = [
  "ammonia",
  "base64 0.23.1",
@@ -1766,9 +1801,9 @@ dependencies = [
 
 [[package]]
 name = "mq-macros"
-version = "0.11.1"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "39ec1286f130ab51d61ea3d4c9d3e70648081097cc24d1ebc0ccc16302f51f94"
+checksum = "3be0c77859dac8b1f033b195d646662954b62d54ac58ee6ef91616a00e8281a2"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1777,9 +1812,9 @@ dependencies = [
 
 [[package]]
 name = "mq-markdown"
-version = "0.11.1"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e9cdfbf498e770c2abc30af3ed0b25aa8dc81b623dc14d65aceb2d2205592c7"
+checksum = "fadff96c8023d64c85e6017661062499185b96788f81d1b7b5a57989545df7d0"
 dependencies = [
  "ego-tree",
  "itertools 0.15.0",
@@ -1798,9 +1833,9 @@ dependencies = [
 
 [[package]]
 name = "mq-syntax"
-version = "0.11.1"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d48f0c09b962d6be96151145ef5db227695d3cea53f132681a757db07b28172e"
+checksum = "e38c76cf373c48ba6dd67ce8c03f2bc216a9b1ef3af470469138bbb58bc40daf"
 dependencies = [
  "hashbrown",
  "itertools 0.15.0",

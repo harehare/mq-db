@@ -2,7 +2,9 @@
 
 <!-- verify: handbook -->
 
-mq-db runs standard `SELECT` statements: `WHERE`, `JOIN` (inner, left, right, full, cross, with `ON`, `USING` or `NATURAL`), `GROUP BY` / `HAVING`, `ORDER BY`, `LIMIT` / `OFFSET`, `DISTINCT`, `UNION` / `INTERSECT` / `EXCEPT`, subqueries and [CTEs](cte.md). This page covers the parts that go beyond that, plus how values are typed. The examples run against the [sample handbook](../cookbook/index.md#the-sample-handbook).
+mq-db runs standard `SELECT` statements: `WHERE`, `JOIN` (inner, left, right, full, cross, with `ON`, `USING` or `NATURAL`), `GROUP BY` / `HAVING`, `ORDER BY`, `LIMIT` / `OFFSET`, `DISTINCT`, `UNION` / `INTERSECT` / `EXCEPT`, subqueries and [CTEs](cte.md). A subquery in `ON` cannot read the joined tables; move that condition to `WHERE`. This page covers the parts that go beyond that, plus how values are typed. The examples run against the [sample handbook](../cookbook/index.md#the-sample-handbook).
+
+`x = ANY(…)` is `x IN (…)` and `x <> ALL(…)` is `x NOT IN (…)`, over an `ARRAY[…]` or a subquery; `x = ANY(column)` looks into a stored JSON array, as `array_contains` does. Rows compare value by value, as in `(depth, lang) = (2, 'rust')` or `(a, b) IN ((1, 2), (3, 4))`; a row cannot be compared with a subquery.
 
 ## `DISTINCT ON`
 
@@ -63,7 +65,7 @@ A join never matches `NULL` keys, so `a JOIN b ON a.k = b.k` drops rows where ei
 
 ## Shorthands
 
-`GROUP BY ALL` groups by every `SELECT` item that is not an aggregate. `ORDER BY 2` and `GROUP BY 1` refer to `SELECT` items by position:
+`GROUP BY ALL` groups by every `SELECT` item that is not an aggregate. `ORDER BY 2` and `GROUP BY 1` refer to `SELECT` items by position, and `GROUP BY kind` may name a `SELECT` alias unless the input has a column `kind`:
 
 ```sql
 SELECT block_type, count(*) AS n FROM blocks GROUP BY ALL ORDER BY 2 DESC, 1 LIMIT 4
@@ -80,6 +82,10 @@ SELECT block_type, count(*) AS n FROM blocks GROUP BY ALL ORDER BY 2 DESC, 1 LIM
 └────────────┴────┘
 (4 rows)
 ```
+
+`SELECT * EXCLUDE (content, properties) FROM blocks` selects every column but those; it also works as `b.* EXCLUDE (…)`.
+
+A quoted name may hold a dot, such as a `"p.id"` header in a CSV file. `"p.id"` is then that column, while `p.id` is the column `id` of the table `p`. A name that matches no column is an error, and so is a qualifier that names no table in `FROM`.
 
 ## Subqueries in `FROM`
 
@@ -184,6 +190,20 @@ ORDER BY documents DESC
 ```
 
 Nested objects and arrays come back as JSON text, `NULL` gives no rows, and any other value is an error.
+
+## `generate_series`
+
+`generate_series(start, stop[, step])` returns a `value` column counting from `start` to `stop`, both included. Integers take an integer `step` (default 1, negative to count down). Dates take a unit: `'day'` (default), `'week'`, `'month'`, `'quarter'` or `'year'`. Join it to show the gaps in a series, such as months without a document:
+
+```sql
+SELECT strftime('%Y-%m', m.month) AS month, count(d.id) AS documents
+FROM generate_series('2026-01-01', '2026-12-01', 'month') AS m(month)
+LEFT JOIN documents d ON date_trunc('month', d.properties->>'date') = m.month
+GROUP BY m.month
+ORDER BY m.month
+```
+
+An argument may be a subquery or read the tables before it, as in `generate_series(1, (SELECT max(depth) FROM blocks))`. A `NULL` argument gives no rows. A call that would return more than 1,000,000 rows is an error.
 
 ## `SUMMARIZE`
 

@@ -1,9 +1,11 @@
 //! Table and view row materialisation with index hints.
 
-use super::analysis::ident_value;
+use super::analysis::{ident_value, validate_expr_columns};
+use super::column::{Columns, qualified_columns};
 use super::engine::SqlEngine;
 use super::expand::{expand_lateral, expansion_columns, is_expansion};
 use super::external::{resolve_file_function, unknown_table_function};
+use super::fts::QUERY_HAS_BM25;
 use super::join::{
     EMPTY_SCHEMA, Keep, combined_columns, cross_join, into_rows, merge_using, natural_keys,
     output_to_rows, predicate_join, using_predicate,
@@ -15,10 +17,9 @@ use super::parsed::StatementFacts;
 use super::plan::ZoneFilter;
 use super::profile;
 use super::pushdown::Pushdown;
-use super::rewrite::fold_constants;
 use super::rows::{
-    BlockRowBuilder, LINK_COLUMNS, QUERY_COLUMNS, QUERY_NEEDS, block_anchors, block_links,
-    doc_to_row, qualified_block_columns, qualify_row, row_values,
+    BLOCK_COLUMNS, BlockRowBuilder, DOCUMENT_COLUMNS, LINK_COLUMNS, QUERY_COLUMNS, QUERY_NEEDS,
+    block_anchors, block_links, document_values, row_values,
 };
 use super::table_function::TableFunction;
 use super::value::{Row, Value};
@@ -64,11 +65,20 @@ impl<'a> SqlEngine<'a> {
         let mut factor_index = 0;
         EMPTY_SCHEMA.with(|s| s.borrow_mut().take());
         let mut rows = if is_expansion(&from[0].relation) {
+            let no_columns: Columns = Vec::new().into();
             let unit = Row {
-                columns: Vec::<String>::new().into(),
+                columns: Arc::clone(&no_columns),
                 values: vec![],
             };
-            expand_lateral(vec![unit], &from[0].relation, false, None)?
+            expand_lateral(
+                self,
+                from,
+                vec![unit],
+                &no_columns,
+                &from[0].relation,
+                false,
+                None,
+            )?
         } else {
             table_rows(0, &from[0].relation, hint, zone_filter)?
         };
@@ -116,9 +126,7 @@ impl<'a> SqlEngine<'a> {
                     }
                 };
                 let on = match constraint {
-                    JoinConstraint::On(on) => {
-                        Some(fold_constants(&self.resolve_subqueries(on, None)?))
-                    }
+                    JoinConstraint::On(on) => Some(self.resolve_on(on, from)?),
                     JoinConstraint::None => None,
                     _ => {
                         return Err(MqdbError::SqlExec(
@@ -126,7 +134,7 @@ impl<'a> SqlEngine<'a> {
                         ));
                     }
                 };
-                rows = expand_lateral(rows, relation, outer, on.as_ref())?;
+                rows = expand_lateral(self, from, rows, &columns, relation, outer, on.as_ref())?;
                 columns = combined_columns(&columns, &expansion_columns(relation)?);
                 continue;
             }
@@ -138,7 +146,7 @@ impl<'a> SqlEngine<'a> {
                 .or_else(|| {
                     pushdown
                         .and_then(|p| p.tables.get(factor_index))
-                        .map(|t| Arc::from(t.columns.to_vec()))
+                        .map(|t| Arc::clone(&t.columns))
                 })
                 .unwrap_or_else(|| self.schema(relation));
             schema_known &= !right_cols.is_empty();
@@ -182,9 +190,13 @@ impl<'a> SqlEngine<'a> {
                 (rows, columns, item_start) =
                     merge_using(joined, &keys, &pairs, &columns, &right_cols, item_start);
             } else if let JoinConstraint::On(on) = constraint {
-                let on = fold_constants(&self.resolve_subqueries(on, None)?);
+                let on = self.resolve_on(on, from)?;
                 rows = predicate_join(rows, &columns, right, &right_cols, &on, keep)?;
                 columns = combined_columns(&columns, &right_cols);
+
+                if schema_known {
+                    validate_expr_columns(&on, &columns)?;
+                }
             } else if keep.left || keep.right {
                 return Err(MqdbError::SqlExec("an outer join needs ON or USING".into()));
             } else {
@@ -200,7 +212,7 @@ impl<'a> SqlEngine<'a> {
         Ok(rows)
     }
 
-    fn schema(&self, factor: &TableFactor) -> Arc<[String]> {
+    pub(super) fn schema(&self, factor: &TableFactor) -> Columns {
         if let TableFactor::Table {
             name,
             alias,
@@ -296,7 +308,9 @@ impl<'a> SqlEngine<'a> {
                     resolve_file_function(function, &table_name, func_args, &prefix)
                 }
                 // Expanded per row before getting here unless schema-qualified.
-                TableFunction::JsonEach => Err(unknown_table_function(&table_name)),
+                TableFunction::JsonEach | TableFunction::GenerateSeries => {
+                    Err(unknown_table_function(&table_name))
+                }
             };
         }
 
@@ -354,7 +368,7 @@ impl<'a> SqlEngine<'a> {
     /// one reused row; `sink` breaking stops the scan.
     pub(super) fn scan_blocks(
         &self,
-        columns: &Arc<[String]>,
+        columns: &Columns,
         hint: &IndexHint,
         zone_filter: Option<&Expr>,
         sink: &mut dyn FnMut(&Row) -> ControlFlow<()>,
@@ -366,7 +380,7 @@ impl<'a> SqlEngine<'a> {
     /// the real scan repeats, so zone map statistics see each scan once.
     pub(super) fn scan_blocks_counted(
         &self,
-        columns: &Arc<[String]>,
+        columns: &Columns,
         hint: &IndexHint,
         zone_filter: Option<&Expr>,
         count: bool,
@@ -403,7 +417,7 @@ impl<'a> SqlEngine<'a> {
 
     fn scan_blocks_inner(
         &self,
-        columns: &Arc<[String]>,
+        columns: &Columns,
         hint: &IndexHint,
         zone_filter: Option<&Expr>,
         count: bool,
@@ -436,7 +450,14 @@ impl<'a> SqlEngine<'a> {
             }
 
             let view = self.doc_view(i)?;
-            let (doc, blocks, doc_idx) = (view.doc(), view.blocks(), view.index());
+            let picked = view.candidates(hint)?;
+
+            if picked.as_ref().is_some_and(Vec::is_empty) {
+                global_idx += doc_len;
+                continue;
+            }
+
+            let (doc, blocks) = (view.doc(), view.blocks()?);
             let anchors = if builder.needs_anchor() {
                 block_anchors(blocks)
             } else {
@@ -461,7 +482,7 @@ impl<'a> SqlEngine<'a> {
                 *emitted += 1;
                 sink(&row)
             };
-            let flow = match hint.resolve(doc_idx) {
+            let flow = match picked {
                 Some(local_indices) => local_indices.into_iter().try_for_each(&mut emit),
                 None => (0..doc_len).try_for_each(&mut emit),
             };
@@ -528,14 +549,11 @@ impl<'a> SqlEngine<'a> {
 
         match table_name {
             "blocks" => {
-                let columns = qualified_block_columns(prefix);
+                let columns = qualified_columns(prefix, BLOCK_COLUMNS);
                 self.scan_blocks_counted(&columns, hint, zone_filter, count, sink)?;
             }
             "links" => {
-                let columns: Arc<[String]> = LINK_COLUMNS
-                    .iter()
-                    .map(|c| format!("{prefix}.{c}"))
-                    .collect();
+                let columns = qualified_columns(prefix, LINK_COLUMNS);
                 let mut resolver = LinkResolver::new(self);
                 let mut global_idx: u32 = 0;
                 let zone = ZoneFilter::new(zone_filter, "document_id");
@@ -547,7 +565,7 @@ impl<'a> SqlEngine<'a> {
                     }
 
                     let view = self.doc_view(di)?;
-                    let blocks = view.blocks();
+                    let blocks = view.blocks()?;
                     let definitions = definitions(blocks);
 
                     for (i, block) in blocks.iter().enumerate() {
@@ -587,6 +605,7 @@ impl<'a> SqlEngine<'a> {
                 }
             }
             "documents" => {
+                let columns = qualified_columns(prefix, DOCUMENT_COLUMNS);
                 let zone = ZoneFilter::new(zone_filter, "id");
 
                 for doc in self.store.documents().iter() {
@@ -594,7 +613,12 @@ impl<'a> SqlEngine<'a> {
                         continue;
                     }
 
-                    if limits::stop() || sink(&qualify_row(doc_to_row(doc), prefix)).is_break() {
+                    let row = Row {
+                        columns: Arc::clone(&columns),
+                        values: document_values(doc),
+                    };
+
+                    if limits::stop() || sink(&row).is_break() {
                         break;
                     }
                 }
@@ -609,14 +633,14 @@ impl<'a> SqlEngine<'a> {
                 let Some(state) = guard.get(other) else {
                     return Ok(false);
                 };
+                let columns = qualified_columns(prefix, &state.columns);
+
                 for row_vals in &state.rows {
-                    let row = qualify_row(
-                        Row {
-                            columns: state.columns.clone().into(),
-                            values: row_values(row_vals, &state.types),
-                        },
-                        prefix,
-                    );
+                    let row = Row {
+                        columns: Arc::clone(&columns),
+                        values: row_values(row_vals, &state.types),
+                    };
+
                     if limits::stop() || sink(&row).is_break() {
                         break;
                     }
@@ -645,6 +669,7 @@ impl<'a> SqlEngine<'a> {
         let outer_needs = QUERY_NEEDS.with(std::cell::Cell::get);
         // The view body names columns the outer statement does not.
         let outer_columns = QUERY_COLUMNS.with(|c| c.replace(None));
+        let outer_bm25 = QUERY_HAS_BM25.with(std::cell::Cell::get);
         let result = (|| {
             let stmt = Parser::parse_sql(&GenericDialect {}, sql_text)
                 .map_err(|e| MqdbError::SqlParse(e.to_string()))?
@@ -654,11 +679,13 @@ impl<'a> SqlEngine<'a> {
             let Statement::Query(query) = &stmt else {
                 return Err(MqdbError::SqlExec("view query is not a SELECT".into()));
             };
-            let view_needs = StatementFacts::of(&stmt).needs;
-            QUERY_NEEDS.with(|c| c.set(outer_needs.merge(view_needs)));
+            let facts = StatementFacts::of(&stmt);
+            QUERY_NEEDS.with(|c| c.set(outer_needs.merge(facts.needs)));
+            QUERY_HAS_BM25.with(|c| c.set(outer_bm25 || facts.uses_bm25));
             self.exec_query(query)
         })();
         QUERY_NEEDS.with(|c| c.set(outer_needs));
+        QUERY_HAS_BM25.with(|c| c.set(outer_bm25));
         QUERY_COLUMNS.with(|c| *c.borrow_mut() = outer_columns);
         self.view_stack.borrow_mut().pop();
         result
@@ -690,15 +717,7 @@ pub(super) fn prune_to_referenced(rows: &mut [Row]) {
     let mut keep: Vec<bool> = first
         .columns
         .iter()
-        .map(|c| {
-            referenced.contains(
-                c.rsplit('.')
-                    .next()
-                    .unwrap_or(c)
-                    .to_ascii_lowercase()
-                    .as_str(),
-            )
-        })
+        .map(|c| referenced.contains(c.name().to_ascii_lowercase().as_str()))
         .collect();
     if keep.iter().all(|&k| k) || !rows.iter().all(|r| Arc::ptr_eq(&r.columns, &first.columns)) {
         return;
@@ -709,7 +728,7 @@ pub(super) fn prune_to_referenced(rows: &mut [Row]) {
         keep[0] = true;
     }
 
-    let columns: Arc<[String]> = first
+    let columns: Columns = first
         .columns
         .iter()
         .zip(&keep)
@@ -726,6 +745,6 @@ pub(super) fn prune_to_referenced(rows: &mut [Row]) {
     }
 }
 
-fn schema_of(rows: &[Row]) -> Option<Arc<[String]>> {
+fn schema_of(rows: &[Row]) -> Option<Columns> {
     rows.first().map(|r| Arc::clone(&r.columns))
 }

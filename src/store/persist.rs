@@ -1,6 +1,6 @@
 use super::vector_indexes::states_from_entries;
 use super::*;
-use crate::{fsio, storage, wal};
+use crate::{fsio, parallel, storage, storage::codec::decode_blocks, wal};
 
 /// A fully written replacement file, already renamed into place.
 struct Replacement {
@@ -230,16 +230,16 @@ impl DocumentStore {
         Ok(replacement)
     }
 
-    /// Whether an uncertain commit has closed the store until it is reopened.
+    /// Whether a commit that failed midway has closed the store until it is reopened.
     pub fn needs_reopen(&self) -> bool {
         self.storage
             .lock()
             .unwrap()
             .as_ref()
-            .is_some_and(Storage::is_commit_uncertain)
+            .is_some_and(Storage::must_reopen)
     }
 
-    /// After [`MqdbError::CommitUncertain`], loads the store again from its file,
+    /// Once [`needs_reopen`](Self::needs_reopen), loads the store again from its file,
     /// running log recovery, makes the commit it finds durable, and returns
     /// `true`. Otherwise does nothing. On failure reads and writes stay refused,
     /// and this can be called again.
@@ -247,7 +247,7 @@ impl DocumentStore {
     /// The writer lock is briefly released, and any open transaction is dropped.
     pub fn reopen_if_uncertain(&mut self) -> Result<bool, MqdbError> {
         let path = match self.storage.get_mut().unwrap().as_mut() {
-            Some(storage) if storage.is_commit_uncertain() => {
+            Some(storage) if storage.must_reopen() => {
                 storage.release_lock();
                 storage.path().to_path_buf()
             }
@@ -562,24 +562,24 @@ impl DocumentStore {
             let zone_maps = zone_maps.next().expect("one zone map per entry");
             let document_id = entry.document_id;
             let path = entry.path.map(PathBuf::from);
-            let doc = if lazy {
-                Document::from_catalog_lazy(
-                    document_id,
-                    path,
-                    entry.num_blocks,
-                    zone_maps,
-                    entry.first_block_page,
-                    entry.index_start_page,
-                )
-            } else {
-                let blocks = storage.read_blocks(entry.first_block_page, entry.num_blocks)?;
-                let mut doc = Document::from_parts(document_id, path, blocks, zone_maps);
-                doc.index_start_page = entry.index_start_page;
-                doc
-            };
-            documents.push(doc);
+            documents.push(Document::from_catalog_lazy(
+                document_id,
+                path,
+                entry.num_blocks,
+                zone_maps,
+                entry.first_block_page,
+                entry.index_start_page,
+            ));
             max_doc_id =
                 Some(max_doc_id.map_or(document_id, |cur: DocumentId| cur.max(document_id)));
+        }
+
+        if !lazy {
+            load_missing_blocks(&mut storage, &mut documents)?;
+
+            for doc in &mut documents {
+                doc.first_block_page = None;
+            }
         }
 
         let mut custom_tables = FxHashMap::default();
@@ -742,41 +742,135 @@ impl DocumentStore {
     }
 }
 
-/// Decodes every entry's zone map, spread over threads once there are many, as
-/// this dominates opening a store with thousands of documents.
+/// Decodes every entry's zone map, on threads because this dominates opening a
+/// store with thousands of documents.
 fn decode_zone_maps(entries: &[CatalogEntry]) -> Result<Vec<crate::document::ZoneMaps>, MqdbError> {
-    const PER_THREAD_MIN: usize = 1024;
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(entries.len() / PER_THREAD_MIN);
+    parallel::map(entries, 1024, |e| decode_zone_map(&e.zone_map_bytes))
+        .into_iter()
+        .collect()
+}
 
-    if threads <= 1 {
-        return entries
-            .iter()
-            .map(|e| decode_zone_map(&e.zone_map_bytes))
-            .collect();
-    }
+const LOAD_BATCH: usize = 1024;
+/// How many encoded bytes a batch holds before it is decoded.
+const LOAD_BATCH_BYTES: usize = 16 << 20;
+pub(super) const MIN_DOCS_PER_THREAD: usize = 64;
 
-    let chunk = entries.len().div_ceil(threads);
+/// Reads `count` encoded items and decodes them on threads, in order. Only one
+/// batch of encoded bytes is held at a time, and an item of `max_bytes` or more
+/// is decoded on its own.
+fn decode_in_batches<M: Send, R: Send>(
+    count: usize,
+    max_bytes: usize,
+    mut read: impl FnMut(usize) -> Result<(Vec<u8>, M), MqdbError>,
+    decode: impl Fn(Vec<u8>, M) -> Result<R, MqdbError> + Sync,
+) -> Result<Vec<R>, MqdbError> {
+    let mut out = Vec::with_capacity(count);
+    let mut batch: Vec<(Vec<u8>, M)> = Vec::new();
+    let mut bytes = 0;
+    let mut flush = |batch: &mut Vec<(Vec<u8>, M)>, bytes: usize| {
+        // Few large items are worth a thread each.
+        let min_per_thread = if bytes < max_bytes / 4 {
+            MIN_DOCS_PER_THREAD
+        } else {
+            1
+        };
+        let decoded =
+            parallel::map_owned(std::mem::take(batch), min_per_thread, |(b, m)| decode(b, m));
 
-    std::thread::scope(|scope| {
-        let workers: Vec<_> = entries
-            .chunks(chunk)
-            .map(|part| {
-                scope.spawn(|| {
-                    part.iter()
-                        .map(|e| decode_zone_map(&e.zone_map_bytes))
-                        .collect::<Result<Vec<_>, _>>()
-                })
-            })
-            .collect();
-
-        let mut all = Vec::with_capacity(entries.len());
-
-        for w in workers {
-            all.extend(w.join().expect("zone map decoder panicked")?);
+        for item in decoded {
+            out.push(item?);
         }
 
-        Ok(all)
-    })
+        Ok::<_, MqdbError>(())
+    };
+
+    for i in 0..count {
+        let (encoded, meta) = read(i)?;
+        let len = encoded.len();
+
+        if !batch.is_empty() && (batch.len() == LOAD_BATCH || bytes + len > max_bytes) {
+            flush(&mut batch, bytes)?;
+            bytes = 0;
+        }
+
+        bytes += len;
+        batch.push((encoded, meta));
+    }
+
+    flush(&mut batch, bytes)?;
+
+    Ok(out)
+}
+
+/// Reads the blocks of every document that has none in memory yet.
+pub(super) fn load_missing_blocks(
+    storage: &mut Storage,
+    documents: &mut [Document],
+) -> Result<(), MqdbError> {
+    let mut missing: Vec<&mut Document> = documents
+        .iter_mut()
+        .filter(|d| d.blocks.is_empty() && d.block_count > 0)
+        .collect();
+    let decoded = decode_in_batches(
+        missing.len(),
+        LOAD_BATCH_BYTES,
+        |i| {
+            let doc = &missing[i];
+            Ok((
+                storage.read_block_chain(doc.first_block_page)?,
+                doc.block_count,
+            ))
+        },
+        |bytes, count| decode_blocks(&bytes, count),
+    )?;
+
+    for (doc, blocks) in missing.iter_mut().zip(decoded) {
+        doc.blocks = blocks;
+    }
+
+    Ok(())
+}
+
+/// Reads the persisted indexes at `pages`, in order.
+pub(super) fn load_indexes(
+    storage: &mut Storage,
+    pages: &[PageId],
+) -> Result<Vec<DocumentIndex>, MqdbError> {
+    decode_in_batches(
+        pages.len(),
+        LOAD_BATCH_BYTES,
+        |i| Ok((storage.read_index_bytes(pages[i])?, ())),
+        |bytes, ()| DocumentIndex::from_bytes(&bytes),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[rstest::rstest]
+    #[case(&[], 10)]
+    #[case(&[3, 3, 3, 3, 3], 10)]
+    #[case(&[4, 25, 4, 4, 40], 10)]
+    fn batches_hold_no_more_than_the_byte_limit(#[case] sizes: &[usize], #[case] max: usize) {
+        let held = AtomicUsize::new(0);
+        let decoded = super::decode_in_batches(
+            sizes.len(),
+            max,
+            |i| {
+                // The item just read may wait while the batch before it is decoded.
+                let before = held.fetch_add(sizes[i], Ordering::SeqCst);
+                assert!(before <= max.max(sizes[i.saturating_sub(1)]));
+                Ok((vec![0u8; sizes[i]], i))
+            },
+            |bytes, i| {
+                held.fetch_sub(bytes.len(), Ordering::SeqCst);
+                Ok((i, bytes.len()))
+            },
+        )
+        .unwrap();
+        let expected: Vec<_> = sizes.iter().copied().enumerate().collect();
+
+        assert_eq!(decoded, expected);
+    }
 }

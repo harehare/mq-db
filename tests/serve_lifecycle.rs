@@ -2673,3 +2673,95 @@ fn a_read_only_server_does_not_merge_or_reset_branches() {
         assert_eq!(send(&srv.addr, "POST", path, None).0, 403, "{path}");
     }
 }
+
+#[test]
+fn a_write_key_cannot_read_through_a_subquery_in_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let (writer, e_writer) = new_key("writer", "write");
+    let keys = dir.path().join("keys.json");
+    write_keys(&keys, &[&e_writer]);
+    let srv = start(&db, |c| {
+        c.args(["--port", "0", "--writable", "--api-key", "root"])
+            .arg("--keys-file")
+            .arg(&keys);
+    });
+    let sql = |key: &str, q: &str| {
+        let body = serde_json::json!({ "query": q });
+        send_as(&srv.addr, Some(key), "POST", "/sql", Some(body))
+    };
+    assert_eq!(sql("root", "CREATE TABLE t (a TEXT)").0, 200);
+    assert_eq!(sql(&writer, "INSERT INTO t VALUES ('x')").0, 200);
+
+    let (code, body) = sql(
+        &writer,
+        "INSERT INTO t VALUES ((SELECT content FROM blocks LIMIT 1))",
+    );
+    assert_eq!(code, 403, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("\"read\""));
+}
+
+/// Both once brought the whole process down.
+#[test]
+fn input_the_store_cannot_hold_does_not_stop_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let srv = start(&db, |c| {
+        c.args(["--port", "0", "--writable"]);
+    });
+
+    let (code, body) = post_sql(
+        &srv.addr,
+        &format!("CREATE TABLE {} (a TEXT)", "n".repeat(70_000)),
+    );
+    assert_eq!(code, 400, "{body}");
+
+    let nested = format!("---\nx:\n  {}1\n---\n# h\n", "- ".repeat(100_000));
+    assert_eq!(put_doc(&srv.addr, "deep.md", &nested).0, 200);
+    assert!(paths_in(&srv.addr).contains(&"deep.md".to_string()));
+}
+
+#[test]
+fn a_page_of_another_site_cannot_merge_a_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let srv = start(&db, |c| {
+        c.args(["--port", "0", "--writable"]);
+    });
+    let name = Some(serde_json::json!({ "name": "exp" }));
+    assert_eq!(send(&srv.addr, "POST", "/branches", name).0, 200);
+
+    let merge = |site: &str| {
+        let mut s = TcpStream::connect(&srv.addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        write!(
+            s,
+            "POST /branches/exp/merge HTTP/1.1\r\nHost: x\r\nSec-Fetch-Site: {site}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out[9..12].to_owned()
+    };
+    assert_eq!(merge("cross-site"), "403");
+    assert_eq!(merge("none"), "200");
+}
+
+#[rstest::rstest]
+#[case(&["--api-key", ""], "--api-key must not be empty")]
+#[case(&["--api-key", "root", "--read-api-key", ""], "--read-api-key must not be empty")]
+#[case(&["--basic-auth", ""], "--basic-auth must be user:password")]
+#[case(&["--basic-auth", "user:"], "--basic-auth must be user:password")]
+fn an_empty_credential_stops_the_server_starting(#[case] args: &[&str], #[case] message: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let out = Command::new(BIN)
+        .args(["serve", "--port", "0", "--db"])
+        .arg(&db)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains(message), "{stderr}");
+}

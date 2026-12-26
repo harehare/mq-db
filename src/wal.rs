@@ -596,6 +596,9 @@ pub(crate) fn rewrite(path: &Path) -> Result<(), MqdbError> {
 pub struct Writer {
     file: File,
     buf: Vec<u8>,
+    /// Where the next record goes. The file may be longer, by what a failed
+    /// write left behind.
+    end: u64,
     pub header: Header,
 }
 
@@ -604,10 +607,11 @@ impl Writer {
     pub fn open(path: &Path) -> Result<Self, MqdbError> {
         let header = read_header(path)?;
         let mut file = OpenOptions::new().write(true).open(path)?;
-        file.seek(SeekFrom::End(0))?;
+        let end = file.seek(SeekFrom::End(0))?;
         Ok(Self {
             file,
             buf: Vec::new(),
+            end,
             header,
         })
     }
@@ -628,7 +632,11 @@ impl Writer {
 
     fn drain(&mut self) -> Result<(), MqdbError> {
         if !self.buf.is_empty() {
+            // The buffer survives a failed write, so writing it again from the same
+            // place covers whatever part got through.
+            (&self.file).seek(SeekFrom::Start(self.end))?;
             fsio::write_all(&self.file, &self.buf)?;
+            self.end += self.buf.len() as u64;
             self.buf.clear();
         }
 
@@ -812,6 +820,35 @@ mod tests {
         assert_eq!(g.committed_end, good);
         assert_eq!(repair(&p).unwrap().unwrap().generation, Generation::new(2));
         assert_eq!(std::fs::metadata(&p).unwrap().len(), good);
+    }
+
+    #[test]
+    fn a_commit_after_a_write_that_stopped_halfway_is_readable() {
+        use std::io::Write;
+        let (_d, p) = tmp();
+        create(
+            &p,
+            Header {
+                timeline: Timeline::new(1),
+                base_generation: Generation::new(1),
+                base_digest: CatalogDigest::new(0),
+            },
+        )
+        .unwrap();
+        let mut w = Writer::open(&p).unwrap();
+        w.log_page(PageId::new(5), &page(1)).unwrap();
+        // As a full disk leaves it: part of the buffer written, the rest kept.
+        let half = w.buf[..w.buf.len() / 2].to_vec();
+        (&w.file).write_all(&half).unwrap();
+        w.commit(&commit(2, 6)).unwrap();
+        drop(w);
+
+        let mut g = Groups::open(&p).unwrap();
+        assert_eq!(
+            g.next_group().unwrap().commit.generation,
+            Generation::new(2)
+        );
+        assert!(g.next_group().is_none() && !g.damaged);
     }
 
     #[test]

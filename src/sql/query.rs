@@ -1,15 +1,17 @@
 //! `SELECT` execution: CTEs, set expressions and subqueries.
 
 use super::aggregate::{
-    AggPlan, Projector, group_by_of, has_aggregate, projection_columns, resolve_order_expr_alias,
+    AggPlan, Projector, group_by_of, group_keys, has_aggregate, projection_columns,
+    resolve_order_expr_alias,
 };
 use super::analysis::ident_value;
 use super::analysis::{
-    collect_column_names, collect_subqueries, expr_has_subquery, has_correlated_subquery,
-    output_names, select_own_aliases, validate_expr_columns, validate_projection_columns,
+    collect_subqueries, expr_has_subquery, from_aliases, has_correlated_subquery, output_names,
+    select_own_aliases, validate_columns_with, validate_expr_columns, validate_projection_columns,
     value_to_expr,
 };
 use super::cancel::cancelled;
+use super::column::{Column, ColumnRef, Columns, qualified_columns};
 use super::compiled::{CompiledExpr, eval_const, eval_once};
 use super::compiled::{in_values, retain_matching};
 use super::engine::SqlEngine;
@@ -18,20 +20,20 @@ use super::external::{csv_columns, table_factor_ident};
 use super::fts::{
     Bm25CorpusScope, QUERY_HAS_BM25, TableBm25Scope, TableTokenizersScope, TokenizerScope,
 };
-use super::join::{EMPTY_SCHEMA, HashProbe, USING_HIDDEN};
+use super::join::{EMPTY_SCHEMA, HashProbe};
 use super::limits;
 use super::output::QueryOutput;
-use super::plan::{candidate_hints_for_where, find_equi_join_exprs, from_names_unshadowed_blocks};
+use super::plan::{candidate_hints_for_where, equi_join_keys, from_names_unshadowed_blocks};
 use super::profile;
 use super::pushdown::Pushdown;
 use super::result_ops::{
     SortDir, TopK, apply_limit_offset, combine_set_operation, limit_expr_of, limit_offset_counts,
-    offset_expr_of, reorder, sorted_order, unwrap_nested,
+    offset_expr_of, reorder, sorted_order, unwrap_nested, validate_limit_offset,
 };
 use super::rewrite::{fold_constants, substitute_outer_refs_query};
-use super::rows::{BLOCK_COLUMNS, DOCUMENT_COLUMNS, LINK_COLUMNS, qualified_block_columns};
+use super::rows::{BLOCK_COLUMNS, DOCUMENT_COLUMNS, LINK_COLUMNS};
 use super::table_function::TableFunction;
-use super::value::{Row, Value, ValueKey, resolve_column, row_key};
+use super::value::{Row, Value, ValueKey, row_key};
 use super::window;
 use super::window::HIDDEN_PREFIX;
 use crate::MqdbError;
@@ -244,7 +246,9 @@ fn order_set_output(
         return Ok(out);
     };
     // One unique name per output position, which keys are rewritten to use.
-    let slots: Arc<[String]> = (0..out.columns.len()).map(|i| format!("\0{i}")).collect();
+    let slots: Columns = (0..out.columns.len())
+        .map(|i| Column::bare(&format!("\0{i}")))
+        .collect();
     if exprs.iter().any(|oe| expr_has_subquery(&oe.expr)) {
         return Err(MqdbError::SqlExec(
             "unsupported: a correlated subquery in the ORDER BY of a set operation".into(),
@@ -373,9 +377,9 @@ fn bind_to_slots(
     expr: &Expr,
     names: &[String],
     columns: &[String],
-    slots: &[String],
+    slots: &[Column],
 ) -> Result<Expr, MqdbError> {
-    let slot = |i: usize| Expr::Identifier(Ident::new(slots[i].as_str()));
+    let slot = |i: usize| Expr::Identifier(Ident::new(slots[i].name()));
     if let Expr::Value(v) = expr
         && let SqlValue::Number(n, _) = &v.value
         && let Some(i) = n.parse::<usize>().ok().and_then(|n| n.checked_sub(1))
@@ -383,28 +387,18 @@ fn bind_to_slots(
     {
         return Ok(slot(i));
     }
-    let find = |name: &str| resolve_column(names, name).or_else(|| resolve_column(columns, name));
-    let mut referenced = Vec::new();
-    collect_column_names(expr, &mut referenced);
-
-    if let Some(name) = referenced.iter().find(|name| find(name).is_none()) {
-        return Err(MqdbError::SqlExec(format!("unknown column: {name}")));
-    }
+    let find = |column: ColumnRef| {
+        let named = |n: &String| n.eq_ignore_ascii_case(column.name);
+        names
+            .iter()
+            .position(named)
+            .or_else(|| columns.iter().position(named))
+    };
+    validate_columns_with(expr, |column| find(column).is_some())?;
 
     let mut bound = expr.clone();
     let _ = visit_expressions_mut(&mut bound, |e| {
-        let found = match e {
-            Expr::Identifier(i) => find(&i.value),
-            Expr::CompoundIdentifier(parts) => find(
-                &parts
-                    .iter()
-                    .map(|i| i.value.as_str())
-                    .collect::<Vec<_>>()
-                    .join("."),
-            ),
-            _ => None,
-        };
-        if let Some(i) = found {
+        if let Some(i) = ColumnRef::of(e).and_then(find) {
             *e = slot(i);
         }
 
@@ -473,23 +467,23 @@ fn projected_expr(item: &SelectItem) -> Option<&Expr> {
     }
 }
 
-struct UsingScope(Vec<String>);
-
-impl UsingScope {
-    fn enter() -> Self {
-        Self(USING_HIDDEN.with(|h| std::mem::take(&mut *h.borrow_mut())))
-    }
-}
-
-impl Drop for UsingScope {
-    fn drop(&mut self) {
-        USING_HIDDEN.with(|h| *h.borrow_mut() = std::mem::take(&mut self.0));
-    }
-}
-
 impl<'a> SqlEngine<'a> {
+    /// The value of an item of `VALUES`, which has no row to read.
+    fn eval_inserted(&self, expr: &Expr) -> Result<Value, MqdbError> {
+        // `DEFAULT` parses as a name. No column has a default, so it is `NULL`.
+        validate_columns_with(expr, |c| c.name.eq_ignore_ascii_case("default"))?;
+
+        if expr_has_subquery(expr) {
+            return Ok(eval_const(&self.resolve_subqueries(expr, None)?));
+        }
+
+        Ok(eval_const(expr))
+    }
+
     /// Materialises `WITH` CTEs into a new scope, then runs the body.
     pub(super) fn exec_query(&self, query: &Query) -> Result<QueryOutput, MqdbError> {
+        validate_limit_offset(query)?;
+
         let Some(with) = &query.with else {
             return self.exec_query_body(query);
         };
@@ -725,8 +719,8 @@ impl<'a> SqlEngine<'a> {
             SetExpr::Values(Values { rows, .. }) => {
                 let out: Vec<Vec<Value>> = rows
                     .iter()
-                    .map(|row| row.iter().map(eval_const).collect())
-                    .collect();
+                    .map(|row| row.iter().map(|e| self.eval_inserted(e)).collect())
+                    .collect::<Result<_, MqdbError>>()?;
                 let width = out.first().map_or(0, Vec::len);
 
                 if let Some(bad) = out.iter().position(|r| r.len() != width) {
@@ -785,8 +779,6 @@ impl<'a> SqlEngine<'a> {
         {
             return self.exec_select_inner(&select, &order_by, limit, offset);
         }
-
-        let _using_scope = UsingScope::enter();
 
         // FROM's tokenizer is the default; aliases of other tables override it.
         let _tokenizer_scope = TokenizerScope::set(self.tokenizer_for_from(&select.from));
@@ -892,7 +884,7 @@ impl<'a> SqlEngine<'a> {
                 .any(expr_has_subquery);
 
         // Skipped when empty (no FROM, or no rows and no declared schema).
-        let known_columns: Vec<String> = match rows.first() {
+        let known_columns: Vec<Column> = match rows.first() {
             Some(r) => r.columns.to_vec(),
             None => match (joined_schema, &pushdown) {
                 (Some(columns), _) => columns.to_vec(),
@@ -900,7 +892,8 @@ impl<'a> SqlEngine<'a> {
                 (None, None) => Vec::new(),
             },
         };
-        if !known_columns.is_empty() {
+        // Without a `FROM` there is no column to name at all.
+        if !known_columns.is_empty() || select.from.is_empty() {
             if let Some(where_expr) = &select.selection {
                 validate_expr_columns(where_expr, &known_columns)?;
             }
@@ -1013,7 +1006,7 @@ impl<'a> SqlEngine<'a> {
         order_by: &Option<sqlparser::ast::OrderBy>,
         limit: Option<&Expr>,
         offset: Option<&Expr>,
-        known_columns: &[String],
+        known_columns: &[Column],
     ) -> Result<QueryOutput, MqdbError> {
         let timer = profile::Timer::start();
         let out =
@@ -1079,6 +1072,28 @@ impl<'a> SqlEngine<'a> {
                 resolved_order.or_else(|| order_by.clone()),
             )
         }))
+    }
+
+    /// Whether a subquery in `expr` reads a table of `from`.
+    pub(super) fn is_correlated(&self, expr: &Expr, from: &[TableWithJoins]) -> bool {
+        has_correlated_subquery(expr, &from_aliases(from), &|f| self.factor_columns(f))
+    }
+
+    /// Whether a subquery in `expr` reads the table called `alias`.
+    pub(super) fn is_correlated_with(&self, expr: &Expr, alias: &str) -> bool {
+        has_correlated_subquery(expr, &[alias.to_lowercase()], &|f| self.factor_columns(f))
+    }
+
+    /// The `ON` condition of a join in `from`, with its subqueries replaced by their
+    /// values. Nothing binds correlated ones per row, so those are an error.
+    pub(super) fn resolve_on(&self, on: &Expr, from: &[TableWithJoins]) -> Result<Expr, MqdbError> {
+        if self.is_correlated(on, from) {
+            return Err(MqdbError::SqlExec(
+                "unsupported: a correlated subquery in ON".into(),
+            ));
+        }
+
+        Ok(fold_constants(&self.resolve_subqueries(on, None)?))
     }
 
     /// `select` with each uncorrelated subquery in its SELECT list, `HAVING` and
@@ -1206,7 +1221,7 @@ impl<'a> SqlEngine<'a> {
         select: &Select,
         order_by: &Option<sqlparser::ast::OrderBy>,
         rows: &mut [Row],
-        known_columns: &mut Vec<String>,
+        known_columns: &mut Vec<Column>,
     ) -> Result<(Select, Option<sqlparser::ast::OrderBy>), MqdbError> {
         let mut bound = select.clone();
         let mut bound_order = order_by.clone();
@@ -1250,12 +1265,14 @@ impl<'a> SqlEngine<'a> {
                 self.check_query_relations(q, &mut ctes)?;
             }
         }
+        let hidden: Vec<Column> = names.iter().map(|n| Column::internal(n)).collect();
+
         if !known_columns.is_empty() {
-            known_columns.extend(names.iter().cloned());
+            known_columns.extend(hidden.iter().cloned());
         }
 
         let _memo = self.memoize_subqueries(&exprs);
-        let mut columns: Option<Arc<[String]>> = None;
+        let mut columns: Option<Columns> = None;
         for row in rows {
             limits::check()?;
             let values = exprs
@@ -1267,7 +1284,7 @@ impl<'a> SqlEngine<'a> {
                 .collect::<Result<Vec<_>, MqdbError>>()?;
             row.values.extend(values);
             row.columns = Arc::clone(
-                columns.get_or_insert_with(|| row.columns.iter().chain(&names).cloned().collect()),
+                columns.get_or_insert_with(|| row.columns.iter().chain(&hidden).cloned().collect()),
             );
         }
 
@@ -1373,7 +1390,7 @@ impl<'a> SqlEngine<'a> {
         limit: Option<&Expr>,
         offset: Option<&Expr>,
     ) -> Result<Option<QueryOutput>, MqdbError> {
-        let columns = qualified_block_columns(prefix);
+        let columns = qualified_columns(prefix, BLOCK_COLUMNS);
         let where_expr = select.selection.as_ref();
         if let Some(we) = where_expr
             && expr_has_subquery(we)
@@ -1406,14 +1423,14 @@ impl<'a> SqlEngine<'a> {
         // With its subqueries resolved, it may rule out more documents.
         let zone_filter = zone_filter.map(|we| resolved.as_ref().unwrap_or(we));
 
-        let group_by_exprs = group_by_of(select);
+        let group_by_exprs = group_keys(select, &columns);
 
         if has_aggregate(&select.projection) || !group_by_exprs.is_empty() {
             for e in &group_by_exprs {
                 validate_expr_columns(e, &columns)?;
             }
 
-            let plan = AggPlan::new(select, &group_by_exprs, order_by)?;
+            let plan = AggPlan::new(select, &group_by_exprs, order_by, &columns)?;
             let mut agg = plan.aggregator();
 
             // Without WHERE the block counts answer `count(*)` unread.
@@ -1477,7 +1494,7 @@ impl<'a> SqlEngine<'a> {
                 ControlFlow::Continue(())
             })?;
             return Ok(Some(QueryOutput {
-                columns: projection_columns(&select.projection, None, known_columns),
+                columns: projection_columns(&select.projection, known_columns),
                 rows: out,
             }));
         }
@@ -1584,13 +1601,13 @@ impl<'a> SqlEngine<'a> {
                 return Ok(None);
             }
 
-            let on = fold_constants(&self.resolve_subqueries(on, None)?);
+            let on = self.resolve_on(on, &select.from)?;
             joins.push((&join.relation, on, outer));
         }
 
         // Each join's keys are found against the columns joined so far.
         let alias = alias.as_ref().map(|a| a.name.value.as_str());
-        let mut left_cols: Option<Arc<[String]>> = None;
+        let mut left_cols: Option<Columns> = None;
         self.scan_table_counted(
             &table,
             alias,
@@ -1645,20 +1662,15 @@ impl<'a> SqlEngine<'a> {
             else {
                 return Ok(None);
             };
-            let Some((left_key, right_key)) = find_equi_join_exprs(on, &columns, &right_cols)
-            else {
+            let keys = equi_join_keys(on, &columns, &right_cols);
+
+            if keys.is_empty() {
                 return Ok(None);
-            };
-            let probe = HashProbe::new(
-                &columns,
-                right,
-                &right_cols,
-                left_key,
-                right_key,
-                on,
-                *outer,
-            );
+            }
+
+            let probe = HashProbe::new(&columns, right, &right_cols, &keys, on, *outer);
             columns = Arc::clone(probe.columns());
+            validate_expr_columns(on, &columns)?;
             probes.push(probe);
         }
 
@@ -1740,7 +1752,7 @@ impl<'a> SqlEngine<'a> {
         }
 
         Ok(Some(QueryOutput {
-            columns: projection_columns(&select.projection, None, &columns),
+            columns: projection_columns(&select.projection, &columns),
             rows: out,
         }))
     }

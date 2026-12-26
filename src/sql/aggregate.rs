@@ -3,86 +3,50 @@
 use super::aggregate_kind::AggKind;
 use super::analysis::ident_value;
 use super::analysis::{validate_expr_columns, value_to_expr};
-use super::compiled::{CompiledExpr, eval_const};
+use super::column::{Column, Columns};
+use super::compiled::{CompiledExpr, column_index, eval_const};
 use super::engine::SqlEngine;
 use super::function::function_name;
-use super::join::in_wildcard;
 use super::limits;
+use super::median::Median;
 use super::output::QueryOutput;
 use super::result_ops::{
-    SortDir, apply_limit_offset, apply_order_by_exprs, expr_structurally_eq, limit_offset_counts,
-    sorted_order,
+    SortDir, apply_limit_offset, apply_order_by_exprs, limit_offset_counts, sorted_order,
 };
 use super::value::eval_sql_value;
 use super::value::numeric;
 use super::value::{Row, Value, ValueKey, row_key, value_key};
-use super::window::HIDDEN_PREFIX;
+use super::wildcard::Wildcard;
 use crate::MqdbError;
 use rustc_hash::{FxHashMap, FxHashSet};
 use sqlparser::ast::{
     Distinct, DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr,
     FunctionArgumentClause, FunctionArguments, GroupByExpr, OrderByExpr, OrderByKind, Query,
-    Select, SelectItem, SelectItemQualifiedWildcardKind, Visit, VisitMut, Visitor, VisitorMut,
+    Select, SelectItem, Visit, VisitMut, Visitor, VisitorMut,
 };
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-/// `known_columns` keeps wildcard names when WHERE filters out every row.
-pub(super) fn projection_columns(
-    projection: &[SelectItem],
-    first_row: Option<&Row>,
-    known_columns: &[String],
-) -> Vec<String> {
-    let columns: &[String] = first_row.map_or(known_columns, |r| &r.columns);
-    let short = |i: usize| {
-        columns[i]
-            .rsplit('.')
-            .next()
-            .unwrap_or(&columns[i])
-            .to_string()
-    };
-
-    if projection.len() == 1 && matches!(projection[0], SelectItem::Wildcard(_)) {
-        return wildcard_columns(&projection[0], columns)
-            .map(short)
-            .collect();
-    }
-
-    let mut names = Vec::new();
+/// The names of the output columns of `projection` over rows of `columns`,
+/// which are empty when unknown.
+pub(super) fn projection_columns(projection: &[SelectItem], columns: &[Column]) -> Vec<String> {
+    let is_lone_star = matches!(projection, [SelectItem::Wildcard(_)]);
+    let mut names = Vec::with_capacity(projection.len());
 
     for (i, item) in projection.iter().enumerate() {
         match item {
-            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) if !columns.is_empty() => {
-                names.extend(wildcard_columns(item, columns).map(short));
+            // With no known columns, a `*` among other items stands for itself.
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+                if !columns.is_empty() || is_lone_star =>
+            {
+                let shown = Wildcard::of(item).positions(columns);
+                names.extend(shown.into_iter().map(|i| columns[i].name().to_string()));
             }
             _ => names.push(projection_col_name(item, i)),
         }
     }
 
     names
-}
-
-fn wildcard_columns<'c>(
-    item: &'c SelectItem,
-    columns: &'c [String],
-) -> impl Iterator<Item = usize> + 'c {
-    let prefix = match item {
-        SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(name), _) => {
-            Some(format!(
-                "{}.",
-                name.0.last().map(ident_value).unwrap_or("").to_lowercase()
-            ))
-        }
-        _ => None,
-    };
-
-    columns.iter().enumerate().filter_map(move |(i, c)| {
-        let shown = match &prefix {
-            Some(p) => c.to_lowercase().starts_with(p),
-            None => !c.starts_with(HIDDEN_PREFIX) && in_wildcard(c),
-        };
-        shown.then_some(i)
-    })
 }
 
 pub(super) fn projection_col_name(item: &SelectItem, idx: usize) -> String {
@@ -112,7 +76,7 @@ pub(super) struct Projector<'e> {
 }
 
 impl<'e> Projector<'e> {
-    pub(super) fn new(projection: &'e [SelectItem], columns: &Arc<[String]>) -> Self {
+    pub(super) fn new(projection: &'e [SelectItem], columns: &Columns) -> Self {
         let mut items = Vec::with_capacity(projection.len());
 
         for item in projection {
@@ -123,7 +87,8 @@ impl<'e> Projector<'e> {
                     items.push(ProjItem::Expr(CompiledExpr::new(e, columns)));
                 }
                 SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => {
-                    items.extend(wildcard_columns(item, columns).map(ProjItem::Column));
+                    let shown = Wildcard::of(item).positions(columns);
+                    items.extend(shown.into_iter().map(ProjItem::Column));
                 }
             }
         }
@@ -171,6 +136,41 @@ pub(super) fn group_by_of(select: &Select) -> Vec<Expr> {
     }
 }
 
+/// [`group_by_of`], with a name that is not among `columns` read as a SELECT alias.
+pub(super) fn group_keys(select: &Select, columns: &[Column]) -> Vec<Expr> {
+    group_by_of(select)
+        .into_iter()
+        .map(|key| {
+            let name = unnested(&key);
+
+            if !matches!(name, Expr::Identifier(_)) {
+                return key;
+            }
+
+            if column_index(name, columns).is_some() {
+                return name.clone();
+            }
+
+            let aliased = resolve_order_expr_alias(name, &select.projection);
+
+            // An aggregate cannot be a key, so its alias stays an unknown column.
+            if contains_aggregate(&aliased) {
+                key
+            } else {
+                aliased
+            }
+        })
+        .collect()
+}
+
+/// `expr` without the parentheses around it.
+fn unnested(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Nested(inner) => unnested(inner),
+        other => other,
+    }
+}
+
 /// The SELECT item an integer literal `n` names (1-based), as in `ORDER BY 2`.
 fn projection_ordinal(expr: &Expr, projection: &[SelectItem]) -> Option<Expr> {
     let Expr::Value(v) = expr else {
@@ -196,7 +196,7 @@ pub(super) fn has_aggregate(projection: &[SelectItem]) -> bool {
     })
 }
 
-fn contains_aggregate(expr: &Expr) -> bool {
+pub(super) fn contains_aggregate(expr: &Expr) -> bool {
     let mut calls = Vec::new();
     collect_aggregates(expr, &mut calls);
     !calls.is_empty()
@@ -213,41 +213,151 @@ pub(super) fn is_aggregate_name(name: &str) -> bool {
     AggKind::from_name(name).is_some()
 }
 
-/// Rejects non-aggregate columns not covered by GROUP BY (PostgreSQL-style), instead of silently picking a row.
-fn validate_agg_projection(
-    projection: &[SelectItem],
-    group_by_exprs: &[Expr],
-) -> Result<(), MqdbError> {
-    for item in projection {
-        let expr = match item {
-            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => e,
-            _ => continue,
-        };
-        let covered = substitute_grouped(expr, group_by_exprs, &[], &|_| Value::Null);
-
-        if has_free_column(&covered) {
-            return Err(MqdbError::SqlExec(format!(
-                "column \"{expr}\" must appear in the GROUP BY clause or be used in an aggregate function"
-            )));
-        }
+/// Rejects a column of `expr`, written as `shown`, that is neither grouped nor
+/// aggregated, instead of silently picking a row.
+fn validate_grouped(expr: &Expr, shown: &Expr, group_by: &[Expr]) -> Result<(), MqdbError> {
+    if has_free_column(&substitute_grouped(expr, group_by, &[], &|_| Value::Null)) {
+        return Err(MqdbError::SqlExec(format!(
+            "column \"{shown}\" must appear in the GROUP BY clause or be used in an aggregate function"
+        )));
     }
 
     Ok(())
 }
 
-fn eval_agg_row(
+/// Spells each column in `expr` in one way, so that `x`, `X` and `t.x` compare
+/// equal when they read the same one of `columns`.
+fn canonical(expr: &Expr, columns: &[Column]) -> Expr {
+    struct Canonical<'c> {
+        columns: &'c [Column],
+        in_subquery: usize,
+    }
+
+    impl VisitorMut for Canonical<'_> {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+            self.in_subquery += 1;
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+            self.in_subquery -= 1;
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            if self.in_subquery == 0
+                && let Some(at) = column_index(expr, self.columns)
+            {
+                *expr = self.columns[at].to_expr();
+            }
+
+            ControlFlow::Continue(())
+        }
+    }
+
+    let mut out = expr.clone();
+    let _ = VisitMut::visit(
+        &mut out,
+        &mut Canonical {
+            columns,
+            in_subquery: 0,
+        },
+    );
+    out
+}
+
+/// `expr` with each output column it names replaced by that item of
+/// `projection`. A grouped column goes first, and an aggregate reads only the
+/// columns of its input.
+fn substitute_outputs(
+    expr: &Expr,
     projection: &[SelectItem],
+    group_by: &[Expr],
+    columns: &[Column],
+) -> Expr {
+    struct Outputs<'p> {
+        projection: &'p [SelectItem],
+        group_by: &'p [Expr],
+        columns: &'p [Column],
+        /// Open subqueries and aggregate calls.
+        depth: usize,
+    }
+
+    impl VisitorMut for Outputs<'_> {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+            self.depth += 1;
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+            self.depth -= 1;
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            self.depth += usize::from(is_agg_expr(expr));
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            if is_agg_expr(expr) {
+                self.depth -= 1;
+            } else if self.depth == 0
+                && let Expr::Identifier(name) = &*expr
+                && !self.group_by.contains(&canonical(expr, self.columns))
+                && let Some(output) = output_expr(&name.value, self.projection)
+            {
+                *expr = output;
+            }
+
+            ControlFlow::Continue(())
+        }
+    }
+
+    let mut out = expr.clone();
+    let _ = VisitMut::visit(
+        &mut out,
+        &mut Outputs {
+            projection,
+            group_by,
+            columns,
+            depth: 0,
+        },
+    );
+    out
+}
+
+/// The SELECT item whose output column is called `name`.
+fn output_expr(name: &str, projection: &[SelectItem]) -> Option<Expr> {
+    projection
+        .iter()
+        .enumerate()
+        .find_map(|(i, item)| match item {
+            SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }
+                if projection_col_name(item, i).eq_ignore_ascii_case(name) =>
+            {
+                Some(expr.clone())
+            }
+            _ => None,
+        })
+}
+
+fn eval_agg_row(
+    projection: &[Option<Expr>],
     group_by_exprs: &[Expr],
     key_vals: &[Value],
     agg_value: &dyn Fn(&Function) -> Value,
 ) -> Vec<Value> {
     projection
         .iter()
-        .map(|item| match item {
-            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+        .map(|item| {
+            item.as_ref().map_or(Value::Null, |e| {
                 eval_agg_expr_value(e, group_by_exprs, key_vals, agg_value)
-            }
-            _ => Value::Null,
+            })
         })
         .collect()
 }
@@ -260,7 +370,7 @@ enum AggArg<'e> {
 }
 
 impl<'e> AggArg<'e> {
-    fn new(f: &'e Function, columns: &Arc<[String]>) -> Self {
+    fn new(f: &'e Function, columns: &Columns) -> Self {
         // The values are those of `ORDER BY`; the argument is the fraction.
         if let [key] = f.within_group.as_slice() {
             return AggArg::Expr(CompiledExpr::new(&key.expr, columns));
@@ -359,37 +469,19 @@ fn percentile_disc(values: &[Value], fraction: f64, desc: bool) -> Value {
     sorted[discrete_index(sorted.len(), fraction)].clone()
 }
 
-fn median(values: &[f64]) -> Value {
-    let mut sorted = values.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let mid = sorted.len() / 2;
-
-    match sorted.len() {
-        0 => Value::Null,
-        n if n % 2 == 1 => Value::Float(sorted[mid]),
-        _ => Value::Float((sorted[mid - 1] + sorted[mid]) / 2.0),
-    }
-}
-
 fn empty_f64_sum() -> f64 {
     std::iter::empty::<f64>().sum()
 }
 
-fn cmp_or_equal(a: &Value, b: &Value) -> std::cmp::Ordering {
-    match (a, b) {
-        (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
-        _ => a.cmp_val(b).unwrap_or(std::cmp::Ordering::Equal),
-    }
-}
-
+/// The running state of one aggregate over one group or window frame.
 #[derive(Clone)]
-enum Acc {
+pub(super) enum Acc {
     Count(i64),
     // Passes each value to the inner accumulator once.
     Distinct(FxHashSet<ValueKey>, Box<Acc>),
     Array(Vec<serde_json::Value>),
     Object(serde_json::Map<String, serde_json::Value>),
-    Median(Vec<f64>),
+    Median(Median),
     Percentile {
         values: Vec<f64>,
         fraction: f64,
@@ -408,7 +500,7 @@ enum Acc {
     },
     AnyValue(Option<Value>),
     // Values with their counts, in order of first appearance.
-    Mode(FxHashMap<ValueKey, usize>, Vec<(Value, usize)>),
+    Mode(FxHashMap<ValueKey, usize>, Vec<(Value, usize)>, usize),
     // Welford's running count, mean and sum of squared deviations.
     Spread {
         n: usize,
@@ -457,7 +549,7 @@ impl Acc {
             AggKind::Count => Acc::Count(0),
             AggKind::Array => Acc::Array(Vec::new()),
             AggKind::Object => Acc::Object(serde_json::Map::new()),
-            AggKind::Median => Acc::Median(Vec::new()),
+            AggKind::Median => Acc::Median(Median::default()),
             AggKind::Percentile { disc } => {
                 let fraction = percentile_fraction(f).expect("checked before execution");
                 let desc = f.within_group.iter().any(|k| SortDir::new(k).is_desc());
@@ -479,7 +571,7 @@ impl Acc {
             AggKind::CountIf => Acc::CountIf(0),
             AggKind::Extreme { max } => Acc::Extreme { max, best: None },
             AggKind::AnyValue => Acc::AnyValue(None),
-            AggKind::Mode => Acc::Mode(FxHashMap::default(), Vec::new()),
+            AggKind::Mode => Acc::Mode(FxHashMap::default(), Vec::new(), 0),
             AggKind::Spread { sample, sqrt } => Acc::Spread {
                 n: 0,
                 mean: 0.0,
@@ -526,7 +618,12 @@ impl Acc {
             Acc::Array(items) => items.push(v.to_json()),
             // Takes two arguments, through `push_pair`.
             Acc::Object(_) => {}
-            Acc::Median(values) | Acc::Percentile { values, .. } => {
+            Acc::Median(median) => {
+                if let Some(x) = numeric(v).as_f64() {
+                    median.push(x);
+                }
+            }
+            Acc::Percentile { values, .. } => {
                 values.extend(numeric(v).as_f64());
             }
             Acc::DiscretePercentile { values, .. } => {
@@ -541,12 +638,19 @@ impl Acc {
                     *seen = Some(v);
                 }
             }
-            Acc::Mode(index, counts) => {
+            Acc::Mode(index, counts, leader) => {
                 if !v.is_null() {
                     let at = *index.entry(value_key(&v)).or_insert(counts.len());
                     match counts.get_mut(at) {
                         Some((_, n)) => *n += 1,
                         None => counts.push((v, 1)),
+                    }
+
+                    // Of equally frequent values, the one seen first leads.
+                    let (n, best) = (counts[at].1, counts[*leader].1);
+
+                    if n > best || (n == best && at < *leader) {
+                        *leader = at;
                     }
                 }
             }
@@ -592,14 +696,14 @@ impl Acc {
             }
             Acc::Min(_) | Acc::Max(_) if v.is_null() => {}
             Acc::Min(cur) => {
-                let keep = cur.as_ref().is_some_and(|c| cmp_or_equal(c, &v).is_le());
+                let keep = cur.as_ref().is_some_and(|c| c.sort_cmp(&v).is_le());
 
                 if !keep {
                     *cur = Some(v);
                 }
             }
             Acc::Max(cur) => {
-                let keep = cur.as_ref().is_some_and(|c| cmp_or_equal(c, &v).is_gt());
+                let keep = cur.as_ref().is_some_and(|c| c.sort_cmp(&v).is_gt());
 
                 if !keep {
                     *cur = Some(v);
@@ -625,7 +729,7 @@ impl Acc {
                 let (value, key) = (first, second);
                 let wins = !key.is_null()
                     && best.as_ref().is_none_or(|(_, held)| {
-                        let order = cmp_or_equal(&key, held);
+                        let order = key.sort_cmp(held);
                         if *max { order.is_gt() } else { order.is_lt() }
                     });
                 if wins {
@@ -640,6 +744,14 @@ impl Acc {
         }
     }
 
+    pub(super) fn add(&mut self, input: AggInput) {
+        match input {
+            AggInput::One(value) => self.push(value),
+            AggInput::Pair(first, second) => self.push_pair(first, second),
+            AggInput::Ordered(input) => self.push_ordered(input.keys, input.first, input.second),
+        }
+    }
+
     fn push_ordered(&mut self, sort_keys: Vec<Value>, arg: Value, second: Option<Value>) {
         if let Acc::Ordered { keys, args, .. } = self {
             keys.extend(sort_keys);
@@ -647,7 +759,7 @@ impl Acc {
         }
     }
 
-    fn value(&self) -> Value {
+    pub(super) fn value(&self) -> Value {
         match self {
             Acc::Count(n) => Value::Int(*n),
             Acc::Distinct(_, inner) => inner.value(),
@@ -655,7 +767,7 @@ impl Acc {
             Acc::Array(items) => Value::str(serde_json::Value::from(items.clone()).to_string()),
             Acc::Object(map) if map.is_empty() => Value::Null,
             Acc::Object(map) => Value::str(serde_json::Value::from(map.clone()).to_string()),
-            Acc::Median(values) => median(values),
+            Acc::Median(median) => median.value().map_or(Value::Null, Value::Float),
             Acc::Percentile {
                 values,
                 fraction,
@@ -669,11 +781,9 @@ impl Acc {
             Acc::CountIf(n) => Value::Int(*n),
             Acc::Extreme { best, .. } => best.as_ref().map_or(Value::Null, |(v, _)| v.clone()),
             Acc::AnyValue(seen) => seen.clone().unwrap_or(Value::Null),
-            // `min_by_key` keeps the first of the most frequent.
-            Acc::Mode(_, counts) => counts
-                .iter()
-                .min_by_key(|(_, n)| std::cmp::Reverse(*n))
-                .map_or(Value::Null, |(v, _)| v.clone()),
+            Acc::Mode(_, counts, leader) => {
+                counts.get(*leader).map_or(Value::Null, |(v, _)| v.clone())
+            }
             Acc::Spread {
                 n,
                 m2,
@@ -746,7 +856,7 @@ impl VisitorMut for Subst<'_> {
             other => self
                 .group_by
                 .iter()
-                .position(|g| expr_structurally_eq(g, other))
+                .position(|g| *g == *other)
                 .map(|i| self.keys.get(i).cloned().unwrap_or(Value::Null)),
         };
         if let Some(value) = value {
@@ -852,10 +962,7 @@ fn eval_agg_expr_value(
     {
         return agg_value(f);
     }
-    if let Some(i) = group_by_exprs
-        .iter()
-        .position(|g| expr_structurally_eq(g, expr))
-    {
+    if let Some(i) = group_by_exprs.iter().position(|g| g == expr) {
         return key_vals.get(i).cloned().unwrap_or(Value::Null);
     }
     let substituted = substitute_grouped(expr, group_by_exprs, key_vals, agg_value);
@@ -863,45 +970,79 @@ fn eval_agg_expr_value(
 }
 
 /// What a `GROUP BY` / aggregate query computes, resolved once before any row is read.
-pub(super) struct AggPlan<'q> {
-    select: &'q Select,
-    group_by: &'q [Expr],
+/// Every column in it is spelled as [`canonical`] does.
+pub(super) struct AggPlan {
+    /// Names of the output columns.
+    names: Vec<String>,
+    /// `None` for a wildcard.
+    projection: Vec<Option<Expr>>,
+    group_by: Vec<Expr>,
+    having: Option<Expr>,
     order_by: Vec<(Expr, SortDir)>,
     specs: Vec<Function>,
 }
 
-impl<'q> AggPlan<'q> {
+impl AggPlan {
+    /// `columns` are those of the rows read, empty when unknown.
     pub(super) fn new(
-        select: &'q Select,
-        group_by: &'q [Expr],
+        select: &Select,
+        group_by: &[Expr],
         order_by: &Option<sqlparser::ast::OrderBy>,
+        columns: &[Column],
     ) -> Result<Self, MqdbError> {
-        validate_agg_projection(&select.projection, group_by)?;
-        let order_by: Vec<(Expr, SortDir)> = match order_by.as_ref().map(|ob| &ob.kind) {
+        let names = select
+            .projection
+            .iter()
+            .enumerate()
+            .map(|(i, item)| projection_col_name(item, i))
+            .collect();
+        let group_by: Vec<Expr> = group_by.iter().map(|e| canonical(e, columns)).collect();
+        let mut projection = Vec::with_capacity(select.projection.len());
+
+        for item in &select.projection {
+            projection.push(match item {
+                SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                    let expr = canonical(e, columns);
+                    validate_grouped(&expr, e, &group_by)?;
+                    Some(expr)
+                }
+                _ => None,
+            });
+        }
+
+        // `HAVING` and `ORDER BY` may name an output column too.
+        let resolve = |e: &Expr| {
+            let expr = substitute_outputs(e, &select.projection, &group_by, columns);
+
+            if !columns.is_empty() {
+                validate_expr_columns(&expr, columns)?;
+            }
+
+            let expr = canonical(&expr, columns);
+            validate_grouped(&expr, e, &group_by)?;
+            Ok::<_, MqdbError>(expr)
+        };
+        let having = select.having.as_ref().map(resolve).transpose()?;
+        let order_by = match order_by.as_ref().map(|ob| &ob.kind) {
             Some(OrderByKind::Expressions(exprs)) => exprs
                 .iter()
                 .map(|oe| {
-                    (
-                        resolve_order_expr_alias(&oe.expr, &select.projection),
-                        SortDir::new(oe),
-                    )
+                    let expr = resolve_order_expr_alias(&oe.expr, &select.projection);
+                    // An alias already replaced may share its name with a column.
+                    let expr = if expr == oe.expr {
+                        resolve(&expr)?
+                    } else {
+                        canonical(&expr, columns)
+                    };
+                    Ok((expr, SortDir::new(oe)))
                 })
-                .collect(),
+                .collect::<Result<Vec<_>, MqdbError>>()?,
             _ => Vec::new(),
         };
         let mut specs: Vec<Function> = Vec::new();
+        let exprs = projection.iter().flatten().chain(&having);
 
-        for item in &select.projection {
-            if let SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } = item {
-                collect_aggregates(e, &mut specs);
-            }
-        }
-
-        if let Some(h) = &select.having {
-            collect_aggregates(h, &mut specs);
-        }
-
-        for (e, _) in &order_by {
+        for e in exprs.chain(order_by.iter().map(|(e, _)| e)) {
             collect_aggregates(e, &mut specs);
         }
 
@@ -915,8 +1056,10 @@ impl<'q> AggPlan<'q> {
         }
 
         Ok(Self {
-            select,
+            names,
+            projection,
             group_by,
+            having,
             order_by,
             specs,
         })
@@ -945,16 +1088,87 @@ struct Group {
     accs: Vec<Acc>,
 }
 
+/// What an aggregate reads from one row.
+#[derive(Clone)]
+pub(super) enum AggInput {
+    One(Value),
+    Pair(Value, Value),
+    Ordered(Box<OrderedInput>),
+}
+
+/// The input of an aggregate with an `ORDER BY` of its own.
+#[derive(Clone)]
+pub(super) struct OrderedInput {
+    keys: Vec<Value>,
+    first: Value,
+    second: Option<Value>,
+}
+
+/// An aggregate call compiled against the columns of its input rows.
+pub(super) struct AggCall<'f> {
+    function: &'f Function,
+    arg: AggArg<'f>,
+    order: Vec<CompiledExpr<'f>>,
+    filter: Option<CompiledExpr<'f>>,
+}
+
+impl<'f> AggCall<'f> {
+    pub(super) fn new(function: &'f Function, columns: &Columns) -> Self {
+        Self {
+            function,
+            arg: AggArg::new(function, columns),
+            order: agg_order_by(function)
+                .iter()
+                .map(|o| CompiledExpr::new(&o.expr, columns))
+                .collect(),
+            filter: function
+                .filter
+                .as_deref()
+                .map(|e| CompiledExpr::new(e, columns)),
+        }
+    }
+
+    pub(super) fn builds_text(&self) -> bool {
+        agg_kind(self.function).is_some_and(AggKind::builds_text)
+    }
+
+    pub(super) fn accumulator(&self) -> Acc {
+        Acc::new(self.function)
+    }
+
+    /// The input `row` gives, or `None` if the `FILTER` rejects it.
+    pub(super) fn input(&self, row: &Row) -> Option<AggInput> {
+        if self.filter.as_ref().is_some_and(|f| !f.is_truthy(row)) {
+            return None;
+        }
+
+        let (first, second) = match &self.arg {
+            AggArg::Pair(first, second) => (first.eval(row), Some(second.eval(row))),
+            arg => (arg.eval(row), None),
+        };
+
+        Some(if !self.order.is_empty() {
+            AggInput::Ordered(Box::new(OrderedInput {
+                keys: self.order.iter().map(|e| e.eval(row)).collect(),
+                first,
+                second,
+            }))
+        } else if let Some(second) = second {
+            AggInput::Pair(first, second)
+        } else {
+            AggInput::One(first)
+        })
+    }
+}
+
 struct Compiled<'p> {
     keys: Vec<CompiledExpr<'p>>,
-    args: Vec<AggArg<'p>>,
-    orders: Vec<Vec<CompiledExpr<'p>>>,
-    filters: Vec<Option<CompiledExpr<'p>>>,
+    calls: Vec<AggCall<'p>>,
 }
 
 /// Folds rows into per-group accumulators without keeping the rows.
 pub(super) struct Aggregator<'p> {
-    plan: &'p AggPlan<'p>,
+    plan: &'p AggPlan,
     compiled: Option<Compiled<'p>>,
     groups: Vec<Group>,
     single: FxHashMap<ValueKey, usize>,
@@ -980,29 +1194,10 @@ impl<'p> Aggregator<'p> {
                 .iter()
                 .map(|e| CompiledExpr::new(e, &row.columns))
                 .collect(),
-            args: plan
+            calls: plan
                 .specs
                 .iter()
-                .map(|f| AggArg::new(f, &row.columns))
-                .collect(),
-            orders: plan
-                .specs
-                .iter()
-                .map(|f| {
-                    agg_order_by(f)
-                        .iter()
-                        .map(|o| CompiledExpr::new(&o.expr, &row.columns))
-                        .collect()
-                })
-                .collect(),
-            filters: plan
-                .specs
-                .iter()
-                .map(|f| {
-                    f.filter
-                        .as_deref()
-                        .map(|e| CompiledExpr::new(e, &row.columns))
-                })
+                .map(|f| AggCall::new(f, &row.columns))
                 .collect(),
         });
         let idx = if plan.group_by.is_empty() {
@@ -1039,34 +1234,10 @@ impl<'p> Aggregator<'p> {
         let compiled = self.compiled.as_ref().expect("compiled above");
         let group = &mut self.groups[idx];
 
-        for (((acc, arg), order), filter) in group
-            .accs
-            .iter_mut()
-            .zip(&compiled.args)
-            .zip(&compiled.orders)
-            .zip(&compiled.filters)
-        {
-            if filter.as_ref().is_some_and(|f| !f.is_truthy(row)) {
-                continue;
+        for (acc, call) in group.accs.iter_mut().zip(&compiled.calls) {
+            if let Some(input) = call.input(row) {
+                acc.add(input);
             }
-
-            if !order.is_empty() {
-                let keys = order.iter().map(|e| e.eval(row)).collect();
-                match arg {
-                    AggArg::Pair(key, value) => {
-                        acc.push_ordered(keys, key.eval(row), Some(value.eval(row)));
-                    }
-                    _ => acc.push_ordered(keys, arg.eval(row), None),
-                }
-                continue;
-            }
-
-            if let AggArg::Pair(key, value) = arg {
-                acc.push_pair(key.eval(row), value.eval(row));
-                continue;
-            }
-
-            acc.push(arg.eval(row));
         }
     }
 
@@ -1094,14 +1265,7 @@ impl<'p> Aggregator<'p> {
         offset: Option<&Expr>,
     ) -> Result<QueryOutput, MqdbError> {
         let plan = self.plan;
-        let select = plan.select;
-        let group_by = plan.group_by;
-        let columns: Vec<String> = select
-            .projection
-            .iter()
-            .enumerate()
-            .map(|(i, item)| projection_col_name(item, i))
-            .collect();
+        let group_by = &plan.group_by;
         let agg_value = |g: &Group, f: &Function| {
             plan.specs
                 .iter()
@@ -1113,7 +1277,7 @@ impl<'p> Aggregator<'p> {
             .iter()
             .take_while(|_| !limits::stop())
             .filter(|g| {
-                select.having.as_ref().is_none_or(|h| {
+                plan.having.as_ref().is_none_or(|h| {
                     eval_agg_expr_value(h, group_by, &g.key, &|f| agg_value(g, f)).is_truthy()
                 })
             })
@@ -1148,10 +1312,10 @@ impl<'p> Aggregator<'p> {
         let out_rows: Vec<Vec<Value>> = kept
             .iter()
             .take_while(|_| !limits::stop())
-            .map(|g| eval_agg_row(&select.projection, group_by, &g.key, &|f| agg_value(g, f)))
+            .map(|g| eval_agg_row(&plan.projection, group_by, &g.key, &|f| agg_value(g, f)))
             .collect();
         Ok(QueryOutput {
-            columns,
+            columns: plan.names.clone(),
             rows: apply_limit_offset(out_rows, limit, offset),
         })
     }
@@ -1236,9 +1400,10 @@ impl<'a> SqlEngine<'a> {
         order_by: &Option<sqlparser::ast::OrderBy>,
         limit: Option<&Expr>,
         offset: Option<&Expr>,
-        known_columns: &[String],
+        known_columns: &[Column],
     ) -> Result<QueryOutput, MqdbError> {
-        let group_by_exprs = group_by_of(select);
+        let columns = rows.first().map_or(known_columns, |row| &row.columns[..]);
+        let group_by_exprs = group_keys(select, columns);
         let is_agg = has_aggregate(&select.projection);
 
         if is_agg || !group_by_exprs.is_empty() {
@@ -1248,10 +1413,18 @@ impl<'a> SqlEngine<'a> {
                 }
             }
 
-            return self.aggregate(select, rows, order_by, limit, offset, &group_by_exprs);
+            return self.aggregate(
+                select,
+                rows,
+                order_by,
+                limit,
+                offset,
+                &group_by_exprs,
+                known_columns,
+            );
         }
 
-        let columns = projection_columns(&select.projection, rows.first(), known_columns);
+        let columns = projection_columns(&select.projection, columns);
         let mut rows = rows;
         let distinct_on = match &select.distinct {
             Some(Distinct::On(exprs)) => exprs.as_slice(),
@@ -1325,6 +1498,7 @@ impl<'a> SqlEngine<'a> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn aggregate(
         &self,
         select: &Select,
@@ -1333,8 +1507,9 @@ impl<'a> SqlEngine<'a> {
         limit: Option<&Expr>,
         offset: Option<&Expr>,
         group_by_exprs: &[Expr],
+        known_columns: &[Column],
     ) -> Result<QueryOutput, MqdbError> {
-        let plan = AggPlan::new(select, group_by_exprs, order_by)?;
+        let plan = AggPlan::new(select, group_by_exprs, order_by, known_columns)?;
         let mut agg = plan.aggregator();
 
         for row in &rows {

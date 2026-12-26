@@ -1,12 +1,14 @@
 //! `EXPLAIN [ANALYZE]` plan description.
 
+use super::column::Columns;
 use super::engine::SqlEngine;
 use super::external::table_factor_ident;
+use super::join::combined_columns;
 use super::limits;
 use super::output::QueryOutput;
 use super::plan::{
-    candidate_hints_for_where, document_ids, expr_col_name, expr_int_val, expr_str_val,
-    flatten_and_conjuncts,
+    candidate_hints_for_where, document_ids, equi_join_keys, expr_col_name, expr_int_val,
+    expr_str_val, flatten_and_conjuncts,
 };
 use super::profile;
 use super::result_ops::{limit_expr_of, offset_expr_of, unwrap_nested};
@@ -100,21 +102,21 @@ fn zone_map_candidate_fields(where_expr: &Expr) -> Vec<&'static str> {
     fields
 }
 
-fn describe_join_strategy(on: &Expr) -> String {
-    for conjunct in flatten_and_conjuncts(on) {
-        if let Expr::BinaryOp {
-            left,
-            op: BinaryOperator::Eq,
-            right,
-        } = conjunct
-            && expr_col_name(left).is_some()
-            && expr_col_name(right).is_some()
-        {
-            return format!("hash join on {left} = {right}");
-        }
+fn describe_join_strategy(on: &Expr, left: &Columns, right: &Columns) -> String {
+    if left.is_empty() || right.is_empty() {
+        return "hash join if ON has an equality between the two sides, else nested loop".into();
     }
 
-    "nested loop (cross join + filter)".to_string()
+    let keys: Vec<String> = equi_join_keys(on, left, right)
+        .iter()
+        .map(|(left, right)| format!("{left} = {right}"))
+        .collect();
+
+    if keys.is_empty() {
+        "nested loop (cross join + filter)".to_string()
+    } else {
+        format!("hash join on {}", keys.join(" AND "))
+    }
 }
 
 impl<'a> SqlEngine<'a> {
@@ -352,19 +354,30 @@ impl<'a> SqlEngine<'a> {
                 }
             }
 
+            let mut columns = self.schema(&twj.relation);
+
             for (i, join) in twj.joins.iter().enumerate() {
+                let right = self.schema(&join.relation);
                 let jname = table_factor_ident(&join.relation).unwrap_or_else(|| "?".to_string());
                 let strategy = match &join.join_operator {
                     JoinOperator::Inner(JoinConstraint::On(on))
                     | JoinOperator::Join(JoinConstraint::On(on))
                     | JoinOperator::Left(JoinConstraint::On(on))
-                    | JoinOperator::LeftOuter(JoinConstraint::On(on)) => describe_join_strategy(on),
+                    | JoinOperator::LeftOuter(JoinConstraint::On(on)) => {
+                        describe_join_strategy(on, &columns, &right)
+                    }
                     _ => "cross join (no ON, or unsupported join type)".to_string(),
                 };
                 out.push((
                     format!("{label}:join[{i}]"),
                     format!("{jname}: {strategy} — join partner always full-scanned"),
                 ));
+                // One unknown schema leaves those after it unknown.
+                columns = if columns.is_empty() || right.is_empty() {
+                    Vec::new().into()
+                } else {
+                    combined_columns(&columns, &right)
+                };
             }
 
             for twj_extra in select.from.iter().skip(1) {

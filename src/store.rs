@@ -98,6 +98,7 @@ use crate::{
     error::MqdbError,
     index,
     indexes::{DocumentIndex, TokenizerKind},
+    parallel,
     storage::{
         Storage,
         catalog::{CatalogData, CatalogEntry, CatalogRef, CustomTableEntry, ViewEntry},
@@ -346,35 +347,10 @@ fn diff_written_paths(before: &[Document], after: &[Document]) -> Vec<String> {
         .collect()
 }
 
-/// Reads `files` in order on a small thread pool.
+/// Reads `files` in order, on threads.
 pub(crate) fn read_files_parallel(files: &[PathBuf]) -> Vec<Result<String, MqdbError>> {
-    let worker_count = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(files.len().max(1));
-    if worker_count <= 1 {
-        return files
-            .iter()
-            .map(|p| std::fs::read_to_string(p).map_err(MqdbError::from))
-            .collect();
-    }
-
-    let chunk_size = files.len().div_ceil(worker_count);
-    std::thread::scope(|scope| {
-        files
-            .chunks(chunk_size)
-            .map(|chunk| {
-                scope.spawn(move || {
-                    chunk
-                        .iter()
-                        .map(|p| std::fs::read_to_string(p).map_err(MqdbError::from))
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect::<Vec<_>>()
-            .into_iter()
-            .flat_map(|handle| handle.join().expect("file-read worker thread panicked"))
-            .collect()
+    parallel::map(files, 1, |p| {
+        std::fs::read_to_string(p).map_err(MqdbError::from)
     })
 }
 
@@ -533,52 +509,46 @@ impl DocumentStore {
     ///
     /// No-op when the store was built in memory or fully loaded via `load()`.
     pub fn load_all_blocks(&mut self) -> Result<(), MqdbError> {
-        let mut guard = self.storage.lock().unwrap();
-        let storage = match guard.as_mut() {
-            Some(s) => s,
-            None => return Ok(()),
-        };
-        for doc in &mut self.documents {
-            if doc.blocks.is_empty() && doc.block_count > 0 {
-                doc.blocks = storage.read_blocks(doc.first_block_page, doc.block_count)?;
-            }
+        match self.storage.get_mut().unwrap() {
+            Some(storage) => persist::load_missing_blocks(storage, &mut self.documents),
+            None => Ok(()),
         }
-
-        Ok(())
     }
 
     /// Builds or loads and caches every document's index. Call after
     /// [`load_all_blocks`](DocumentStore::load_all_blocks).
     pub fn load_all_indexes(&mut self) -> Result<(), MqdbError> {
-        for i in 0..self.documents.len() {
-            if self.doc_indexes[i].is_some() {
-                continue;
-            }
+        if let Some(storage) = self.storage.get_mut().unwrap()
+            && storage.file_version().is_current()
+        {
+            let (positions, pages): (Vec<usize>, Vec<PageId>) = self
+                .documents
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| self.doc_indexes[i].is_none())
+                .filter_map(|(i, doc)| Some((i, doc.index_start_page?)))
+                .unzip();
 
-            let idx = self.build_or_load_index_at(i)?;
-            self.doc_indexes[i] = Some(idx);
+            for (i, index) in positions
+                .into_iter()
+                .zip(persist::load_indexes(storage, &pages)?)
+            {
+                self.doc_indexes[i] = Some(index);
+            }
+        }
+
+        let missing: Vec<usize> = (0..self.documents.len())
+            .filter(|&i| self.doc_indexes[i].is_none())
+            .collect();
+        let built = parallel::map(&missing, persist::MIN_DOCS_PER_THREAD, |&i| {
+            DocumentIndex::build(&self.documents[i].blocks, self.tokenizer)
+        });
+
+        for (i, index) in missing.into_iter().zip(built) {
+            self.doc_indexes[i] = Some(index);
         }
 
         Ok(())
-    }
-
-    fn build_or_load_index_at(&mut self, i: usize) -> Result<DocumentIndex, MqdbError> {
-        let index_start_page = self.documents[i].index_start_page;
-
-        if let Some(index_start_page) = index_start_page {
-            let mut guard = self.storage.lock().unwrap();
-            if let Some(storage) = guard.as_mut()
-                && storage.file_version().is_current()
-            {
-                let bytes = storage.read_index_bytes(index_start_page)?;
-                return DocumentIndex::from_bytes(&bytes);
-            }
-        }
-
-        Ok(DocumentIndex::build(
-            &self.documents[i].blocks,
-            self.tokenizer,
-        ))
     }
 
     pub(crate) fn get_doc_index(&self, i: usize) -> Option<&DocumentIndex> {

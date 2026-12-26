@@ -47,6 +47,7 @@ mod fsio;
 pub mod index;
 pub mod indexes;
 pub mod metrics;
+mod parallel;
 pub mod search;
 pub mod sql;
 mod stats;

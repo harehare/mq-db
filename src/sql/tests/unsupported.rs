@@ -4,18 +4,22 @@ use super::*;
 #[case("SELECT no_such_function(1)", "no_such_function()")]
 #[case("SELECT corr(x, x) FROM (VALUES (1)) t(x)", "corr()")]
 #[case("SELECT row_number()", "without OVER")]
-#[case("SELECT median(x) OVER () FROM (VALUES (1)) t(x)", "median()")]
+#[case(
+    "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY x) OVER () FROM (VALUES (1)) t(x)",
+    "percentile_cont()"
+)]
+#[case("SELECT count(DISTINCT x) OVER () FROM (VALUES (1)) t(x)", "DISTINCT")]
 #[case("SELECT upper('a') FILTER (WHERE true)", "FILTER")]
-#[case("SELECT count(*) FILTER (WHERE true) OVER ()", "FILTER")]
+#[case("SELECT rank() FILTER (WHERE true) OVER ()", "FILTER")]
 #[case("SELECT upper(DISTINCT 'a')", "DISTINCT")]
 #[case("SELECT TOP 1 id FROM documents", "TOP")]
 #[case("SELECT id FROM documents FETCH FIRST 1 ROWS ONLY", "FETCH")]
 #[case("SELECT id FROM documents FOR UPDATE", "FOR UPDATE")]
 #[case("SELECT * FROM documents TABLESAMPLE BERNOULLI (1)", "TABLESAMPLE")]
 #[case("SELECT * FROM documents d, LATERAL (SELECT 1) x", "LATERAL")]
-#[case("SELECT * EXCLUDE (id) FROM documents", "after *")]
+#[case("SELECT * REPLACE (1 AS id) FROM documents", "after *")]
 #[case("SELECT DATE '2026-01-01'", "expression")]
-#[case("SELECT 1 = ANY(SELECT 1)", "expression")]
+#[case("SELECT 1 > ANY(SELECT 1)", "expression")]
 #[case(
     "SELECT * FROM (SELECT 1 WHERE no_such_function()) t",
     "no_such_function()"

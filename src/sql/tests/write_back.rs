@@ -1462,3 +1462,20 @@ fn write_back_refuses_a_paragraph_change_it_cannot_place() {
     assert!(err.to_string().contains("DELETE it and INSERT"), "{err}");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
 }
+
+#[rstest]
+#[case("DELETE FROM blocks WHERE nope IS NULL")]
+#[case("DELETE FROM blocks b WHERE blocks.content IS NOT NULL")]
+#[case("UPDATE blocks SET content = nope")]
+#[case("UPDATE blocks SET content = 'x' WHERE nope IS DISTINCT FROM 1")]
+fn write_back_rejects_a_misspelled_column(#[case] sql: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let text = "# Title\n\nBody text\n";
+    let path = write_md(&dir, "doc.md", text);
+    let mut store = DocumentStore::new();
+    store.add_file(&path).unwrap();
+
+    let error = store.execute_sql_mut(sql).unwrap_err().to_string();
+    assert!(error.contains("unknown column"), "{sql}: {error}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "{sql}");
+}

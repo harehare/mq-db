@@ -2,13 +2,14 @@
 //! The whole `WHERE` still runs after the join, so this only drops rows.
 
 use super::analysis::ident_value;
+use super::column::{Column, ColumnRef, Columns, qualified_columns};
 use super::compiled::CompiledExpr;
 use super::engine::SqlEngine;
 use super::limits;
 use super::plan::{candidate_hints_for_where, flatten_and_conjuncts};
 use super::rewrite::fold_constants;
-use super::rows::{DOCUMENT_COLUMNS, LINK_COLUMNS, qualified_block_columns};
-use super::value::{Row, resolve_column};
+use super::rows::{BLOCK_COLUMNS, DOCUMENT_COLUMNS, LINK_COLUMNS};
+use super::value::Row;
 use crate::MqdbError;
 use crate::indexes::IndexHint;
 use sqlparser::ast::{
@@ -16,7 +17,6 @@ use sqlparser::ast::{
     JoinConstraint, JoinOperator, TableFactor, TableWithJoins,
 };
 use std::ops::ControlFlow;
-use std::sync::Arc;
 
 /// Integer columns of the built-in tables, which compare without coercion.
 const INT_COLUMNS: [(&str, &str); 11] = [
@@ -37,13 +37,13 @@ const INT_COLUMNS: [(&str, &str); 11] = [
 pub(super) struct Pushdown {
     pub(super) tables: Vec<PushedTable>,
     /// Columns of the joined row, for when pre-filtering leaves none.
-    pub(super) columns: Vec<String>,
+    pub(super) columns: Vec<Column>,
 }
 
 pub(super) struct PushedTable {
     pub(super) name: String,
     pub(super) alias: String,
-    pub(super) columns: Arc<[String]>,
+    pub(super) columns: Columns,
     pub(super) filter: Option<Expr>,
 }
 
@@ -70,16 +70,9 @@ fn plain_table(factor: &TableFactor) -> Option<(String, String)> {
 
 /// Column names `expr` reads, or `false` if it may not be run early: only
 /// pure, subquery-free forms qualify.
-fn pushable_columns(expr: &Expr, out: &mut Vec<String>) -> bool {
+fn pushable_columns<'e>(expr: &'e Expr, out: &mut Vec<ColumnRef<'e>>) -> bool {
     match expr {
-        Expr::Identifier(i) => out.push(i.value.clone()),
-        Expr::CompoundIdentifier(parts) => out.push(
-            parts
-                .iter()
-                .map(|i| i.value.as_str())
-                .collect::<Vec<_>>()
-                .join("."),
-        ),
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => out.extend(ColumnRef::of(expr)),
         Expr::Value(_) => {}
         Expr::Nested(e) | Expr::IsNull(e) | Expr::IsNotNull(e) | Expr::UnaryOp { expr: e, .. } => {
             return pushable_columns(e, out);
@@ -134,7 +127,7 @@ fn pushable_columns(expr: &Expr, out: &mut Vec<String>) -> bool {
 /// Row-local scalar functions: no state, no clock, no randomness.
 const PURE_FUNCTIONS: [&str; 5] = ["lower", "upper", "length", "abs", "trim"];
 
-fn pushable_function(f: &Function, out: &mut Vec<String>) -> bool {
+fn pushable_function<'e>(f: &'e Function, out: &mut Vec<ColumnRef<'e>>) -> bool {
     let [name] = f.name.0.as_slice() else {
         return false;
     };
@@ -222,7 +215,7 @@ impl SqlEngine<'_> {
             });
         }
 
-        let columns: Vec<String> = tables
+        let columns: Vec<Column> = tables
             .iter()
             .flat_map(|t| t.columns.iter().cloned())
             .collect();
@@ -253,9 +246,7 @@ impl SqlEngine<'_> {
             }
 
             // Resolved as on the joined row, so both runs read the same column.
-            let mut owners = names
-                .iter()
-                .map(|n| resolve_column(&columns, n).and_then(owner_of));
+            let mut owners = names.iter().map(|n| n.find(&columns).and_then(owner_of));
             let owner = owners.next()??;
             owners.all(|o| o == Some(owner)).then_some(owner)
         };
@@ -296,18 +287,12 @@ impl SqlEngine<'_> {
         // `x = 1` with `x = y` gives `y = 1`, for integer columns only, where
         // equality is transitive.
         let int_column = |expr: &Expr| -> Option<(usize, Expr)> {
-            let mut names = Vec::new();
-            if !matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
-                || !pushable_columns(expr, &mut names)
-            {
-                return None;
-            }
-            let at = resolve_column(&columns, &names[0])?;
+            let at = ColumnRef::of(expr)?.find(&columns)?;
             let owner = owner_of(at)?;
-            let short = columns[at].rsplit('.').next()?;
+            let name = columns[at].name();
             INT_COLUMNS
                 .iter()
-                .any(|(t, c)| *t == tables[owner].name && *c == short)
+                .any(|(t, c)| *t == tables[owner].name && *c == name)
                 .then(|| (at, expr.clone()))
         };
         let int_literal = |expr: &Expr| match expr {
@@ -432,7 +417,7 @@ impl SqlEngine<'_> {
     }
 
     /// Qualified columns of a real table; `None` for CTEs, views and unknown names.
-    pub(super) fn static_columns(&self, name: &str, alias: &str) -> Option<Arc<[String]>> {
+    pub(super) fn static_columns(&self, name: &str, alias: &str) -> Option<Columns> {
         if self
             .cte_scopes
             .borrow()
@@ -441,18 +426,15 @@ impl SqlEngine<'_> {
         {
             return None;
         }
-        let qualify = |columns: &[&str]| -> Arc<[String]> {
-            columns.iter().map(|c| format!("{alias}.{c}")).collect()
-        };
         match name {
-            "blocks" => Some(qualified_block_columns(alias)),
-            "documents" => Some(qualify(&DOCUMENT_COLUMNS)),
-            "links" => Some(qualify(&LINK_COLUMNS)),
+            "blocks" => Some(qualified_columns(alias, BLOCK_COLUMNS)),
+            "documents" => Some(qualified_columns(alias, DOCUMENT_COLUMNS)),
+            "links" => Some(qualified_columns(alias, LINK_COLUMNS)),
             _ if self.store.views.read().unwrap().contains_key(name) => None,
             _ => {
                 let guard = self.store.custom_tables.read().unwrap();
                 let columns = &guard.get(name)?.columns;
-                Some(columns.iter().map(|c| format!("{alias}.{c}")).collect())
+                Some(qualified_columns(alias, columns))
             }
         }
     }

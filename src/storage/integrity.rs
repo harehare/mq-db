@@ -191,7 +191,7 @@ pub(crate) fn inspect(path: &Path) -> Result<Inspection, MqdbError> {
                 if entry.num_blocks == 0
                     && let Some(first) = entry.first_block_page
                 {
-                    s.read_block_chain(first)?;
+                    s.read_block_chain(Some(first))?;
                 }
                 s.read_blocks(entry.first_block_page, entry.num_blocks)
             });

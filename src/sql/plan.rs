@@ -1,8 +1,13 @@
 //! Index-hint selection, zone-map skipping and join planning.
 
+use super::analysis::expr_has_subquery;
 use super::analysis::ident_value;
+use super::column::{Column, Columns};
+use super::compiled::column_index;
 use super::engine::SqlEngine;
 use super::fts::query_tokenizer;
+use super::function::function_name;
+use super::join::combined_columns;
 use super::limits;
 use super::output::QueryOutput;
 use crate::MqdbError;
@@ -12,8 +17,9 @@ use crate::indexes::{IndexHint, tokenize};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sqlparser::ast::{
     BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, InTarget, TableFactor,
-    TableWithJoins, Value as SqlValue,
+    TableWithJoins, Value as SqlValue, visit_expressions,
 };
+use std::ops::ControlFlow;
 
 /// Conjuncts of a top-level AND chain; `OR` stays a single leaf.
 pub(super) fn flatten_and_conjuncts(expr: &Expr) -> Vec<&Expr> {
@@ -32,43 +38,77 @@ pub(super) fn flatten_and_conjuncts(expr: &Expr) -> Vec<&Expr> {
     }
 }
 
-/// Whether `schema` has a column named `short` (lowercased, unqualified).
-fn schema_has_short_col(schema: &[String], short: &str) -> bool {
-    schema.iter().any(|c| {
-        let cl = c.to_lowercase();
-        cl == short || cl.split('.').next_back().unwrap_or(&cl) == short
-    })
+#[derive(Clone, Copy, PartialEq)]
+enum JoinSide {
+    Left,
+    Right,
 }
 
-/// First `column = column` conjunct of `on` spanning both sides, as
-/// `(left_key, right_key)`. `None` falls back to a cross join.
-pub(super) fn find_equi_join_exprs<'a>(
+/// The `(left_key, right_key)` pairs of the conjuncts of `on` that set an
+/// expression over one side equal to one over the other. None means a nested loop.
+pub(super) fn equi_join_keys<'a>(
     on: &'a Expr,
-    left_cols: &[String],
-    right_cols: &[String],
-) -> Option<(&'a Expr, &'a Expr)> {
-    for conjunct in flatten_and_conjuncts(on) {
-        let Expr::BinaryOp {
-            left,
-            op: BinaryOperator::Eq,
-            right,
-        } = conjunct
-        else {
-            continue;
-        };
-        let (Some(lname), Some(rname)) = (expr_col_name(left), expr_col_name(right)) else {
-            continue;
-        };
-        if schema_has_short_col(left_cols, &lname) && schema_has_short_col(right_cols, &rname) {
-            return Some((left, right));
-        }
+    left_cols: &Columns,
+    right_cols: &Columns,
+) -> Vec<(&'a Expr, &'a Expr)> {
+    let columns = combined_columns(left_cols, right_cols);
+    let side = |expr: &Expr| join_side(expr, &columns, left_cols, right_cols);
 
-        if schema_has_short_col(right_cols, &lname) && schema_has_short_col(left_cols, &rname) {
-            return Some((right, left));
-        }
-    }
+    flatten_and_conjuncts(on)
+        .into_iter()
+        .filter_map(|conjunct| {
+            let Expr::BinaryOp {
+                left,
+                op: BinaryOperator::Eq,
+                right,
+            } = conjunct
+            else {
+                return None;
+            };
 
-    None
+            match (side(left)?, side(right)?) {
+                (JoinSide::Left, JoinSide::Right) => Some((&**left, &**right)),
+                (JoinSide::Right, JoinSide::Left) => Some((&**right, &**left)),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+fn join_side(
+    expr: &Expr,
+    columns: &[Column],
+    left_cols: &[Column],
+    right_cols: &[Column],
+) -> Option<JoinSide> {
+    // The key must read the column that the predicate reads from the joined row.
+    let column_side = |expr: &Expr| {
+        let at = column_index(expr, columns)?;
+        match at.checked_sub(left_cols.len()) {
+            None => (column_index(expr, left_cols) == Some(at)).then_some(JoinSide::Left),
+            Some(at) => (column_index(expr, right_cols) == Some(at)).then_some(JoinSide::Right),
+        }
+    };
+    let mut side = None;
+    let mixed = visit_expressions(expr, |e| {
+        let fits = match e {
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
+                let found = column_side(e);
+                found.is_some() && *side.get_or_insert(found) == found
+            }
+            Expr::Function(f) => !function_name(f).eq_ignore_ascii_case("random"),
+            _ => true,
+        };
+
+        if fits {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        }
+    });
+
+    side.flatten()
+        .filter(|_| mixed.is_continue() && !expr_has_subquery(expr))
 }
 
 /// The conjuncts of a `WHERE` that can rule out a document without reading its
@@ -435,17 +475,12 @@ impl<'a> SqlEngine<'a> {
                 continue;
             }
             limits::check()?;
-            let view = self.doc_view(i);
+            let view = self.doc_view(i)?;
 
             for (total, hint) in totals.iter_mut().zip(hints) {
-                *total += match &view {
-                    Ok(view) => hint
-                        .resolve(view.index())
-                        .map(|v| v.len() as u64)
-                        .unwrap_or(view.blocks().len() as u64),
-                    // The scan itself reports a document that cannot be read.
-                    Err(_) => self.store.doc_block_len(i) as u64,
-                };
+                // The scan itself reports a document that cannot be read.
+                let picked = view.index().ok().and_then(|index| hint.resolve(index));
+                *total += picked.map_or(self.store.doc_block_len(i), |v| v.len()) as u64;
             }
         }
 
@@ -458,9 +493,12 @@ impl<'a> SqlEngine<'a> {
         candidates: Vec<IndexHint>,
         zone_filter: Option<&Expr>,
     ) -> Result<IndexHint, MqdbError> {
-        // A sole candidate needs no pricing, and pricing would load documents.
-        if candidates.len() <= 1 {
-            return Ok(candidates.into_iter().next().unwrap_or(IndexHint::FullScan));
+        // Pricing would load every index of a lazy store, where a first scan needs only that of `match()`.
+        if candidates.len() <= 1 || self.store.is_lazy() {
+            let best = candidates
+                .into_iter()
+                .min_by_key(|hint| !matches!(hint, IndexHint::TermMatch(_)));
+            return Ok(best.unwrap_or(IndexHint::FullScan));
         }
 
         let costs = self.estimate_hint_costs(&candidates, zone_filter)?;

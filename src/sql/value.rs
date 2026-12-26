@@ -1,5 +1,7 @@
 //! Scalar values and result rows.
 
+use super::column::{ColumnRef, Columns};
+
 /// A SQL value. Query results keep these types end to end; text is produced
 /// only when rendering (see [`Value::display`]).
 #[derive(Debug, Clone, PartialEq)]
@@ -263,7 +265,11 @@ fn exact_int(f: f64) -> Option<i64> {
     (f.fract() == 0.0 && f >= i64::MIN as f64 && f < i64::MAX as f64).then_some(f as i64)
 }
 
-/// Hash key matching [`Value::sql_eq`]; `NULL` has none, as it equals nothing.
+/// Hash key for [`Value::sql_eq`]: equal values share one, and unequal ones may,
+/// so a match must be confirmed. `NULL` has none, as it equals nothing.
+///
+/// A large float is keyed by the integer it displays as, which may not be the
+/// one it holds, so that it meets its own text.
 #[derive(PartialEq, Eq, Hash)]
 pub(super) enum JoinKey {
     Str(String),
@@ -275,13 +281,13 @@ pub(super) enum JoinKey {
 pub(super) fn value_join_key(v: &Value) -> Option<JoinKey> {
     match v {
         Value::Str(s) => Some(match canonical_int(s) {
-            Some(i) => JoinKey::Int(i),
+            Some(i) => int_join_key(i),
             None => match canonical_float(s) {
                 Some(f) => float_join_key(f),
                 None => JoinKey::Str(s.to_string()),
             },
         }),
-        Value::Int(i) => Some(JoinKey::Int(*i)),
+        Value::Int(i) => Some(int_join_key(*i)),
         Value::Bool(b) => Some(JoinKey::Bool(*b)),
         Value::Null => None,                   // NULL matches nothing
         Value::Float(f) if f.is_nan() => None, // NaN matches nothing
@@ -289,9 +295,21 @@ pub(super) fn value_join_key(v: &Value) -> Option<JoinKey> {
     }
 }
 
-/// A float equal to an integer shares its key.
+fn int_join_key(i: i64) -> JoinKey {
+    let f = i as f64;
+
+    // Only an integer that a float holds exactly can equal that float.
+    if exact_int(f) == Some(i) {
+        float_join_key(f)
+    } else {
+        JoinKey::Int(i)
+    }
+}
+
 fn float_join_key(f: f64) -> JoinKey {
     match exact_int(f) {
+        // Past 2^53 the displayed digits can differ from the value held.
+        Some(i) if i.unsigned_abs() > 1 << 53 => JoinKey::Int(f.to_string().parse().unwrap_or(i)),
         Some(i) => JoinKey::Int(i),
         None => JoinKey::FloatBits(f.to_bits()),
     }
@@ -299,30 +317,14 @@ fn float_join_key(f: f64) -> JoinKey {
 
 #[derive(Debug, Clone)]
 pub(super) struct Row {
-    pub(super) columns: std::sync::Arc<[String]>,
+    pub(super) columns: Columns,
     pub(super) values: Vec<Value>,
 }
 
 impl Row {
-    pub(super) fn get(&self, col: &str) -> Option<&Value> {
-        resolve_column(&self.columns, col).and_then(|i| self.values.get(i))
+    pub(super) fn get(&self, column: ColumnRef) -> Option<&Value> {
+        column.find(&self.columns).and_then(|i| self.values.get(i))
     }
-}
-
-/// The index [`Row::get`] reads for `col`: an exact (case-insensitive) name
-/// first, else the first column whose unqualified name matches.
-pub(super) fn resolve_column(columns: &[String], col: &str) -> Option<usize> {
-    if let Some(i) = columns.iter().position(|c| c.eq_ignore_ascii_case(col)) {
-        return Some(i);
-    }
-
-    let short = col.rsplit('.').next().unwrap_or(col);
-    columns.iter().position(|c| {
-        c.rsplit('.')
-            .next()
-            .unwrap_or(c)
-            .eq_ignore_ascii_case(short)
-    })
 }
 
 /// `v`, with text that reads as a number turned into one.
@@ -478,11 +480,52 @@ pub(super) fn eval_sql_value(v: &sqlparser::ast::Value) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::Value;
+    use super::{Value, value_join_key};
     use std::cmp::Ordering::*;
 
     fn s(x: &str) -> Value {
         Value::Str(x.into())
+    }
+
+    #[test]
+    fn values_that_are_sql_equal_share_a_join_key() {
+        let ints = [
+            0,
+            1,
+            (1 << 53) - 1,
+            1 << 53,
+            (1 << 53) + 1,
+            1 << 60,
+            // What 2^60 is displayed as.
+            1_152_921_504_606_847_000,
+            -(1 << 60),
+            i64::MAX,
+            i64::MIN,
+        ];
+        let floats = [0.0, -0.0, 1.0, 1.5, 9007199254740992.0, 1e19, 1e300];
+        let mut values: Vec<Value> = ints.map(Value::Int).into();
+        values.extend(floats.map(Value::Float));
+        values.extend(ints.iter().map(|&i| Value::Float(i as f64)));
+        let texts: Vec<Value> = values.iter().map(|v| s(&v.display())).collect();
+        values.extend(texts);
+
+        for a in &values {
+            for b in values.iter().filter(|b| a.sql_eq(b)) {
+                assert!(value_join_key(a) == value_join_key(b), "{a:?} = {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn neighbouring_large_integers_do_not_pile_up_in_one_join_key() {
+        let mut sizes = std::collections::HashMap::new();
+
+        for i in 0..10_000 {
+            let key = value_join_key(&Value::Int(1_750_000_000_000_000_000 + i));
+            *sizes.entry(key).or_insert(0) += 1;
+        }
+
+        assert!(sizes.values().all(|&n| n <= 2));
     }
 
     #[test]

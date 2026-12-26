@@ -28,6 +28,25 @@ static BASE: LazyLock<Vec<u8>> = LazyLock::new(|| {
     std::fs::read(path).unwrap()
 });
 
+fn read_all(store: &DocumentStore) -> Vec<Result<String, String>> {
+    let engine = match SqlEngine::new(store) {
+        Ok(engine) => engine,
+        Err(e) => return vec![Err(e.to_string())],
+    };
+    [
+        "SELECT * FROM blocks",
+        "SELECT * FROM blocks WHERE block_type = 'code'",
+        "SELECT * FROM blocks WHERE match(content, 'text')",
+        "SELECT * FROM v",
+        "SELECT * FROM e ORDER BY vec_distance(emb, '[1,0]') LIMIT 1",
+    ]
+    .map(|sql| match engine.execute(sql) {
+        Ok(output) => Ok(format!("{:?}", output.rows)),
+        Err(e) => Err(e.to_string()),
+    })
+    .into()
+}
+
 fuzz_target!(|patches: Vec<(u32, Vec<u8>)>| {
     let mut db = BASE.clone();
 
@@ -48,18 +67,11 @@ fuzz_target!(|patches: Vec<(u32, Vec<u8>)>| {
     std::fs::write(&path, db).unwrap();
 
     let report = backup::check(&path);
-    let loaded = DocumentStore::load(&path);
-    // A file that passes the check must load.
-    assert!(!report.ok || loaded.is_ok(), "{report:?}");
-    if let Ok(store) = loaded
-        && let Ok(engine) = SqlEngine::new(&store)
-    {
-        for sql in [
-            "SELECT * FROM blocks",
-            "SELECT * FROM v",
-            "SELECT * FROM e ORDER BY vec_distance(emb, '[1,0]') LIMIT 1",
-        ] {
-            let _ = engine.execute(sql);
-        }
+    let answers = DocumentStore::load(&path).map(|store| read_all(&store));
+    let lazy_answers = DocumentStore::open_lazy(&path).map(|store| read_all(&store));
+
+    // A file that passes the check must load, and read the same either way.
+    if report.ok {
+        assert_eq!(answers.unwrap(), lazy_answers.unwrap(), "{report:?}");
     }
 });

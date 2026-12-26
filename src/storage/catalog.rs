@@ -158,6 +158,55 @@ fn invalid_data(message: impl Into<String>) -> MqdbError {
     MqdbError::Storage(message.into())
 }
 
+/// Rejects a catalog the encoder cannot represent, so callers get an error
+/// instead of the encoder's panic.
+fn check_catalog_encodable(catalog: &CatalogRef) -> Result<(), MqdbError> {
+    const MAX: usize = u16::MAX as usize;
+    let text = |what: &str, s: &str| {
+        if s.len() > MAX {
+            return Err(invalid_data(format!("a {what} is longer than {MAX} bytes")));
+        }
+
+        Ok(())
+    };
+    let count = |what: &str, n: usize| {
+        if n > MAX {
+            return Err(invalid_data(format!(
+                "a table has {n} {what}, more than {MAX}"
+            )));
+        }
+
+        Ok(())
+    };
+
+    for entry in catalog.entries {
+        text("document path", entry.path.as_deref().unwrap_or_default())?;
+    }
+
+    for table in catalog.custom_tables {
+        text("table name", &table.name)?;
+        count("columns", table.columns.len())?;
+        count("unique constraints", table.unique.len())?;
+
+        for column in &table.columns {
+            text("column name", column)?;
+        }
+    }
+
+    for view in catalog.views {
+        text("view name", &view.name)?;
+        text("view query", &view.sql)?;
+    }
+
+    for index in catalog.vector_indexes {
+        text("vector index name", &index.name)?;
+        text("table name", &index.table)?;
+        text("column name", &index.column)?;
+    }
+
+    Ok(())
+}
+
 fn encode_entry(out: &mut Vec<u8>, entry: &CatalogEntry) {
     out.put_u32(entry.document_id.get());
 
@@ -339,6 +388,7 @@ pub fn write_catalog(pf: &mut PageFile, catalog: &CatalogRef) -> Result<(), Mqdb
         return Err(invalid_data("catalog start page is missing"));
     }
 
+    check_catalog_encodable(catalog)?;
     let bytes = serialize_catalog(catalog);
     let chunks: Vec<&[u8]> = if bytes.is_empty() {
         vec![&[]]
@@ -423,6 +473,7 @@ pub fn append_catalog(
     previous: &[CatalogSegment],
     catalog: &CatalogRef,
 ) -> Result<(PageId, Vec<CatalogSegment>), MqdbError> {
+    check_catalog_encodable(catalog)?;
     let entries = catalog.entries;
 
     if entries.len() <= SEGMENT_ENTRIES {

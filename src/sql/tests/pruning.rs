@@ -236,7 +236,7 @@ fn referenced_columns_of_a_statement(#[case] sql: &str, #[case] expected: Option
 }
 
 fn rows(columns: &[&str], values: &[&[i64]]) -> Vec<crate::sql::value::Row> {
-    let columns: std::sync::Arc<[String]> = columns.iter().map(|c| c.to_string()).collect();
+    let columns = crate::sql::column::qualified_columns("a", columns);
     values
         .iter()
         .map(|v| crate::sql::value::Row {
@@ -244,6 +244,10 @@ fn rows(columns: &[&str], values: &[&[i64]]) -> Vec<crate::sql::value::Row> {
             values: v.iter().map(|n| Value::Int(*n)).collect(),
         })
         .collect()
+}
+
+fn column_names(row: &crate::sql::value::Row) -> Vec<&str> {
+    row.columns.iter().map(|c| c.name()).collect()
 }
 
 fn with_referenced(names: Option<&[&str]>, f: impl FnOnce()) {
@@ -263,9 +267,9 @@ fn with_referenced(names: Option<&[&str]>, f: impl FnOnce()) {
 #[test]
 fn prune_keeps_only_the_named_columns() {
     with_referenced(Some(&["y", "z"]), || {
-        let mut r = rows(&["a.x", "a.Y", "a.z"], &[&[1, 2, 3], &[4, 5, 6]]);
+        let mut r = rows(&["x", "Y", "z"], &[&[1, 2, 3], &[4, 5, 6]]);
         crate::sql::scan::prune_to_referenced(&mut r);
-        assert_eq!(&*r[0].columns, &["a.Y".to_string(), "a.z".to_string()]);
+        assert_eq!(column_names(&r[0]), ["Y", "z"]);
         assert_eq!(r[0].values, vec![Value::Int(2), Value::Int(3)]);
         assert_eq!(r[1].values, vec![Value::Int(5), Value::Int(6)]);
         assert!(std::sync::Arc::ptr_eq(&r[0].columns, &r[1].columns));
@@ -275,9 +279,9 @@ fn prune_keeps_only_the_named_columns() {
 #[test]
 fn prune_keeps_one_column_when_none_is_named() {
     with_referenced(Some(&[]), || {
-        let mut r = rows(&["a.x", "a.y"], &[&[1, 2]]);
+        let mut r = rows(&["x", "y"], &[&[1, 2]]);
         crate::sql::scan::prune_to_referenced(&mut r);
-        assert_eq!(&*r[0].columns, &["a.x".to_string()]);
+        assert_eq!(column_names(&r[0]), ["x"]);
         assert_eq!(r[0].values, vec![Value::Int(1)]);
     });
 }
@@ -286,21 +290,21 @@ fn prune_keeps_one_column_when_none_is_named() {
 fn prune_leaves_rows_alone_when_it_cannot_know_the_columns() {
     // No set: wildcard, USING, bm25 or a write statement.
     with_referenced(None, || {
-        let mut r = rows(&["a.x", "a.y"], &[&[1, 2]]);
+        let mut r = rows(&["x", "y"], &[&[1, 2]]);
         crate::sql::scan::prune_to_referenced(&mut r);
         assert_eq!(r[0].values.len(), 2);
     });
     // Everything named.
     with_referenced(Some(&["x", "y"]), || {
-        let mut r = rows(&["a.x", "a.y"], &[&[1, 2]]);
+        let mut r = rows(&["x", "y"], &[&[1, 2]]);
         let before = r[0].columns.clone();
         crate::sql::scan::prune_to_referenced(&mut r);
         assert!(std::sync::Arc::ptr_eq(&before, &r[0].columns));
     });
     // Rows that do not share one column set are not touched.
     with_referenced(Some(&["x"]), || {
-        let mut r = rows(&["a.x", "a.y"], &[&[1, 2]]);
-        r.extend(rows(&["a.x", "a.y"], &[&[3, 4]]));
+        let mut r = rows(&["x", "y"], &[&[1, 2]]);
+        r.extend(rows(&["x", "y"], &[&[3, 4]]));
         crate::sql::scan::prune_to_referenced(&mut r);
         assert_eq!(r[0].values.len(), 2);
         assert_eq!(r[1].values.len(), 2);

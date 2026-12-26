@@ -2,7 +2,8 @@
 //! to indexes once instead of being looked up by name for every row.
 
 use super::aggregate::is_aggregate_name;
-use super::analysis::collect_column_names;
+use super::analysis::expr_has_subquery;
+use super::column::{Column, ColumnRef, Columns};
 use super::datetime::IntervalSpan;
 use super::datetime::{cast_datetime, eval_date, extract_value};
 use super::fts::{Bm25CorpusScope, QUERY_TABLE_BM25, QUERY_TABLE_TOKENIZERS, TokenizerScope};
@@ -11,26 +12,28 @@ use super::limits;
 use super::limits::join_within_limit;
 use super::pattern::{LikePattern, compile_regex, similar_to_regex};
 use super::scalar::{ScalarFn, json_arrow, round_to_scale, scalar_function};
-use super::value::{JoinKey, Row, Value, numeric, resolve_column, value_join_key};
+use super::value::{JoinKey, Row, Value, numeric, value_join_key};
 use super::value::{cast_decimal, eval_sql_value, float_to_i64};
-use rustc_hash::FxHashSet;
+use super::window::visit_own_expressions;
+use rustc_hash::FxHashMap;
 use sqlparser::ast::{
     BinaryOperator, CeilFloorKind, DataType, DateTimeField, ExactNumberInfo, Expr, Function,
     FunctionArg, FunctionArgExpr, FunctionArguments, InTarget, TrimWhereField, UnaryOperator,
-    Value as SqlValue,
+    Value as SqlValue, visit_expressions,
 };
 use std::borrow::Cow;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 /// An [`Expr`] bound to one schema; rows of another schema are compiled on the fly.
 pub(super) struct CompiledExpr<'e> {
-    columns: Arc<[String]>,
+    columns: Columns,
     root: Node<'e>,
     ast: &'e Expr,
 }
 
 impl<'e> CompiledExpr<'e> {
-    pub(super) fn new(ast: &'e Expr, columns: &Arc<[String]>) -> Self {
+    pub(super) fn new(ast: &'e Expr, columns: &Columns) -> Self {
         Self {
             columns: Arc::clone(columns),
             root: compile(ast, columns),
@@ -53,7 +56,7 @@ impl<'e> CompiledExpr<'e> {
 
 /// Evaluates an expression that reads no columns.
 pub(super) fn eval_const(expr: &Expr) -> Value {
-    let columns: Arc<[String]> = Vec::new().into();
+    let columns: Columns = Vec::new().into();
     let row = Row {
         columns: Arc::clone(&columns),
         values: vec![],
@@ -67,12 +70,29 @@ pub(super) fn eval_once(expr: &Expr, row: &Row) -> Value {
     CompiledExpr::new(expr, &row.columns).eval(row)
 }
 
-/// The key of an item of a long `IN` list, matching [`Value::sql_eq`]; `NULL`
-/// is kept as `None`, and `NaN`, which equals nothing, has no entry.
-fn set_key(v: &Value) -> Option<Option<JoinKey>> {
-    match value_join_key(v) {
-        Some(key) => Some(Some(key)),
-        None => v.is_null().then_some(None),
+#[derive(Default)]
+struct InItems {
+    buckets: FxHashMap<JoinKey, Vec<Value>>,
+    has_null: bool,
+}
+
+impl InItems {
+    fn insert(&mut self, item: Value) {
+        if item.is_null() {
+            self.has_null = true;
+        } else if let Some(key) = value_join_key(&item) {
+            let bucket = self.buckets.entry(key).or_default();
+
+            if !bucket.contains(&item) {
+                bucket.push(item);
+            }
+        }
+    }
+
+    fn contains(&self, val: &Value) -> bool {
+        value_join_key(val)
+            .and_then(|key| self.buckets.get(&key))
+            .is_some_and(|bucket| bucket.iter().any(|item| item.sql_eq(val)))
     }
 }
 
@@ -93,7 +113,7 @@ enum Node<'e> {
     Compare(Cmp, Box<Node<'e>>, Box<Node<'e>>),
     IsNull(Box<Node<'e>>, bool),
     InList(Box<Node<'e>>, Vec<Node<'e>>, bool),
-    InSet(Box<Node<'e>>, FxHashSet<Option<JoinKey>>, bool),
+    InSet(Box<Node<'e>>, InItems, bool),
     Between(Box<Node<'e>>, Box<Node<'e>>, Box<Node<'e>>, bool),
     /// The last operand is the `ESCAPE` clause, if there is one.
     Like(Box<Node<'e>>, Box<Node<'e>>, bool, Option<Box<Node<'e>>>),
@@ -204,22 +224,35 @@ fn unnested(mut e: &Expr) -> &Expr {
     e
 }
 
-fn compile<'e>(expr: &'e Expr, columns: &[String]) -> Node<'e> {
+/// The places in `columns` that `expr` reads; all of them if it has a subquery,
+/// which may read any.
+pub(super) fn columns_read(expr: &Expr, columns: &[Column]) -> Vec<usize> {
+    if expr_has_subquery(expr) {
+        return (0..columns.len()).collect();
+    }
+
+    let mut found = Vec::new();
+    let _ = visit_expressions(expr, |e| {
+        found.extend(column_index(e, columns));
+        ControlFlow::<()>::Continue(())
+    });
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+/// The place in `columns` of the column that `expr` names, if it is one.
+pub(super) fn column_index(expr: &Expr, columns: &[Column]) -> Option<usize> {
+    ColumnRef::of(expr)?.find(columns)
+}
+
+fn compile<'e>(expr: &'e Expr, columns: &[Column]) -> Node<'e> {
     let sub = |e: &'e Expr| Box::new(compile(e, columns));
     let col = |found: Option<usize>| found.map_or(Node::Lit(Value::Null), Node::Col);
 
     match expr {
         Expr::Value(v) => Node::Lit(eval_sql_value(&v.value)),
-        Expr::Identifier(i) => col(resolve_column(columns, &i.value)),
-        Expr::CompoundIdentifier(parts) => {
-            let full = parts
-                .iter()
-                .map(|i| i.value.as_str())
-                .collect::<Vec<_>>()
-                .join(".");
-            let short = parts.last().map(|i| i.value.as_str()).unwrap_or("");
-            col(resolve_column(columns, &full).or_else(|| resolve_column(columns, short)))
-        }
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => col(column_index(expr, columns)),
         Expr::Nested(inner) => compile(inner, columns),
         Expr::BinaryOp { left, op, right } if interval_shift(left, op, right).is_some() => {
             match interval_shift(left, op, right) {
@@ -318,16 +351,16 @@ fn compile<'e>(expr: &'e Expr, columns: &[String]) -> Node<'e> {
             negated,
             ..
         } => {
-            if list.len() >= MIN_SET_SIZE
-                && let Some(set) = list
-                    .iter()
-                    .map(|e| match e {
-                        Expr::Value(v) => set_key(&eval_sql_value(&v.value)),
-                        _ => None,
-                    })
-                    .collect::<Option<FxHashSet<_>>>()
-            {
-                return Node::InSet(sub(expr), set, *negated);
+            if list.len() >= MIN_SET_SIZE && list.iter().all(|e| matches!(e, Expr::Value(_))) {
+                let mut items = InItems::default();
+
+                for e in list {
+                    if let Expr::Value(v) = e {
+                        items.insert(eval_sql_value(&v.value));
+                    }
+                }
+
+                return Node::InSet(sub(expr), items, *negated);
             }
             let list = list.iter().map(|e| compile(e, columns)).collect();
             Node::InList(sub(expr), list, *negated)
@@ -448,11 +481,10 @@ impl Node<'_> {
             }
             Node::InSet(e, set, negated) => {
                 let val = e.eval(row);
-                let found = value_join_key(&val).is_some_and(|k| set.contains(&Some(k)));
 
-                if found {
+                if set.contains(&val) {
                     Value::Bool(!*negated)
-                } else if val.is_null() || set.contains(&None) {
+                } else if val.is_null() || set.has_null {
                     Value::Null
                 } else {
                     Value::Bool(*negated)
@@ -966,13 +998,14 @@ fn first_arg_alias(f: &Function) -> Option<String> {
         Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(e))) => e,
         _ => return None,
     };
-    let mut names = Vec::new();
-    collect_column_names(expr, &mut names);
-    let mut aliases = names
-        .iter()
-        .map(|n| n.split_once('.').map(|(alias, _)| alias.to_lowercase()));
-    let first = aliases.next()??;
+    let mut aliases = Vec::new();
+    let _ = visit_own_expressions(expr, |e| {
+        aliases.extend(ColumnRef::of(e).map(|c| c.qualifier.map(str::to_lowercase)));
+        ControlFlow::Continue(())
+    });
+    let first = aliases.first()?.clone()?;
     aliases
+        .iter()
         .all(|alias| alias.as_deref() == Some(first.as_str()))
         .then_some(first)
 }

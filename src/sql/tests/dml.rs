@@ -101,3 +101,23 @@ fn test_statement_needs_write_back(#[case] sql: &str, #[case] expected: bool) {
         "{sql}"
     );
 }
+
+#[rstest::rstest]
+#[case::delete("DELETE FROM targets WHERE id IN (SELECT id FROM allowlist)")]
+#[case::update("UPDATE targets SET id = 9 WHERE id IN (SELECT id FROM allowlist)")]
+fn a_long_in_subquery_changes_only_equal_rows(#[case] sql: &str) {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    engine.execute("CREATE TABLE targets (id INTEGER)").unwrap();
+    engine.execute("INSERT INTO targets VALUES (0)").unwrap();
+    engine.execute("CREATE TABLE allowlist (id TEXT)").unwrap();
+    let others: String = (0..31).map(|i| format!(", ('s{i}')")).collect();
+    engine
+        .execute(&format!("INSERT INTO allowlist VALUES ('-0'){others}"))
+        .unwrap();
+
+    engine.execute(sql).unwrap();
+
+    let out = engine.execute("SELECT id FROM targets").unwrap();
+    assert_eq!(out.text_rows(), vec![vec!["0".to_string()]]);
+}

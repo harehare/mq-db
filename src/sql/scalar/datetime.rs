@@ -1,8 +1,9 @@
 //! Date and time functions over [`crate::sql::datetime`].
 
 use crate::sql::datetime::{
-    current_datetime_utc, eval_date, eval_date_add, eval_date_diff, eval_date_trunc, eval_datetime,
-    eval_from_unixtime, eval_strftime, eval_unixepoch, extract_value,
+    DateUnit, current_datetime_utc, eval_date, eval_date_add, eval_date_diff, eval_date_trunc,
+    eval_datetime, eval_dayname, eval_from_unixtime, eval_last_day, eval_make_date, eval_monthname,
+    eval_strftime, eval_to_char, eval_unixepoch, extract_value,
 };
 use crate::sql::value::Value;
 use sqlparser::ast::DateTimeField;
@@ -19,11 +20,12 @@ pub(super) fn current_time(_: &[Value]) -> Value {
     Value::str(current_datetime_utc(false, true))
 }
 
+fn unit_arg(args: &[Value], at: usize) -> Option<DateUnit> {
+    DateUnit::parse(args.get(at)?.as_str()?)
+}
+
 pub(super) fn date_trunc(args: &[Value]) -> Value {
-    match (
-        args.first().and_then(Value::as_str),
-        args.get(1).and_then(Value::as_str),
-    ) {
+    match (unit_arg(args, 0), args.get(1).and_then(Value::as_str)) {
         (Some(unit), Some(date)) => eval_date_trunc(unit, date),
         _ => Value::Null,
     }
@@ -31,7 +33,7 @@ pub(super) fn date_trunc(args: &[Value]) -> Value {
 
 pub(super) fn date_diff(args: &[Value]) -> Value {
     match (
-        args.first().and_then(Value::as_str),
+        unit_arg(args, 0),
         args.get(1).and_then(Value::as_str),
         args.get(2).and_then(Value::as_str),
     ) {
@@ -41,25 +43,24 @@ pub(super) fn date_diff(args: &[Value]) -> Value {
 }
 
 pub(super) fn date_add(args: &[Value]) -> Value {
-    match (
-        args.first().and_then(Value::as_str),
-        args.get(1).and_then(Value::as_i64),
-        args.get(2).and_then(Value::as_str),
-    ) {
-        (Some(date), Some(n), Some(unit)) => eval_date_add(date, n, unit),
-        (Some(date), Some(n), None) => eval_date_add(date, n, "day"),
-        _ => Value::Null,
-    }
+    move_date(args, |n| n)
 }
 
 pub(super) fn date_sub(args: &[Value]) -> Value {
+    move_date(args, i64::saturating_neg)
+}
+
+fn move_date(args: &[Value], signed: impl Fn(i64) -> i64) -> Value {
+    let unit = match args.get(2) {
+        Some(Value::Str(_)) => unit_arg(args, 2),
+        _ => Some(DateUnit::Day),
+    };
     match (
         args.first().and_then(Value::as_str),
         args.get(1).and_then(Value::as_i64),
-        args.get(2).and_then(Value::as_str),
+        unit,
     ) {
-        (Some(date), Some(n), Some(unit)) => eval_date_add(date, n.saturating_neg(), unit),
-        (Some(date), Some(n), None) => eval_date_add(date, n.saturating_neg(), "day"),
+        (Some(date), Some(n), Some(unit)) => eval_date_add(date, signed(n), unit),
         _ => Value::Null,
     }
 }
@@ -74,9 +75,33 @@ pub(super) fn strftime(args: &[Value]) -> Value {
     }
 }
 
+/// `to_char(date, 'YYYY-MM-DD')`, with the patterns of PostgreSQL.
+pub(super) fn to_char(args: &[Value]) -> Value {
+    match args {
+        [Value::Str(date), Value::Str(format)] => eval_to_char(date, format),
+        _ => Value::Null,
+    }
+}
+
+/// The date of a year, month and day; `NULL` if there is no such day.
+pub(super) fn make_date(args: &[Value]) -> Value {
+    match args {
+        [Value::Int(y), Value::Int(m), Value::Int(d)] => eval_make_date(*y, *m, *d),
+        _ => Value::Null,
+    }
+}
+
 pub(super) fn date(args: &[Value]) -> Value {
     match args {
         [Value::Str(s)] => eval_date(s),
+        _ => Value::Null,
+    }
+}
+
+/// The last day of the date's month.
+pub(super) fn last_day(args: &[Value]) -> Value {
+    match args {
+        [Value::Str(s)] => eval_last_day(s),
         _ => Value::Null,
     }
 }
@@ -100,6 +125,51 @@ pub(super) fn from_unixtime(args: &[Value]) -> Value {
     args.first()
         .and_then(Value::as_i64)
         .map_or(Value::Null, eval_from_unixtime)
+}
+
+fn field(args: &[Value], field: DateTimeField) -> Value {
+    args.first()
+        .map_or(Value::Null, |date| extract_value(&field, date))
+}
+
+pub(super) fn year(args: &[Value]) -> Value {
+    field(args, DateTimeField::Year)
+}
+
+pub(super) fn quarter(args: &[Value]) -> Value {
+    field(args, DateTimeField::Quarter)
+}
+
+pub(super) fn month(args: &[Value]) -> Value {
+    field(args, DateTimeField::Month)
+}
+
+pub(super) fn day(args: &[Value]) -> Value {
+    field(args, DateTimeField::Day)
+}
+
+pub(super) fn hour(args: &[Value]) -> Value {
+    field(args, DateTimeField::Hour)
+}
+
+pub(super) fn minute(args: &[Value]) -> Value {
+    field(args, DateTimeField::Minute)
+}
+
+pub(super) fn second(args: &[Value]) -> Value {
+    field(args, DateTimeField::Second)
+}
+
+pub(super) fn dayname(args: &[Value]) -> Value {
+    args.first()
+        .and_then(Value::as_str)
+        .map_or(Value::Null, eval_dayname)
+}
+
+pub(super) fn monthname(args: &[Value]) -> Value {
+    args.first()
+        .and_then(Value::as_str)
+        .map_or(Value::Null, eval_monthname)
 }
 
 /// `date_part('year', date)`: `EXTRACT` with the field as text.

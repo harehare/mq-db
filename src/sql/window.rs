@@ -1,18 +1,20 @@
 //! Window functions and `QUALIFY`. Each call is computed into a hidden column
 //! that the rest of the query reads.
 
+use super::aggregate::{AggCall, AggInput, agg_kind};
+use super::analysis::validate_expr_columns;
+use super::column::{Column, Columns};
 use super::compiled::{CompiledExpr, eval_const};
-use super::function::{arg_expr, args, function_name};
+use super::function::{arg_expr, function_name};
 use super::limits;
 use super::result_ops::SortDir;
-use super::value::numeric;
 use super::value::{Row, Value, ValueKey, row_key};
 use crate::MqdbError;
 use rustc_hash::FxHashMap;
 use sqlparser::ast::{
-    Expr, Function, FunctionArg, FunctionArgExpr, Ident, NamedWindowExpr, OrderBy, OrderByExpr,
-    Query, Select, SelectItem, Visit, Visitor, WindowFrame, WindowFrameBound, WindowFrameUnits,
-    WindowSpec, WindowType, visit_expressions_mut,
+    Expr, Function, Ident, NamedWindowExpr, OrderBy, OrderByExpr, Query, Select, SelectItem, Visit,
+    Visitor, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowSpec, WindowType,
+    visit_expressions_mut,
 };
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -35,12 +37,15 @@ pub(super) fn is_window_only_name(name: &str) -> bool {
     )
 }
 
-/// Aggregates that also accept `OVER`.
-pub(super) fn is_window_aggregate_name(name: &str) -> bool {
-    matches!(name, "count" | "sum" | "avg" | "min" | "max")
-}
+const MAX_WINDOW_TEXT: usize = 100_000_000;
+const ROWS_PER_CHECK: usize = 64;
 
 pub(super) const HIDDEN_PREFIX: &str = "__window_";
+
+/// The name of the hidden column that holds window call `index`.
+fn hidden_name(index: usize) -> String {
+    format!("{HIDDEN_PREFIX}{index}")
+}
 
 /// Calls `f` on every expression of `node`, leaving nested queries to their own SELECT.
 pub(super) fn visit_own_expressions<N: Visit>(
@@ -94,13 +99,13 @@ pub(super) fn has_window_or_qualify(select: &Select, order_by: &Option<OrderBy>)
 }
 
 /// Rewritten SELECT, ORDER BY, rows and the schema they resolve against.
-pub(super) type Windowed = (Select, Option<OrderBy>, Vec<Row>, Vec<String>);
+pub(super) type Windowed = (Select, Option<OrderBy>, Vec<Row>, Vec<Column>);
 
 pub(super) fn apply(
     select: &Select,
     order_by: &Option<OrderBy>,
     mut rows: Vec<Row>,
-    known_columns: Vec<String>,
+    known_columns: Vec<Column>,
 ) -> Result<Windowed, MqdbError> {
     let mut select = select.clone();
     let mut order_by = order_by.clone();
@@ -116,7 +121,7 @@ pub(super) fn apply(
                 calls.push(f.clone());
                 calls.len() - 1
             });
-            *e = Expr::Identifier(Ident::new(format!("{HIDDEN_PREFIX}{idx}")));
+            *e = Expr::Identifier(Ident::new(hidden_name(idx)));
         }
         ControlFlow::<()>::Continue(())
     };
@@ -144,7 +149,9 @@ pub(super) fn apply(
     let mut schema = rows.first().map_or(known_columns, |r| r.columns.to_vec());
 
     if !schema.is_empty() {
-        schema.extend((0..calls.len()).map(|i| format!("{HIDDEN_PREFIX}{i}")));
+        validate_expr_columns(&calls, &schema)?;
+        validate_expr_columns(&select.named_window, &schema)?;
+        schema.extend((0..calls.len()).map(|i| Column::internal(&hidden_name(i))));
     }
 
     if !calls.is_empty() && !rows.is_empty() {
@@ -155,10 +162,10 @@ pub(super) fn apply(
             values.push(compute(f, &named, &rows, &base)?);
         }
 
-        let columns: Arc<[String]> = base
+        let columns: Columns = base
             .iter()
             .cloned()
-            .chain((0..calls.len()).map(|i| format!("{HIDDEN_PREFIX}{i}")))
+            .chain((0..calls.len()).map(|i| Column::internal(&hidden_name(i))))
             .collect();
         for (r, row) in rows.iter_mut().enumerate() {
             row.columns = Arc::clone(&columns);
@@ -168,6 +175,10 @@ pub(super) fn apply(
 
     if let Some(q) = select.qualify.take() {
         let q = resolve_aliases(q, &select.projection);
+
+        if !schema.is_empty() {
+            validate_expr_columns(&q, &schema)?;
+        }
 
         if let Some(first) = rows.first() {
             let pred = CompiledExpr::new(&q, &Arc::clone(&first.columns));
@@ -269,7 +280,7 @@ struct Partition {
     peer_start: Vec<usize>,
 }
 
-fn partitions(spec: &WindowSpec, rows: &[Row], columns: &Arc<[String]>) -> Vec<Partition> {
+fn partitions(spec: &WindowSpec, rows: &[Row], columns: &Columns) -> Vec<Partition> {
     let part_exprs: Vec<CompiledExpr> = spec
         .partition_by
         .iter()
@@ -414,19 +425,19 @@ fn compute(
     f: &Function,
     named: &FxHashMap<String, WindowSpec>,
     rows: &[Row],
-    columns: &Arc<[String]>,
+    columns: &Columns,
 ) -> Result<Vec<Value>, MqdbError> {
     let spec = window_spec(f, named)?;
     let name = function_name(f).to_ascii_lowercase();
     let has_order = !spec.order_by.is_empty();
     let arg0 = arg_expr(f, 0).map(|e| CompiledExpr::new(e, columns));
-    let star = matches!(
-        args(f).first(),
-        Some(FunctionArg::Unnamed(FunctionArgExpr::Wildcard))
-    );
+    let aggregate = agg_kind(f)
+        .filter(|kind| kind.takes_window())
+        .map(|_| AggCall::new(f, columns));
     let eval0 = |i: usize| arg0.as_ref().map_or(Value::Null, |e| e.eval(&rows[i]));
 
     let mut out = vec![Value::Null; rows.len()];
+    let mut text_len = 0;
 
     for part in partitions(&spec, rows, columns) {
         if limits::stop() {
@@ -518,25 +529,21 @@ fn compute(
                     out[part.order[pos]] = target.map_or(Value::Null, |t| eval0(part.order[t]));
                 }
             }
-            "count" | "sum" | "avg" | "min" | "max" => {
-                let vals: Vec<Value> = part
-                    .order
-                    .iter()
-                    .map(|&i| if star { Value::Int(1) } else { eval0(i) })
-                    .collect();
+            other => {
+                let Some(call) = &aggregate else {
+                    return Err(MqdbError::SqlExec(format!(
+                        "unsupported window function: {other}"
+                    )));
+                };
+                let inputs: Vec<Option<AggInput>> =
+                    part.order.iter().map(|&i| call.input(&rows[i])).collect();
                 let frames = (0..n)
                     .map(|pos| frame_bounds(spec.window_frame.as_ref(), has_order, &part, pos));
-                for (pos, v) in frame_aggregates(&name, &vals, frames)?
-                    .into_iter()
-                    .enumerate()
-                {
-                    out[part.order[pos]] = v;
+                let values = running_aggregate(call, &inputs, frames, &mut text_len)?;
+
+                for (&i, value) in part.order.iter().zip(values) {
+                    out[i] = value;
                 }
-            }
-            other => {
-                return Err(MqdbError::SqlExec(format!(
-                    "unsupported window function: {other}"
-                )));
             }
         }
     }
@@ -544,108 +551,60 @@ fn compute(
     Ok(out)
 }
 
-/// Running state of `count`/`sum`/`avg`/`min`/`max` over a frame, so a frame
-/// that only grows is extended instead of rescanned.
-#[derive(Default)]
-struct FrameAcc {
-    start: usize,
-    end: usize,
-    count: i64,
-    any: bool,
-    sum_any: bool,
-    int_sum: Option<i64>,
-    nums: usize,
-    num_sum: f64,
-    min: Option<Value>,
-    max: Option<Value>,
-}
-
-impl FrameAcc {
-    fn new(start: usize) -> Self {
-        Self {
-            start,
-            end: start,
-            int_sum: Some(0),
-            ..Self::default()
-        }
-    }
-
-    fn add(&mut self, v: &Value) {
-        self.end += 1;
-
-        if v.is_null() {
-            return;
-        }
-
-        self.count += 1;
-        self.any = true;
-        // Text that reads as a number sums as one.
-        let num = numeric(v.clone());
-
-        if let Some(x) = num.as_f64() {
-            self.sum_any = true;
-
-            match &num {
-                Value::Int(i) => self.int_sum = self.int_sum.and_then(|s| s.checked_add(*i)),
-                _ => self.int_sum = None,
-            }
-
-            self.nums += 1;
-            self.num_sum += x;
-        }
-
-        // Ties keep the first minimum and the last maximum, as `min_by`/`max_by` do.
-        if self.min.as_ref().is_none_or(|m| v.sort_cmp(m).is_lt()) {
-            self.min = Some(v.clone());
-        }
-
-        if self.max.as_ref().is_none_or(|m| v.sort_cmp(m).is_ge()) {
-            self.max = Some(v.clone());
-        }
-    }
-
-    fn value(&self, name: &str) -> Value {
-        match name {
-            "count" => Value::Int(self.count),
-            "sum" => match (self.sum_any, self.int_sum) {
-                (false, _) => Value::Null,
-                (true, Some(i)) => Value::Int(i),
-                (true, None) => Value::Float(self.num_sum),
-            },
-            "avg" if self.nums > 0 => Value::Float(self.num_sum / self.nums as f64),
-            "min" => self.min.clone().unwrap_or(Value::Null),
-            "max" => self.max.clone().unwrap_or(Value::Null),
-            _ => Value::Null,
-        }
-    }
-}
-
-/// `name` over `vals[s..e]` for each position, reusing the previous frame's
+/// `call` over `inputs[s..e]` for each frame, reusing the previous frame's
 /// result when the frame is unchanged and extending it when only `e` grew.
-fn frame_aggregates(
-    name: &str,
-    vals: &[Value],
+fn running_aggregate(
+    call: &AggCall<'_>,
+    inputs: &[Option<AggInput>],
     frames: impl Iterator<Item = Result<(usize, usize), MqdbError>>,
+    text_len: &mut usize,
 ) -> Result<Vec<Value>, MqdbError> {
-    let mut acc = FrameAcc::new(0);
-    let mut results = Vec::new();
+    let builds_text = call.builds_text();
+    let mut acc = call.accumulator();
+    let (mut start, mut end) = (0, 0);
+    let mut results: Vec<Value> = Vec::new();
 
     for frame in frames {
-        if limits::stop() {
-            limits::check()?;
-        }
-
         let (s, e) = frame?;
 
-        if acc.start != s || e < acc.end {
-            acc = FrameAcc::new(s);
+        if let Some(last) = results.last()
+            && (s, e) == (start, end)
+        {
+            results.push(last.clone());
+            continue;
         }
 
-        for v in &vals[acc.end..e] {
-            acc.add(v);
+        if s != start || e < end {
+            acc = call.accumulator();
+            (start, end) = (s, s);
         }
 
-        results.push(acc.value(name));
+        for chunk in inputs[end..e].chunks(ROWS_PER_CHECK) {
+            if limits::stop() {
+                limits::check()?;
+            }
+
+            for input in chunk.iter().flatten() {
+                acc.add(input.clone());
+            }
+        }
+
+        end = e;
+        limits::check()?;
+        let value = acc.value();
+
+        if builds_text {
+            *text_len += value.as_str().map_or(0, str::len);
+        }
+
+        if *text_len > MAX_WINDOW_TEXT {
+            return Err(MqdbError::SqlExec(format!(
+                "a window aggregate built more than {MAX_WINDOW_TEXT} bytes of text; \
+                 narrow its frame or partitions"
+            )));
+        }
+
+        results.push(value);
     }
 
     Ok(results)

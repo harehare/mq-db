@@ -3,6 +3,7 @@
 use super::aggregate::{agg_kind, percentile_fraction};
 use super::aggregate_kind::AggKind;
 use super::copy::writes_files;
+use super::desugar::desugar;
 use super::rows::{ColumnNeeds, ReferencedColumns};
 use super::table_function::TableFunction;
 use super::write_back::statement_writes_markdown;
@@ -41,6 +42,8 @@ pub(super) struct StatementFacts {
     touches_files: bool,
     /// A `percentile_cont()` whose fraction is unbound or outside 0 to 1.
     pub(super) bad_percentile: bool,
+    /// Queries in the statement, nested ones included.
+    queries: usize,
 }
 
 /// How much a statement can change; see [`ParsedStatement::class`].
@@ -113,11 +116,12 @@ impl ParsedStatement {
             });
         }
         super::nesting::check(sql)?;
-        let stmt = Parser::parse_sql(&GenericDialect {}, sql)
+        let mut stmt = Parser::parse_sql(&GenericDialect {}, sql)
             .map_err(|e| MqdbError::SqlParse(e.to_string()))?
             .into_iter()
             .next()
             .ok_or_else(|| MqdbError::SqlParse("empty query".into()))?;
+        desugar(&mut stmt)?;
         super::supported::check(&stmt)?;
         let facts = StatementFacts::of(&stmt);
         Ok(Self {
@@ -255,7 +259,7 @@ impl ParsedStatement {
     pub fn reads_existing_data(&self) -> bool {
         match &self.kind {
             Kind::Meta(_) => false,
-            Kind::Sql(stmt, _) => match &**stmt {
+            Kind::Sql(stmt, facts) => match &**stmt {
                 // A conflict clause or `RETURNING` reports on rows already there.
                 Statement::Insert(i) => {
                     i.on.is_some()
@@ -263,14 +267,14 @@ impl ParsedStatement {
                         || i.replace_into
                         || i.ignore
                         || i.returning.is_some()
+                        // The `VALUES` itself is one; more read something.
+                        || facts.queries > 1
                         || i.source
                             .as_ref()
-                            .is_some_and(|q| !matches!(*q.body, sqlparser::ast::SetExpr::Values(_)))
+                            .is_some_and(|q| !matches!(*q.body, SetExpr::Values(_)))
                 }
                 Statement::Update(_) | Statement::Delete(_) => true,
-                Statement::CreateTable(c) => c.query.is_some(),
-                Statement::CreateView { .. } => true,
-                _ => false,
+                _ => facts.queries > 0,
             },
         }
     }
@@ -319,6 +323,7 @@ impl StatementFacts {
                 && !v.uses_bm25
                 && v.relations.iter().all(|r| r == "documents"),
             bad_percentile: v.bad_percentile,
+            queries: v.queries,
             touches_files: writes_files(stmt)
                 || matches!(stmt, Statement::AttachDatabase { .. })
                 || v.calls_file_reader,
@@ -405,6 +410,7 @@ struct FactsVisitor {
     /// A `read_csv(..)`-style table function call, not a table of that name.
     calls_file_reader: bool,
     bad_percentile: bool,
+    queries: usize,
 }
 
 impl Default for FactsVisitor {
@@ -417,16 +423,25 @@ impl Default for FactsVisitor {
             relations: Vec::new(),
             calls_file_reader: false,
             bad_percentile: false,
+            queries: 0,
         }
     }
 }
 
 impl FactsVisitor {
     fn note_column(&mut self, name: &str) {
-        let short = name.rsplit('.').next().unwrap_or(name);
-        self.columns.insert(short.to_ascii_lowercase().into());
+        let name = name.to_ascii_lowercase();
 
-        match short.to_ascii_lowercase().as_str() {
+        // `"t.x"` in one pair of quotes may mean `t.x`.
+        for (at, _) in name.match_indices('.') {
+            self.note_name(&name[at + 1..]);
+        }
+
+        self.note_name(&name);
+    }
+
+    fn note_name(&mut self, name: &str) {
+        match name {
             "content" => self.needs.content = true,
             "content_hash" => self.needs.content_hash = true,
             "properties" => self.needs.properties = true,
@@ -435,6 +450,8 @@ impl FactsVisitor {
             "lang" => self.needs.lang = true,
             _ => {}
         }
+
+        self.columns.insert(name.into());
     }
 
     // A wildcard, `USING` or `NATURAL` join reads columns no expression names.
@@ -479,6 +496,7 @@ impl Visitor for FactsVisitor {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+        self.queries += 1;
         self.note_set_expr(&query.body);
         ControlFlow::Continue(())
     }

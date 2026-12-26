@@ -38,7 +38,7 @@ fn picking_aggregates(#[case] expr: &str, #[case] expected: &[&str]) {
 #[case("percentile_cont(k) WITHIN GROUP (ORDER BY k)")]
 #[case("percentile_cont(0.5) WITHIN GROUP (ORDER BY k, v)")]
 #[case("sum(k) WITHIN GROUP (ORDER BY k)")]
-#[case("mode(v) OVER ()")]
+#[case("percentile_cont(0.5) WITHIN GROUP (ORDER BY k) OVER ()")]
 fn bad_aggregate_calls_are_errors(#[case] expr: &str) {
     assert!(
         run(&format!("SELECT {expr} FROM {ROWS}")).is_err(),

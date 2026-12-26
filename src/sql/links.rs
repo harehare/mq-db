@@ -69,7 +69,7 @@ impl LinkResolver {
 
         let fragments = match self.fragments.entry(target) {
             Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(e) => e.insert(heading_fragments(engine.doc_view(target)?.blocks())),
+            Entry::Vacant(e) => e.insert(heading_fragments(engine.doc_view(target)?.blocks()?)),
         };
         let anchor = fragments
             .get(&percent_decode(fragment).to_lowercase())
@@ -166,7 +166,7 @@ fn normalize(path: &Path) -> PathBuf {
     out
 }
 
-fn percent_decode(s: &str) -> String {
+pub(super) fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

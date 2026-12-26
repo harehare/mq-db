@@ -11,11 +11,23 @@ fn invalid_data(message: impl Into<String>) -> MqdbError {
     MqdbError::Storage(message.into())
 }
 
+fn nested_too_deeply() -> MqdbError {
+    invalid_data(format!(
+        "a property nests more than {MAX_ARRAY_DEPTH} arrays"
+    ))
+}
+
 fn too_big(field: &str) -> MqdbError {
     invalid_data(format!("{field} is too large to store"))
 }
 
+const MAX_ARRAY_DEPTH: usize = 1024;
+
 fn check_property_value(value: &PropertyValue) -> Result<(), MqdbError> {
+    check_property_value_at(value, 0)
+}
+
+fn check_property_value_at(value: &PropertyValue, depth: usize) -> Result<(), MqdbError> {
     match value {
         PropertyValue::String(s) if u32::try_from(s.len()).is_err() => {
             Err(too_big("property string"))
@@ -25,7 +37,13 @@ fn check_property_value(value: &PropertyValue) -> Result<(), MqdbError> {
                 return Err(too_big("property array"));
             }
 
-            values.iter().try_for_each(check_property_value)
+            if depth == MAX_ARRAY_DEPTH {
+                return Err(nested_too_deeply());
+            }
+
+            values
+                .iter()
+                .try_for_each(|v| check_property_value_at(v, depth + 1))
         }
         _ => Ok(()),
     }
@@ -226,28 +244,51 @@ fn encode_property_value(value: &PropertyValue, out: &mut Vec<u8>) {
 }
 
 fn decode_property_value(decoder: &mut Decoder<'_>) -> Result<PropertyValue, MqdbError> {
-    let tag = decoder.read_u8()?;
-    match PropTag::try_from(tag)
-        .map_err(|t| invalid_data(format!("unknown property value tag: {t}")))?
-    {
-        PropTag::Null => Ok(PropertyValue::Null),
-        PropTag::String => Ok(PropertyValue::String(decoder.read_str_u32()?)),
-        PropTag::Int => Ok(PropertyValue::Int(decoder.read_i64()?)),
-        PropTag::Float => Ok(PropertyValue::Float(decoder.read_f64()?)),
-        PropTag::Bool => match decoder.read_u8()? {
-            0 => Ok(PropertyValue::Bool(false)),
-            1 => Ok(PropertyValue::Bool(true)),
-            value => Err(invalid_data(format!("invalid bool tag: {value}"))),
-        },
-        PropTag::Array => {
-            let count = usize::from(decoder.read_u16()?);
-            let mut values = Vec::with_capacity(count);
+    let mut open: Vec<(Vec<PropertyValue>, u16)> = Vec::new();
 
-            for _ in 0..count {
-                values.push(decode_property_value(decoder)?);
+    loop {
+        let tag = decoder.read_u8()?;
+        let mut value = match PropTag::try_from(tag)
+            .map_err(|t| invalid_data(format!("unknown property value tag: {t}")))?
+        {
+            PropTag::Null => PropertyValue::Null,
+            PropTag::String => PropertyValue::String(decoder.read_str_u32()?),
+            PropTag::Int => PropertyValue::Int(decoder.read_i64()?),
+            PropTag::Float => PropertyValue::Float(decoder.read_f64()?),
+            PropTag::Bool => match decoder.read_u8()? {
+                0 => PropertyValue::Bool(false),
+                1 => PropertyValue::Bool(true),
+                value => return Err(invalid_data(format!("invalid bool tag: {value}"))),
+            },
+            PropTag::Array => {
+                if open.len() == MAX_ARRAY_DEPTH {
+                    return Err(nested_too_deeply());
+                }
+
+                let count = decoder.read_u16()?;
+
+                if count > 0 {
+                    open.push((Vec::with_capacity(usize::from(count.min(64))), count));
+                    continue;
+                }
+
+                PropertyValue::Array(Vec::new())
+            }
+        };
+
+        loop {
+            let Some((values, missing)) = open.last_mut() else {
+                return Ok(value);
+            };
+            values.push(value);
+            *missing -= 1;
+
+            if *missing > 0 {
+                break;
             }
 
-            Ok(PropertyValue::Array(values))
+            value = PropertyValue::Array(std::mem::take(values));
+            open.pop();
         }
     }
 }
@@ -344,11 +385,36 @@ pub fn decode_block(data: &[u8]) -> Result<(Block, usize), MqdbError> {
     ))
 }
 
+/// The size of an encoded block without span, content or properties:
+/// id | document_id | block_type | pre | post | span tag | content len | property count
+const MIN_BLOCK_LEN: usize = 4 + 4 + 1 + 4 + 4 + 1 + 4 + 2;
+
+/// Decodes `count` blocks stored back to back.
+pub fn decode_blocks(data: &[u8], count: u32) -> Result<Vec<Block>, MqdbError> {
+    // Checked before reserving: the count comes from disk.
+    if count as usize > data.len() / MIN_BLOCK_LEN {
+        return Err(invalid_data("more blocks than the stored data can hold"));
+    }
+
+    let mut blocks = Vec::with_capacity(count as usize);
+    let mut rest = data;
+
+    for _ in 0..count {
+        let (block, consumed) = decode_block(rest)?;
+        rest = &rest[consumed..];
+        blocks.push(block);
+    }
+
+    Ok(blocks)
+}
+
 /// A stored table cell; `None` is SQL NULL.
 pub type Cell = Option<String>;
 
 /// Length prefix that marks a NULL cell; no text cell can be that long.
 const NULL_CELL_LEN: u32 = u32::MAX;
+/// Width of a cell's length prefix.
+const CELL_PREFIX_LEN: usize = 4;
 
 /// Rows back to back, each cell `len u32 | utf-8`, or `len = 0xFFFF_FFFF` for NULL
 /// ([`NULL_CELL_LEN`]) with no bytes after it. No row or column counts are stored;
@@ -373,12 +439,17 @@ pub fn decode_table_rows(
     num_rows: usize,
     num_cols: usize,
 ) -> Result<Vec<Vec<Cell>>, MqdbError> {
-    let mut decoder = Decoder::new(data);
     // Counts come from disk: never reserve more than the data could hold.
-    let mut rows = Vec::with_capacity(num_rows.min(data.len()));
+    let row_len = num_cols.saturating_mul(CELL_PREFIX_LEN);
+    if num_rows > 0 && data.len().checked_div(row_len).is_none_or(|n| n < num_rows) {
+        return Err(invalid_data("more rows than the stored data can hold"));
+    }
+
+    let mut decoder = Decoder::new(data);
+    let mut rows = Vec::with_capacity(num_rows);
 
     for _ in 0..num_rows {
-        let mut row = Vec::with_capacity(num_cols.min(data.len()));
+        let mut row = Vec::with_capacity(num_cols);
 
         for _ in 0..num_cols {
             row.push(read_cell(&mut decoder)?);
@@ -686,6 +757,57 @@ mod encodable_tests {
         };
         block.properties.set("k".repeat(300), PropertyValue::Null);
         assert!(check_block_encodable(&block).is_err());
+    }
+
+    fn nested(depth: usize) -> PropertyValue {
+        (0..depth).fold(PropertyValue::Null, |v, _| PropertyValue::Array(vec![v]))
+    }
+
+    #[test]
+    fn an_array_nested_as_deep_as_allowed_round_trips_and_no_deeper() {
+        let deepest = nested(MAX_ARRAY_DEPTH);
+        assert!(check_property_value(&deepest).is_ok());
+        let mut bytes = Vec::new();
+        encode_property_value(&deepest, &mut bytes);
+        assert_eq!(
+            decode_property_value(&mut Decoder::new(&bytes)).unwrap(),
+            deepest
+        );
+        assert!(check_property_value(&nested(MAX_ARRAY_DEPTH + 1)).is_err());
+    }
+
+    #[test]
+    fn deeply_nested_arrays_from_older_files_decode() {
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let mut bytes = [0x05, 1, 0].repeat(MAX_ARRAY_DEPTH);
+                bytes.push(0x00);
+                let value = decode_property_value(&mut Decoder::new(&bytes)).unwrap();
+
+                assert_eq!(value.clone(), nested(MAX_ARRAY_DEPTH));
+                assert!(check_property_value(&value).is_ok());
+                let mut again = Vec::new();
+                encode_property_value(&value, &mut again);
+                assert_eq!(again, bytes);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn arrays_nested_without_end_are_rejected() {
+        let bytes = [PropTag::Array as u8, 1, 0].repeat(200_000);
+        assert!(decode_property_value(&mut Decoder::new(&bytes)).is_err());
+    }
+
+    #[test]
+    fn counts_the_data_cannot_hold_are_rejected() {
+        assert!(decode_table_rows(&[], usize::MAX, 0).is_err());
+        assert!(decode_table_rows(&[0; 8], 3, 1).is_err());
+        assert!(decode_blocks(&[0; 64], u32::MAX).is_err());
+        assert_eq!(decode_table_rows(&[], 0, 0).unwrap().len(), 0);
     }
 }
 

@@ -2,11 +2,10 @@
 
 use super::analysis::ident_value;
 use super::engine::SqlEngine;
-use super::join::output_to_rows;
-use super::join::parse_display_value;
+use super::join::{into_rows, parse_display_value};
+use super::output::QueryOutput;
 use super::plan::expr_str_val;
 use super::rows::BLOCK_COLUMNS;
-use super::rows::qualify_row;
 use super::table_function::TableFunction;
 use super::value::{Row, Value};
 use crate::store::read_files_parallel;
@@ -194,7 +193,7 @@ fn read_markdown_rows(pattern: &str, prefix: &str) -> Result<Vec<Row>, MqdbError
         columns.join(", ")
     );
     let out = SqlEngine::new(&store)?.execute(&sql)?;
-    Ok(output_to_rows(&out, prefix))
+    Ok(into_rows(out, prefix))
 }
 
 fn table_function_path_arg(name: &str, args: &TableFunctionArgs) -> Result<String, MqdbError> {
@@ -302,26 +301,19 @@ fn read_csv_rows(path: &str, prefix: &str) -> Result<Vec<Row>, MqdbError> {
     let header = records.next().unwrap_or_default();
     let rows = records
         .map(|record| {
-            let values = header
-                .iter()
-                .enumerate()
-                .map(|(i, _)| {
-                    record
-                        .get(i)
-                        .map(|v| parse_display_value(v))
-                        .unwrap_or(Value::Null)
-                })
-                .collect();
-            qualify_row(
-                Row {
-                    columns: header.clone().into(),
-                    values,
-                },
-                prefix,
-            )
+            let fields = record.iter().map(|v| parse_display_value(v));
+            fields
+                .chain(std::iter::repeat(Value::Null))
+                .take(header.len())
+                .collect()
         })
         .collect();
-    Ok(rows)
+    let out = QueryOutput {
+        columns: header,
+        rows,
+    };
+
+    Ok(into_rows(out, prefix))
 }
 
 fn json_to_value(v: &serde_json::Value) -> Value {
@@ -347,6 +339,7 @@ fn read_json_rows(path: &str, prefix: &str) -> Result<Vec<Row>, MqdbError> {
         read_text(path).map_err(|e| MqdbError::SqlExec(format!("read_json('{path}'): {e}")))?;
 
     let mut columns: Vec<String> = Vec::new();
+    let mut seen = rustc_hash::FxHashSet::default();
     let mut objects: Vec<serde_json::Map<String, serde_json::Value>> = Vec::new();
 
     for (i, line) in text.lines().enumerate() {
@@ -365,7 +358,7 @@ fn read_json_rows(path: &str, prefix: &str) -> Result<Vec<Row>, MqdbError> {
             )));
         };
         for key in obj.keys() {
-            if !columns.iter().any(|c| c == key) {
+            if seen.insert(key.clone()) {
                 columns.push(key.clone());
             }
         }
@@ -376,20 +369,14 @@ fn read_json_rows(path: &str, prefix: &str) -> Result<Vec<Row>, MqdbError> {
     let rows = objects
         .into_iter()
         .map(|obj| {
-            let values = columns
+            columns
                 .iter()
                 .map(|c| obj.get(c).map(json_to_value).unwrap_or(Value::Null))
-                .collect();
-            qualify_row(
-                Row {
-                    columns: columns.clone().into(),
-                    values,
-                },
-                prefix,
-            )
+                .collect()
         })
         .collect();
-    Ok(rows)
+
+    Ok(into_rows(QueryOutput { columns, rows }, prefix))
 }
 
 impl SqlEngine<'_> {
@@ -413,10 +400,6 @@ impl SqlEngine<'_> {
                 ));
             }
         };
-        let columns: std::sync::Arc<[String]> = ["doc_id", "path", "markdown"]
-            .map(String::from)
-            .to_vec()
-            .into();
         let mut rows = Vec::new();
 
         for (i, d) in self.store.documents().iter().enumerate() {
@@ -429,20 +412,15 @@ impl SqlEngine<'_> {
                 .path
                 .as_ref()
                 .map_or(Value::Null, |p| Value::str(p.to_string_lossy().as_ref()));
-            rows.push(qualify_row(
-                Row {
-                    columns: columns.clone(),
-                    values: vec![
-                        Value::Int(i64::from(d.id.get())),
-                        path,
-                        Value::str(crate::export::blocks_to_markdown(view.blocks())),
-                    ],
-                },
-                prefix,
-            ));
+            rows.push(vec![
+                Value::Int(i64::from(d.id.get())),
+                path,
+                Value::str(crate::export::blocks_to_markdown(view.blocks()?)),
+            ]);
         }
 
-        Ok(rows)
+        let columns = ["doc_id", "path", "markdown"].map(String::from).to_vec();
+        Ok(into_rows(QueryOutput { columns, rows }, prefix))
     }
 }
 

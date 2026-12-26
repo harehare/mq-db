@@ -296,6 +296,41 @@ impl DocumentStore {
         self.vector_indexes.write().unwrap().extend(removed);
     }
 
+    pub(crate) fn take_vector_indexes_for_table(
+        &self,
+        table: &str,
+    ) -> Vec<(String, VectorIndexState)> {
+        let mut guard = self.vector_indexes.write().unwrap();
+        let names: Vec<String> = guard
+            .iter()
+            .filter(|(_, s)| s.table == table)
+            .map(|(n, _)| n.clone())
+            .collect();
+        names
+            .into_iter()
+            .filter_map(|n| guard.remove(&n).map(|s| (n, s)))
+            .collect()
+    }
+
+    pub(crate) fn stored_vector_indexes_for_table(
+        &self,
+        table: &str,
+    ) -> Vec<(String, VectorIndexState)> {
+        self.vector_indexes
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|(_, s)| s.table == table && s.first_page.is_some())
+            .map(|(n, s)| {
+                let state = VectorIndexState {
+                    index: None,
+                    ..s.clone()
+                };
+                (n.clone(), state)
+            })
+            .collect()
+    }
+
     /// Removes every index on `table` (its rows changed or it was dropped).
     /// Returns whether any existed.
     pub(crate) fn drop_vector_indexes_for_table(&self, table: &str) -> bool {

@@ -210,10 +210,9 @@ fn threads_racing_on_cold_documents_agree() {
 fn a_legacy_file_rebuilds_indexes_instead_of_trusting_stored_ones() {
     let dir = tempfile::tempdir().unwrap();
     let path = saved_store(&dir, 3);
-    let want = run(
-        &DocumentStore::load(&path).unwrap(),
-        "SELECT id, content FROM blocks",
-    );
+    // Only `match()` always reads the index.
+    let sql = "SELECT id, content FROM blocks WHERE match(content, 'doc')";
+    let want = run(&DocumentStore::load(&path).unwrap(), sql);
     let index_page = DocumentStore::open_lazy(&path).unwrap().documents()[1]
         .index_start_page
         .expect("the index is stored")
@@ -229,7 +228,7 @@ fn a_legacy_file_rebuilds_indexes_instead_of_trusting_stored_ones() {
     zap(&mut bytes);
     std::fs::write(&path, &bytes).unwrap();
     let current = DocumentStore::open_lazy(&path).unwrap();
-    assert!(run(&current, "SELECT id, content FROM blocks").is_err());
+    assert!(run(&current, sql).is_err());
 
     // Legacy version: stored indexes are ignored, so the same damage is harmless.
     let mut bytes = original;
@@ -241,7 +240,7 @@ fn a_legacy_file_rebuilds_indexes_instead_of_trusting_stored_ones() {
     bytes[4..8].copy_from_slice(&crate::storage::page::compute_checksum(&page).to_le_bytes());
     std::fs::write(&path, &bytes).unwrap();
     let legacy = DocumentStore::open_lazy(&path).unwrap();
-    assert_eq!(run(&legacy, "SELECT id, content FROM blocks"), want);
+    assert_eq!(run(&legacy, sql), want);
 }
 
 #[test]
@@ -291,7 +290,7 @@ fn a_ranked_search_keeps_only_the_cache_in_memory() {
 }
 
 #[test]
-fn pricing_several_hints_reads_each_document_once() {
+fn choosing_among_several_hints_loads_no_document() {
     let dir = tempfile::tempdir().unwrap();
     let path = saved_store(&dir, 8);
     let lazy = DocumentStore::open_lazy(&path).unwrap();
@@ -301,8 +300,8 @@ fn pricing_several_hints_reads_each_document_once() {
         "SELECT content FROM blocks WHERE block_type = 'code' AND lang = 'rust'",
     );
     assert_eq!(got.len(), 2);
-    // Two Rust documents: one read to price, one to scan.
-    assert_eq!(lazy.lazy_load_total(), 4);
+    // The scan alone reads the two Rust documents.
+    assert_eq!(lazy.lazy_load_total(), 2);
 }
 
 #[test]
@@ -321,4 +320,32 @@ fn a_deferred_writable_store_reads_lazily_and_changes_after_make_resident() {
 
     let reread = DocumentStore::load(&path).unwrap();
     assert_eq!(rows(&reread, "SELECT id FROM blocks").len(), 19);
+}
+
+#[test]
+fn index_conditions_match_a_full_load_on_first_and_repeated_scans() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = saved_store(&dir, 12);
+    let eager = DocumentStore::load(&path).unwrap();
+
+    for condition in [
+        "block_type = 'code'",
+        "block_type IN ('code', 'paragraph') AND pre > 1",
+        "depth = 1",
+        "lang = 'rust' AND block_type = 'code'",
+        "content = 'needle3 text'",
+        "pre = 0",
+        "pre BETWEEN 1 AND 3",
+        "block_type = 'paragraph' AND match(content, 'needle5')",
+        "match(content, 'needle5')",
+        "block_type = 'html'",
+    ] {
+        let lazy = DocumentStore::open_lazy(&path).unwrap();
+        let sql = format!("SELECT id, content FROM blocks WHERE {condition}");
+        let expected = rows(&eager, &sql);
+
+        for pass in 1..=3 {
+            assert_eq!(rows(&lazy, &sql), expected, "{condition}, pass {pass}");
+        }
+    }
 }

@@ -1,5 +1,7 @@
 use mq_markdown::Node;
+use rustc_hash::FxHashMap;
 use saphyr::{LoadableYamlNode, ScalarOwned, YamlOwned};
+use saphyr_parser::{Event, Parser};
 
 use crate::block::{Block, BlockId, BlockType, DocumentId, Properties, PropertyValue, Span};
 
@@ -90,6 +92,65 @@ fn heading_depth(node: &Node) -> Option<u8> {
     } else {
         None
     }
+}
+
+/// How deep front matter may nest. Loading it recurses, so without a bound a few
+/// kilobytes of `- - - …` overflow the stack. The parser itself stops `[[[…` at 255.
+const MAX_YAML_DEPTH: usize = 256;
+
+/// Whether `source` nests more than [`MAX_YAML_DEPTH`] collections, counting what
+/// its aliases expand to.
+fn nests_too_deeply(source: &str) -> bool {
+    // Each level takes a character at least.
+    if source.len() <= MAX_YAML_DEPTH {
+        return false;
+    }
+
+    /// An open collection: its anchor and the deepest nesting inside it so far.
+    struct Open {
+        anchor: usize,
+        inner: usize,
+    }
+
+    let mut open: Vec<Open> = Vec::new();
+    let mut anchored: FxHashMap<usize, usize> = FxHashMap::default();
+
+    // Events come from a loop, not from recursion as in `load_from_str`.
+    for event in Parser::new_from_str(source) {
+        let Ok((event, _)) = event else {
+            return false; // loading reports the error
+        };
+        let inner = match event {
+            Event::SequenceStart(anchor, _) | Event::MappingStart(anchor, _) => {
+                open.push(Open { anchor, inner: 0 });
+                0
+            }
+            Event::SequenceEnd | Event::MappingEnd => {
+                let Some(closed) = open.pop() else {
+                    return false;
+                };
+                let depth = closed.inner + 1;
+                // Id 0 stands for no anchor.
+                if closed.anchor != 0 {
+                    anchored.insert(closed.anchor, depth);
+                }
+
+                depth
+            }
+            Event::Alias(id) => anchored.get(&id).copied().unwrap_or(0),
+            _ => 0,
+        };
+
+        if open.len() + inner > MAX_YAML_DEPTH {
+            return true;
+        }
+
+        if let Some(parent) = open.last_mut() {
+            parent.inner = parent.inner.max(inner);
+        }
+    }
+
+    false
 }
 
 fn yaml_value_to_property(v: YamlOwned) -> PropertyValue {
@@ -218,9 +279,10 @@ fn node_to_parts(node: &Node) -> Option<(BlockType, String, Properties)> {
         Node::Html(h) => Some((BlockType::Html, h.value.clone(), props)),
 
         Node::Yaml(y) => {
-            if let Some(YamlOwned::Mapping(map)) = YamlOwned::load_from_str(&y.value)
-                .ok()
-                .and_then(|docs| docs.into_iter().next())
+            if !nests_too_deeply(&y.value)
+                && let Some(YamlOwned::Mapping(map)) = YamlOwned::load_from_str(&y.value)
+                    .ok()
+                    .and_then(|docs| docs.into_iter().next())
             {
                 for (k, v) in map {
                     if let YamlOwned::Value(ScalarOwned::String(key)) = k {
@@ -422,6 +484,60 @@ pub fn build_blocks(doc_id: DocumentId, nodes: &[Node]) -> Vec<Block> {
 mod tests {
     use super::*;
     use mq_markdown::Markdown;
+
+    /// The `x` property of front matter whose `x` is `depth` nested lists.
+    fn nested_front_matter(depth: usize) -> Option<PropertyValue> {
+        let text = format!("---\nx:\n  {}1\n---\n", "- ".repeat(depth));
+        let md = Markdown::from_markdown_str(&text).unwrap();
+        let blocks = build_blocks(DocumentId::new(0), &md.nodes);
+        assert_eq!(blocks[0].block_type, BlockType::Yaml);
+        blocks[0].properties.get("x").cloned()
+    }
+
+    #[test]
+    fn front_matter_nested_without_end_is_kept_as_text_only() {
+        // One level is the mapping that holds `x`.
+        assert!(nested_front_matter(MAX_YAML_DEPTH - 1).is_some());
+        assert!(nested_front_matter(MAX_YAML_DEPTH).is_none());
+        assert!(nested_front_matter(1_000).is_none());
+        assert!(nested_front_matter(100_000).is_none());
+    }
+
+    #[test]
+    fn the_deepest_front_matter_fits_the_stack_of_a_server_thread() {
+        let maps: String = (0..MAX_YAML_DEPTH)
+            .map(|i| format!("{}k:\n", " ".repeat(i)))
+            .collect();
+        let text = format!("---\n{maps}{}v\n---\n", " ".repeat(MAX_YAML_DEPTH));
+        let properties = std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || {
+                let md = Markdown::from_markdown_str(&text).unwrap();
+                build_blocks(DocumentId::new(0), &md.nodes)[0]
+                    .properties
+                    .clone()
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(properties.get("k").is_some());
+    }
+
+    #[test]
+    fn aliases_count_towards_the_nesting_of_front_matter() {
+        let level = |i: usize| match i {
+            0 => format!("a0: &a0 {}{}\n", "[".repeat(50), "]".repeat(50)),
+            _ => format!(
+                "a{i}: &a{i} {}*a{} {}\n",
+                "[".repeat(50),
+                i - 1,
+                "]".repeat(50)
+            ),
+        };
+        let front_matter = |n: usize| (0..n).map(level).collect::<String>();
+        assert!(!nests_too_deeply(&front_matter(2)));
+        assert!(nests_too_deeply(&front_matter(6)));
+    }
     use rstest::rstest;
 
     fn parse_blocks(md: &str) -> Vec<Block> {

@@ -51,14 +51,14 @@ impl AggKind {
             "max" => Self::Max,
             "avg" => Self::Avg,
             "median" => Self::Median,
-            "max_by" => Self::Extreme { max: true },
-            "min_by" => Self::Extreme { max: false },
+            "max_by" | "arg_max" => Self::Extreme { max: true },
+            "min_by" | "arg_min" => Self::Extreme { max: false },
             "any_value" => Self::AnyValue,
             "mode" => Self::Mode,
             "percentile_cont" => Self::Percentile { disc: false },
             "percentile_disc" => Self::Percentile { disc: true },
             "count_if" => Self::CountIf,
-            "group_concat" | "string_agg" => Self::Concat,
+            "group_concat" | "string_agg" | "listagg" => Self::Concat,
             "array_agg" | "json_agg" | "json_group_array" => Self::Array,
             "json_object_agg" | "json_group_object" => Self::Object,
             "stddev" | "stddev_samp" => spread(true, true),
@@ -69,6 +69,16 @@ impl AggKind {
             "bool_or" => Self::Bool { all: false },
             _ => return None,
         })
+    }
+
+    /// Whether it accepts `OVER`.
+    pub(super) fn takes_window(self) -> bool {
+        !matches!(self, Self::Percentile { .. })
+    }
+
+    /// Whether its result is new text, rather than a number or one of its inputs.
+    pub(super) fn builds_text(self) -> bool {
+        matches!(self, Self::Concat | Self::Array | Self::Object)
     }
 
     /// Whether it reads one argument, so that a second would be ignored.

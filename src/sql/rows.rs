@@ -1,5 +1,6 @@
 //! Conversion of documents and blocks to rows, plus shared row/AST helpers.
 
+use super::column::Columns;
 use super::output::json_string;
 use super::value::{Row, Value, canonical_float, canonical_int};
 use crate::block::{Block, BlockType, DocumentId, Properties, PropertyValue};
@@ -186,19 +187,10 @@ pub(super) const BLOCK_COLUMNS: [&str; 11] = [
     "anchor",
 ];
 
-/// The `blocks` column names, qualified with `prefix`, built once per scan and
-/// shared by every row of it.
-pub(super) fn qualified_block_columns(prefix: &str) -> Arc<[String]> {
-    BLOCK_COLUMNS
-        .iter()
-        .map(|c| format!("{prefix}.{c}"))
-        .collect()
-}
-
 /// Builds `blocks` rows for one scan, sharing the column names and the
 /// repeated short strings (`block_type`, `lang`) across every row.
 pub(super) struct BlockRowBuilder {
-    columns: Arc<[String]>,
+    columns: Columns,
     needs: ColumnNeeds,
     /// `block_type` text, indexed by the variant.
     types: [Option<Arc<str>>; BlockType::COUNT],
@@ -206,7 +198,7 @@ pub(super) struct BlockRowBuilder {
 }
 
 impl BlockRowBuilder {
-    pub(super) fn new(columns: Arc<[String]>) -> Self {
+    pub(super) fn new(columns: Columns) -> Self {
         Self {
             columns,
             needs: QUERY_NEEDS.with(std::cell::Cell::get),
@@ -332,33 +324,31 @@ pub(super) const DOCUMENT_COLUMNS: [&str; 9] = [
     "properties",
 ];
 
-pub(super) fn doc_to_row(doc: &Document) -> Row {
-    Row {
-        columns: DOCUMENT_COLUMNS.iter().map(|c| c.to_string()).collect(),
-        values: vec![
-            Value::Int(i64::from(doc.id.get())),
-            Value::str(
-                doc.path
-                    .as_ref()
-                    .and_then(|p| p.to_str())
-                    .unwrap_or("")
-                    .to_string(),
-            ),
-            Value::str(doc.zone_maps.title.clone().unwrap_or_default()),
-            Value::str(json_string_array(doc.zone_maps.tags.iter())),
-            Value::Int(doc.block_count as i64),
-            Value::Int(doc.zone_maps.max_heading_depth as i64),
-            Value::str(json_string_array_sorted(
-                doc.zone_maps.code_languages.iter(),
-            )),
-            Value::str(json_string_array_sorted(
-                doc.zone_maps.frontmatter_keys.iter(),
-            )),
-            Value::str(pairs_to_json(
-                doc.zone_maps.frontmatter.iter().map(|(k, v)| (k, v)),
-            )),
-        ],
-    }
+/// The [`DOCUMENT_COLUMNS`] of `doc`.
+pub(super) fn document_values(doc: &Document) -> Vec<Value> {
+    vec![
+        Value::Int(i64::from(doc.id.get())),
+        Value::str(
+            doc.path
+                .as_ref()
+                .and_then(|p| p.to_str())
+                .unwrap_or("")
+                .to_string(),
+        ),
+        Value::str(doc.zone_maps.title.clone().unwrap_or_default()),
+        Value::str(json_string_array(doc.zone_maps.tags.iter())),
+        Value::Int(doc.block_count as i64),
+        Value::Int(doc.zone_maps.max_heading_depth as i64),
+        Value::str(json_string_array_sorted(
+            doc.zone_maps.code_languages.iter(),
+        )),
+        Value::str(json_string_array_sorted(
+            doc.zone_maps.frontmatter_keys.iter(),
+        )),
+        Value::str(pairs_to_json(
+            doc.zone_maps.frontmatter.iter().map(|(k, v)| (k, v)),
+        )),
+    ]
 }
 
 /// The cell a table stores for `value`.
@@ -434,35 +424,4 @@ fn normalize_number(text: &str) -> Option<String> {
 
     // Adding zero turns -0.0 into 0.
     (float.is_finite() && digits <= 15).then(|| (float + 0.0).to_string())
-}
-
-/// Prefixes each column name with `prefix.`; consecutive rows of one table share the result.
-pub(super) fn qualify_row(row: Row, prefix: &str) -> Row {
-    type Cached = (Arc<[String]>, String, Arc<[String]>);
-    thread_local! {
-        static LAST: std::cell::RefCell<Option<Cached>> = const { std::cell::RefCell::new(None) };
-    }
-    let columns = LAST.with(|last| {
-        if let Some((input, p, out)) = last.borrow().as_ref()
-            && p == prefix
-            && (Arc::ptr_eq(input, &row.columns) || **input == *row.columns)
-        {
-            return Arc::clone(out);
-        }
-        let out: Arc<[String]> = row
-            .columns
-            .iter()
-            .map(|c| format!("{prefix}.{c}"))
-            .collect();
-        *last.borrow_mut() = Some((
-            Arc::clone(&row.columns),
-            prefix.to_string(),
-            Arc::clone(&out),
-        ));
-        out
-    });
-    Row {
-        columns,
-        values: row.values,
-    }
 }

@@ -47,6 +47,7 @@ use std::{
 
 use crate::error::MqdbError;
 use crate::fsio;
+use crate::storage::read_ahead::ReadAhead;
 use crate::storage::wire::{Decoder, PutBytes};
 
 pub const PAGE_SIZE: usize = 8192;
@@ -603,6 +604,7 @@ pub fn make_page(
 
 pub struct PageFile {
     file: File,
+    read_ahead: ReadAhead,
     pub num_pages: u32,
     /// Whether `num_pages` grew since the header was written. Commits never rewrite
     /// the header; file length is authoritative.
@@ -637,6 +639,7 @@ impl PageFile {
         )?;
         let mut page_file = Self {
             file,
+            read_ahead: ReadAhead::default(),
             num_pages: 1,
             header_dirty: false,
             version: FormatVersion::CURRENT,
@@ -666,6 +669,7 @@ impl PageFile {
         let file = fsio::open(&opts, path)?;
         let mut page_file = Self {
             file,
+            read_ahead: ReadAhead::default(),
             num_pages: 1,
             header_dirty: false,
             version: FormatVersion::CURRENT,
@@ -731,6 +735,7 @@ impl PageFile {
             return Err(invalid_data("not a branch"));
         };
         let pages = record.pages;
+        self.read_ahead.clear();
         self.file
             .set_len(u64::from(FIRST_DATA_PAGE) * PAGE_SIZE as u64)?;
         fsio::sync_all(&self.file)?;
@@ -899,6 +904,7 @@ impl PageFile {
         };
         Ok(Self {
             file,
+            read_ahead: ReadAhead::default(),
             // Also a safe upper bound for legacy files.
             num_pages: physical_pages
                 + branch
@@ -915,6 +921,7 @@ impl PageFile {
 
     /// Takes in pages appended since the file was opened.
     pub(crate) fn refresh_len(&mut self) -> Result<(), MqdbError> {
+        self.read_ahead.clear();
         let pages = self.file.metadata()?.len() / PAGE_SIZE as u64 + u64::from(self.skipped());
         self.num_pages = self.num_pages.max(u32::try_from(pages).unwrap_or(u32::MAX));
         Ok(())
@@ -942,9 +949,14 @@ impl PageFile {
             return base.probe_page(page_id);
         }
 
-        let mut page = [0u8; PAGE_SIZE];
-        self.file.seek(SeekFrom::Start(self.offset(page_id)))?;
-        self.file.read_exact(&mut page)?;
+        let offset = self.offset(page_id);
+
+        // The header and superblocks change in place, so they are always read afresh.
+        if page_id.get() < FIRST_DATA_PAGE {
+            self.read_ahead.clear();
+        }
+
+        let page = self.read_ahead.read_page(&self.file, offset)?;
 
         if !verify_checksum(&page) {
             return Err(invalid_data(format!(
@@ -1000,8 +1012,14 @@ impl PageFile {
             )));
         }
 
-        self.file.seek(SeekFrom::Start(self.offset(page_id)))?;
-        fsio::write_all(&self.file, data)?;
+        self.write_at(self.offset(page_id), data)?;
+        Ok(())
+    }
+
+    fn write_at(&mut self, offset: u64, page: &[u8; PAGE_SIZE]) -> Result<(), MqdbError> {
+        self.read_ahead.clear();
+        self.file.seek(SeekFrom::Start(offset))?;
+        fsio::write_all(&self.file, page)?;
         Ok(())
     }
 
@@ -1013,8 +1031,7 @@ impl PageFile {
         }
 
         // Not physical EOF: a partial tail may exist past `num_pages`.
-        self.file.seek(SeekFrom::Start(self.offset(page_id)))?;
-        fsio::write_all(&self.file, data)?;
+        self.write_at(self.offset(page_id), data)?;
         self.num_pages = self
             .num_pages
             .checked_add(1)
@@ -1047,9 +1064,12 @@ impl PageFile {
         page_id: PageId,
         data: &[u8; PAGE_SIZE],
     ) -> Result<(), MqdbError> {
-        self.file.seek(SeekFrom::Start(self.offset(page_id)))?;
-        fsio::write_all(&self.file, data)?;
-        self.num_pages = self.num_pages.max(page_id.get() + 1);
+        let pages = page_id
+            .get()
+            .checked_add(1)
+            .ok_or_else(|| invalid_data("page count overflow"))?;
+        self.write_at(self.offset(page_id), data)?;
+        self.num_pages = self.num_pages.max(pages);
         Ok(())
     }
 
@@ -1110,8 +1130,7 @@ impl PageFile {
             self.branch.as_ref().map(|(r, _)| r),
         )?;
         let page = make_page(PageType::FileHeader, PageId::new(0), None, &body);
-        self.file.seek(SeekFrom::Start(0))?;
-        fsio::write_all(&self.file, &page)?;
+        self.write_at(0, &page)?;
         Ok(())
     }
 }

@@ -78,7 +78,7 @@ impl Drop for AbortOnPanic {
     }
 }
 
-/// Reloads a store left unusable by an uncertain commit; a no-op otherwise.
+/// Reloads a store left unusable by a failed commit; a no-op otherwise.
 fn recover(store: &mut DocumentStore, recovering: &AtomicBool) {
     if !store.needs_reopen() {
         return;
@@ -89,9 +89,9 @@ fn recover(store: &mut DocumentStore, recovering: &AtomicBool) {
     match store.reopen_if_uncertain() {
         Ok(_) => {
             recovering.store(false, Ordering::SeqCst);
-            eprintln!("mq-db: reopened the store after an uncertain commit");
+            eprintln!("mq-db: reopened the store after a failed commit");
         }
-        Err(e) => eprintln!("mq-db: cannot reopen the store after an uncertain commit: {e}"),
+        Err(e) => eprintln!("mq-db: cannot reopen the store after a failed commit: {e}"),
     }
 }
 
@@ -194,10 +194,11 @@ fn require_for_statement(
     Ok(())
 }
 
-/// The status of a failed statement; an unknown commit is not the client's fault.
+/// The status of a failed statement; an I/O error or unknown commit is not the
+/// client's fault.
 fn failure_status(e: &MqdbError) -> StatusCode {
     match e {
-        MqdbError::CommitUncertain(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        MqdbError::CommitUncertain(_) | MqdbError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
         MqdbError::ReopenRequired => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::BAD_REQUEST,
     }
@@ -670,15 +671,39 @@ pub(crate) fn require(
     }
 }
 
-/// Applies a change under the exclusive guard. The guard is awaited here, as a
-/// blocking thread waiting for it could starve the job that holds it.
+/// Applies a change once the store is free, however long that takes.
 pub(crate) async fn change_store<T: Send + 'static, E: From<MqdbError> + Send + 'static>(
     store: SharedStore,
     recovering: Arc<AtomicBool>,
     change: impl FnOnce(&mut DocumentStore) -> Result<T, E> + Send + 'static,
 ) -> Result<Result<T, E>, tokio::task::JoinError> {
-    let mut guard = store.write_owned().await;
+    apply_change(store.write_owned().await, recovering, change).await
+}
 
+/// Applies a change unless the request times out before the store is free. Once
+/// begun it runs to the end, as only its result says whether it was committed.
+async fn change_within<T: Send + 'static>(
+    state: ServeState,
+    RequestTimeout(timeout): RequestTimeout,
+    change: impl FnOnce(&mut DocumentStore) -> Result<T, MqdbError> + Send + 'static,
+) -> Result<Result<T, MqdbError>, (StatusCode, Json<serde_json::Value>)> {
+    let deadline = timeout.map(|d| Instant::now() + d);
+    let guard = before(deadline, state.store.write_owned())
+        .await
+        .ok_or_else(|| err(StatusCode::REQUEST_TIMEOUT, "Request timed out"))?;
+
+    apply_change(guard, state.recovering, change)
+        .await
+        .map_err(panicked)
+}
+
+/// The guard is awaited by the caller, as a blocking thread waiting for it could
+/// starve the job that holds it.
+async fn apply_change<T: Send + 'static, E: From<MqdbError> + Send + 'static>(
+    mut guard: OwnedRwLockWriteGuard<DocumentStore>,
+    recovering: Arc<AtomicBool>,
+    change: impl FnOnce(&mut DocumentStore) -> Result<T, E> + Send + 'static,
+) -> Result<Result<T, E>, tokio::task::JoinError> {
     tokio::task::spawn_blocking(move || {
         let _abort = AbortOnPanic;
         let out = guard
@@ -700,6 +725,7 @@ pub(crate) async fn change_store<T: Send + 'static, E: From<MqdbError> + Send + 
 pub(crate) async fn serve_put_document(
     State(state): State<ServeState>,
     Extension(access): Extension<Access>,
+    Extension(timeout): Extension<RequestTimeout>,
     Json(req): Json<PutDocument>,
 ) -> ApiResult {
     require(&access, Scope::Documents)?;
@@ -707,12 +733,9 @@ pub(crate) async fn serve_put_document(
 
     let path = valid_document_path(&req.path).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     let content = req.content;
-    let (id, created) = change_store(state.store, state.recovering, move |s| {
-        s.upsert_document(&path, &content)
-    })
-    .await
-    .map_err(panicked)?
-    .map_err(|e| err(failure_status(&e), e))?;
+    let (id, created) = change_within(state, timeout, move |s| s.upsert_document(&path, &content))
+        .await?
+        .map_err(|e| err(failure_status(&e), e))?;
 
     Ok(Json(
         serde_json::json!({ "path": req.path, "document_id": id.get(), "created": created }),
@@ -722,21 +745,19 @@ pub(crate) async fn serve_put_document(
 pub(crate) async fn serve_delete_document(
     State(state): State<ServeState>,
     Extension(access): Extension<Access>,
+    Extension(timeout): Extension<RequestTimeout>,
     axum::extract::Query(q): axum::extract::Query<DocumentPath>,
 ) -> ApiResult {
     require(&access, Scope::Documents)?;
     require_writable(&state)?;
 
     let path = valid_document_path(&q.path).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
-    let removed = change_store(state.store, state.recovering, move |s| {
-        s.remove_document(&path)
-    })
-    .await
-    .map_err(panicked)?
-    .map_err(|e| match e {
-        MqdbError::ReopenRequired => err(StatusCode::SERVICE_UNAVAILABLE, e),
-        e => err(StatusCode::INTERNAL_SERVER_ERROR, e),
-    })?;
+    let removed = change_within(state, timeout, move |s| s.remove_document(&path))
+        .await?
+        .map_err(|e| match e {
+            MqdbError::ReopenRequired => err(StatusCode::SERVICE_UNAVAILABLE, e),
+            e => err(StatusCode::INTERNAL_SERVER_ERROR, e),
+        })?;
 
     if removed {
         Ok(Json(serde_json::json!({ "path": q.path, "deleted": true })))
@@ -867,15 +888,15 @@ pub(crate) async fn serve_reset_branch(
 pub(crate) async fn serve_merge_branch(
     State(state): State<ServeState>,
     Extension(access): Extension<Access>,
+    Extension(timeout): Extension<RequestTimeout>,
     axum::extract::Path(name): axum::extract::Path<String>,
 ) -> ApiResult {
     require(&access, Scope::Schema)?;
     require(&access, Scope::Documents)?;
     require_writable(&state)?;
     let file = served_branch(&state, &name)?;
-    let report = change_store(state.store, state.recovering, move |s| s.merge_from(&file))
-        .await
-        .map_err(panicked)?
+    let report = change_within(state, timeout, move |s| s.merge_from(&file))
+        .await?
         .map_err(|e| err(failure_status(&e), e))?;
     let paths =
         |v: &[PathBuf]| -> Vec<String> { v.iter().map(|p| p.display().to_string()).collect() };
@@ -946,6 +967,37 @@ mod tests {
         assert!(engine.execute("SELECT * FROM t").is_err());
     }
 
+    #[tokio::test]
+    async fn a_document_change_waiting_for_the_store_times_out_and_is_not_applied() {
+        let store = SharedStore::default();
+        let state = ServeState {
+            store: Arc::clone(&store),
+            writable: true,
+            sql_slots: Arc::new(Semaphore::new(1)),
+            max_intermediate_rows: None,
+            metrics: Default::default(),
+            recovering: Default::default(),
+            db: PathBuf::from("test.mq-db"),
+        };
+        let held = Arc::clone(&store).read_owned().await;
+        let request = serve_put_document(
+            State(state),
+            Extension(Access::full("test")),
+            Extension(RequestTimeout(Some(Duration::from_millis(50)))),
+            Json(PutDocument {
+                path: "a.md".into(),
+                content: "# a".into(),
+            }),
+        );
+        let (status, _) = tokio::time::timeout(Duration::from_secs(10), request)
+            .await
+            .expect("the request outlived its deadline")
+            .unwrap_err();
+        assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
+        drop(held);
+        assert!(store.write().await.is_empty());
+    }
+
     #[test]
     fn waiting_for_the_store_occupies_no_blocking_thread() {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -980,6 +1032,7 @@ mod tests {
             let put = tokio::spawn(serve_put_document(
                 State(state.clone()),
                 Extension(Access::full("test")),
+                Extension(RequestTimeout(None)),
                 Json(PutDocument {
                     path: "a.md".into(),
                     content: "# a".into(),
@@ -988,6 +1041,7 @@ mod tests {
             let delete = tokio::spawn(serve_delete_document(
                 State(state),
                 Extension(Access::full("test")),
+                Extension(RequestTimeout(None)),
                 axum::extract::Query(DocumentPath {
                     path: "a.md".into(),
                 }),
