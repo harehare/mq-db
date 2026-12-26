@@ -41,9 +41,15 @@ fn invalid_data(message: impl Into<String>) -> MqdbError {
 }
 
 impl Storage {
-    /// Appends `bytes` after the previous record.
+    /// Appends `bytes` after the previous record. A failed page write can lose
+    /// earlier records, so it closes this handle.
     pub(crate) fn write_packed(&mut self, bytes: &[u8]) -> Result<BlobRef, MqdbError> {
         let len = u32::try_from(bytes.len()).map_err(|_| invalid_data("record is too large"))?;
+        self.append_record(bytes, len)
+            .inspect_err(|_| self.must_reopen = true)
+    }
+
+    fn append_record(&mut self, bytes: &[u8], len: u32) -> Result<BlobRef, MqdbError> {
         let mut open = match self.open_page.take() {
             Some(open) if open.body.len() < PAGE_BODY_SIZE => open,
             Some(full) => {
@@ -80,7 +86,9 @@ impl Storage {
     /// Writes out the records still held in memory. Later ones start a new page.
     pub(crate) fn flush_records(&mut self) -> Result<(), MqdbError> {
         match self.open_page.take() {
-            Some(open) => self.write_open_page(&open, None),
+            Some(open) => self
+                .write_open_page(&open, None)
+                .inspect_err(|_| self.must_reopen = true),
             None => Ok(()),
         }
     }
@@ -145,6 +153,8 @@ impl Storage {
 
     /// Takes the next page of the file, so later appends can't claim its id.
     fn new_open_page(&mut self) -> Result<OpenPage, MqdbError> {
+        #[cfg(test)]
+        self.injected_record_failure()?;
         let id = PageId::new(self.num_pages());
         // Not logged: the page is logged with its contents, once they are known.
         self.page_file
@@ -155,7 +165,20 @@ impl Storage {
         })
     }
 
+    #[cfg(test)]
+    fn injected_record_failure(&mut self) -> Result<(), MqdbError> {
+        match self.fail_record_io_after.take() {
+            Some(0) => Err(std::io::Error::other("injected record page failure").into()),
+            left => {
+                self.fail_record_io_after = left.map(|n| n - 1);
+                Ok(())
+            }
+        }
+    }
+
     fn write_open_page(&mut self, open: &OpenPage, next: Option<PageId>) -> Result<(), MqdbError> {
+        #[cfg(test)]
+        self.injected_record_failure()?;
         let page = make_page(PageType::Packed, open.id, next, &open.body);
         self.page_file.write_page(open.id, &page)
     }

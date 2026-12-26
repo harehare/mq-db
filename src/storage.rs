@@ -87,7 +87,7 @@ pub struct Storage {
     /// Document segments of the committed catalog, reused by the next commit.
     catalog_segments: Vec<CatalogSegment>,
     /// A write whose fate is unknown closed this handle: a commit that may or may
-    /// not be durable, or pages a failed sync may have lost.
+    /// not be durable, or pages a failed sync or record write may have lost.
     must_reopen: bool,
     /// Records not yet committed; see [`record`].
     open_page: Option<record::OpenPage>,
@@ -98,6 +98,8 @@ pub struct Storage {
     fail_superblock_sync: bool,
     #[cfg(test)]
     fail_page_sync: bool,
+    #[cfg(test)]
+    fail_record_io_after: Option<u32>,
 }
 
 const SUPERBLOCK_MAGIC: u32 = 0x4D51_5342; // "MQSB"
@@ -903,6 +905,12 @@ impl Storage {
         self.fail_page_sync = true;
     }
 
+    /// Fails the shared-page allocation or write that follows `ok` successful ones.
+    #[cfg(test)]
+    pub(crate) fn fail_record_io_for_test(&mut self, ok: u32) {
+        self.fail_record_io_after = Some(ok);
+    }
+
     /// Rewrites and syncs the log and the commit this handle opened at. After a
     /// failed sync they may exist only in the page cache, marked clean, so a
     /// sync alone would not write them.
@@ -1060,6 +1068,8 @@ impl Storage {
             fail_superblock_sync: false,
             #[cfg(test)]
             fail_page_sync: false,
+            #[cfg(test)]
+            fail_record_io_after: None,
         })
     }
     /// Create a new empty database file. Writes file header + empty catalog.
@@ -1103,6 +1113,8 @@ impl Storage {
             fail_superblock_sync: false,
             #[cfg(test)]
             fail_page_sync: false,
+            #[cfg(test)]
+            fail_record_io_after: None,
         })
     }
 
@@ -1220,6 +1232,8 @@ impl Storage {
             fail_superblock_sync: false,
             #[cfg(test)]
             fail_page_sync: false,
+            #[cfg(test)]
+            fail_record_io_after: None,
         })
     }
 
