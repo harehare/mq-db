@@ -1419,14 +1419,13 @@ impl Storage {
             )));
         }
 
-        let (_, slot, image) = newest_superblock(&mut from.page_file)
+        let (newest, slot, image) = newest_commit(&mut from.page_file)
             .ok_or_else(|| invalid_data("no valid superblock found"))?;
-        let pages = Superblock::decode(slot, &image, u32::MAX)
-            .ok_or_else(|| invalid_data("no valid superblock found"))?
-            .committed_pages;
         // Fails if `out` exists, and keeps the branch's permissions.
         crate::fsio::create_like(out, branch)?;
-        let written = from.page_file.write_standalone(out, pages);
+        let written = from
+            .page_file
+            .write_standalone(out, newest.committed_pages, slot, &image);
         if written.is_err() {
             let _ = crate::fsio::remove_file(out);
         }

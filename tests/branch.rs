@@ -3,6 +3,7 @@
 use mq_db::DocumentStore;
 use mq_db::backup;
 use mq_db::storage::Storage;
+use mq_db::storage::page::PAGE_SIZE;
 use std::path::{Path, PathBuf};
 
 fn texts(db: &Path) -> Vec<String> {
@@ -953,6 +954,31 @@ fn a_v9_base_whose_log_does_not_continue_it_is_left_alone() {
     assert!(err.contains("Nothing was merged"), "{err}");
     assert_eq!(std::fs::read(&db).unwrap(), before);
     assert_eq!(std::fs::read(&wal).unwrap(), log);
+}
+
+#[test]
+fn a_v9_branch_with_a_torn_superblock_can_be_migrated() {
+    for slot in [1, 2] {
+        let (_dir, _db, br) = v9_branch();
+        let mut bytes = std::fs::read(&br).unwrap();
+        bytes[slot * PAGE_SIZE + 100] ^= 0xff;
+        std::fs::write(&br, bytes).unwrap();
+        let readable = texts(&br);
+
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_mq-db"))
+            .args(["--yes", "list", "-d"])
+            .arg(&br)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "slot {slot}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(texts(&br), readable, "slot {slot}");
+        let backup = PathBuf::from(format!("{}.v9.bak", br.display()));
+        assert_eq!(texts(&backup), readable, "slot {slot}");
+    }
 }
 
 #[test]

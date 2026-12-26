@@ -1085,12 +1085,26 @@ impl PageFile {
         Ok(page_id)
     }
 
-    /// Copies the first `pages` pages to `out` as a file with no base.
-    pub(crate) fn write_standalone(&mut self, out: &Path, pages: u32) -> Result<(), MqdbError> {
+    /// Copies the first `pages` pages to `out` as a file with no base. `slot`
+    /// gets `superblock`; the other slot is blank if a torn write left it unreadable.
+    pub(crate) fn write_standalone(
+        &mut self,
+        out: &Path,
+        pages: u32,
+        slot: crate::storage::Slot,
+        superblock: &[u8; PAGE_SIZE],
+    ) -> Result<(), MqdbError> {
         let mut copy = Self::create(out)?;
 
-        for id in 1..pages {
-            let page = self.read_page(PageId::new(id))?;
+        for id in (1..pages).map(PageId::new) {
+            let page = if id == slot.page() {
+                *superblock
+            } else if id.get() < FIRST_DATA_PAGE {
+                self.read_page(id)
+                    .unwrap_or_else(|_| make_page(PageType::Superblock, id, None, &[]))
+            } else {
+                self.read_page(id)?
+            };
             copy.append_page(&page)?;
         }
 
