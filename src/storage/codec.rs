@@ -21,9 +21,7 @@ fn too_big(field: &str) -> MqdbError {
     invalid_data(format!("{field} is too large to store"))
 }
 
-/// How deep a property's arrays may nest. Decoding recurses, so this bounds the
-/// stack a damaged file can use.
-const MAX_ARRAY_DEPTH: usize = 255;
+const MAX_ARRAY_DEPTH: usize = 1024;
 
 fn check_property_value(value: &PropertyValue) -> Result<(), MqdbError> {
     check_property_value_at(value, 0)
@@ -246,39 +244,51 @@ fn encode_property_value(value: &PropertyValue, out: &mut Vec<u8>) {
 }
 
 fn decode_property_value(decoder: &mut Decoder<'_>) -> Result<PropertyValue, MqdbError> {
-    decode_property_value_at(decoder, 0)
-}
+    let mut open: Vec<(Vec<PropertyValue>, u16)> = Vec::new();
 
-fn decode_property_value_at(
-    decoder: &mut Decoder<'_>,
-    depth: usize,
-) -> Result<PropertyValue, MqdbError> {
-    let tag = decoder.read_u8()?;
-    match PropTag::try_from(tag)
-        .map_err(|t| invalid_data(format!("unknown property value tag: {t}")))?
-    {
-        PropTag::Null => Ok(PropertyValue::Null),
-        PropTag::String => Ok(PropertyValue::String(decoder.read_str_u32()?)),
-        PropTag::Int => Ok(PropertyValue::Int(decoder.read_i64()?)),
-        PropTag::Float => Ok(PropertyValue::Float(decoder.read_f64()?)),
-        PropTag::Bool => match decoder.read_u8()? {
-            0 => Ok(PropertyValue::Bool(false)),
-            1 => Ok(PropertyValue::Bool(true)),
-            value => Err(invalid_data(format!("invalid bool tag: {value}"))),
-        },
-        PropTag::Array => {
-            if depth == MAX_ARRAY_DEPTH {
-                return Err(nested_too_deeply());
+    loop {
+        let tag = decoder.read_u8()?;
+        let mut value = match PropTag::try_from(tag)
+            .map_err(|t| invalid_data(format!("unknown property value tag: {t}")))?
+        {
+            PropTag::Null => PropertyValue::Null,
+            PropTag::String => PropertyValue::String(decoder.read_str_u32()?),
+            PropTag::Int => PropertyValue::Int(decoder.read_i64()?),
+            PropTag::Float => PropertyValue::Float(decoder.read_f64()?),
+            PropTag::Bool => match decoder.read_u8()? {
+                0 => PropertyValue::Bool(false),
+                1 => PropertyValue::Bool(true),
+                value => return Err(invalid_data(format!("invalid bool tag: {value}"))),
+            },
+            PropTag::Array => {
+                if open.len() == MAX_ARRAY_DEPTH {
+                    return Err(nested_too_deeply());
+                }
+
+                let count = decoder.read_u16()?;
+
+                if count > 0 {
+                    open.push((Vec::with_capacity(usize::from(count.min(64))), count));
+                    continue;
+                }
+
+                PropertyValue::Array(Vec::new())
+            }
+        };
+
+        loop {
+            let Some((values, missing)) = open.last_mut() else {
+                return Ok(value);
+            };
+            values.push(value);
+            *missing -= 1;
+
+            if *missing > 0 {
+                break;
             }
 
-            let count = usize::from(decoder.read_u16()?);
-            let mut values = Vec::with_capacity(count.min(decoder.remaining()));
-
-            for _ in 0..count {
-                values.push(decode_property_value_at(decoder, depth + 1)?);
-            }
-
-            Ok(PropertyValue::Array(values))
+            value = PropertyValue::Array(std::mem::take(values));
+            open.pop();
         }
     }
 }
@@ -764,6 +774,26 @@ mod encodable_tests {
             deepest
         );
         assert!(check_property_value(&nested(MAX_ARRAY_DEPTH + 1)).is_err());
+    }
+
+    #[test]
+    fn deeply_nested_arrays_from_older_files_decode() {
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let mut bytes = [0x05, 1, 0].repeat(MAX_ARRAY_DEPTH);
+                bytes.push(0x00);
+                let value = decode_property_value(&mut Decoder::new(&bytes)).unwrap();
+
+                assert_eq!(value.clone(), nested(MAX_ARRAY_DEPTH));
+                assert!(check_property_value(&value).is_ok());
+                let mut again = Vec::new();
+                encode_property_value(&value, &mut again);
+                assert_eq!(again, bytes);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]

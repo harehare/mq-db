@@ -279,3 +279,32 @@ fn rewriting_a_store_whose_blocks_are_not_loaded_keeps_them() {
     s.vacuum(&db).unwrap();
     assert_eq!(contents(&db), ["A", "alpha"]);
 }
+
+#[test]
+fn a_document_with_deeply_nested_properties_stays_usable() {
+    use crate::block::PropertyValue;
+    use crate::sql::SqlEngine;
+
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("s.mq-db");
+            let mut store = DocumentStore::new();
+            store.add_str("text").unwrap();
+            let deep = (0..1024).fold(PropertyValue::Null, |v, _| PropertyValue::Array(vec![v]));
+            store.documents[0].blocks[0].properties.set("deep", deep);
+            store.save(&db).unwrap();
+
+            let mut store = DocumentStore::open(&db).unwrap();
+            store.load_all_blocks().unwrap();
+            let engine = SqlEngine::new(&store).unwrap();
+            let out = engine.execute("SELECT properties FROM blocks").unwrap();
+            assert!(out.text_rows()[0][0].contains("[[[["));
+            drop(engine);
+            store.vacuum(&db).unwrap();
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
