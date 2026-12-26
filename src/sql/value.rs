@@ -267,6 +267,9 @@ fn exact_int(f: f64) -> Option<i64> {
 
 /// Hash key for [`Value::sql_eq`]: equal values share one, and unequal ones may,
 /// so a match must be confirmed. `NULL` has none, as it equals nothing.
+///
+/// A large float is keyed by the integer it displays as, which may not be the
+/// one it holds, so that it meets its own text.
 #[derive(PartialEq, Eq, Hash)]
 pub(super) enum JoinKey {
     Str(String),
@@ -278,13 +281,13 @@ pub(super) enum JoinKey {
 pub(super) fn value_join_key(v: &Value) -> Option<JoinKey> {
     match v {
         Value::Str(s) => Some(match canonical_int(s) {
-            Some(i) => float_join_key(i as f64),
+            Some(i) => int_join_key(i),
             None => match canonical_float(s) {
                 Some(f) => float_join_key(f),
                 None => JoinKey::Str(s.to_string()),
             },
         }),
-        Value::Int(i) => Some(float_join_key(*i as f64)),
+        Value::Int(i) => Some(int_join_key(*i)),
         Value::Bool(b) => Some(JoinKey::Bool(*b)),
         Value::Null => None,                   // NULL matches nothing
         Value::Float(f) if f.is_nan() => None, // NaN matches nothing
@@ -292,8 +295,21 @@ pub(super) fn value_join_key(v: &Value) -> Option<JoinKey> {
     }
 }
 
+fn int_join_key(i: i64) -> JoinKey {
+    let f = i as f64;
+
+    // Only an integer that a float holds exactly can equal that float.
+    if exact_int(f) == Some(i) {
+        float_join_key(f)
+    } else {
+        JoinKey::Int(i)
+    }
+}
+
 fn float_join_key(f: f64) -> JoinKey {
     match exact_int(f) {
+        // Past 2^53 the displayed digits can differ from the value held.
+        Some(i) if i.unsigned_abs() > 1 << 53 => JoinKey::Int(f.to_string().parse().unwrap_or(i)),
         Some(i) => JoinKey::Int(i),
         None => JoinKey::FloatBits(f.to_bits()),
     }
@@ -480,6 +496,9 @@ mod tests {
             1 << 53,
             (1 << 53) + 1,
             1 << 60,
+            // What 2^60 is displayed as.
+            1_152_921_504_606_847_000,
+            -(1 << 60),
             i64::MAX,
             i64::MIN,
         ];
@@ -495,6 +514,18 @@ mod tests {
                 assert!(value_join_key(a) == value_join_key(b), "{a:?} = {b:?}");
             }
         }
+    }
+
+    #[test]
+    fn neighbouring_large_integers_do_not_pile_up_in_one_join_key() {
+        let mut sizes = std::collections::HashMap::new();
+
+        for i in 0..10_000 {
+            let key = value_join_key(&Value::Int(1_750_000_000_000_000_000 + i));
+            *sizes.entry(key).or_insert(0) += 1;
+        }
+
+        assert!(sizes.values().all(|&n| n <= 2));
     }
 
     #[test]
