@@ -1139,8 +1139,11 @@ impl DocumentStore {
                     SqlEngine::with_session(self, self.write_session)?.execute_parsed(parsed)
                 }
             }
-            Statement::Rollback { .. } => {
-                let unrevertable = self.rollback_transaction(self.write_session)?;
+            Statement::Rollback { savepoint, .. } => {
+                let unrevertable = match savepoint {
+                    Some(name) => self.roll_back_to(self.write_session, &name.value)?,
+                    None => self.rollback_transaction(self.write_session)?,
+                };
 
                 if unrevertable.is_empty() {
                     Ok(ok_result())

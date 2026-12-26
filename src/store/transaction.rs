@@ -5,9 +5,10 @@ use std::sync::{Arc, MutexGuard};
 /// The one open transaction. Its changes are invisible to other sessions, which
 /// read the committed catalog.
 pub(crate) struct Transaction {
-    /// As of `BEGIN`; documents change in place, so `ROLLBACK` puts these back.
-    documents: Vec<Arc<Document>>,
-    content_hashes: FxHashMap<DocumentId, u64>,
+    /// As of `BEGIN`.
+    documents: SavedDocuments,
+    /// Oldest first.
+    savepoints: Vec<Savepoint>,
     /// The version its owner sees and changes.
     pub(super) catalog: Arc<Catalog>,
     /// Session that ran `BEGIN`.
@@ -16,6 +17,30 @@ pub(crate) struct Transaction {
     owner_alive: Option<Weak<()>>,
     /// The owner changed something that `COMMIT` must publish.
     pub(super) flush_pending: bool,
+}
+
+/// Documents change in place, so rolling back puts these back.
+struct SavedDocuments {
+    documents: Vec<Arc<Document>>,
+    content_hashes: FxHashMap<DocumentId, u64>,
+}
+
+/// The state of a transaction at `SAVEPOINT name`.
+struct Savepoint {
+    name: String,
+    documents: SavedDocuments,
+    catalog: Arc<Catalog>,
+    flush_pending: bool,
+}
+
+impl Transaction {
+    /// Position of the newest savepoint called `name`.
+    fn savepoint(&self, name: &str) -> Result<usize, MqdbError> {
+        self.savepoints
+            .iter()
+            .rposition(|s| s.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| MqdbError::SqlExec(format!("no such savepoint: {name}")))
+    }
 }
 
 fn no_transaction() -> MqdbError {
@@ -66,12 +91,25 @@ impl DocumentStore {
         session: u64,
         alive: Option<&Arc<()>>,
     ) -> Result<(), MqdbError> {
-        self.begin_with(
-            session,
-            alive,
-            self.documents.clone(),
-            self.content_hashes.clone(),
-        )
+        self.begin_with(session, alive, self.save_documents())
+    }
+
+    fn save_documents(&self) -> SavedDocuments {
+        SavedDocuments {
+            documents: self.documents.clone(),
+            content_hashes: self.content_hashes.clone(),
+        }
+    }
+
+    /// Puts `saved` back and returns the source files that write-back changed since.
+    fn restore_documents(&mut self, saved: SavedDocuments) -> Vec<String> {
+        let unrevertable_paths = diff_written_paths(&saved.documents, &self.documents);
+
+        self.documents = saved.documents;
+        self.doc_indexes = vec![None; self.documents.len()];
+        self.content_hashes = saved.content_hashes;
+
+        unrevertable_paths
     }
 
     pub(crate) fn begin_table_transaction(
@@ -79,15 +117,18 @@ impl DocumentStore {
         session: u64,
         alive: Option<&Arc<()>>,
     ) -> Result<(), MqdbError> {
-        self.begin_with(session, alive, Vec::new(), FxHashMap::default())
+        let nothing = SavedDocuments {
+            documents: Vec::new(),
+            content_hashes: FxHashMap::default(),
+        };
+        self.begin_with(session, alive, nothing)
     }
 
     fn begin_with(
         &self,
         session: u64,
         alive: Option<&Arc<()>>,
-        documents: Vec<Arc<Document>>,
-        content_hashes: FxHashMap<DocumentId, u64>,
+        documents: SavedDocuments,
     ) -> Result<(), MqdbError> {
         // Not while another session is between its check and its commit.
         let _catalog_guard = self.lock_catalog(session)?;
@@ -101,7 +142,7 @@ impl DocumentStore {
 
         *open = Some(Transaction {
             documents,
-            content_hashes,
+            savepoints: Vec::new(),
             catalog: self.committed(),
             owner: session,
             owner_alive: alive.map(Arc::downgrade),
@@ -153,12 +194,72 @@ impl DocumentStore {
     /// Returns the source files that write-back already changed.
     pub(crate) fn rollback_transaction(&mut self, session: u64) -> Result<Vec<String>, MqdbError> {
         let tx = self.take_transaction_of(session)?;
-        let unrevertable_paths = diff_written_paths(&tx.documents, &self.documents);
+        Ok(self.restore_documents(tx.documents))
+    }
 
-        self.documents = tx.documents;
-        self.doc_indexes = vec![None; self.documents.len()];
-        self.content_hashes = tx.content_hashes;
+    /// Runs `f` on the transaction of `session`, which must have one open.
+    fn in_transaction<T>(
+        &self,
+        session: u64,
+        f: impl FnOnce(&mut Transaction) -> Result<T, MqdbError>,
+    ) -> Result<T, MqdbError> {
+        match self.transaction.lock().unwrap().as_mut() {
+            Some(tx) if tx.owner == session => f(tx),
+            _ => Err(no_transaction()),
+        }
+    }
 
-        Ok(unrevertable_paths)
+    /// A name used before hides the earlier savepoint until this one is released.
+    pub(crate) fn add_savepoint(&self, session: u64, name: &str) -> Result<(), MqdbError> {
+        self.in_transaction(session, |tx| {
+            tx.savepoints.push(Savepoint {
+                name: name.into(),
+                documents: self.save_documents(),
+                catalog: Arc::clone(&tx.catalog),
+                flush_pending: tx.flush_pending,
+            });
+            Ok(())
+        })
+    }
+
+    /// Forgets the savepoint and those after it, keeping their changes.
+    pub(crate) fn release_savepoint(&self, session: u64, name: &str) -> Result<(), MqdbError> {
+        self.in_transaction(session, |tx| {
+            let at = tx.savepoint(name)?;
+            tx.savepoints.truncate(at);
+            Ok(())
+        })
+    }
+
+    /// Undoes tables, views and vector indexes back to the savepoint, which stays.
+    /// Returns the documents to put back.
+    fn roll_back_catalog_to(&self, session: u64, name: &str) -> Result<SavedDocuments, MqdbError> {
+        self.in_transaction(session, |tx| {
+            let at = tx.savepoint(name)?;
+            tx.savepoints.truncate(at + 1);
+
+            let saved = &tx.savepoints[at];
+            tx.catalog = Arc::clone(&saved.catalog);
+            tx.flush_pending = saved.flush_pending;
+
+            Ok(SavedDocuments {
+                documents: saved.documents.documents.clone(),
+                content_hashes: saved.documents.content_hashes.clone(),
+            })
+        })
+    }
+
+    pub(crate) fn roll_back_tables_to(&self, session: u64, name: &str) -> Result<(), MqdbError> {
+        self.roll_back_catalog_to(session, name).map(|_| ())
+    }
+
+    /// Returns the source files that write-back already changed.
+    pub(crate) fn roll_back_to(
+        &mut self,
+        session: u64,
+        name: &str,
+    ) -> Result<Vec<String>, MqdbError> {
+        let saved = self.roll_back_catalog_to(session, name)?;
+        Ok(self.restore_documents(saved))
     }
 }

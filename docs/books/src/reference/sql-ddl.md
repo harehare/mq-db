@@ -60,6 +60,17 @@ Comparing two text columns compares them as text; declare numbers as `INTEGER` o
 
 `BEGIN`, `COMMIT` and `ROLLBACK` group statements in one session (the REPL, or one `execute_sql_mut` caller). Nothing a transaction changes is written to the store file until `COMMIT`, which publishes all of it at once. If the process exits or crashes before `COMMIT`, the store is left as it was at `BEGIN`; `ROLLBACK` does the same deliberately. A statement outside a transaction is committed on its own as soon as it finishes.
 
+`SAVEPOINT name` marks a point inside a transaction. `ROLLBACK TO name` undoes what came after it and keeps the transaction open and the savepoint in place, so it can be used again; `RELEASE name` forgets the savepoint and keeps the changes. Both also forget the savepoints set after `name`. A name used twice refers to the newest one. Names ignore case, and all three fail outside a transaction. As with `ROLLBACK`, [Markdown files already written](write-back.md) stay written.
+
+```sql
+BEGIN;
+INSERT INTO notes VALUES ('kept');
+SAVEPOINT before_import;
+INSERT INTO notes VALUES ('dropped');
+ROLLBACK TO before_import;
+COMMIT;
+```
+
 One session at a time can have a transaction open. This matters when a program shares one `DocumentStore` between several `SqlEngine`s, each of which is its own session:
 
 - **Changes by other sessions are refused** until the transaction ends, with `MqdbError::Busy` ("the store is busy"). Nothing was changed, so retry later. This covers SQL, `BEGIN`, and changes to documents; `vacuum` is refused too.

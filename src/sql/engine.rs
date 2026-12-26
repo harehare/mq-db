@@ -340,8 +340,24 @@ impl<'a> SqlEngine<'a> {
                 self.store.commit_transaction(self.session_id)?;
                 Ok(ok_result())
             }
+            Statement::Rollback {
+                savepoint: Some(name),
+                ..
+            } => {
+                self.store
+                    .roll_back_tables_to(self.session_id, &name.value)?;
+                Ok(ok_result())
+            }
             Statement::Rollback { .. } => {
                 self.store.rollback_transaction_tables_only(self.session_id)?;
+                Ok(ok_result())
+            }
+            Statement::Savepoint { name } => {
+                self.store.add_savepoint(self.session_id, &name.value)?;
+                Ok(ok_result())
+            }
+            Statement::ReleaseSavepoint { name } => {
+                self.store.release_savepoint(self.session_id, &name.value)?;
                 Ok(ok_result())
             }
             Statement::AttachDatabase {
@@ -361,7 +377,7 @@ impl<'a> SqlEngine<'a> {
                 Ok(ok_result())
             }
             _ => Err(MqdbError::SqlExec(
-                "unsupported statement; supported: SELECT, COPY ... TO, CREATE TABLE, INSERT INTO, UPDATE, DELETE, DROP TABLE, CREATE VIEW, DROP VIEW, CREATE INDEX ... USING hnsw, DROP INDEX, ATTACH DATABASE, DETACH, DESC, SHOW TABLES, SHOW INDEXES, EXPLAIN, BEGIN, COMMIT, ROLLBACK, PRAGMA integrity_check".into(),
+                "unsupported statement; supported: SELECT, COPY ... TO, CREATE TABLE, INSERT INTO, UPDATE, DELETE, DROP TABLE, CREATE VIEW, DROP VIEW, CREATE INDEX ... USING hnsw, DROP INDEX, ATTACH DATABASE, DETACH, DESC, SHOW TABLES, SHOW INDEXES, EXPLAIN, BEGIN, COMMIT, ROLLBACK, SAVEPOINT, RELEASE, PRAGMA integrity_check".into(),
             )),
         }
     }

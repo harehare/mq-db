@@ -75,10 +75,7 @@ impl Visitor for Checker {
                 reject(!statements.is_empty(), "BEGIN ... END blocks")
             }
             Statement::Commit { chain, .. } => reject(*chain, "COMMIT AND CHAIN"),
-            Statement::Rollback { chain, savepoint } => {
-                reject(*chain, "ROLLBACK AND CHAIN")?;
-                reject(savepoint.is_some(), "ROLLBACK TO SAVEPOINT")
-            }
+            Statement::Rollback { chain, .. } => reject(*chain, "ROLLBACK AND CHAIN"),
             Statement::Explain {
                 verbose,
                 query_plan,

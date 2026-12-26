@@ -598,3 +598,105 @@ fn reads_do_not_wait_for_a_write_to_the_file() {
         assert_eq!(read, Ok(true));
     });
 }
+
+#[test]
+fn rolling_back_to_a_savepoint_undoes_only_what_came_after_it() {
+    let (_dir, path) = empty_store_file();
+    let store = DocumentStore::open(&path).unwrap();
+    let engine = SqlEngine::new(&store).unwrap();
+    let run = |statements: &[&str]| {
+        for sql in statements {
+            engine.execute(sql).unwrap();
+        }
+    };
+    let rows = || column(&engine, "SELECT n FROM t ORDER BY n");
+    run(&["CREATE TABLE t (n INT, e TEXT)", "BEGIN"]);
+    run(&["INSERT INTO t VALUES (1, '[1,0]')", "SAVEPOINT a"]);
+    run(&["INSERT INTO t VALUES (2, '[0,1]')", "SAVEPOINT b"]);
+    run(&[
+        "CREATE VIEW v AS SELECT 1",
+        "CREATE INDEX i ON t USING hnsw (e)",
+    ]);
+    run(&["DELETE FROM t", "ROLLBACK TO SAVEPOINT B"]);
+    assert_eq!(rows(), ["1", "2"]);
+    assert!(engine.execute("SELECT * FROM v").is_err());
+    assert!(
+        store
+            .catalog_for(engine.session_id)
+            .vector_indexes
+            .is_empty()
+    );
+
+    // The savepoint stays, and those after it go.
+    run(&["DELETE FROM t", "ROLLBACK TO b", "ROLLBACK TO a"]);
+    assert_eq!(rows(), ["1"]);
+    let gone = engine.execute("ROLLBACK TO b").unwrap_err().to_string();
+    assert!(gone.contains("no such savepoint: b"), "{gone}");
+
+    run(&["INSERT INTO t VALUES (3, NULL)", "COMMIT"]);
+    drop(engine);
+    drop(store);
+
+    let store = DocumentStore::open(&path).unwrap();
+    let engine = SqlEngine::new(&store).unwrap();
+    assert_eq!(column(&engine, "SELECT n FROM t ORDER BY n"), ["1", "3"]);
+}
+
+#[test]
+fn releasing_a_savepoint_keeps_the_changes_and_shows_a_hidden_one_again() {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    let run = |statements: &[&str]| {
+        for sql in statements {
+            engine.execute(sql).unwrap();
+        }
+    };
+    let rows = || column(&engine, "SELECT n FROM t ORDER BY n");
+    run(&["CREATE TABLE t (n INT)", "BEGIN", "SAVEPOINT s"]);
+    run(&["INSERT INTO t VALUES (1)", "SAVEPOINT s"]);
+    run(&["INSERT INTO t VALUES (2)", "RELEASE SAVEPOINT s"]);
+    assert_eq!(rows(), ["1", "2"]);
+    run(&["ROLLBACK TO s"]);
+    assert_eq!(rows(), [""; 0]);
+    run(&["RELEASE s"]);
+    assert!(engine.execute("RELEASE s").is_err());
+    run(&["COMMIT"]);
+}
+
+#[rstest::rstest]
+#[case("SAVEPOINT s")]
+#[case("ROLLBACK TO s")]
+#[case("RELEASE s")]
+fn savepoints_need_the_sessions_own_transaction(#[case] sql: &str) {
+    let store = DocumentStore::new();
+    let owner = SqlEngine::new(&store).unwrap();
+    let other = SqlEngine::new(&store).unwrap();
+    assert!(owner.execute(sql).is_err());
+
+    owner.execute("BEGIN").unwrap();
+    owner.execute("SAVEPOINT s").unwrap();
+    assert!(other.execute(sql).is_err());
+    owner.execute(sql).unwrap();
+}
+
+#[test]
+fn rolling_back_to_a_savepoint_puts_documents_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.md");
+    std::fs::write(&file, "# A\n\none\n").unwrap();
+    let mut store = DocumentStore::new();
+    store.reindex_paths(&[file], false).unwrap();
+    let mut run = |sql: &str| store.execute_sql_mut(sql).unwrap();
+    let set = |s: &str| format!("UPDATE blocks SET content = '{s}' WHERE block_type = 'paragraph'");
+    let read = "SELECT content FROM blocks WHERE block_type = 'paragraph'";
+
+    run("BEGIN");
+    run(&set("two"));
+    run("SAVEPOINT s");
+    run(&set("three"));
+    let note = run("ROLLBACK TO s").text_rows()[0][0].clone();
+    assert!(note.contains("a.md"), "{note}");
+    assert_eq!(run(read).text_rows()[0][0], "two");
+    run("ROLLBACK");
+    assert_eq!(run(read).text_rows()[0][0], "one");
+}
