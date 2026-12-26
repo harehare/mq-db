@@ -459,6 +459,12 @@ impl DocumentStore {
         Self::from_storage(storage, path.as_ref())
     }
 
+    /// [`open`](Self::open) for the base of a branch being merged or reverted,
+    /// which may still be v9.
+    pub(crate) fn open_merge_base(path: &Path) -> Result<Self, MqdbError> {
+        Self::from_storage(Storage::open_merge_base(path)?, path)
+    }
+
     /// Opens a v9 store and goes on writing it as v9 did, for tests of migration.
     #[doc(hidden)]
     pub fn open_as_v9(path: impl AsRef<Path>) -> Result<Self, MqdbError> {

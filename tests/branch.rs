@@ -875,3 +875,98 @@ fn a_v9_branch_can_still_be_reset() {
     Storage::reset_branch_to_base(&br).unwrap();
     assert_eq!(texts(&br), texts(&db));
 }
+
+#[test]
+fn a_v9_branch_merges_onto_a_base_that_moved_on() {
+    let (_dir, db, br) = v9_branch();
+    DocumentStore::open_as_v9(&db)
+        .unwrap()
+        .upsert_document(Path::new("main.md"), "# Main\n")
+        .unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_mq-db"))
+        .args(["branch", "merge"])
+        .arg(&br)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(texts(&db), ["base.md:2", "branch.md:1", "main.md:1"]);
+    assert_eq!(DocumentStore::file_version(&db).unwrap(), 9);
+    assert!(
+        backup::check(&br)
+            .problems
+            .iter()
+            .all(|p| p.contains("older"))
+    );
+
+    DocumentStore::revert_branch(&br).unwrap();
+    assert_eq!(texts(&db), ["base.md:2", "main.md:1"]);
+}
+
+#[test]
+fn merging_into_a_logged_v9_base_is_logged() {
+    for diverged in [false, true] {
+        let (dir, db, br) = v9_branch();
+        let mut storage = Storage::open(&db).unwrap();
+        // v9 builds enabled the log this way; this build only continues it.
+        storage.enable_wal_as_v9().unwrap();
+        drop(storage);
+        let snapshot = dir.path().join("snapshot.mq-db");
+        std::fs::copy(&db, &snapshot).unwrap();
+
+        if diverged {
+            DocumentStore::merge_branch(&br).unwrap();
+        } else {
+            Storage::fast_forward_branch(&br).unwrap();
+        }
+
+        // Replaying the log onto the copy from before the merge brings it back.
+        std::fs::copy(mq_db::wal::path_for(&db), mq_db::wal::path_for(&snapshot)).unwrap();
+        DocumentStore::migrate_replaying_legacy_log(&snapshot).unwrap();
+        assert_eq!(texts(&snapshot), ["base.md:2", "branch.md:1"], "{diverged}");
+    }
+}
+
+#[test]
+fn a_v9_base_whose_log_does_not_continue_it_is_left_alone() {
+    let (_dir, db, br) = v9_branch();
+    let mut storage = Storage::open(&db).unwrap();
+    storage.enable_wal_as_v9().unwrap();
+    drop(storage);
+    // An unlogged commit puts the file ahead of its log.
+    DocumentStore::open_as_v9(&db)
+        .unwrap()
+        .upsert_document(Path::new("main.md"), "# Main\n")
+        .unwrap();
+    let before = std::fs::read(&db).unwrap();
+
+    let err = DocumentStore::merge_branch(&br).unwrap_err().to_string();
+    assert!(err.contains("Nothing was merged"), "{err}");
+    assert_eq!(std::fs::read(&db).unwrap(), before);
+}
+
+#[test]
+fn the_backup_of_a_migrated_branch_outlives_its_old_base() {
+    let (_dir, db, br) = v9_branch();
+    for store in [&br, &db] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_mq-db"))
+            .args(["--yes", "list", "-d"])
+            .arg(store)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let backup = PathBuf::from(format!("{}.v9.bak", br.display()));
+    assert_eq!(DocumentStore::file_version(&backup).unwrap(), 9);
+    assert!(Storage::branch_base(&backup).unwrap().is_none());
+    assert_eq!(texts(&backup), ["base.md:2", "branch.md:1"]);
+}

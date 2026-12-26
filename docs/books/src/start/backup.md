@@ -69,4 +69,6 @@ Restore picks the base backup that reaches furthest without passing the target, 
 
 Commands that open a store written in an older file format offer to migrate it when run on a terminal. `--yes` migrates without asking (the original is kept as `<db>.v<N>.bak`); `--no-migrate` never migrates and never asks. Neither is needed for read-only use: the older formats stay readable.
 
+Migrating a [branch](cli.md#branch) makes it standalone, so its backup is standalone too: it holds the pages shared with the base and stays readable after the base is migrated, but it cannot be merged. Merge first to keep that option. A v9 base can still take a merge before it is migrated; if it has a write-ahead log that does not provably continue the store, the merge is refused and nothing changes.
+
 A crash can leave a commit only in the write-ahead log, and migration applies it first. If only the log's header ties it to the store, which cannot tell a replaced store with the same table layout apart, migration stops and leaves both files as they were. Rerun with `--replay-legacy-wal` if the log belongs to this store, or move the log aside to discard it.

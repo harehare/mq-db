@@ -110,7 +110,7 @@ impl DocumentStore {
         let branch = branch.as_ref();
         let base_path = Storage::branch_fork_state(branch)?.0;
         // The base first: it stays locked until the result is published.
-        let mut base = DocumentStore::open(&base_path)?;
+        let mut base = DocumentStore::open_merge_base(&base_path)?;
         base.merge_from(branch)
     }
 
@@ -251,7 +251,7 @@ impl DocumentStore {
     pub fn revert_branch(branch: impl AsRef<Path>) -> Result<RevertReport, MqdbError> {
         let branch = branch.as_ref();
         let base_path = Storage::branch_fork_state(branch)?.0;
-        let mut base = DocumentStore::open(&base_path)?;
+        let mut base = DocumentStore::open_merge_base(&base_path)?;
         base.revert_from(branch)
     }
 

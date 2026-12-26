@@ -1085,6 +1085,19 @@ impl PageFile {
         Ok(page_id)
     }
 
+    /// Copies the first `pages` pages to `out` as a file with no base.
+    pub(crate) fn write_standalone(&mut self, out: &Path, pages: u32) -> Result<(), MqdbError> {
+        let mut copy = Self::create(out)?;
+
+        for id in 1..pages {
+            let page = self.read_page(PageId::new(id))?;
+            copy.append_page(&page)?;
+        }
+
+        copy.set_version(self.version)?;
+        copy.sync_all()
+    }
+
     /// Declares the file to be in `version`, for writing fixtures in an older format.
     pub(crate) fn set_version(&mut self, version: FormatVersion) -> Result<(), MqdbError> {
         // A branch's header must keep the page count it was created with.

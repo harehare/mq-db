@@ -817,17 +817,7 @@ fn recover_wal(
     let db = newest_superblock(page_file);
     let db_generation = db.as_ref().map_or(Generation::ZERO, |(g, _, _)| *g);
 
-    let in_step = match (&last, &db) {
-        (None, _) => {
-            header.base_generation == db_generation
-                && header.base_digest == file_fingerprint(page_file)
-        }
-        (Some(c), Some((g, slot, image))) if c.generation == *g => {
-            commit_matches_file(c, *slot, image, page_file)
-        }
-        _ => false,
-    };
-    if in_step {
+    if log_in_step(header, &last, &db, page_file) {
         return Ok(Some(wal::Writer::open(&wal_path)?));
     }
 
@@ -844,6 +834,27 @@ fn recover_wal(
         },
     )?;
     Ok(Some(wal::Writer::open(&wal_path)?))
+}
+
+/// Whether the log ends at the file's newest commit.
+fn log_in_step(
+    header: crate::wal::Header,
+    last: &Option<crate::wal::Commit>,
+    db: &Option<(Generation, Slot, Box<[u8; page::PAGE_SIZE]>)>,
+    page_file: &mut PageFile,
+) -> bool {
+    let db_generation = db.as_ref().map_or(Generation::ZERO, |(g, _, _)| *g);
+
+    match (last, db) {
+        (None, _) => {
+            header.base_generation == db_generation
+                && header.base_digest == file_fingerprint(page_file)
+        }
+        (Some(c), Some((g, slot, image))) if c.generation == *g => {
+            commit_matches_file(c, *slot, image, page_file)
+        }
+        _ => false,
+    }
 }
 
 /// The committed state a store file is in right now.
@@ -1129,6 +1140,13 @@ impl Storage {
         Self::create_branch_of(base, path, FormatVersion::CURRENT)
     }
 
+    /// [`Self::enable_wal`] as a v9 build did, for tests of merging into one.
+    #[doc(hidden)]
+    pub fn enable_wal_as_v9(&mut self) -> Result<(), MqdbError> {
+        self.write_as_v9()?;
+        self.enable_wal().map(drop)
+    }
+
     /// [`Self::create_branch`] off a v9 base, for tests of reading and migrating it.
     #[doc(hidden)]
     pub fn create_branch_as_v9(base: &Path, path: &Path) -> Result<(), MqdbError> {
@@ -1344,6 +1362,74 @@ impl Storage {
         result
     }
 
+    /// Opens the base of a branch to merge into it. A v9 base cannot be
+    /// migrated while the branch reads it, so it is written as v9.
+    pub(crate) fn open_merge_base(path: &Path) -> Result<Self, MqdbError> {
+        let mut storage = Self::open(path)?;
+        if storage.page_file.version == FormatVersion::V9 {
+            storage.write_as_v9()?;
+            storage.continue_v9_wal()?;
+        }
+        Ok(storage)
+    }
+
+    /// Attaches the log of a v9 store, which [`Self::open`] leaves alone. Fails
+    /// rather than rotating it if it cannot be shown to continue this file.
+    fn continue_v9_wal(&mut self) -> Result<(), MqdbError> {
+        let wal_path = crate::wal::path_for(&self.path);
+        if !wal_path.exists() {
+            return Ok(());
+        }
+
+        let header = crate::wal::read_header(&wal_path)?;
+        let last = crate::wal::repair(&wal_path)?;
+        let db = newest_superblock(&mut self.page_file);
+        let redo = redo_pending_commit(&wal_path, header, &last, &db, &mut self.page_file, false)?;
+        let db = newest_superblock(&mut self.page_file);
+
+        if redo == Redo::Ambiguous || !log_in_step(header, &last, &db, &mut self.page_file) {
+            return Err(invalid_data(format!(
+                "the write-ahead log {} does not provably continue {}, so the merge could not be \
+                 logged. Nothing was merged; move the log aside to merge without it",
+                wal_path.display(),
+                self.path.display()
+            )));
+        }
+
+        let (newest, ..) = newest_commit(&mut self.page_file)
+            .ok_or_else(|| invalid_data("no valid superblock found"))?;
+        self.catalog_root = newest.catalog_root;
+        self.generation = newest.generation;
+        self.page_file
+            .attach_wal(crate::wal::Writer::open(&wal_path)?);
+        Ok(())
+    }
+
+    /// Writes the branch at `branch`, along with the pages it reads from its
+    /// base, to the new file `out` as a standalone store of the same format.
+    pub fn export_branch(branch: &Path, out: &Path) -> Result<(), MqdbError> {
+        let mut from = Self::open(branch)?;
+        if from.page_file.branch_record().is_none() {
+            return Err(invalid_data(format!(
+                "{} is not a branch",
+                branch.display()
+            )));
+        }
+
+        let (_, slot, image) = newest_superblock(&mut from.page_file)
+            .ok_or_else(|| invalid_data("no valid superblock found"))?;
+        let pages = Superblock::decode(slot, &image, u32::MAX)
+            .ok_or_else(|| invalid_data("no valid superblock found"))?
+            .committed_pages;
+        // Fails if `out` exists, and keeps the branch's permissions.
+        crate::fsio::create_like(out, branch)?;
+        let written = from.page_file.write_standalone(out, pages);
+        if written.is_err() {
+            let _ = crate::fsio::remove_file(out);
+        }
+        written
+    }
+
     /// Publishes the branch at `branch`'s commits on its base when the base
     /// has not committed since the fork: the branch's pages are copied onto
     /// the end of the base unchanged, then one superblock makes them live.
@@ -1365,7 +1451,7 @@ impl Storage {
         if own_end == record.pages {
             return Err(invalid_data("the branch has no commits to merge"));
         }
-        let mut into = Self::open(&record.base)?;
+        let mut into = Self::open_merge_base(&record.base)?;
         let (_, slot, image) = newest_superblock(&mut into.page_file)
             .ok_or_else(|| invalid_data("no valid superblock found"))?;
         let base_end = Superblock::decode(slot, &image, u32::MAX)
@@ -1610,8 +1696,8 @@ impl Storage {
         replacement.rotate_wal()
     }
 
-    /// Writes documents the way format v9 did from here on, so that tests can
-    /// make stores for this build to read and migrate.
+    /// Writes documents the way format v9 did from here on, to merge into a v9
+    /// base and to make v9 stores for tests.
     pub(crate) fn write_as_v9(&mut self) -> Result<(), MqdbError> {
         self.writes_v9 = true;
         self.page_file.set_version(FormatVersion::V9)
