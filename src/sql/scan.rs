@@ -635,7 +635,7 @@ impl<'a> SqlEngine<'a> {
                 };
                 let columns = qualified_columns(prefix, &state.columns);
 
-                for row_vals in &state.rows {
+                for row_vals in state.rows.iter() {
                     let row = Row {
                         columns: Arc::clone(&columns),
                         values: row_values(row_vals, &state.types),

@@ -16,7 +16,7 @@ use rustc_hash::FxHashMap;
 #[derive(Clone)]
 pub(crate) struct CustomTableState {
     pub columns: Vec<String>,
-    pub rows: Vec<Vec<crate::storage::codec::Cell>>,
+    pub rows: Rows,
     pub first_row_page: Option<PageId>,
     pub last_row_page: Option<PageId>,
     pub segments: Vec<crate::storage::RowSegment>,
@@ -105,6 +105,7 @@ use crate::{
         catalog::{CatalogData, CatalogEntry, CatalogRef, CustomTableEntry, ViewEntry},
         codec::{decode_zone_map, encode_zone_map},
         page::{FILE_VERSION, PAGE_SIZE, PageId},
+        rows::Rows,
     },
 };
 
@@ -408,7 +409,7 @@ impl DocumentStore {
                 columns,
                 rows: rows
                     .into_iter()
-                    .map(|r| r.into_iter().map(Some).collect())
+                    .map(|r| r.into_iter().map(Some).collect::<Vec<_>>())
                     .collect(),
                 first_row_page: None,
                 last_row_page: None,

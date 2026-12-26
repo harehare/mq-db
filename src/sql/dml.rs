@@ -13,6 +13,7 @@ use super::value::{Row, Value};
 use crate::MqdbError;
 use crate::storage::RowSegment;
 use crate::storage::catalog::ColumnType;
+use crate::storage::rows::Rows;
 use crate::store::CustomTableState;
 use sqlparser::ast::{
     Assignment, AssignmentTarget, Delete, Expr, FromTable, TableFactor, TableWithJoins, Update,
@@ -159,7 +160,7 @@ impl SqlEngine<'_> {
         };
 
         let mut hits = Vec::new();
-        let mut new_rows = Vec::with_capacity(old_rows.len());
+        let mut new_rows = Rows::default();
         let mut fates = vec![Fate::Same; old_rows.len()];
 
         let columns = qualified_columns(prefix, &columns);
@@ -190,17 +191,17 @@ impl SqlEngine<'_> {
                 (None, None) => true,
             };
             if !hit {
-                new_rows.push(cells.clone());
+                new_rows.push(Arc::clone(cells));
                 continue;
             }
 
-            let mut updated = cells.clone();
+            let mut updated = Vec::clone(cells);
 
             if !edit(&row, &mut updated) {
                 fates[i] = Fate::Deleted;
                 hits.push(updated);
             } else {
-                if updated != *cells {
+                if updated != **cells {
                     fates[i] = Fate::Changed;
                 }
 
@@ -224,7 +225,7 @@ impl SqlEngine<'_> {
     pub(super) fn replace_rows(
         &self,
         table: &str,
-        new_rows: Vec<Vec<Cell>>,
+        new_rows: Rows,
         new_segments: Vec<RowSegment>,
     ) -> Result<(), MqdbError> {
         let (previous, indexes) = {
@@ -327,9 +328,9 @@ pub(super) fn resolve_assignments(
 pub(super) fn check_constraints(
     table: &str,
     state: &CustomTableState,
-    rows: &[Vec<Cell>],
+    rows: &Rows,
 ) -> Result<(), MqdbError> {
-    for row in rows {
+    for row in rows.iter() {
         if limits::stop() {
             limits::check()?;
         }
@@ -347,7 +348,7 @@ pub(super) fn check_constraints(
     for group in &state.unique {
         let mut seen = std::collections::HashSet::new();
 
-        for row in rows {
+        for row in rows.iter() {
             if limits::stop() {
                 limits::check()?;
             }

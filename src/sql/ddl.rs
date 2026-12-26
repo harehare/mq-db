@@ -14,6 +14,7 @@ use super::wildcard::Wildcard;
 use crate::MqdbError;
 use crate::storage::RowSegment;
 use crate::storage::catalog::ColumnType;
+use crate::storage::rows::Rows;
 use crate::store::CustomTableState;
 use sqlparser::ast::{
     ColumnDef, ColumnOption, CreateTable, CreateView, Expr, IndexColumn, Insert, ObjectName, Query,
@@ -408,7 +409,7 @@ impl<'a> SqlEngine<'a> {
             let previous = self.store.custom_tables.write().unwrap().insert(
                 table_name.clone(),
                 CustomTableState {
-                    rows,
+                    rows: rows.into(),
                     columns: result.columns,
                     first_row_page: None,
                     last_row_page: None,
@@ -474,7 +475,7 @@ impl<'a> SqlEngine<'a> {
             table_name.clone(),
             CustomTableState {
                 columns,
-                rows: vec![],
+                rows: Rows::default(),
                 first_row_page: None,
                 last_row_page: None,
                 segments: vec![],
@@ -816,7 +817,7 @@ impl<'a> SqlEngine<'a> {
                 };
                 let mut seen = std::collections::HashSet::with_capacity(state.rows.len());
 
-                for row in &state.rows {
+                for row in state.rows.iter() {
                     if limits::stop() {
                         limits::check()?;
                     }
@@ -903,7 +904,9 @@ impl<'a> SqlEngine<'a> {
             return self.replace_rows(table_name, merged.rows, segments);
         }
 
-        let new_rows = &merged.rows[old_len..];
+        let new_rows: Vec<Vec<Cell>> = (old_len..merged.rows.len())
+            .map(|i| Vec::clone(&merged.rows[i]))
+            .collect();
         {
             let mut guard = self.store.custom_tables.write().unwrap();
             let state = guard
@@ -911,9 +914,9 @@ impl<'a> SqlEngine<'a> {
                 .ok_or_else(|| MqdbError::SqlExec(format!("unknown table: {table_name}")))?;
             check_constraints(table_name, state, &merged.rows)?;
             limits::commit_point()?;
-            state.rows.extend_from_slice(new_rows);
+            state.rows.extend(new_rows.iter().cloned());
         }
-        self.persist_appended(table_name, old_len, new_rows)
+        self.persist_appended(table_name, old_len, &new_rows)
     }
 
     pub(super) fn exec_drop_tables(

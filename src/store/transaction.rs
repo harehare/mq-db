@@ -328,7 +328,7 @@ impl DocumentStore {
 
         if let Some(state) = guard.get_mut(table_name) {
             let new_len = state.rows.len().saturating_sub(count);
-            state.rows.truncate(new_len);
+            state.rows = state.rows.iter().take(new_len).cloned().collect();
             crate::storage::RowSegment::truncate(&mut state.segments, new_len);
         }
     }

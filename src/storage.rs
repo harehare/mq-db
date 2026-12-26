@@ -4,10 +4,12 @@ pub(crate) mod integrity;
 pub mod page;
 mod read_ahead;
 pub mod record;
+pub(crate) mod rows;
 #[cfg(test)]
 pub(crate) mod testutil;
 pub(crate) mod wire;
 
+use self::rows::Rows;
 use crate::{
     block::Block,
     document::Document,
@@ -2092,7 +2094,7 @@ impl Storage {
     /// directory page (`None` if empty) and the segments.
     pub(crate) fn write_table_segments(
         &mut self,
-        rows: &[Vec<Cell>],
+        rows: &Rows,
         old: &[RowSegment],
     ) -> Result<(Option<PageId>, Vec<RowSegment>), MqdbError> {
         if rows.is_empty() {
@@ -2115,7 +2117,7 @@ impl Storage {
                 run_start.get_or_insert(pos);
             } else {
                 if let Some(start) = run_start.take() {
-                    self.write_segment_run(&rows[start..pos], &mut out)?;
+                    self.write_segment_run(rows, start..pos, &mut out)?;
                 }
 
                 out.push(*seg);
@@ -2136,7 +2138,7 @@ impl Storage {
         }
 
         if let Some(start) = run_start {
-            self.write_segment_run(&rows[start..], &mut out)?;
+            self.write_segment_run(rows, start..rows.len(), &mut out)?;
         }
 
         let mut dir = Vec::with_capacity(out.len() * 8);
@@ -2150,25 +2152,26 @@ impl Storage {
         Ok((Some(dir_first), out))
     }
 
-    /// Cut `rows` into segments of about `SEGMENT_TARGET_BYTES` and write each.
+    /// Cut `range` of `rows` into segments of about `SEGMENT_TARGET_BYTES` and write each.
     fn write_segment_run(
         &mut self,
-        rows: &[Vec<Cell>],
+        rows: &Rows,
+        range: std::ops::Range<usize>,
         out: &mut Vec<RowSegment>,
     ) -> Result<(), MqdbError> {
-        let mut start = 0usize;
+        let mut start = range.start;
         let mut bytes = 0usize;
 
-        for (i, row) in rows.iter().enumerate() {
-            bytes += row
+        for i in range.clone() {
+            bytes += rows[i]
                 .iter()
                 .map(|c| c.as_ref().map_or(0, String::len) + 4)
                 .sum::<usize>();
             let count = i + 1 - start;
 
-            if bytes >= SEGMENT_TARGET_BYTES || count >= MAX_SEGMENT_ROWS || i + 1 == rows.len() {
+            if bytes >= SEGMENT_TARGET_BYTES || count >= MAX_SEGMENT_ROWS || i + 1 == range.end {
                 let (first, _) = self.write_len_prefixed_chain(
-                    &encode_table_rows(&rows[start..=i]),
+                    &encode_table_rows((start..=i).map(|i| rows[i].as_slice())),
                     PageType::TableData,
                 )?;
                 out.push(RowSegment {

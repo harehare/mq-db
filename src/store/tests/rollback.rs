@@ -53,7 +53,7 @@ fn failed_append_publish_restores_page_pointers() {
     let reopened = DocumentStore::open(&db_path).unwrap();
     assert_eq!(
         reopened.custom_tables.read().unwrap()["t"].rows,
-        vec![vec![Some("a".to_string())], vec![Some("b".to_string())]]
+        [[Some("a".to_string())], [Some("b".to_string())]]
     );
 }
 
@@ -68,7 +68,8 @@ fn rollback_appended_rows_truncates_the_tail() {
                 vec![Some("a".to_string())],
                 vec![Some("b".to_string())],
                 vec![Some("c".to_string())],
-            ],
+            ]
+            .into(),
             first_row_page: None,
             last_row_page: None,
             segments: vec![],
@@ -81,7 +82,7 @@ fn rollback_appended_rows_truncates_the_tail() {
     store.rollback_appended_rows("t", 2);
 
     let rows = store.custom_tables.read().unwrap()["t"].rows.clone();
-    assert_eq!(rows, vec![vec![Some("a".to_string())]]);
+    assert_eq!(rows, [[Some("a".to_string())]]);
 }
 
 #[test]

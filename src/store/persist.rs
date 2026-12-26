@@ -526,7 +526,7 @@ impl DocumentStore {
                 ct.name,
                 CustomTableState {
                     columns: ct.columns,
-                    rows,
+                    rows: rows.into(),
                     first_row_page: ct.first_row_page,
                     last_row_page: ct.last_row_page,
                     segments,
@@ -636,7 +636,7 @@ impl DocumentStore {
                 ct.name,
                 CustomTableState {
                     columns: ct.columns,
-                    rows,
+                    rows: rows.into(),
                     first_row_page: ct.first_row_page,
                     last_row_page: ct.last_row_page,
                     segments,

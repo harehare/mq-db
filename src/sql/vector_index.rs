@@ -7,9 +7,10 @@ use super::engine::SqlEngine;
 use super::limits;
 use super::output::QueryOutput;
 use super::plan::{expr_int_val, expr_str_val};
-use super::rows::{Cell, row_values};
+use super::rows::row_values;
 use super::value::{Row, Value};
 use crate::MqdbError;
+use crate::storage::rows::Rows;
 use crate::vector::{HnswParams, normalized, parse_vector_text};
 use sqlparser::ast::{
     BinaryOperator, CreateIndex, Expr, FunctionArg, FunctionArgExpr, IndexType, ObjectName,
@@ -341,7 +342,7 @@ fn ident_value_of(id: &sqlparser::ast::Ident) -> String {
 
 /// Brute-force top-`k` by cosine similarity; rows whose value is not a
 /// vector of the query's length are skipped.
-fn exact_search(rows: &[Vec<Cell>], col: usize, query: &[f32], k: usize) -> Vec<(usize, f32)> {
+fn exact_search(rows: &Rows, col: usize, query: &[f32], k: usize) -> Vec<(usize, f32)> {
     let Some(q) = normalized(query) else {
         return Vec::new();
     };
