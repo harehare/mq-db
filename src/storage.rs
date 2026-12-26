@@ -778,7 +778,7 @@ pub(crate) fn recover_legacy_commit(path: &Path, replay_unproven: bool) -> Resul
     }
 
     let header = wal::read_header(&wal_path)?;
-    let last = wal::repair(&wal_path)?;
+    let last = wal::last_commit(&wal_path)?;
     let db = newest_superblock(&mut page_file);
     if redo_pending_commit(
         &wal_path,
@@ -795,6 +795,7 @@ pub(crate) fn recover_legacy_commit(path: &Path, replay_unproven: bool) -> Resul
             page_file.version
         )));
     }
+    wal::repair(&wal_path)?;
     Ok(())
 }
 
@@ -1382,7 +1383,7 @@ impl Storage {
         }
 
         let header = crate::wal::read_header(&wal_path)?;
-        let last = crate::wal::repair(&wal_path)?;
+        let last = crate::wal::last_commit(&wal_path)?;
         let db = newest_superblock(&mut self.page_file);
         let redo = redo_pending_commit(&wal_path, header, &last, &db, &mut self.page_file, false)?;
         let db = newest_superblock(&mut self.page_file);
@@ -1396,6 +1397,8 @@ impl Storage {
             )));
         }
 
+        // Only now that the log is known to be this file's may its tail be cut.
+        crate::wal::repair(&wal_path)?;
         let (newest, ..) = newest_commit(&mut self.page_file)
             .ok_or_else(|| invalid_data("no valid superblock found"))?;
         self.catalog_root = newest.catalog_root;

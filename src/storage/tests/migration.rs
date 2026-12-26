@@ -298,7 +298,10 @@ fn migrating_refuses_a_log_that_only_matches_by_catalog_shape(#[case] version: u
     build("sky").save(&path).unwrap();
     patch_version(&path, version);
     let wal = crate::wal::path_for(&path);
-    let log_before = std::fs::read(&wal).unwrap();
+    // An interrupted write leaves part of a record at the end of the log.
+    let mut log_before = std::fs::read(&wal).unwrap();
+    log_before.extend_from_slice(&[1, 0, 0]);
+    std::fs::write(&wal, &log_before).unwrap();
 
     let err = DocumentStore::migrate(&path).unwrap_err().to_string();
     assert!(err.contains("write-ahead log"), "{err}");

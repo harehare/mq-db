@@ -942,11 +942,17 @@ fn a_v9_base_whose_log_does_not_continue_it_is_left_alone() {
         .unwrap()
         .upsert_document(Path::new("main.md"), "# Main\n")
         .unwrap();
+    // An interrupted write leaves part of a record at the end of the log.
+    let wal = mq_db::wal::path_for(&db);
+    let mut log = std::fs::read(&wal).unwrap();
+    log.extend_from_slice(&[1, 0, 0]);
+    std::fs::write(&wal, &log).unwrap();
     let before = std::fs::read(&db).unwrap();
 
     let err = DocumentStore::merge_branch(&br).unwrap_err().to_string();
     assert!(err.contains("Nothing was merged"), "{err}");
     assert_eq!(std::fs::read(&db).unwrap(), before);
+    assert_eq!(std::fs::read(&wal).unwrap(), log);
 }
 
 #[test]
