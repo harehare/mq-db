@@ -129,7 +129,7 @@ impl DocumentStore {
         // Also rejects changes that append no page, deferred ones included.
         storage.check_commit_certain()?;
         let custom = persist_unsaved_table_rows(storage, &mut next.tables)?;
-        let vector = persist_unsaved_vector_indexes(storage, &mut next.vector_indexes)?;
+        let vector = persist_unsaved_vector_indexes(storage, next)?;
 
         if publish {
             storage.flush_catalog(&CatalogRef {

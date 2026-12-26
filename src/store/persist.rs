@@ -172,7 +172,7 @@ impl DocumentStore {
             let mut vector_entries = Vec::new();
             let mut vectors = Vec::new();
 
-            for (name, state) in &catalog.vector_indexes {
+            for (name, state) in catalog.current_vector_indexes() {
                 let index = self.load_vector_index(name, state)?;
                 let first_page = storage.write_index(&index.to_bytes())?;
 
@@ -182,7 +182,7 @@ impl DocumentStore {
                     table: state.table.clone(),
                     column: state.column.clone(),
                     first_page,
-                    table_rows: state.table_rows,
+                    table_rows: state.indexed_rows,
                 });
             }
 
@@ -350,11 +350,12 @@ impl DocumentStore {
                 }
             }
 
-            for (name, first_page) in &vectors {
-                if let Some(state) = catalog.vector_indexes.get_mut(name) {
-                    state.first_page = Some(*first_page);
-                }
-            }
+            // A stale index was not copied.
+            catalog.vector_indexes.retain(|name, state| {
+                let copied = vectors.iter().find(|(n, _)| n == name);
+                state.first_page = copied.map(|(_, page)| *page);
+                copied.is_some()
+            });
         });
 
         self.auto_vacuum.baseline_pages = pages_after;
@@ -533,6 +534,9 @@ impl DocumentStore {
             baseline_pages: storage.num_pages(),
             ..AutoVacuum::default()
         };
+        let vector_indexes =
+            states_from_entries(vector_index_entries, &custom_tables, storage.file_version());
+
         Ok(Self {
             documents,
             next_doc_id: max_doc_id.map_or(DocumentId::new(0), DocumentId::next),
@@ -546,7 +550,7 @@ impl DocumentStore {
             catalog: RwLock::new(Arc::new(Catalog {
                 tables: custom_tables,
                 views,
-                vector_indexes: states_from_entries(vector_index_entries),
+                vector_indexes,
             })),
             attached: RwLock::new(FxHashMap::default()),
             content_hashes: content_hashes.into_iter().collect(),
@@ -643,7 +647,8 @@ impl DocumentStore {
         let views: FxHashMap<String, String> =
             view_entries.into_iter().map(|v| (v.name, v.sql)).collect();
         // A read-only load drops the file handle, so read the indexes now.
-        let mut vector_states = states_from_entries(vector_index_entries);
+        let mut vector_states =
+            states_from_entries(vector_index_entries, &custom_tables, storage.file_version());
 
         for state in vector_states.values_mut() {
             let first_page = state

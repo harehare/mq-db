@@ -14,6 +14,7 @@ use rustc_hash::FxHashMap;
 /// and `segments` track the on-disk rows, so commits rewrite only what changed.
 /// `segments` that don't sum to `rows.len()` mean "rewrite everything".
 #[derive(Clone)]
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct CustomTableState {
     pub columns: Vec<String>,
     pub rows: Rows,

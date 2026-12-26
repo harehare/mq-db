@@ -269,23 +269,10 @@ impl SqlEngine<'_> {
                 ))
             })?;
 
-        let index = catalog
-            .find_vector_index(table, column)
-            .map(|name| {
-                self.store
-                    .load_vector_index(name, &catalog.vector_indexes[name])
-            })
-            .transpose()?;
-
-        let hits: Vec<(usize, f32)> = match index {
-            Some(index) if index.dim() == query.len() => index
-                .search(query, k, ef)
-                .into_iter()
-                .map(|(row, score)| (row as usize, score))
-                .filter(|(row, _)| *row < state.rows.len())
-                .collect(),
-            // A query of another length can never match this index.
-            Some(_) => Vec::new(),
+        let hits: Vec<(usize, f32)> = match catalog.find_vector_index(table, column) {
+            Some(name) => self
+                .store
+                .search_vector_index(&catalog, name, query, k, ef)?,
             None => exact_search(&state.rows, col, query, k),
         };
 
@@ -622,10 +609,14 @@ mod tests {
         e.execute("INSERT INTO emb VALUES ('new', '[0.9, 0.1, 0.9]'), ('bad', 'oops'), ('short', '[1,2]')")
             .unwrap();
         assert_eq!(indexes(&e)[0][4], "ready", "still current after an INSERT");
-        let idx = store.get_vector_index("emb_hnsw").unwrap().unwrap();
-        assert_eq!(idx.len(), 61, "only the valid vector was added");
+        let findable = || {
+            e.execute("SELECT id FROM vector_search('emb', 'v', '[0.9, 0.1, 0.9]', 100)")
+                .unwrap()
+                .text_rows()
+                .len()
+        };
+        assert_eq!(findable(), 61, "only the valid vector was added");
 
-        // The new row is found through the index.
         let hit = e
             .execute("SELECT id FROM vector_search('emb', 'v', '[0.9, 0.1, 0.9]', 1)")
             .unwrap();
@@ -634,10 +625,7 @@ mod tests {
         // And a later INSERT keeps extending it.
         e.execute("INSERT INTO emb VALUES ('newer', '[-0.5, 0.7, 0.2]')")
             .unwrap();
-        assert_eq!(
-            store.get_vector_index("emb_hnsw").unwrap().unwrap().len(),
-            62
-        );
+        assert_eq!(findable(), 62);
         let hit = e
             .execute("SELECT id FROM vector_search('emb', 'v', '[-0.5, 0.7, 0.2]', 1)")
             .unwrap();
@@ -707,15 +695,14 @@ mod tests {
             "the persisted index was loaded and used"
         );
 
-        // An INSERT extends it, and the extended index is what gets saved.
+        // An INSERT leaves it current, also after a reopen.
         e.execute("INSERT INTO emb VALUES ('z', '[1, 1, 1]')")
             .unwrap();
         drop(e);
         drop(s);
         let s = DocumentStore::open(&path).unwrap();
         let e = SqlEngine::new(&s).unwrap();
-        assert_eq!(indexes(&e)[0][4], "ready", "the extension was persisted");
-        assert_eq!(s.get_vector_index("emb_hnsw").unwrap().unwrap().len(), 81);
+        assert_eq!(indexes(&e)[0][4], "ready");
         let hit = e
             .execute("SELECT id FROM vector_search('emb', 'v', '[1, 1, 1]', 1)")
             .unwrap();

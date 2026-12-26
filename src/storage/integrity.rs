@@ -338,8 +338,8 @@ pub(crate) fn inspect(path: &Path) -> Result<Inspection, MqdbError> {
                     .push(format!("{name} refers to missing table {}", entry.table));
                 continue;
             };
-            if entry.table_rows == table.num_rows
-                && index.is_some_and(|i| i.keys().iter().any(|&k| k >= table.num_rows))
+            if entry.table_rows <= table.num_rows
+                && index.is_some_and(|i| i.keys().iter().any(|&k| k >= entry.table_rows))
             {
                 out.problems
                     .push(format!("{name} points past the rows of {}", entry.table));
