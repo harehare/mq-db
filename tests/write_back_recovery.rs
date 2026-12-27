@@ -275,6 +275,7 @@ fn a_store_renamed_in_a_moved_directory_puts_the_file_back() {
 }
 
 /// Copies only the store, whose note still leads to the journal of the original.
+#[cfg(unix)]
 fn copy_store(tmp: &Path, dir: &Path) -> PathBuf {
     let copy = tmp.join("copy.mq-db");
     std::fs::copy(dir.join("s.mq-db"), &copy).unwrap();
