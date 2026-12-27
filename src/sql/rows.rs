@@ -326,29 +326,37 @@ pub(super) const DOCUMENT_COLUMNS: [&str; 9] = [
 
 /// The [`DOCUMENT_COLUMNS`] of `doc`.
 pub(super) fn document_values(doc: &Document) -> Vec<Value> {
-    vec![
-        Value::Int(i64::from(doc.id.get())),
-        Value::str(
+    (0..DOCUMENT_COLUMNS.len())
+        .map(|at| document_value(doc, at))
+        .collect()
+}
+
+/// The value of one of [`DOCUMENT_COLUMNS`].
+pub(super) fn document_value(doc: &Document, at: usize) -> Value {
+    let zone_maps = &doc.zone_maps;
+
+    match DOCUMENT_COLUMNS[at] {
+        "id" => Value::Int(i64::from(doc.id.get())),
+        "path" => Value::str(
             doc.path
                 .as_ref()
                 .and_then(|p| p.to_str())
                 .unwrap_or("")
                 .to_string(),
         ),
-        Value::str(doc.zone_maps.title.clone().unwrap_or_default()),
-        Value::str(json_string_array(doc.zone_maps.tags.iter())),
-        Value::Int(doc.block_count as i64),
-        Value::Int(doc.zone_maps.max_heading_depth as i64),
-        Value::str(json_string_array_sorted(
-            doc.zone_maps.code_languages.iter(),
+        "title" => Value::str(zone_maps.title.clone().unwrap_or_default()),
+        "tags" => Value::str(json_string_array(zone_maps.tags.iter())),
+        "block_count" => Value::Int(doc.block_count as i64),
+        "max_heading_depth" => Value::Int(zone_maps.max_heading_depth as i64),
+        "code_languages" => Value::str(json_string_array_sorted(zone_maps.code_languages.iter())),
+        "frontmatter_keys" => {
+            Value::str(json_string_array_sorted(zone_maps.frontmatter_keys.iter()))
+        }
+        "properties" => Value::str(pairs_to_json(
+            zone_maps.frontmatter.iter().map(|(k, v)| (k, v)),
         )),
-        Value::str(json_string_array_sorted(
-            doc.zone_maps.frontmatter_keys.iter(),
-        )),
-        Value::str(pairs_to_json(
-            doc.zone_maps.frontmatter.iter().map(|(k, v)| (k, v)),
-        )),
-    ]
+        other => unreachable!("no such column of documents: {other}"),
+    }
 }
 
 /// The cell a table stores for `value`.

@@ -200,7 +200,7 @@ fn sole_table(select: &Select) -> Option<String> {
     }
 }
 
-fn int_expr(n: i64) -> Expr {
+pub(super) fn int_expr(n: i64) -> Expr {
     value_to_expr(&Value::Int(n))
 }
 

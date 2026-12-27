@@ -676,7 +676,7 @@ fn explain_for_builtin_links_and_documents() {
         got,
         vec![
             "d: d.title = 'B' (full scan)".to_string(),
-            "k: k.url = 'u2' (full scan)".to_string()
+            "k: k.url = 'u2' AND k.document_id IN (1) (full scan)".to_string()
         ]
     );
 }
@@ -941,26 +941,27 @@ fn explain_reports_pushed_on_conjuncts(#[case] sql: &str, #[case] expected: &[&s
     "SELECT * FROM {b} b LEFT JOIN {d} d ON d.id = b.document_id WHERE d.id = 1",
     &["b: b.document_id = 1 (full scan)"]
 )]
-// Not derived: non-integer columns, ranges, OR, constants only in an ON
+// Not derived for non-integer columns
 #[case(
     "SELECT * FROM l a JOIN r b ON a.id = b.id WHERE a.id = 2",
     &["a: a.id = 2 (full scan)"]
 )]
+// Any other filter on documents passes on the ids it leaves
 #[case(
     "SELECT * FROM {b} b JOIN {d} d ON d.id = b.document_id WHERE d.id > 0",
-    &["d: d.id > 0 (full scan)"]
+    &["b: b.document_id IN (1) (full scan)", "d: d.id > 0 (full scan)"]
 )]
 #[case(
     "SELECT * FROM {b} b JOIN {d} d ON d.id = b.document_id WHERE d.id = 0 OR d.id = 1",
-    &["d: d.id = 0 OR d.id = 1 (full scan)"]
+    &["b: b.document_id IN (0, 1) (full scan)", "d: d.id = 0 OR d.id = 1 (full scan)"]
 )]
 #[case(
     "SELECT * FROM {b} b JOIN {d} d ON d.id = b.document_id AND d.id = 1",
-    &["d: d.id = 1 (full scan)"]
+    &["b: b.document_id IN (1) (full scan)", "d: d.id = 1 (full scan)"]
 )]
 #[case(
     "SELECT * FROM {b} b JOIN {d} d ON d.id = b.document_id WHERE d.id = '1'",
-    &["d: d.id = '1' (full scan)"]
+    &["b: b.document_id IN (1) (full scan)", "d: d.id = '1' (full scan)"]
 )]
 fn explain_reports_propagated_constants(#[case] sql: &str, #[case] expected: &[&str]) {
     let store = fixture();
