@@ -509,7 +509,7 @@ fn commit_patches(store: &mut DocumentStore, patches: Vec<Patch>) -> Result<(), 
     for p in &patches {
         store.writable_path(&p.target, false)?;
 
-        if !changes.add(p.target.clone(), &p.original, &p.patched) {
+        if !changes.add(p.path.clone(), p.target.clone(), &p.original, &p.patched) {
             return Err(MqdbError::SqlExec(format!(
                 "several documents in this statement share the source file {}; edit them in separate statements",
                 p.target.display()

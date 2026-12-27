@@ -2,11 +2,13 @@
 //!
 //! It is written before the files and removed after the commit, so one found when
 //! opening a store means a crash in between. If the commit is missing, the files are
-//! put back. The journal names the store file it belongs to: one that arrives with a
-//! copied or downloaded store never writes to this machine's files.
+//! put back, and the journal stays until all of them are. It names the store file it
+//! belongs to: one that arrives with a copied or downloaded store never writes to this
+//! machine's files.
 
 use crate::error::MqdbError;
 use crate::source_changes::SourceChanges;
+use crate::sql::write_roots::link_count;
 use crate::storage::page::{Generation, PageId};
 use crate::{fsio, sql};
 use serde::{Deserialize, Serialize};
@@ -45,6 +47,9 @@ pub(crate) struct UndoJournal {
     before: CommitId,
     after: CommitId,
     files: Vec<SavedFile>,
+    /// Where it was read from; the files are relative to its directory.
+    #[serde(skip)]
+    path: PathBuf,
 }
 
 fn path_for(db: &Path) -> PathBuf {
@@ -102,17 +107,44 @@ impl UndoJournal {
             before,
             after,
             files,
+            path,
         };
-        let bytes = serde_json::to_vec(&journal)
-            .map_err(|e| MqdbError::Storage(format!("cannot write {}: {e}", path.display())))?;
-        write_new(&path, &bytes).inspect_err(|_| Self::remove(db))?;
+        let bytes = serde_json::to_vec(&journal).map_err(|e| {
+            MqdbError::Storage(format!("cannot write {}: {e}", journal.path.display()))
+        })?;
+        write_new(&journal.path, &bytes).inspect_err(|_| Self::remove(db))?;
         Ok(())
     }
 
-    /// The journal beside `db`, if there is a readable one.
-    pub(crate) fn read(db: &Path) -> Result<Option<Self>, MqdbError> {
+    /// The journal of `db`, if there is a readable one. If the store file has several
+    /// hard links, its journal may be beside `db` under the name of another link.
+    pub(crate) fn find(db: &Path, store: Option<&str>) -> Result<Option<Self>, MqdbError> {
         let path = path_for(db);
-        let bytes = match std::fs::read(&path) {
+
+        if let Some(journal) = Self::read(&path)? {
+            return Ok(Some(journal));
+        }
+
+        if link_count(db).is_none_or(|n| n < 2) {
+            return Ok(None);
+        }
+
+        for entry in std::fs::read_dir(directory_of(&path))? {
+            let other = entry?.path();
+
+            if other.extension().is_some_and(|e| e == "undo")
+                && let Some(journal) = Self::read(&other)?
+                && store == Some(&*journal.store)
+            {
+                return Ok(Some(journal));
+            }
+        }
+
+        Ok(None)
+    }
+
+    fn read(path: &Path) -> Result<Option<Self>, MqdbError> {
+        let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => {
@@ -124,7 +156,10 @@ impl UndoJournal {
         };
 
         match serde_json::from_slice::<Self>(&bytes) {
-            Ok(journal) if journal.version == VERSION => Ok(Some(journal)),
+            Ok(journal) if journal.version == VERSION => Ok(Some(Self {
+                path: path.to_path_buf(),
+                ..journal
+            })),
             _ => {
                 eprintln!("mq-db: ignoring {}: not a journal", path.display());
                 Ok(None)
@@ -137,29 +172,45 @@ impl UndoJournal {
         let _ = fsio::remove_file(&path_for(db));
     }
 
+    /// [`remove`](Self::remove) for a journal that was found.
+    pub(crate) fn discard(self) {
+        let _ = fsio::remove_file(&self.path);
+    }
+
     /// Whether the commit it was written for is the one the store is at.
     pub(crate) fn is_committed(&self, store: Option<&str>, now: CommitId) -> bool {
         store == Some(&*self.store) && now == self.after
     }
 
     /// Puts the files back if the store is still at the commit before. A file edited
-    /// since is left alone, and one that cannot be written is reported: indexing it
-    /// again brings the store in step.
-    pub(crate) fn undo(&self, db: &Path, store: Option<&str>, now: CommitId) {
+    /// since is left alone. Fails if any may still hold the text of the unfinished
+    /// commit; the journal is then needed to try again.
+    pub(crate) fn undo(&self, store: Option<&str>, now: CommitId) -> Result<(), MqdbError> {
         if store != Some(&*self.store) || now != self.before {
-            return;
+            return Ok(());
         }
 
-        let journal = path_for(db);
+        let dir = directory_of(&self.path);
+        let failed: Vec<String> = self
+            .files
+            .iter()
+            .filter_map(|file| {
+                let patched = |text: &[u8]| digest(text) == file.patched_sha256;
+                sql::source_file::put_back(&dir.join(&file.path), &file.original, patched)
+                    .err()
+                    .map(|e| e.to_string())
+            })
+            .collect();
 
-        for file in &self.files {
-            let target = directory_of(&journal).join(&file.path);
-            let replaced =
-                std::fs::read(&target).is_ok_and(|text| digest(&text) == file.patched_sha256);
-
-            if replaced && let Err(e) = sql::source_file::write_atomic(&target, &file.original) {
-                eprintln!("mq-db: could not undo an unfinished commit: {e}");
-            }
+        if failed.is_empty() {
+            return Ok(());
         }
+
+        Err(MqdbError::Storage(format!(
+            "cannot undo an unfinished commit: {}; make the files writable and try again, \
+             or delete {} to leave them as they are",
+            failed.join("; "),
+            self.path.display()
+        )))
     }
 }

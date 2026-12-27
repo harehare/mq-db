@@ -11,6 +11,7 @@ pub(crate) mod testutil;
 pub(crate) mod wire;
 
 use self::rows::Rows;
+use crate::sql::write_roots::link_count;
 use crate::undo_journal::{CommitId, UndoJournal};
 use crate::{
     block::Block,
@@ -1884,31 +1885,53 @@ impl Storage {
         CommitId::new(self.generation, self.catalog_root)
     }
 
+    /// Closes the store if some files could not be put back, so that no commit
+    /// follows before the journal is used.
     fn write_sources(&self, sources: &SourceChanges, after: CommitId) -> Result<(), MqdbError> {
         // Without an identity a journal could not be told from a copied one.
-        if let Some(store) = journal_identity(self.page_file.file()) {
+        let store = journal_identity(self.page_file.file());
+        let journaled = store.is_some();
+
+        if let Some(store) = store {
+            // Another name for the store would not lead to its journal.
+            if link_count(&self.path).is_some_and(|n| n > 1) {
+                return Err(MqdbError::Storage(format!(
+                    "cannot change Markdown files through {}: it has several hard links; \
+                     copy it to a file of its own first",
+                    self.path.display()
+                )));
+            }
+
             UndoJournal::write(&self.path, store, self.commit_id(), after, sources)?;
         }
 
-        sources
-            .write()
-            .inspect_err(|_| UndoJournal::remove(&self.path))
+        match sources.write() {
+            Ok(()) => Ok(()),
+            Err(failed) if journaled && !failed.restored => {
+                self.close();
+                Err(MqdbError::CommitUncertain(failed.error.to_string()))
+            }
+            Err(failed) => {
+                UndoJournal::remove(&self.path);
+                Err(failed.error)
+            }
+        }
     }
 
     fn finish_interrupted_commit(&mut self) -> Result<(), MqdbError> {
-        let Some(journal) = UndoJournal::read(&self.path)? else {
+        let store = journal_identity(self.page_file.file());
+        let Some(journal) = UndoJournal::find(&self.path, store.as_deref())? else {
             return Ok(());
         };
-        let store = journal_identity(self.page_file.file());
 
         if journal.is_committed(store.as_deref(), self.commit_id()) {
             // The journal may go only once the commit cannot be lost any more.
             self.settle_commit()?;
         } else {
-            journal.undo(&self.path, store.as_deref(), self.commit_id());
+            journal.undo(store.as_deref(), self.commit_id())?;
         }
 
-        UndoJournal::remove(&self.path);
+        journal.discard();
         Ok(())
     }
 

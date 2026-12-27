@@ -112,7 +112,7 @@ mod vector_index;
 mod wildcard;
 mod window;
 mod write_back;
-mod write_roots;
+pub(crate) mod write_roots;
 
 pub use analysis::statement_needs_blocks;
 pub use engine::SqlEngine;

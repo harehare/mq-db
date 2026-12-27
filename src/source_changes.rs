@@ -2,7 +2,7 @@
 
 use crate::sql::{limits, source_file};
 use crate::{DocumentStore, MqdbError};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -10,6 +10,25 @@ use std::sync::Arc;
 struct SourceChange {
     original: Arc<str>,
     patched: Arc<str>,
+    /// The paths of the documents edited, which led to the file at that time.
+    indexed: BTreeSet<PathBuf>,
+}
+
+/// Why [`SourceChanges::write`] failed.
+pub(crate) struct WriteError {
+    pub(crate) error: MqdbError,
+    /// Whether every file holds the text it had before.
+    pub(crate) restored: bool,
+}
+
+impl From<MqdbError> for WriteError {
+    /// A failure before the first file was replaced.
+    fn from(error: MqdbError) -> Self {
+        Self {
+            error,
+            restored: true,
+        }
+    }
 }
 
 /// New text by resolved path. A transaction keeps these until `COMMIT`.
@@ -25,11 +44,19 @@ impl SourceChanges {
         self.0.get(target).map(|c| &*c.patched)
     }
 
-    /// `false` if `target` is there already.
-    pub(crate) fn add(&mut self, target: PathBuf, original: &str, patched: &str) -> bool {
+    /// `target` is what `indexed`, the path of the document, leads to. `false` if
+    /// `target` is there already.
+    pub(crate) fn add(
+        &mut self,
+        indexed: PathBuf,
+        target: PathBuf,
+        original: &str,
+        patched: &str,
+    ) -> bool {
         let change = SourceChange {
             original: original.into(),
             patched: patched.into(),
+            indexed: BTreeSet::from([indexed]),
         };
         self.0.insert(target, change).is_none()
     }
@@ -39,7 +66,10 @@ impl SourceChanges {
         for (target, change) in later.0 {
             self.0
                 .entry(target)
-                .and_modify(|c| c.patched = Arc::clone(&change.patched))
+                .and_modify(|c| {
+                    c.patched = Arc::clone(&change.patched);
+                    c.indexed.extend(change.indexed.iter().cloned());
+                })
                 .or_insert(change);
         }
     }
@@ -67,6 +97,16 @@ impl SourceChanges {
 
     fn check_unchanged(&self) -> Result<(), MqdbError> {
         for (target, change) in &self.0 {
+            for path in &change.indexed {
+                if std::fs::canonicalize(path).ok().as_ref() != Some(target) {
+                    return Err(MqdbError::SqlExec(format!(
+                        "{} no longer leads to {}, whose text was edited; nothing was written",
+                        path.display(),
+                        target.display()
+                    )));
+                }
+            }
+
             if std::fs::read(target)? != change.original.as_bytes() {
                 return Err(MqdbError::SqlExec(format!(
                     "{} changed while it was being edited; nothing was written",
@@ -78,9 +118,9 @@ impl SourceChanges {
         Ok(())
     }
 
-    /// Replaces the files, all or none. Nothing is written if one of them no longer
-    /// holds the text its change was made from.
-    pub(crate) fn write(&self) -> Result<(), MqdbError> {
+    /// Replaces the files, all or none unless the error says otherwise. Nothing is
+    /// written if one of them no longer holds the text its change was made from.
+    pub(crate) fn write(&self) -> Result<(), WriteError> {
         self.check_unchanged()?;
 
         for (i, (target, change)) in self.0.iter().enumerate() {
@@ -94,22 +134,26 @@ impl SourceChanges {
         Ok(())
     }
 
-    fn restore(&self, count: usize, e: MqdbError) -> MqdbError {
+    fn restore(&self, count: usize, error: MqdbError) -> WriteError {
         let failed: Vec<String> = self
             .0
             .iter()
             .take(count)
             .filter_map(|(target, change)| {
-                source_file::write_atomic(target, &change.original)
+                let patched = |text: &[u8]| text == change.patched.as_bytes();
+                source_file::put_back(target, &change.original, patched)
                     .err()
                     .map(|e| e.to_string())
             })
             .collect();
 
         if failed.is_empty() {
-            e
-        } else {
-            MqdbError::SqlExec(format!("{e}; could not restore: {}", failed.join("; ")))
+            return error.into();
+        }
+
+        WriteError {
+            error: MqdbError::SqlExec(format!("{error}; could not restore: {}", failed.join("; "))),
+            restored: false,
         }
     }
 }

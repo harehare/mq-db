@@ -152,7 +152,7 @@ impl DocumentStore {
     ) -> Result<(), MqdbError> {
         let mut guard = self.storage.lock().unwrap();
         let Some(storage) = guard.as_mut() else {
-            return sources.write();
+            return sources.write().map_err(|e| e.error);
         };
 
         // Also rejects changes that append no page, deferred ones included.

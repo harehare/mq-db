@@ -75,13 +75,13 @@ impl DocumentStore {
 }
 
 #[cfg(unix)]
-fn link_count(path: &Path) -> Option<u64> {
+pub(crate) fn link_count(path: &Path) -> Option<u64> {
     use std::os::unix::fs::MetadataExt;
     Some(std::fs::metadata(path).ok()?.nlink())
 }
 
 #[cfg(windows)]
-fn link_count(path: &Path) -> Option<u64> {
+pub(crate) fn link_count(path: &Path) -> Option<u64> {
     // MetadataExt::number_of_links needs unstable windows_by_handle.
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
@@ -107,7 +107,7 @@ fn link_count(path: &Path) -> Option<u64> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn link_count(_path: &Path) -> Option<u64> {
+pub(crate) fn link_count(_path: &Path) -> Option<u64> {
     None
 }
 

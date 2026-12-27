@@ -68,3 +68,57 @@ fn a_journal_that_came_with_a_copied_store_changes_no_file() {
     assert_eq!(read(&copy), NEW);
     assert!(!copy.join("s.mq-db.undo").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn a_file_that_cannot_be_put_back_keeps_the_journal() {
+    use std::os::unix::fs::PermissionsExt;
+    let (tmp, dir) = interrupted();
+    // The store stays writable while the file is not.
+    let docs = tmp.path().join("docs");
+    std::fs::create_dir(&docs).unwrap();
+    std::fs::rename(dir.join("doc.md"), docs.join("doc.md")).unwrap();
+    std::os::unix::fs::symlink(docs.join("doc.md"), dir.join("doc.md")).unwrap();
+    let mode = |m| std::fs::set_permissions(&docs, std::fs::Permissions::from_mode(m)).unwrap();
+    let create = ["sql", "CREATE TABLE t (a TEXT)", "--db", "s.mq-db"];
+
+    mode(0o500);
+    // Root ignores permissions.
+    let writable = std::fs::write(docs.join("probe"), "").is_ok();
+    let out = mq_db(&dir, &create, None);
+    mode(0o700);
+
+    if writable {
+        return;
+    }
+
+    assert!(!out.status.success(), "{out:?}");
+    let message = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(message.contains("cannot undo"), "{message}");
+    assert_eq!(read(&dir), NEW);
+    assert!(dir.join("s.mq-db.undo").exists());
+
+    let out = mq_db(&dir, &create, None);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(read(&dir), OLD);
+    assert!(!dir.join("s.mq-db.undo").exists());
+}
+
+#[test]
+fn opening_another_hard_link_puts_the_file_back() {
+    let (_tmp, dir) = interrupted();
+    std::fs::hard_link(dir.join("s.mq-db"), dir.join("alias.mq-db")).unwrap();
+    // Belongs to no store here, so it must stay.
+    let foreign = std::fs::read_to_string(dir.join("s.mq-db.undo"))
+        .unwrap()
+        .replace("\"store\":\"", "\"store\":\"x");
+    std::fs::write(dir.join("a.undo"), foreign).unwrap();
+
+    let create = ["sql", "CREATE TABLE t (a TEXT)", "--db", "alias.mq-db"];
+    let out = mq_db(&dir, &create, None);
+
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(read(&dir), OLD);
+    assert!(!dir.join("s.mq-db.undo").exists());
+    assert!(dir.join("a.undo").exists());
+}
