@@ -1,5 +1,6 @@
 use super::*;
 use crate::block::Block;
+use crate::source_changes::SourceChanges;
 
 pub(super) fn check_document_encodable(doc: &Document) -> Result<(), MqdbError> {
     use crate::storage::codec::{check_block_encodable, check_zone_map_encodable};
@@ -196,9 +197,20 @@ impl DocumentStore {
     }
 
     /// Replaces several documents with one catalog flush, all or nothing.
+    #[cfg(test)]
     pub(crate) fn replace_documents(
         &mut self,
         items: &[(DocumentId, String, Option<PathBuf>)],
+    ) -> Result<(), MqdbError> {
+        self.replace_documents_and_files(items, SourceChanges::default())
+    }
+
+    /// [`replace_documents`](Self::replace_documents) together with Markdown files,
+    /// which wait for `COMMIT` in a transaction.
+    pub(crate) fn replace_documents_and_files(
+        &mut self,
+        items: &[(DocumentId, String, Option<PathBuf>)],
+        sources: SourceChanges,
     ) -> Result<(), MqdbError> {
         self.check_not_busy(self.write_session)?;
         let mut saved = Vec::with_capacity(items.len());
@@ -233,7 +245,10 @@ impl DocumentStore {
 
                 Ok(())
             })
-            .and_then(|()| self.flush_catalog_to_storage());
+            .and_then(|()| {
+                let next = Catalog::clone(&self.catalog_for(self.write_session));
+                self.store_catalog_and_files(self.write_session, next, sources)
+            });
 
         if result.is_err() {
             for (id, hash) in saved_hashes {

@@ -11,10 +11,12 @@ pub(crate) mod testutil;
 pub(crate) mod wire;
 
 use self::rows::Rows;
+use crate::undo_journal::{CommitId, UndoJournal};
 use crate::{
     block::Block,
     document::Document,
     error::MqdbError,
+    source_changes::SourceChanges,
     storage::{
         catalog::{
             CatalogData, CatalogRef, CatalogSegment, append_catalog, catalog_fingerprint,
@@ -188,6 +190,15 @@ pub(crate) fn file_inode_key(file: &File) -> Option<String> {
 #[cfg(not(any(unix, windows)))]
 pub(crate) fn file_inode_key(_file: &File) -> Option<String> {
     None
+}
+
+fn journal_identity(file: &File) -> Option<String> {
+    // Crash tests rebuild the store as another file.
+    if cfg!(test) {
+        return Some("test".into());
+    }
+
+    file_inode_key(file)
 }
 
 /// True if both paths exist and name the same file, including through links.
@@ -1053,7 +1064,8 @@ impl Storage {
             }
             None => (PageId::new(1), Generation::ZERO),
         };
-        Ok(Self {
+        let writable = lock.is_some();
+        let mut storage = Self {
             page_file,
             _lock: lock,
             path: path.to_path_buf(),
@@ -1071,7 +1083,13 @@ impl Storage {
             fail_page_sync: false,
             #[cfg(test)]
             fail_record_io_after: None,
-        })
+        };
+
+        if writable {
+            storage.finish_interrupted_commit()?;
+        }
+
+        Ok(storage)
     }
     /// Create a new empty database file. Writes file header + empty catalog.
     pub fn create(path: &Path) -> Result<Self, MqdbError> {
@@ -1804,6 +1822,16 @@ impl Storage {
 
     /// Save catalog (call after all write_document calls).
     pub fn flush_catalog(&mut self, catalog: &CatalogRef) -> Result<(), MqdbError> {
+        self.flush_catalog_and_files(catalog, &SourceChanges::default())
+    }
+
+    /// [`flush_catalog`](Self::flush_catalog) that also replaces the Markdown files in
+    /// `sources`. After a crash, opening the store for writing finds both or neither.
+    pub(crate) fn flush_catalog_and_files(
+        &mut self,
+        catalog: &CatalogRef,
+        sources: &SourceChanges,
+    ) -> Result<(), MqdbError> {
         self.check_commit_certain()?;
         let version = self.page_file.version;
 
@@ -1816,6 +1844,7 @@ impl Storage {
         self.flush_records()?;
 
         if !version.has_superblocks() {
+            sources.write()?;
             write_catalog(&mut self.page_file, catalog)?;
             return self.page_file.sync_header();
         }
@@ -1838,7 +1867,13 @@ impl Storage {
         let record = self
             .page_file
             .wal_record(generation, catalog_root, slot, &commit)?;
-        // From here a failure leaves the commit possibly durable.
+
+        if !sources.is_empty() {
+            self.write_sources(sources, CommitId::new(generation, catalog_root))?;
+        }
+
+        // From here a failure leaves the commit possibly durable, and the undo
+        // journal for the next open to act on.
         if let Err(e) = self.write_commit(record, slot, &commit) {
             self.close();
             return Err(MqdbError::CommitUncertain(e.to_string()));
@@ -1847,6 +1882,43 @@ impl Storage {
         self.catalog_root = catalog_root;
         self.generation = generation;
         self.catalog_segments = segments;
+
+        if !sources.is_empty() {
+            UndoJournal::remove(&self.path);
+        }
+
+        Ok(())
+    }
+
+    fn commit_id(&self) -> CommitId {
+        CommitId::new(self.generation, self.catalog_root)
+    }
+
+    fn write_sources(&self, sources: &SourceChanges, after: CommitId) -> Result<(), MqdbError> {
+        // Without an identity a journal could not be told from a copied one.
+        if let Some(store) = journal_identity(self.page_file.file()) {
+            UndoJournal::write(&self.path, store, self.commit_id(), after, sources)?;
+        }
+
+        sources
+            .write()
+            .inspect_err(|_| UndoJournal::remove(&self.path))
+    }
+
+    fn finish_interrupted_commit(&mut self) -> Result<(), MqdbError> {
+        let Some(journal) = UndoJournal::read(&self.path)? else {
+            return Ok(());
+        };
+        let store = journal_identity(self.page_file.file());
+
+        if journal.is_committed(store.as_deref(), self.commit_id()) {
+            // The journal may go only once the commit cannot be lost any more.
+            self.settle_commit()?;
+        } else {
+            journal.undo(&self.path, store.as_deref(), self.commit_id());
+        }
+
+        UndoJournal::remove(&self.path);
         Ok(())
     }
 

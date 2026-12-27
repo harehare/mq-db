@@ -143,17 +143,99 @@ fn files_are_not_indexed_again_while_their_changes_wait() {
     assert_eq!(headings(&store), ["New"]);
 }
 
-#[test]
-fn an_uncertain_commit_keeps_the_new_text() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = write_md(&dir, "doc.md", "# New\n");
-    let mut changes = crate::sql::source_changes::SourceChanges::default();
-    changes.add(path.clone(), "# Old\n", "# New\n");
+fn saved_store(dir: &tempfile::TempDir, files: &[&std::path::Path]) -> DocumentStore {
+    let db = dir.path().join("store.mq-db");
+    let mut store = DocumentStore::new();
 
-    changes.undo(MqdbError::CommitUncertain("sync".into()));
-    assert_eq!(read(&path), "# New\n");
-    changes.undo(MqdbError::Storage("full".into()));
-    assert_eq!(read(&path), "# Old\n");
+    for file in files {
+        store.add_file(file).unwrap();
+    }
+
+    store.save(&db).unwrap();
+    let mut store = DocumentStore::open(&db).unwrap();
+    store.load_all_blocks().unwrap();
+    store
+}
+
+#[rstest]
+#[case::not_committed(|s: &mut crate::storage::Storage| s.fail_superblock_write_for_test(), "Old")]
+#[case::committed(|s: &mut crate::storage::Storage| s.fail_superblock_sync_for_test(), "New")]
+fn reopening_after_an_uncertain_commit_brings_file_and_store_in_step(
+    #[case] fail: fn(&mut crate::storage::Storage),
+    #[case] expected: &str,
+    #[values(false, true)] in_transaction: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_md(&dir, "doc.md", "# Old\n");
+    let mut store = saved_store(&dir, &[&path]);
+    fail(store.storage.lock().unwrap().as_mut().unwrap());
+
+    let result = if in_transaction {
+        store.execute_sql_mut("BEGIN").unwrap();
+        set_heading(&mut store, "Old", "New").unwrap();
+        store.execute_sql_mut("COMMIT").map(drop)
+    } else {
+        set_heading(&mut store, "Old", "New")
+    };
+    assert!(matches!(result, Err(MqdbError::CommitUncertain(_))));
+    assert!(dir.path().join("store.mq-db.undo").exists());
+
+    assert!(store.reopen_if_uncertain().unwrap());
+    assert_eq!(headings(&store), [expected]);
+    assert_eq!(read(&path), format!("# {expected}\n"));
+    assert!(!dir.path().join("store.mq-db.undo").exists());
+}
+
+#[test]
+fn undoing_a_commit_leaves_a_file_edited_since() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_md(&dir, "doc.md", "# Old\n");
+    let mut store = saved_store(&dir, &[&path]);
+    store
+        .storage
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .fail_superblock_write_for_test();
+    set_heading(&mut store, "Old", "New").unwrap_err();
+    std::fs::write(&path, "# Edited\n").unwrap();
+
+    store.reopen_if_uncertain().unwrap();
+    assert_eq!(read(&path), "# Edited\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_that_cannot_be_written_aborts_the_commit() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("z");
+    std::fs::create_dir(&sub).unwrap();
+    let a = write_md(&dir, "a.md", "# A\n");
+    let b = sub.join("b.md");
+    std::fs::write(&b, "# B\n").unwrap();
+    let mut store = saved_store(&dir, &[&a, &b]);
+    let mode = |m| std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(m)).unwrap();
+
+    store.execute_sql_mut("BEGIN").unwrap();
+    set_heading(&mut store, "A", "A2").unwrap();
+    set_heading(&mut store, "B", "B2").unwrap();
+    mode(0o500);
+    // Root ignores permissions.
+    let writable = std::fs::write(sub.join("probe"), "").is_ok();
+    let result = store.execute_sql_mut("COMMIT");
+    mode(0o700);
+
+    if writable {
+        return;
+    }
+
+    result.unwrap_err();
+    assert_eq!((read(&a), read(&b)), ("# A\n".into(), "# B\n".into()));
+    assert!(!dir.path().join("store.mq-db.undo").exists());
+    store.execute_sql_mut("COMMIT").unwrap();
+    assert_eq!((read(&a), read(&b)), ("# A2\n".into(), "# B2\n".into()));
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! Markdown files that write-back is about to replace.
 
-use super::{limits, source_file};
+use crate::sql::{limits, source_file};
 use crate::{DocumentStore, MqdbError};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -26,7 +26,7 @@ impl SourceChanges {
     }
 
     /// `false` if `target` is there already.
-    pub(super) fn add(&mut self, target: PathBuf, original: &str, patched: &str) -> bool {
+    pub(crate) fn add(&mut self, target: PathBuf, original: &str, patched: &str) -> bool {
         let change = SourceChange {
             original: original.into(),
             patched: patched.into(),
@@ -44,16 +44,29 @@ impl SourceChanges {
         }
     }
 
-    /// Replaces the files, all or none. Nothing is written if one of them no longer
-    /// holds the text its change was made from.
-    pub(crate) fn write(&self, store: &DocumentStore) -> Result<(), MqdbError> {
+    /// Each path with its original and its new text.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&Path, &str, &str)> {
+        self.0
+            .iter()
+            .map(|(target, c)| (target.as_path(), &*c.original, &*c.patched))
+    }
+
+    /// Checks that the files may be written. The last chance to abort.
+    pub(crate) fn prepare(&self, store: &DocumentStore) -> Result<(), MqdbError> {
         if self.is_empty() {
             return Ok(());
         }
 
-        for (target, change) in &self.0 {
+        for target in self.0.keys() {
             store.writable_path(target, false)?;
+        }
 
+        self.check_unchanged()?;
+        limits::commit_point()
+    }
+
+    fn check_unchanged(&self) -> Result<(), MqdbError> {
+        for (target, change) in &self.0 {
             if std::fs::read(target)? != change.original.as_bytes() {
                 return Err(MqdbError::SqlExec(format!(
                     "{} changed while it was being edited; nothing was written",
@@ -62,8 +75,13 @@ impl SourceChanges {
             }
         }
 
-        // The last chance to abort: files are written from here on.
-        limits::commit_point()?;
+        Ok(())
+    }
+
+    /// Replaces the files, all or none. Nothing is written if one of them no longer
+    /// holds the text its change was made from.
+    pub(crate) fn write(&self) -> Result<(), MqdbError> {
+        self.check_unchanged()?;
 
         for (i, (target, change)) in self.0.iter().enumerate() {
             if let Err(e) = source_file::write_atomic(target, &change.patched) {
@@ -74,17 +92,6 @@ impl SourceChanges {
         }
 
         Ok(())
-    }
-
-    /// Puts the files back after the store failed to commit with `e`, and returns
-    /// the error to report. If the store may have committed, the new text stays:
-    /// indexing the files again then loses nothing.
-    pub(crate) fn undo(&self, e: MqdbError) -> MqdbError {
-        if matches!(e, MqdbError::CommitUncertain(_)) {
-            return e;
-        }
-
-        self.restore(self.0.len(), e)
     }
 
     fn restore(&self, count: usize, e: MqdbError) -> MqdbError {

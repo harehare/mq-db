@@ -3,6 +3,7 @@
 
 use super::vector_indexes::persist_unsaved_vector_indexes;
 use super::*;
+use crate::source_changes::SourceChanges;
 use std::sync::Arc;
 
 /// One version. Cloning is cheap: rows and indexes are shared.
@@ -100,16 +101,34 @@ impl DocumentStore {
     /// Makes `next` the version `session` sees: published at once, or inside its
     /// transaction only written out, to be published by `COMMIT`. On failure
     /// nothing changes. The caller holds [`lock_catalog`](Self::lock_catalog).
-    pub(crate) fn store_catalog(&self, session: u64, mut next: Catalog) -> Result<(), MqdbError> {
+    pub(crate) fn store_catalog(&self, session: u64, next: Catalog) -> Result<(), MqdbError> {
+        self.store_catalog_and_files(session, next, SourceChanges::default())
+    }
+
+    /// [`store_catalog`](Self::store_catalog) that also replaces Markdown files, at
+    /// the time `next` is published.
+    pub(super) fn store_catalog_and_files(
+        &self,
+        session: u64,
+        mut next: Catalog,
+        sources: SourceChanges,
+    ) -> Result<(), MqdbError> {
         self.check_not_busy(session)?;
         let in_transaction = self.transaction.lock().unwrap().is_some();
-        self.write_catalog(&mut next, !in_transaction)?;
+
+        if in_transaction {
+            self.write_catalog(&mut next, false, &SourceChanges::default())?;
+        } else {
+            self.write_catalog(&mut next, true, &sources)?;
+        }
+
         let next = Arc::new(next);
 
         match self.transaction.lock().unwrap().as_mut() {
             Some(tx) => {
                 tx.catalog = next;
                 tx.flush_pending = true;
+                tx.sources.merge(sources);
             }
             None => *self.catalog.write().unwrap() = next,
         }
@@ -123,11 +142,17 @@ impl DocumentStore {
         self.store_catalog(self.write_session, next)
     }
 
-    /// Writes unsaved rows and indexes; with `publish`, also catalog and superblock.
-    pub(super) fn write_catalog(&self, next: &mut Catalog, publish: bool) -> Result<(), MqdbError> {
+    /// Writes unsaved rows and indexes; with `publish`, also catalog, superblock and
+    /// the Markdown files in `sources`.
+    pub(super) fn write_catalog(
+        &self,
+        next: &mut Catalog,
+        publish: bool,
+        sources: &SourceChanges,
+    ) -> Result<(), MqdbError> {
         let mut guard = self.storage.lock().unwrap();
         let Some(storage) = guard.as_mut() else {
-            return Ok(());
+            return sources.write();
         };
 
         // Also rejects changes that append no page, deferred ones included.
@@ -136,7 +161,7 @@ impl DocumentStore {
         let vector = persist_unsaved_vector_indexes(storage, next)?;
 
         if publish {
-            storage.flush_catalog(&CatalogRef {
+            let catalog = CatalogRef {
                 entries: &self.catalog_entries(),
                 custom_tables: &custom,
                 content_hashes: &self.content_hash_pairs(),
@@ -144,7 +169,8 @@ impl DocumentStore {
                 tokenizer: self.tokenizer,
                 vector_indexes: &vector,
                 next_document_id: self.next_doc_id,
-            })?;
+            };
+            storage.flush_catalog_and_files(&catalog, sources)?;
         }
 
         Ok(())

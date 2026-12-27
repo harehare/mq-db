@@ -13,13 +13,13 @@ use super::output::QueryOutput;
 use super::output::ok_result;
 use super::parsed::{Kind, ParsedStatement};
 use super::rewrite::fold_constants;
-use super::source_changes::SourceChanges;
 use super::source_file;
 use super::text_edit;
 use super::value::Value;
 use crate::block::DocumentId;
 use crate::block::{Block, BlockType};
 use crate::indexes::IndexHint;
+use crate::source_changes::SourceChanges;
 use crate::{DocumentStore, MqdbError};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sqlparser::ast::{
@@ -525,13 +525,11 @@ fn commit_patches(store: &mut DocumentStore, patches: Vec<Patch>) -> Result<(), 
 
     if store.in_transaction_of(store.write_session) {
         limits::commit_point()?;
-        store.replace_documents(&items)?;
-        store.defer_source_changes(changes);
-        return Ok(());
+    } else {
+        changes.prepare(store)?;
     }
 
-    changes.write(store)?;
-    store.replace_documents(&items).map_err(|e| changes.undo(e))
+    store.replace_documents_and_files(&items, changes)
 }
 
 fn read_source(store: &DocumentStore, path: &Path) -> Result<(PathBuf, String), MqdbError> {

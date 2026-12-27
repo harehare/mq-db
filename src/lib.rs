@@ -49,11 +49,13 @@ pub mod indexes;
 pub mod metrics;
 mod parallel;
 pub mod search;
+mod source_changes;
 pub mod sql;
 mod stats;
 pub mod storage;
 pub mod store;
 pub mod tui;
+mod undo_journal;
 pub mod vector;
 pub mod wal;
 #[cfg(feature = "watch")]

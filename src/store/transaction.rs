@@ -1,5 +1,5 @@
 use super::*;
-use crate::sql::source_changes::SourceChanges;
+use crate::source_changes::SourceChanges;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -22,7 +22,7 @@ pub(crate) struct Transaction {
     owner_alive: Option<Weak<()>>,
     /// The owner changed something that `COMMIT` must publish.
     pub(super) flush_pending: bool,
-    sources: SourceChanges,
+    pub(super) sources: SourceChanges,
 }
 
 /// A `READ ONLY` transaction: any number may be open beside the one that writes.
@@ -288,15 +288,15 @@ impl DocumentStore {
 
         if let Some((catalog, sources)) = changed {
             let mut next = Catalog::clone(&catalog);
-            sources.write(self)?;
+            sources.prepare(self)?;
 
-            if let Err(e) = self.write_catalog(&mut next, true) {
+            if let Err(e) = self.write_catalog(&mut next, true, &sources) {
                 if matches!(e, MqdbError::CommitUncertain(_)) {
                     // Only reopening tells whether it applied.
                     self.end_transaction();
                 }
 
-                return Err(sources.undo(e));
+                return Err(e);
             }
 
             *self.catalog.write().unwrap() = Arc::new(next);
@@ -311,13 +311,6 @@ impl DocumentStore {
             self.transaction.lock().unwrap().as_ref(),
             Some(tx) if tx.owner == session
         )
-    }
-
-    /// Leaves `changes` for `COMMIT` to write.
-    pub(crate) fn defer_source_changes(&mut self, changes: SourceChanges) {
-        if let Some(tx) = self.transaction.get_mut().unwrap() {
-            tx.sources.merge(changes);
-        }
     }
 
     /// The text `COMMIT` will write to `target`, if the open transaction changed it.

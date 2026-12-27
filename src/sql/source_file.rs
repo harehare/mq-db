@@ -88,7 +88,7 @@ pub(super) fn ensure_fresh(doc: &Document, current: &str) -> Result<(), MqdbErro
 }
 
 /// Atomic replace via a temporary file, keeping permissions and symlinks.
-pub(super) fn write_atomic(path: &Path, contents: &str) -> Result<(), MqdbError> {
+pub(crate) fn write_atomic(path: &Path, contents: &str) -> Result<(), MqdbError> {
     let target = std::fs::canonicalize(path)?;
     let permissions = std::fs::metadata(&target)?.permissions();
     let dir = target
@@ -98,7 +98,9 @@ pub(super) fn write_atomic(path: &Path, contents: &str) -> Result<(), MqdbError>
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let tmp = dir.join(format!(".{name}.mq-db-{}.tmp", std::process::id()));
+    // Not the process id: a crashed process may have left a file under the same one.
+    let unique = getrandom::u64().map_err(|e| err(format!("no random numbers: {e}")))?;
+    let tmp = dir.join(format!(".{name}.mq-db-{unique:016x}.tmp"));
 
     let result = (|| -> std::io::Result<()> {
         let mut options = std::fs::OpenOptions::new();
