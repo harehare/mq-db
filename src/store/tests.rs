@@ -2,6 +2,7 @@ mod alias;
 mod busy;
 mod containing_dir;
 mod lazy;
+mod memory_only;
 mod reindex;
 mod rollback;
 mod tokenizer;

@@ -552,6 +552,7 @@ impl DocumentStore {
     fn catalog_entries(&self) -> Vec<CatalogEntry> {
         self.documents
             .iter()
+            .filter(|d| d.blocks_at.is_some() || d.block_count == 0)
             .map(|d| CatalogEntry {
                 document_id: d.id,
                 path: d.path.as_ref().map(|p| p.to_string_lossy().into_owned()),

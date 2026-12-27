@@ -25,7 +25,8 @@ enum Undo {
 }
 
 impl DocumentStore {
-    /// Parses and adds a Markdown file.
+    /// Parses and adds a Markdown file, in memory only like
+    /// [`add_str`](Self::add_str).
     pub fn add_file(&mut self, path: impl AsRef<Path>) -> Result<DocumentId, MqdbError> {
         let path = path.as_ref();
         let content = std::fs::read_to_string(path)?;
@@ -33,12 +34,14 @@ impl DocumentStore {
         self.add_str_with_path(&content, Some(path.to_path_buf()))
     }
 
-    /// Parses and adds a Markdown string.
+    /// Parses and adds a Markdown string, in memory only: of a store opened from a
+    /// file, just `save` and `vacuum` write it. See [`append_str`](Self::append_str).
     pub fn add_str(&mut self, content: &str) -> Result<DocumentId, MqdbError> {
         self.add_str_with_path(content, None)
     }
 
-    /// Adds already-read content attributed to `path`.
+    /// Adds already-read content attributed to `path`, in memory only like
+    /// [`add_str`](Self::add_str).
     pub fn add_str_with_path(
         &mut self,
         content: &str,
