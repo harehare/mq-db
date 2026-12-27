@@ -1,3 +1,4 @@
+mod alter;
 mod attach;
 mod cancel;
 mod column_names;
@@ -17,6 +18,7 @@ mod hybrid;
 mod interval;
 mod join;
 mod join_kinds;
+mod key_lookup;
 mod links;
 mod more_functions;
 mod null_semantics;

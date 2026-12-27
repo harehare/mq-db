@@ -72,6 +72,8 @@ fn persist_unsaved_table_rows(
             not_null: state.not_null.clone(),
             unique: state.unique.clone(),
             types: state.types.clone(),
+            defaults: state.defaults.clone(),
+            indexes: state.indexes.clone(),
         })
         .collect())
 }
@@ -82,7 +84,8 @@ impl DocumentStore {
         Arc::clone(&self.catalog.read().unwrap())
     }
 
-    /// What `session` sees: its own open transaction, else the last commit.
+    /// What `session` sees: its own open transaction, else the last commit. A
+    /// `READ ONLY` transaction sees the last commit before it.
     pub(crate) fn catalog_for(&self, session: u64) -> Arc<Catalog> {
         if let Some(tx) = self.transaction.lock().unwrap().as_ref()
             && tx.owner == session
@@ -90,7 +93,8 @@ impl DocumentStore {
             return Arc::clone(&tx.catalog);
         }
 
-        self.committed()
+        self.read_version(session)
+            .unwrap_or_else(|| self.committed())
     }
 
     /// Makes `next` the version `session` sees: published at once, or inside its
@@ -139,6 +143,7 @@ impl DocumentStore {
                 views: &next.view_entries(),
                 tokenizer: self.tokenizer,
                 vector_indexes: &vector,
+                next_document_id: self.next_doc_id,
             })?;
         }
 

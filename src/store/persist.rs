@@ -165,6 +165,8 @@ impl DocumentStore {
                     not_null: state.not_null.clone(),
                     unique: state.unique.clone(),
                     types: state.types.clone(),
+                    defaults: state.defaults.clone(),
+                    indexes: state.indexes.clone(),
                 });
             }
 
@@ -195,6 +197,7 @@ impl DocumentStore {
                 views: &self.committed_view_entries(),
                 tokenizer: self.tokenizer,
                 vector_indexes: &vector_entries,
+                next_document_id: self.next_doc_id,
             })?;
             // Validate the new file before the rename publishes it.
             let CatalogData {
@@ -264,6 +267,7 @@ impl DocumentStore {
         fresh.store_spans = self.store_spans;
         fresh.write_session = self.write_session;
         fresh.set_auto_vacuum(self.auto_vacuum);
+        fresh.set_busy_timeout(self.busy_timeout);
         fresh.attached = std::mem::take(&mut self.attached);
         *self = fresh;
 
@@ -273,10 +277,9 @@ impl DocumentStore {
     /// Rewrites the backing file at `path`, reclaiming dead pages. Requires a
     /// store from [`open`](Self::open) with no transaction open.
     pub fn vacuum(&mut self, path: impl AsRef<Path>) -> Result<VacuumReport, MqdbError> {
-        self.discard_abandoned();
-
-        // The rewrite would publish the uncommitted changes.
-        if self.transaction.lock().unwrap().is_some() {
+        // The rewrite would publish uncommitted changes, and drop pages that a
+        // read-only transaction may still load.
+        if self.in_any_transaction() {
             return Err(MqdbError::Storage(
                 "cannot vacuum while a transaction is open".into(),
             ));
@@ -396,9 +399,7 @@ impl DocumentStore {
     }
 
     fn auto_vacuum_target(&self) -> Option<PathBuf> {
-        self.discard_abandoned();
-
-        if self.transaction.lock().unwrap().is_some() {
+        if self.in_any_transaction() {
             return None;
         }
 
@@ -482,6 +483,7 @@ impl DocumentStore {
             views: view_entries,
             tokenizer,
             vector_indexes: vector_index_entries,
+            next_document_id,
             ..
         } = storage.load_catalog()?;
         let cap = entries.len();
@@ -523,6 +525,8 @@ impl DocumentStore {
                     not_null: ct.not_null,
                     unique: ct.unique,
                     types: ct.types,
+                    defaults: ct.defaults,
+                    indexes: ct.indexes,
                 }),
             );
         }
@@ -539,7 +543,8 @@ impl DocumentStore {
 
         Ok(Self {
             documents,
-            next_doc_id: max_doc_id.map_or(DocumentId::new(0), DocumentId::next),
+            next_doc_id: next_document_id
+                .max(max_doc_id.map_or(DocumentId::new(0), DocumentId::next)),
             store_spans: true,
             tokenizer,
             must_reopen: storage.reopen_flag(),
@@ -555,7 +560,10 @@ impl DocumentStore {
             attached: Arc::default(),
             content_hashes: content_hashes.into_iter().collect(),
             transaction: Mutex::new(None),
-            catalog_commit: Mutex::new(()),
+            read_transactions: Mutex::default(),
+            transaction_ended: Default::default(),
+            busy_timeout: Default::default(),
+            catalog_commit: CatalogLock::default(),
             write_session: DocumentStore::new_session_id(),
             write_roots: None,
             auto_vacuum,
@@ -591,6 +599,7 @@ impl DocumentStore {
             views: view_entries,
             tokenizer,
             vector_indexes: vector_index_entries,
+            next_document_id,
             ..
         } = storage.load_catalog()?;
         let cap = entries.len();
@@ -640,6 +649,8 @@ impl DocumentStore {
                     not_null: ct.not_null,
                     unique: ct.unique,
                     types: ct.types,
+                    defaults: ct.defaults,
+                    indexes: ct.indexes,
                 }),
             );
         }
@@ -662,7 +673,8 @@ impl DocumentStore {
 
         Ok(Self {
             documents,
-            next_doc_id: max_doc_id.map_or(DocumentId::new(0), DocumentId::next),
+            next_doc_id: next_document_id
+                .max(max_doc_id.map_or(DocumentId::new(0), DocumentId::next)),
             store_spans: true,
             tokenizer,
             must_reopen: Default::default(),
@@ -678,7 +690,10 @@ impl DocumentStore {
             attached: Arc::default(),
             content_hashes: content_hashes.into_iter().collect(),
             transaction: Mutex::new(None),
-            catalog_commit: Mutex::new(()),
+            read_transactions: Mutex::default(),
+            transaction_ended: Default::default(),
+            busy_timeout: Default::default(),
+            catalog_commit: CatalogLock::default(),
             write_session: DocumentStore::new_session_id(),
             write_roots: None,
             auto_vacuum: AutoVacuum::default(),
@@ -695,6 +710,7 @@ impl DocumentStore {
             views: _view_entries,
             tokenizer,
             vector_indexes: _vector_indexes,
+            next_document_id,
             ..
         } = storage.load_catalog()?;
         let cap = entries.len();
@@ -719,7 +735,8 @@ impl DocumentStore {
 
         Ok(Self {
             documents,
-            next_doc_id: max_doc_id.map_or(DocumentId::new(0), DocumentId::next),
+            next_doc_id: next_document_id
+                .max(max_doc_id.map_or(DocumentId::new(0), DocumentId::next)),
             store_spans: true,
             tokenizer,
             must_reopen: Default::default(),
@@ -731,7 +748,10 @@ impl DocumentStore {
             attached: Arc::default(),
             content_hashes: content_hashes.into_iter().collect(),
             transaction: Mutex::new(None),
-            catalog_commit: Mutex::new(()),
+            read_transactions: Mutex::default(),
+            transaction_ended: Default::default(),
+            busy_timeout: Default::default(),
+            catalog_commit: CatalogLock::default(),
             write_session: DocumentStore::new_session_id(),
             write_roots: None,
             auto_vacuum: AutoVacuum::default(),

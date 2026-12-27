@@ -79,7 +79,7 @@ The secret is shown once and not stored. Put `entry` in the file (`{"keys": [ �
 | | `POST /sql/transaction` needs the scope of every statement in it |
 | `write` | `INSERT`, `UPDATE`, `DELETE`. A statement that also reads rows, such as `UPDATE`, `DELETE` or an `INSERT` with a subquery, needs `read` too |
 | `schema` | `CREATE`, `DROP`, `ALTER` and every other statement (anything not recognised counts as schema) |
-| `documents` | `PUT` and `DELETE /documents` |
+| `documents` | `PUT` and `DELETE /documents` (`GET /documents` needs `read`) |
 | `metrics` | `GET /metrics` and `/version`; with `read`, also `PRAGMA integrity_check` |
 
 ### Expiry
@@ -121,6 +121,7 @@ A change that a browser sends from another site's page (`Sec-Fetch-Site`) withou
 | `GET` | `/health/ready` | (none) | `200 {"status":"ready"}`, or `503` with `"starting"` while the store loads (including recovery) `"recovering"` while the store is reopened after an unknown commit outcome, and `"draining"` once shutdown has begun. No authentication |
 | `GET` | `/healthz`, `/readyz` | (none) | Aliases of `/health/live` and `/health/ready` |
 | `GET` | `/version` | (none) | `{"version","store_format","store_bytes","documents"}` |
+| `GET` | `/documents?path=notes/a.md` | (none) | Returns `{"path","document_id"}` and the document's version in the `ETag` header; `404` if there is none. Needs the `read` scope. Read the text itself with SQL |
 | `PUT` | `/documents` | `{"path":"notes/a.md","content":"# …"}` | Add a Markdown document, or replace the one with that path (same `document_id`). `--writable` only. Returns `{"path","document_id","created"}` |
 | `DELETE` | `/documents?path=notes/a.md` | (none) | Remove the document with that path; `404` if there is none. `--writable` only |
 | `POST` | `/branches` | `{"name":"exp"}` | Create a [branch](cli.md#branch) of the served store beside its file, as `<store>.<name>.mq-db` (`main.mq-db` and `exp` give `main.exp.mq-db`), and return `{"name","file","generation"}`. The name is 1 to 64 letters, digits, `-` or `_` (`400` otherwise); `409` if it exists. Needs the `schema` scope and `--writable`. The server does not serve the branch: start another `serve --db` on its file |
@@ -128,11 +129,27 @@ A change that a browser sends from another site's page (`Sec-Fetch-Site`) withou
 | `POST` | `/branches/{name}/merge` | none | Merge the branch into the served store by document path (see [`branch merge`](cli.md#branch-merge)) and return `{"name","added","changed","deleted","already_applied"}`. A conflict is a `409` with `conflicts: [{"path","reason"}]` and merges nothing. Needs the `schema` and `documents` scopes and `--writable`; the branch must not be served by another process |
 | `GET` | `/metrics` | (none) | Prometheus text format; requires the API key like the query endpoints. See below |
 | `POST` | `/sql` | `{"query":"SELECT …","params":[…]}` | Execute a SQL query, returns JSON rows. `params` is optional (see below) |
-| `POST` | `/sql/transaction` | `{"statements":["…",{"query":"…","params":[…]}]}` | Apply several statements together or none of them. `--writable` only. Returns `{"results":[…]}` |
+| `POST` | `/sql/transaction` | `{"statements":["…",{"query":"…","params":[…],"expect_rows":1}]}` | Apply several statements together or none of them, or read one version of the data with several queries. Changes need `--writable`. Returns `{"results":[…]}` |
 
 `/sql` returns values with their JSON types (numbers, strings, booleans, `null`). It rejects with `403` any statement that reads or writes files on the server: `read_markdown()`, `read_csv()`, `read_json()`, `COPY ... TO 'file'` and `ATTACH`.
 
 `path` is only a name inside the store: it must be relative, with no `..`, `.`, empty parts, backslashes or control characters (otherwise `400`). Nothing is written to the server's file system, and the change is durable when the request returns. Changes are one at a time and hold up no queries: a query that is already running goes on with the documents and tables it started with, and later ones see the change. Only an automatic vacuum after a change, and reopening the store after a failed commit, make queries wait. The first change after a start loads all documents, so it takes longer.
+
+An `INSERT ... VALUES`, `UPDATE` or `DELETE` without a subquery, sent to `/sql` while another change runs, is written to disk together with the others that wait: many clients can then change data far faster than one. Each still succeeds or fails on its own, and is answered only once it is durable.
+
+### Changing a document only if nobody else has
+
+`GET`, and `PUT` in its response, give a document's version as an `ETag`. Send it back in `If-Match` with `PUT` or `DELETE`, and the change is made only if the document is still at that version; otherwise the answer is `412` and nothing changes.
+
+```sh
+curl -si 'http://127.0.0.1:7878/documents?path=notes/a.md' | grep -i etag
+# etag: "7-3f1c9a5be0d27746"
+curl -s -X PUT http://127.0.0.1:7878/documents \
+  -H 'Content-Type: application/json' -H 'If-Match: "7-3f1c9a5be0d27746"' \
+  -d '{"path":"notes/a.md","content":"# Edited"}'
+```
+
+Get the `ETag` before reading the text to edit, so that a change in between is noticed. `If-Match: *` asks only that the document exists, and `If-None-Match: *` that it does not, so `PUT` never replaces one. The version covers the text and the document itself: putting the same text back gives the same `ETag`, but deleting the document and creating it again gives another one. Naming an `ETag` in either header needs the `read` scope as well (`403` otherwise), as the answer tells whether it is the current one; `*` does not. A document that was stored without its hash has no `ETag`, and only `*` matches it.
 
 ### Parameters
 
@@ -158,7 +175,18 @@ curl -s http://127.0.0.1:7878/sql/transaction \
 
 They run in order and see each other's changes. If all succeed, the changes are published at once and `results` holds one result per statement. If one fails, none is applied, and the response names it (`{"error": …, "statement": 2}`, counted from 1).
 
-A statement that matches no rows is not a failure, so the ones after it still run. Each array entry must be a single statement. If the commit fails after it may have reached the disk, the answer is `500` with "commit outcome unknown". The server then reopens the store before running any later statement, which settles whether it applied, so read the data back before retrying. Reopening also rewrites and syncs the commit it finds, so what you read back survives a power loss. If reopening fails, SQL is refused with `503`, readiness fails, and the server keeps retrying. A request holds 1 to 100 statements, and other changes wait while it runs; queries do not, and see its changes only once all are published. `ATTACH`, `DETACH`, `COPY`, `PRAGMA`, file functions and `PUT /documents` cannot be part of a transaction.
+A statement that matches no rows is not a failure, so the ones after it still run. To make it one, give the number of rows it must change (`INSERT`, `UPDATE`, `DELETE`) or return (`SELECT`) as `expect_rows`. Any other number undoes the whole transaction, and the answer is `409` with the number of the statement. This lets a client change only what it has read:
+
+```json
+{"statements": [
+  {"query": "UPDATE accounts SET balance = $1, version = version + 1 WHERE id = $2 AND version = $3",
+   "params": [90, 1, 7], "expect_rows": 1}
+]}
+```
+
+Each array entry must be a single statement. If the commit fails after it may have reached the disk, the answer is `500` with "commit outcome unknown". The server then reopens the store before running any later statement, which settles whether it applied, so read the data back before retrying. Reopening also rewrites and syncs the commit it finds, so what you read back survives a power loss. If reopening fails, SQL is refused with `503`, readiness fails, and the server keeps retrying. A request holds 1 to 100 statements, and other changes wait while it runs; queries do not, and see its changes only once all are published. `ATTACH`, `DETACH`, `COPY`, `PRAGMA`, file functions and `PUT /documents` cannot be part of a transaction.
+
+If every statement only reads, they all see the same version of the documents and tables. Such a request also works without `--writable`, and neither waits for changes nor holds them up.
 
 ### Large results
 

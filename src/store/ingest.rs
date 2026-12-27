@@ -456,6 +456,17 @@ impl DocumentStore {
         }
     }
 
+    /// The id of the document at `path` and the hash of its Markdown, which is
+    /// `None` for one added without recording it.
+    pub fn find_document(&self, path: &Path) -> Option<(DocumentId, Option<u64>)> {
+        let doc = self
+            .documents
+            .iter()
+            .find(|d| d.path.as_deref() == Some(path))?;
+
+        Some((doc.id, self.content_hashes.get(&doc.id).copied()))
+    }
+
     /// Removes the document at `path` and flushes; `false` if absent. A failed
     /// flush leaves the store unchanged.
     pub fn remove_document(&mut self, path: &Path) -> Result<bool, MqdbError> {

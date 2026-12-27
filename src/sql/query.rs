@@ -64,6 +64,32 @@ fn select_references_table(select: &Select, name: &str) -> bool {
     })
 }
 
+/// The anchor and the recursive term of `query`, the body of the CTE `name` under
+/// `WITH RECURSIVE`, and whether it is `UNION ALL`. Only the term sees `name`.
+pub(super) fn recursive_union<'q>(
+    name: &str,
+    query: &'q Query,
+) -> Option<(&'q Select, &'q Select, bool)> {
+    let SetExpr::SetOperation {
+        left,
+        op: SetOperator::Union,
+        set_quantifier,
+        right,
+    } = query.body.as_ref()
+    else {
+        return None;
+    };
+    let (SetExpr::Select(anchor), SetExpr::Select(term)) = (left.as_ref(), right.as_ref()) else {
+        return None;
+    };
+
+    select_references_table(term, name).then_some((
+        anchor,
+        term,
+        matches!(set_quantifier, SetQuantifier::All),
+    ))
+}
+
 /// CTEs referenced exactly once, by the top-level `FROM` of a plain `SELECT`,
 /// so that read may take the rows. Names used by saved views are excluded.
 fn single_use_ctes(query: &Query, views: &FxHashMap<String, String>) -> Vec<String> {
@@ -545,24 +571,13 @@ impl<'a> SqlEngine<'a> {
         recursive: bool,
         aliases: &[String],
     ) -> Result<QueryOutput, MqdbError> {
-        if recursive
-            && let SetExpr::SetOperation {
-                left,
-                op: SetOperator::Union,
-                set_quantifier,
-                right,
-            } = query.body.as_ref()
-            && let (SetExpr::Select(anchor), SetExpr::Select(term)) =
-                (left.as_ref(), right.as_ref())
-            && select_references_table(term, name)
-        {
+        if recursive && let Some((anchor, term, all)) = recursive_union(name, query) {
             if select_references_table(anchor, name) {
                 return Err(MqdbError::SqlExec(format!(
                     "recursive CTE '{name}': the anchor (first) branch must not reference '{name}' itself"
                 )));
             }
 
-            let all = matches!(set_quantifier, SetQuantifier::All);
             return self.exec_recursive_cte(name, query, anchor, term, all, aliases);
         }
         self.exec_query(query)
@@ -1626,7 +1641,10 @@ impl<'a> SqlEngine<'a> {
             Some(t) => self.pushed_hint_with(t, false)?,
             None => IndexHint::FullScan,
         };
-        let base_filter = base.and_then(|t| t.filter.as_ref());
+        let base_filter = match base {
+            Some(t) => t.filter.as_ref(),
+            None => select.selection.as_ref().filter(|_| joins.is_empty()),
+        };
         let mut probes = Vec::with_capacity(joins.len());
 
         for (i, (relation, on, outer)) in joins.iter().enumerate() {

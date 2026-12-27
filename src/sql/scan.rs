@@ -10,6 +10,7 @@ use super::join::{
     EMPTY_SCHEMA, Keep, combined_columns, cross_join, into_rows, merge_using, natural_keys,
     output_to_rows, predicate_join, using_predicate,
 };
+use super::key_lookup::KeyLookup;
 use super::limits;
 use super::links::{LinkResolver, definitions};
 use super::output::QueryOutput;
@@ -18,8 +19,8 @@ use super::plan::ZoneFilter;
 use super::profile;
 use super::pushdown::Pushdown;
 use super::rows::{
-    BLOCK_COLUMNS, BlockRowBuilder, DOCUMENT_COLUMNS, LINK_COLUMNS, QUERY_COLUMNS, QUERY_NEEDS,
-    block_anchors, block_links, document_values, row_values,
+    BLOCK_COLUMNS, BlockRowBuilder, Cell, DOCUMENT_COLUMNS, LINK_COLUMNS, QUERY_COLUMNS,
+    QUERY_NEEDS, block_anchors, block_links, document_values, row_values,
 };
 use super::table_function::TableFunction;
 use super::value::{Row, Value};
@@ -635,16 +636,25 @@ impl<'a> SqlEngine<'a> {
                 };
                 let columns = qualified_columns(prefix, &state.columns);
 
-                for row_vals in state.rows.iter() {
+                let mut emit = |cells: &Arc<Vec<Cell>>| {
                     let row = Row {
                         columns: Arc::clone(&columns),
-                        values: row_values(row_vals, &state.types),
+                        values: row_values(cells, &state.types),
                     };
 
-                    if limits::stop() || sink(&row).is_break() {
-                        break;
+                    if limits::stop() {
+                        return ControlFlow::Break(());
                     }
-                }
+
+                    sink(&row)
+                };
+                let _ = match KeyLookup::plan(state, &columns, zone_filter) {
+                    Some(lookup) => lookup
+                        .positions(state)
+                        .into_iter()
+                        .try_for_each(|at| emit(&state.rows[at])),
+                    None => state.rows.iter().try_for_each(emit),
+                };
             }
         }
 

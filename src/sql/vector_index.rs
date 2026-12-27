@@ -5,7 +5,7 @@ use super::column::{Columns, qualified_columns};
 use super::ddl::require_unqualified;
 use super::engine::SqlEngine;
 use super::limits;
-use super::output::QueryOutput;
+use super::output::{QueryOutput, text_cells};
 use super::plan::{expr_int_val, expr_str_val};
 use super::rows::row_values;
 use super::value::{Row, Value};
@@ -70,9 +70,7 @@ impl SqlEngine<'_> {
             Some(IndexType::Custom(ident)) if ident.value.eq_ignore_ascii_case("hnsw")
         );
         if !is_hnsw {
-            return Err(err(
-                "only `CREATE INDEX ... USING hnsw (column)` is supported (a vector index on a custom table column)",
-            ));
+            return self.exec_create_table_index(ci);
         }
 
         if ci.unique || ci.predicate.is_some() || !ci.include.is_empty() {
@@ -111,7 +109,7 @@ impl SqlEngine<'_> {
 
         let (_guard, mut next) = self.start_change()?;
 
-        if next.vector_indexes.contains_key(&name) {
+        if next.has_index(&name) {
             if ci.if_not_exists {
                 return Ok(QueryOutput {
                     columns: vec!["result".to_string()],
@@ -154,16 +152,14 @@ impl SqlEngine<'_> {
             .collect::<Result<_, _>>()?;
         let (_guard, mut next) = self.start_change()?;
 
-        if !if_exists
-            && let Some(missing) = names.iter().find(|n| !next.vector_indexes.contains_key(*n))
-        {
+        if !if_exists && let Some(missing) = names.iter().find(|n| !next.has_index(n)) {
             return Err(err(format!("index '{missing}' does not exist")));
         }
 
         limits::commit_point()?;
         let dropped = names
             .iter()
-            .filter(|n| next.vector_indexes.remove(*n).is_some())
+            .filter(|n| next.vector_indexes.remove(*n).is_some() || next.drop_table_index(n))
             .count();
 
         if dropped > 0 {
@@ -291,26 +287,25 @@ impl SqlEngine<'_> {
             .collect())
     }
 
-    /// `SHOW INDEXES`: every vector index and whether it is current.
+    /// `SHOW INDEXES`: every index and whether it is current.
     pub(super) fn exec_show_indexes(&self) -> Result<QueryOutput, MqdbError> {
+        let catalog = self.catalog();
+        let vectors =
+            catalog
+                .vector_index_list()
+                .into_iter()
+                .map(|(name, table, column, current)| {
+                    let status = if current { "ready" } else { "stale" };
+                    [name, table, column, "hnsw".into(), status.into()]
+                });
+        let mut rows: Vec<[String; 5]> = catalog.table_index_list().chain(vectors).collect();
+        rows.sort();
+
         Ok(QueryOutput {
             columns: ["name", "table", "column", "type", "status"]
                 .map(String::from)
                 .to_vec(),
-            rows: self
-                .catalog()
-                .vector_index_list()
-                .into_iter()
-                .map(|(name, table, column, current)| {
-                    vec![
-                        Value::str(name),
-                        Value::str(table),
-                        Value::str(column),
-                        Value::str("hnsw"),
-                        Value::str(if current { "ready" } else { "stale" }),
-                    ]
-                })
-                .collect(),
+            rows: text_cells(rows.into_iter().map(Vec::from).collect()),
         })
     }
 }
@@ -471,11 +466,7 @@ mod tests {
             let err = e.execute(sql).unwrap_err().to_string();
             assert!(err.contains(needle), "{sql}: {err}");
         };
-        fails(
-            "CREATE INDEX i ON emb USING btree (v)",
-            "only `CREATE INDEX",
-        );
-        fails("CREATE INDEX i ON emb (v)", "only `CREATE INDEX");
+        fails("CREATE INDEX i ON emb USING btree (v)", "USING hnsw");
         fails(
             "CREATE INDEX i ON emb USING hnsw (id, v)",
             "exactly one column",

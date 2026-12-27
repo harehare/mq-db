@@ -13,12 +13,13 @@ use super::window::is_window_only_name;
 use crate::MqdbError;
 use sqlparser::ast::helpers::stmt_create_table::CreateTableBuilder;
 use sqlparser::ast::{
-    BinaryOperator, ColumnOption, CreateTable, CreateView, Delete, Distinct, DuplicateTreatment,
-    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments,
-    GroupByExpr, InTarget, Insert, JoinOperator, LimitClause, OnConflictAction, OnInsert,
-    OrderByKind, Query, Select, SelectFlavor, SelectItem, SetExpr, SetQuantifier, SqliteOnConflict,
-    Statement, TableConstraint, TableFactor, UnaryOperator, Update, Visit, Visitor,
-    WildcardAdditionalOptions, visit_expressions,
+    AlterTable, AlterTableOperation, BinaryOperator, ColumnOption, CreateTable, CreateView, Delete,
+    Distinct, DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr,
+    FunctionArgumentClause, FunctionArguments, GroupByExpr, InTarget, Insert, JoinOperator,
+    LimitClause, OnConflictAction, OnInsert, OrderByKind, Query, Select, SelectFlavor, SelectItem,
+    SetExpr, SetQuantifier, SqliteOnConflict, Statement, TableConstraint, TableFactor,
+    TransactionMode, UnaryOperator, Update, Visit, Visitor, WildcardAdditionalOptions,
+    visit_expressions,
 };
 use std::ops::ControlFlow;
 
@@ -52,6 +53,7 @@ impl Visitor for Checker {
     fn pre_visit_statement(&mut self, stmt: &Statement) -> Check {
         match stmt {
             Statement::CreateTable(c) => create_table(c),
+            Statement::AlterTable(a) => alter_table(a),
             Statement::CreateView(c) => create_view(c),
             Statement::Insert(i) => insert(i),
             Statement::Update(u) => update(u),
@@ -71,7 +73,11 @@ impl Visitor for Checker {
             Statement::StartTransaction {
                 modes, statements, ..
             } => {
-                reject(!modes.is_empty(), "transaction modes")?;
+                let access = |m: &&TransactionMode| matches!(m, TransactionMode::AccessMode(_));
+                reject(
+                    modes.iter().filter(access).count() > 1,
+                    "more than one access mode",
+                )?;
                 reject(!statements.is_empty(), "BEGIN ... END blocks")
             }
             Statement::Commit { chain, .. } => reject(*chain, "COMMIT AND CHAIN"),
@@ -527,6 +533,7 @@ fn create_table(c: &CreateTable) -> Check {
                     option.option,
                     ColumnOption::Null
                         | ColumnOption::NotNull
+                        | ColumnOption::Default(_)
                         | ColumnOption::Unique(_)
                         | ColumnOption::PrimaryKey(_)
                 ),
@@ -543,6 +550,44 @@ fn create_table(c: &CreateTable) -> Check {
             ),
             &format!("constraint {constraint}"),
         )?;
+    }
+
+    ControlFlow::Continue(())
+}
+
+fn alter_table(a: &AlterTable) -> Check {
+    let AlterTable {
+        only,
+        operations,
+        location,
+        on_cluster,
+        table_type,
+        ..
+    } = a;
+    reject(
+        *only || location.is_some() || on_cluster.is_some() || table_type.is_some(),
+        "ALTER TABLE option",
+    )?;
+
+    for operation in operations {
+        let AlterTableOperation::AddColumn {
+            column_def,
+            column_position: None,
+            ..
+        } = operation
+        else {
+            return reject(true, &format!("ALTER TABLE ... {operation}"));
+        };
+
+        for option in &column_def.options {
+            reject(
+                !matches!(
+                    option.option,
+                    ColumnOption::Null | ColumnOption::NotNull | ColumnOption::Default(_)
+                ),
+                &format!("ADD COLUMN with {}", option.option),
+            )?;
+        }
     }
 
     ControlFlow::Continue(())

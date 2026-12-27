@@ -101,6 +101,7 @@ fn a_write_repairs_a_file_listing_a_document_without_blocks() {
             views: &[],
             tokenizer: store.tokenizer,
             vector_indexes: &[],
+            ..Default::default()
         })
         .unwrap();
     drop(store);

@@ -332,3 +332,124 @@ fn a_failed_record_page_commits_nothing(#[values(0, 1, 2, 3)] ok: u32) {
     let problems = crate::storage::integrity::inspect(&db).unwrap().problems;
     assert!(problems.is_empty(), "{problems:?}");
 }
+
+fn group(store: &DocumentStore, statements: &[&str]) -> Vec<Result<String, MqdbError>> {
+    let mut statements = statements.iter();
+    store
+        .execute_group(|| {
+            Some(crate::sql::GroupedChange {
+                statement: crate::sql::ParsedStatement::parse(statements.next()?).unwrap(),
+                limits: Default::default(),
+                cancel: Default::default(),
+            })
+        })
+        .into_iter()
+        .map(|r| r.map(|out| out.text_rows()[0][0].clone()))
+        .collect()
+}
+
+#[test]
+fn each_change_in_a_group_has_its_own_outcome() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("s.mq-db");
+    DocumentStore::new().save(&db).unwrap();
+    let store = DocumentStore::open(&db).unwrap();
+    assert!(group(&store, &[]).is_empty());
+    assert!(group(&store, &["CREATE TABLE t (x INTEGER PRIMARY KEY)"])[0].is_ok());
+    let before = store.generation().unwrap().get();
+    let out = group(
+        &store,
+        &[
+            "INSERT INTO t VALUES (1), (2)",
+            "INSERT INTO t VALUES (3), (1)",
+            "COMMIT",
+            "UPDATE t SET x = x + 10",
+            "DELETE FROM t WHERE x = 11",
+        ],
+    );
+    assert_eq!(store.generation().unwrap().get(), before + 1);
+    assert!(
+        out[1]
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains("UNIQUE"))
+    );
+    assert!(
+        out[2]
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains("not allowed"))
+    );
+
+    for i in [0, 3, 4] {
+        assert!(out[i].is_ok(), "{:?}", out[i]);
+    }
+
+    drop(store);
+    let reopened = DocumentStore::open(&db).unwrap();
+    assert_eq!(
+        reopened.committed().tables["t"].rows,
+        [[Some("12".to_string())]]
+    );
+}
+
+#[test]
+fn a_failed_commit_fails_the_whole_group() {
+    for uncertain in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("s.mq-db");
+        DocumentStore::new().save(&db).unwrap();
+        let mut store = DocumentStore::open(&db).unwrap();
+        store.execute_sql_mut("CREATE TABLE t (x TEXT)").unwrap();
+        {
+            let mut guard = store.storage.lock().unwrap();
+            let storage = guard.as_mut().unwrap();
+
+            if uncertain {
+                storage.fail_superblock_sync_for_test();
+            } else {
+                storage.fail_page_sync_for_test();
+            }
+        }
+        let insert = ["INSERT INTO t VALUES ('a')", "INSERT INTO t VALUES ('b')"];
+
+        for out in group(&store, &insert) {
+            match out.unwrap_err() {
+                MqdbError::CommitUncertain(_) => assert!(uncertain),
+                MqdbError::Io(_) => assert!(!uncertain),
+                e => panic!("{e}"),
+            }
+        }
+
+        assert!(store.committed().tables["t"].rows.is_empty());
+        assert!(store.reopen_if_uncertain().unwrap());
+        let applied = store.committed().tables["t"].rows.len();
+        assert_eq!(applied, if uncertain { 2 } else { 0 });
+        assert!(group(&store, &insert).iter().all(Result::is_ok));
+    }
+}
+
+/// A commit refused before it writes anything may be the fault of one change.
+#[test]
+fn a_group_that_cannot_commit_runs_one_by_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("s.mq-db");
+    DocumentStore::new().save(&db).unwrap();
+    let store = DocumentStore::open(&db).unwrap();
+    assert!(group(&store, &["CREATE TABLE t (x TEXT)"])[0].is_ok());
+    let long = format!("CREATE TABLE u (\"{}\" TEXT)", "c".repeat(70_000));
+    let out = group(
+        &store,
+        &[
+            "INSERT INTO t VALUES ('a')",
+            &long,
+            "INSERT INTO t VALUES ('b')",
+        ],
+    );
+    assert!(
+        out[0].is_ok() && out[1].is_err() && out[2].is_ok(),
+        "{out:?}"
+    );
+    drop(store);
+    let reopened = DocumentStore::open(&db).unwrap();
+    assert_eq!(reopened.committed().tables["t"].rows.len(), 2);
+    assert!(!reopened.committed().tables.contains_key("u"));
+}

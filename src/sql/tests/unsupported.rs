@@ -27,7 +27,14 @@ use super::*;
 #[case("CREATE VIEW v AS SELECT no_such_function()", "no_such_function()")]
 #[case("CREATE MATERIALIZED VIEW v AS SELECT 1", "MATERIALIZED")]
 #[case("CREATE TEMP TABLE t (a TEXT)", "CREATE TABLE option")]
-#[case("CREATE TABLE t (a TEXT DEFAULT 'x')", "DEFAULT")]
+#[case("ALTER TABLE t DROP COLUMN a", "DROP COLUMN")]
+#[case("ALTER TABLE t RENAME TO u", "RENAME")]
+#[case("ALTER TABLE t ADD COLUMN a INT UNIQUE", "ADD COLUMN with UNIQUE")]
+#[case(
+    "ALTER TABLE t ADD COLUMN a INT PRIMARY KEY",
+    "ADD COLUMN with PRIMARY KEY"
+)]
+#[case("ALTER TABLE t ADD COLUMN a INT FIRST", "FIRST")]
 #[case("CREATE TABLE t (a INT CHECK (a > 0))", "CHECK")]
 #[case("CREATE TABLE t (a TEXT REFERENCES u(id))", "REFERENCES")]
 #[case(

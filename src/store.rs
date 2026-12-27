@@ -3,7 +3,7 @@ use std::{
     collections::HashSet,
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, RwLock, Weak, atomic::AtomicBool},
+    sync::{Arc, Condvar, Mutex, RwLock, Weak, atomic::AtomicBool},
 };
 
 use rustc_hash::FxHashMap;
@@ -24,11 +24,15 @@ pub(crate) struct CustomTableState {
     pub not_null: Vec<usize>,
     pub unique: Vec<Vec<usize>>,
     pub types: Vec<crate::storage::catalog::ColumnType>,
+    /// `DEFAULT` expressions as SQL text, with the position of their column.
+    pub defaults: Vec<(usize, String)>,
+    pub indexes: Vec<crate::storage::catalog::TableIndex>,
 }
 
 use mq_markdown::Markdown;
 
 mod catalog;
+mod catalog_lock;
 mod ingest;
 mod merge;
 pub use ingest::DocumentChange;
@@ -37,7 +41,8 @@ pub(crate) mod lazy;
 mod persist;
 mod transaction;
 pub(crate) use catalog::Catalog;
-use transaction::Transaction;
+pub(crate) use catalog_lock::{CatalogGuard, CatalogLock};
+use transaction::{ReadTransaction, Transaction};
 mod vector_indexes;
 pub(crate) use vector_indexes::VectorIndexState;
 
@@ -237,9 +242,14 @@ pub struct DocumentStore {
     /// a missing entry means "always reindex".
     pub(crate) content_hashes: FxHashMap<DocumentId, u64>,
     pub(crate) transaction: Mutex<Option<Transaction>>,
+    /// By session.
+    read_transactions: Mutex<FxHashMap<u64, ReadTransaction>>,
+    /// Signalled when `transaction` ends.
+    transaction_ended: Condvar,
+    busy_timeout: std::time::Duration,
     /// Held by a change from reading the version it starts from until its own is
     /// stored, so none is lost.
-    pub(crate) catalog_commit: Mutex<()>,
+    pub(crate) catalog_commit: CatalogLock,
     /// Fixed session for [`execute_sql_mut`](DocumentStore::execute_sql_mut).
     pub(crate) write_session: u64,
     /// Directories SQL may write files under; `None` = anywhere.
@@ -265,7 +275,10 @@ impl Default for DocumentStore {
             attached: Arc::default(),
             content_hashes: FxHashMap::default(),
             transaction: Mutex::new(None),
-            catalog_commit: Mutex::new(()),
+            read_transactions: Mutex::default(),
+            transaction_ended: Condvar::new(),
+            busy_timeout: Default::default(),
+            catalog_commit: CatalogLock::default(),
             write_session: DocumentStore::new_session_id(),
             write_roots: None,
             auto_vacuum: AutoVacuum::default(),
@@ -374,6 +387,8 @@ impl DocumentStore {
             not_null: vec![],
             unique: vec![],
             types: vec![],
+            defaults: vec![],
+            indexes: vec![],
         });
         self.edit_as_writer(|c| {
             c.drop_vector_indexes_of(&name);
@@ -412,7 +427,10 @@ impl DocumentStore {
             attached: Arc::clone(&self.attached),
             content_hashes: self.content_hashes.clone(),
             transaction: Mutex::new(None),
-            catalog_commit: Mutex::new(()),
+            read_transactions: Mutex::default(),
+            transaction_ended: Condvar::new(),
+            busy_timeout: self.busy_timeout,
+            catalog_commit: CatalogLock::default(),
             write_session: self.write_session,
             write_roots: self.write_roots.clone(),
             auto_vacuum: self.auto_vacuum,

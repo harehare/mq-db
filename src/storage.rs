@@ -1,6 +1,7 @@
 pub mod catalog;
 pub mod codec;
 pub(crate) mod integrity;
+mod key_index;
 pub mod page;
 mod read_ahead;
 pub mod record;

@@ -13,12 +13,12 @@ use super::rows::{ColumnNeeds, QUERY_COLUMNS, QUERY_NEEDS, ReferencedColumns};
 use crate::indexes::{DocumentIndex, TokenizerKind};
 use crate::stats;
 use crate::store::lazy::DocView;
-use crate::store::{Catalog, DatabaseAlias};
+use crate::store::{Catalog, CatalogGuard, DatabaseAlias};
 use crate::{DocumentStore, MqdbError};
 use rustc_hash::{FxHashMap, FxHashSet};
-use sqlparser::ast::{ObjectType, Statement};
+use sqlparser::ast::{ObjectType, Statement, TransactionAccessMode, TransactionMode};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, MutexGuard};
 
 /// Restores the query tokenizer on drop, so a nested engine (e.g.
 /// `read_markdown()`'s scratch store) doesn't leak its own to the outer query.
@@ -91,7 +91,7 @@ pub struct SqlEngine<'a> {
     /// which would extend every caller's borrow of the store.
     pub(super) alive: Option<Arc<()>>,
     /// The version the running statement reads throughout.
-    pinned: std::cell::RefCell<Option<Arc<Catalog>>>,
+    pub(super) pinned: std::cell::RefCell<Option<Arc<Catalog>>>,
     deny_files: bool,
     pub(super) limits: Option<QueryLimits>,
     pub(super) cancel: Option<Arc<AtomicBool>>,
@@ -214,7 +214,7 @@ impl<'a> SqlEngine<'a> {
     /// Starts a change: keeps other writers out while the guard lives, and returns
     /// the version to change and pass to [`DocumentStore::store_catalog`]. The rest
     /// of the statement reads the version it was copied from.
-    pub(super) fn start_change(&self) -> Result<(MutexGuard<'a, ()>, Catalog), MqdbError> {
+    pub(super) fn start_change(&self) -> Result<(CatalogGuard<'a>, Catalog), MqdbError> {
         let guard = self.store.lock_catalog(self.session_id)?;
         let current = self.store.catalog_for(self.session_id);
         let next = Catalog::clone(&current);
@@ -288,6 +288,7 @@ impl<'a> SqlEngine<'a> {
         match stmt {
             Statement::Query(q) => self.exec_query(q),
             Statement::CreateTable(ct) => self.exec_create_table(ct),
+            Statement::AlterTable(alter) => self.exec_alter_table(alter),
             Statement::Insert(ins) => self.exec_insert(ins),
             Statement::Update(update) => self.exec_update(update),
             Statement::Delete(delete) => self.exec_delete(delete),
@@ -332,8 +333,17 @@ impl<'a> SqlEngine<'a> {
             Statement::Vacuum(_) => Err(MqdbError::SqlExec(
                 "VACUUM is a CLI command, not a SQL statement here — run `mq-db vacuum --db <path>`".into(),
             )),
-            Statement::StartTransaction { .. } => {
-                self.store.begin_transaction(self.session_id, self.alive.as_ref())?;
+            // Every isolation level is met, as transactions are serializable.
+            Statement::StartTransaction { modes, .. } => {
+                let read_only = TransactionMode::AccessMode(TransactionAccessMode::ReadOnly);
+                let alive = self.alive.as_ref();
+
+                if modes.contains(&read_only) {
+                    self.store.begin_read_transaction(self.session_id, alive)?;
+                } else {
+                    self.store.begin_transaction(self.session_id, alive)?;
+                }
+
                 Ok(ok_result())
             }
             Statement::Commit { .. } => {
@@ -366,6 +376,8 @@ impl<'a> SqlEngine<'a> {
                 ..
             } => {
                 self.check_files_allowed("ATTACH DATABASE")?;
+                self.store
+                    .check_not_read_only(self.session_id, "attach a database")?;
                 let path = expr_str_val(database_file_name).ok_or_else(|| {
                     MqdbError::SqlExec(
                         "ATTACH DATABASE: file path must be a string literal".into(),
@@ -377,7 +389,7 @@ impl<'a> SqlEngine<'a> {
                 Ok(ok_result())
             }
             _ => Err(MqdbError::SqlExec(
-                "unsupported statement; supported: SELECT, COPY ... TO, CREATE TABLE, INSERT INTO, UPDATE, DELETE, DROP TABLE, CREATE VIEW, DROP VIEW, CREATE INDEX ... USING hnsw, DROP INDEX, ATTACH DATABASE, DETACH, DESC, SHOW TABLES, SHOW INDEXES, EXPLAIN, BEGIN, COMMIT, ROLLBACK, SAVEPOINT, RELEASE, PRAGMA integrity_check".into(),
+                "unsupported statement; supported: SELECT, COPY ... TO, CREATE TABLE, ALTER TABLE ... ADD COLUMN, INSERT INTO, UPDATE, DELETE, DROP TABLE, CREATE VIEW, DROP VIEW, CREATE INDEX, DROP INDEX, ATTACH DATABASE, DETACH, DESC, SHOW TABLES, SHOW INDEXES, EXPLAIN, BEGIN, COMMIT, ROLLBACK, SAVEPOINT, RELEASE, PRAGMA integrity_check".into(),
             )),
         }
     }

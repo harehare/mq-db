@@ -22,6 +22,7 @@ fn as_ref(data: &CatalogData) -> CatalogRef<'_> {
         views: &data.views,
         tokenizer: data.tokenizer,
         vector_indexes: &data.vector_indexes,
+        next_document_id: data.next_document_id,
     }
 }
 

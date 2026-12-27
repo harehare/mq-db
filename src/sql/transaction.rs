@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicBool;
 
 use super::cancel::CancelScope;
 use super::limits::{self, LimitScope, QueryLimits};
-use super::{ParsedStatement, QueryOutput, SqlEngine};
+use super::{ParsedStatement, QueryOutput, SqlEngine, StatementClass};
 use crate::{DocumentStore, MqdbError};
 
 /// Why [`DocumentStore::execute_transaction`] failed. Nothing was applied,
@@ -45,7 +45,8 @@ impl std::error::Error for TransactionError {
 
 impl DocumentStore {
     /// Runs `statements` in order and publishes their changes together, or none
-    /// of them. `BEGIN` and the like, `ATTACH`, `DETACH`, `COPY`, `PRAGMA` and
+    /// of them. If none changes anything, they read one version without keeping
+    /// other sessions from writing. `BEGIN` and the like, `ATTACH`, `DETACH`, `COPY`, `PRAGMA` and
     /// writes to Markdown files are refused.
     ///
     /// Parse with [`ParsedStatement::parse_single`] so no statement is dropped.
@@ -112,13 +113,22 @@ impl SqlEngine<'_> {
             .cancel
             .as_ref()
             .map(|f| CancelScope::enter(Arc::clone(f)));
-        self.store
-            .begin_table_transaction(self.session_id, self.alive.as_ref())
-            .map_err(|e| at(None, e))?;
+        let alive = self.alive.as_ref();
+
+        if statements.iter().all(|s| s.class() == StatementClass::Read) {
+            self.store.begin_read_transaction(self.session_id, alive)
+        } else {
+            self.store.begin_table_transaction(self.session_id, alive)
+        }
+        .map_err(|e| at(None, e))?;
         let applied = statements
             .iter()
             .enumerate()
-            .map(|(i, s)| self.execute_parsed(s).map_err(|e| at(Some(i), e)))
+            .map(|(i, s)| {
+                self.execute_parsed(s)
+                    .and_then(|out| s.check_expected_rows(&out).map(|()| out))
+                    .map_err(|e| at(Some(i), e))
+            })
             .collect::<Result<Vec<_>, _>>()
             .and_then(|out| {
                 limits::check()

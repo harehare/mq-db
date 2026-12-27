@@ -128,16 +128,31 @@ fn arb_custom_table(name: String) -> impl Strategy<Value = CustomTableEntry> {
                         width
                     ),
                 ],
+                prop::collection::vec((0..width, arb_text()), 0..=width),
+                prop::collection::vec(
+                    (arb_text(), prop::collection::vec(0..width, 1..=width)),
+                    0..3,
+                ),
             )
-                .prop_map(move |(not_null, unique, types)| CustomTableEntry {
-                    name: name.clone(),
-                    columns: columns.clone(),
-                    first_row_page,
-                    last_row_page,
-                    num_rows,
-                    not_null,
-                    unique,
-                    types,
+                .prop_map(move |(not_null, unique, types, defaults, indexes)| {
+                    CustomTableEntry {
+                        name: name.clone(),
+                        columns: columns.clone(),
+                        first_row_page,
+                        last_row_page,
+                        num_rows,
+                        not_null,
+                        unique,
+                        types,
+                        defaults,
+                        indexes: indexes
+                            .into_iter()
+                            .map(|(name, columns)| crate::storage::catalog::TableIndex {
+                                name,
+                                columns,
+                            })
+                            .collect(),
+                    }
                 })
         })
 }
@@ -219,6 +234,7 @@ pub(crate) fn arb_catalog() -> impl Strategy<Value = CatalogData> {
                     views,
                     tokenizer,
                     vector_indexes,
+                    next_document_id: DocumentId::new(0),
                 }
             },
         )

@@ -1,6 +1,7 @@
 //! Scalar values and result rows.
 
 use super::column::{ColumnRef, Columns};
+use std::hash::{Hash, Hasher};
 
 /// A SQL value. Query results keep these types end to end; text is produced
 /// only when rendering (see [`Value::display`]).
@@ -293,6 +294,33 @@ pub(super) fn value_join_key(v: &Value) -> Option<JoinKey> {
         Value::Float(f) if f.is_nan() => None, // NaN matches nothing
         Value::Float(f) => Some(float_join_key(*f)),
     }
+}
+
+/// Hashes `text` like every value it is equal to by [`Value::sql_eq`].
+pub(crate) fn hash_key_text(text: &str, state: &mut impl Hasher) {
+    let number = match canonical_int(text) {
+        Some(i) => Some(int_join_key(i)),
+        None => canonical_float(text).map(float_join_key),
+    };
+
+    // `None` keeps text apart from numbers.
+    number.hash(state);
+
+    if number.is_none() {
+        text.hash(state);
+    }
+}
+
+/// [`hash_key_text`] for a value; `false` if it equals nothing.
+pub(crate) fn hash_key_value(v: &Value, state: &mut impl Hasher) -> bool {
+    if let Value::Str(s) = v {
+        hash_key_text(s, state);
+        return true;
+    }
+
+    let key = value_join_key(v);
+    key.hash(state);
+    key.is_some()
 }
 
 fn int_join_key(i: i64) -> JoinKey {

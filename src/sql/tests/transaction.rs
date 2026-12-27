@@ -1,10 +1,55 @@
 use super::*;
 use crate::MqdbError;
-use crate::sql::ParsedStatement;
+use crate::sql::{ParsedStatement, QueryLimits};
+use std::time::{Duration, Instant};
 
 fn column(engine: &SqlEngine, sql: &str) -> Vec<String> {
     let out = engine.execute(sql).unwrap();
     out.text_rows().into_iter().map(|r| r[0].clone()).collect()
+}
+
+#[rstest::rstest]
+#[case::update("UPDATE t SET x = 9 WHERE x = 1", 1, 0)]
+#[case::update_returning("UPDATE t SET x = x + 10 RETURNING x", 2, 3)]
+#[case::insert("INSERT INTO t VALUES (3), (4)", 2, 1)]
+#[case::delete("DELETE FROM t WHERE x = 7", 0, 1)]
+#[case::select("SELECT x FROM t WHERE x > 0", 2, 1)]
+#[case::select_one_number("SELECT count(*) FROM t", 1, 2)]
+fn a_transaction_is_undone_unless_the_expected_rows_are_met(
+    #[case] sql: &str,
+    #[case] met: usize,
+    #[case] unmet: usize,
+) {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    engine.execute("CREATE TABLE t (x INT)").unwrap();
+    engine.execute("CREATE TABLE done (n INT)").unwrap();
+    engine.execute("INSERT INTO t VALUES (1), (2)").unwrap();
+    let run = |n: usize| {
+        engine.execute_transaction(&[
+            ParsedStatement::parse("INSERT INTO done VALUES (1)").unwrap(),
+            ParsedStatement::parse(sql).unwrap().expect_rows(n).unwrap(),
+        ])
+    };
+
+    let failed = run(unmet).unwrap_err();
+    assert_eq!(failed.statement, Some(1));
+    assert!(matches!(
+        failed.error,
+        MqdbError::UnexpectedRows { expected, actual } if (expected, actual) == (unmet, met)
+    ));
+    assert_eq!(column(&engine, "SELECT x FROM t ORDER BY x"), ["1", "2"]);
+    assert_eq!(column(&engine, "SELECT count(*) FROM done"), ["0"]);
+
+    run(met).unwrap();
+    assert_eq!(column(&engine, "SELECT count(*) FROM done"), ["1"]);
+}
+
+#[rstest::rstest]
+fn a_row_count_is_refused_for_other_statements(
+    #[values("CREATE TABLE t (x INT)", "SHOW TABLES", "EXPLAIN SELECT 1")] sql: &str,
+) {
+    assert!(ParsedStatement::parse(sql).unwrap().expect_rows(1).is_err());
 }
 
 #[rstest::rstest]
@@ -377,7 +422,7 @@ fn on_disk_count(path: &std::path::Path, table: &str) -> String {
         .clone()
 }
 
-fn empty_store_file() -> (tempfile::TempDir, std::path::PathBuf) {
+pub(super) fn empty_store_file() -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store.mq-db");
     DocumentStore::new().save(&path).unwrap();
@@ -834,4 +879,255 @@ fn table_registrations_belong_to_the_open_transaction(
     assert_eq!(catalog.tables.contains_key("t"), undone);
     assert_eq!(catalog.vector_indexes.contains_key("i"), undone);
     assert_eq!(catalog.tables.contains_key("new"), !undone);
+}
+
+#[rstest::rstest]
+fn a_read_only_transaction_reads_one_version_while_others_write(
+    #[values(
+        "BEGIN READ ONLY",
+        "START TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+    )]
+    begin: &str,
+    #[values("COMMIT", "ROLLBACK")] end: &str,
+) {
+    let (_dir, path) = empty_store_file();
+    let store = DocumentStore::open(&path).unwrap();
+    let reader = SqlEngine::new(&store).unwrap();
+    let second = SqlEngine::new(&store).unwrap();
+    let writer = SqlEngine::new(&store).unwrap();
+    let count = "SELECT count(*) FROM t";
+    writer.execute("CREATE TABLE t (x INT)").unwrap();
+    writer.execute("INSERT INTO t VALUES (1)").unwrap();
+
+    reader.execute(begin).unwrap();
+    writer.execute("BEGIN").unwrap();
+    writer.execute("INSERT INTO t VALUES (2)").unwrap();
+    second.execute(begin).unwrap();
+    writer.execute("COMMIT").unwrap();
+    writer.execute("DROP TABLE t").unwrap();
+    writer.execute("CREATE TABLE t (x INT)").unwrap();
+
+    for engine in [&reader, &second] {
+        assert_eq!(column(engine, count), ["1"]);
+        engine.execute(end).unwrap();
+        assert_eq!(column(engine, count), ["0"]);
+        assert!(engine.execute(end).is_err());
+    }
+}
+
+#[rstest::rstest]
+#[case("INSERT INTO t VALUES (2)", "read-only")]
+#[case("UPDATE t SET x = 2", "read-only")]
+#[case("DROP TABLE t", "read-only")]
+#[case("CREATE VIEW v AS SELECT 1", "read-only")]
+#[case("SAVEPOINT s", "read-only")]
+#[case("ROLLBACK TO s", "read-only")]
+#[case("BEGIN", "already in progress")]
+#[case("BEGIN READ ONLY", "already in progress")]
+fn a_read_only_transaction_refuses_changes(#[case] sql: &str, #[case] reason: &str) {
+    let mut store = DocumentStore::new();
+    store.execute_sql_mut("CREATE TABLE t (x INT)").unwrap();
+    store.execute_sql_mut("INSERT INTO t VALUES (1)").unwrap();
+    store.execute_sql_mut("BEGIN READ ONLY").unwrap();
+    let error = store.execute_sql_mut(sql).unwrap_err().to_string();
+    assert!(error.contains(reason), "{error}");
+    assert!(store.add_str("# A").is_err());
+
+    store.execute_sql_mut("ROLLBACK").unwrap();
+    assert!(store.add_str("# A").is_ok());
+    let engine = SqlEngine::new(&store).unwrap();
+    assert_eq!(column(&engine, "SELECT x FROM t"), ["1"]);
+}
+
+#[test]
+fn a_file_is_not_vacuumed_under_a_read_only_transaction() {
+    let (_dir, path) = empty_store_file();
+    let mut store = DocumentStore::open(&path).unwrap();
+    let session = DocumentStore::new_session_id();
+    let run = |store: &DocumentStore, sql: &str| {
+        SqlEngine::with_session(store, session)
+            .unwrap()
+            .execute(sql)
+            .unwrap();
+    };
+    run(&store, "BEGIN READ ONLY");
+    assert!(store.vacuum(&path).is_err());
+    run(&store, "COMMIT");
+    store.vacuum(&path).unwrap();
+
+    // One whose engine is gone holds nothing up.
+    SqlEngine::new(&store)
+        .unwrap()
+        .execute("BEGIN READ ONLY")
+        .unwrap();
+    store.vacuum(&path).unwrap();
+}
+
+#[test]
+fn modes_that_contradict_are_refused() {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    assert!(engine.execute("BEGIN READ ONLY, READ WRITE").is_err());
+    engine
+        .execute("BEGIN ISOLATION LEVEL SERIALIZABLE, READ WRITE")
+        .unwrap();
+    engine.execute("CREATE TABLE t (x INT)").unwrap();
+    engine.execute("COMMIT").unwrap();
+}
+
+#[test]
+fn reads_together_hold_up_no_changes() {
+    let store = DocumentStore::new();
+    let writer = SqlEngine::new(&store).unwrap();
+    let reader = SqlEngine::new(&store).unwrap();
+    writer.execute("CREATE TABLE t (x INT)").unwrap();
+    writer.execute("BEGIN").unwrap();
+    writer.execute("INSERT INTO t VALUES (1)").unwrap();
+
+    let read = ParsedStatement::parse("SELECT count(*) FROM t").unwrap();
+    let out = reader.execute_transaction(&[read.clone(), read]).unwrap();
+    assert_eq!(out.len(), 2);
+    assert!(out.iter().all(|o| o.text_rows() == [["0"]]));
+    writer.execute("COMMIT").unwrap();
+    assert_eq!(column(&reader, "SELECT count(*) FROM t"), ["1"]);
+}
+
+#[rstest::rstest]
+fn a_change_waits_for_the_transaction_to_end(
+    #[values("INSERT INTO t VALUES (2)", "BEGIN")] sql: &str,
+    #[values(true, false)] abandoned: bool,
+) {
+    let mut store = DocumentStore::new();
+    store.set_busy_timeout(Duration::from_secs(30));
+    let store = &store;
+    let started = Instant::now();
+    SqlEngine::new(store)
+        .unwrap()
+        .execute("CREATE TABLE t (x INT)")
+        .unwrap();
+    let (opened, is_open) = std::sync::mpsc::channel();
+
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            let owner = SqlEngine::new(store).unwrap();
+            owner.execute("BEGIN").unwrap();
+            owner.execute("INSERT INTO t VALUES (1)").unwrap();
+            opened.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+
+            if !abandoned {
+                owner.execute("COMMIT").unwrap();
+            }
+        });
+        is_open.recv().unwrap();
+        SqlEngine::new(store).unwrap().execute(sql).unwrap();
+    });
+    assert!(started.elapsed() < Duration::from_secs(20));
+
+    let rows = column(&SqlEngine::new(store).unwrap(), "SELECT x FROM t");
+    assert_eq!(rows.contains(&"1".to_string()), !abandoned);
+}
+
+#[test]
+fn waiting_ends_at_the_timeout_or_the_statements_deadline() {
+    let mut store = DocumentStore::new();
+    store.set_busy_timeout(Duration::from_millis(60));
+    let session = DocumentStore::new_session_id();
+    let begin = |store: &DocumentStore| {
+        SqlEngine::with_session(store, session)
+            .unwrap()
+            .execute("BEGIN")
+            .unwrap();
+    };
+    begin(&store);
+    let started = Instant::now();
+    let refused = SqlEngine::new(&store)
+        .unwrap()
+        .execute("CREATE TABLE t (x INT)");
+    assert!(matches!(refused, Err(MqdbError::Busy)));
+    assert!(started.elapsed() >= Duration::from_millis(60));
+
+    store.set_busy_timeout(Duration::from_secs(60));
+    let limits = QueryLimits {
+        deadline: Some(Instant::now() + Duration::from_millis(60)),
+        max_intermediate_rows: None,
+    };
+    let limited = SqlEngine::new(&store).unwrap().with_limits(limits);
+    let error = limited.execute("CREATE TABLE t (x INT)").unwrap_err();
+    assert!(error.is_timeout(), "{error}");
+}
+
+#[test]
+fn waiting_ends_at_the_timeout_during_a_long_statement_of_the_transaction() {
+    let mut store = DocumentStore::new();
+    store.set_busy_timeout(Duration::from_millis(60));
+    let store = &store;
+    let session = DocumentStore::new_session_id();
+    let owner = SqlEngine::with_session(store, session).unwrap();
+    owner.execute("CREATE TABLE t (x INT)").unwrap();
+    owner.execute("BEGIN").unwrap();
+    // As a statement holds it while it runs.
+    let guard = store.lock_catalog(session).unwrap();
+    let (done, ended) = std::sync::mpsc::channel();
+
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            let engine = SqlEngine::new(store).unwrap();
+            let started = Instant::now();
+            let refused = engine.execute("INSERT INTO t VALUES (1)");
+            done.send((refused, started.elapsed())).unwrap();
+        });
+        let waited = ended.recv_timeout(Duration::from_secs(20));
+        drop(guard);
+        let (refused, elapsed) = waited.expect("still waiting for the lock");
+        assert!(matches!(refused, Err(MqdbError::Busy)));
+        assert!(elapsed >= Duration::from_millis(60));
+    });
+}
+
+#[test]
+fn a_change_outside_a_transaction_is_waited_for_without_a_timeout() {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    engine.execute("CREATE TABLE t (x INT)").unwrap();
+    let guard = store.lock_catalog(DocumentStore::new_session_id()).unwrap();
+
+    std::thread::scope(|s| {
+        let waiting = s.spawn(|| {
+            SqlEngine::new(&store)
+                .unwrap()
+                .execute("INSERT INTO t VALUES (1)")
+                .map(|_| ())
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!waiting.is_finished());
+        drop(guard);
+        waiting.join().unwrap().unwrap();
+    });
+}
+
+#[test]
+fn a_read_only_transaction_keeps_the_attached_databases() {
+    let (_dir, path) = empty_store_file();
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    let attach = |alias: &str| format!("ATTACH DATABASE '{}' AS {alias}", path.display());
+    engine.execute(&attach("other")).unwrap();
+    engine.execute("BEGIN READ ONLY").unwrap();
+
+    for sql in [attach("more").as_str(), "DETACH other"] {
+        let error = engine.execute(sql).unwrap_err().to_string();
+        assert!(error.contains("read-only transaction"), "{error}");
+    }
+
+    engine.execute("SELECT * FROM other.blocks").unwrap();
+    engine.execute("ROLLBACK").unwrap();
+    engine.execute("SELECT * FROM other.blocks").unwrap();
+    assert!(engine.execute("SELECT * FROM more.blocks").is_err());
+
+    // One that writes still allows both.
+    engine.execute("BEGIN").unwrap();
+    engine.execute("DETACH other").unwrap();
+    engine.execute(&attach("more")).unwrap();
+    engine.execute("COMMIT").unwrap();
 }

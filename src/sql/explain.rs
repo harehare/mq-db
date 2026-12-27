@@ -6,6 +6,7 @@ use super::engine::SqlEngine;
 use super::expand::{expansion_columns, is_expansion};
 use super::external::table_factor_ident;
 use super::join::{combined_columns, merge_using, natural_keys, using_predicate};
+use super::key_lookup::KeyLookup;
 use super::limits;
 use super::output::QueryOutput;
 use super::plan::{
@@ -13,6 +14,7 @@ use super::plan::{
     expr_str_val, flatten_and_conjuncts,
 };
 use super::profile;
+use super::pushdown::plain_table;
 use super::result_ops::{limit_expr_of, offset_expr_of, unwrap_nested};
 use super::value::Value;
 use crate::MqdbError;
@@ -272,6 +274,13 @@ impl<'a> SqlEngine<'a> {
         Ok(())
     }
 
+    /// How a custom table is read by a `UNIQUE` key or an index, if `filter` allows it.
+    fn describe_key_lookup(&self, table: &str, columns: &Columns, filter: &Expr) -> Option<String> {
+        let catalog = self.catalog();
+        let state = catalog.tables.get(table)?;
+        KeyLookup::plan(state, columns, Some(filter)).map(|l| l.describe(state))
+    }
+
     fn describe_select(
         &self,
         select: &Select,
@@ -323,9 +332,12 @@ impl<'a> SqlEngine<'a> {
                     for (table, hint) in pushdown.iter().flat_map(|p| &p.tables).zip(&pushed_hints)
                     {
                         if let (Some(filter), Some(hint)) = (&table.filter, hint) {
+                            let access = self
+                                .describe_key_lookup(&table.name, &table.columns, filter)
+                                .unwrap_or_else(|| describe_hint(hint));
                             out.push((
                                 format!("{label}:pushdown"),
-                                format!("{}: {filter} ({})", table.alias, describe_hint(hint)),
+                                format!("{}: {filter} ({access})", table.alias),
                             ));
                         }
                     }
@@ -390,15 +402,24 @@ impl<'a> SqlEngine<'a> {
                                 },
                             ));
                         }
-                        Some(_) => {
+                        Some(we) => {
+                            let lookup = plain_table(&twj.relation)
+                                .filter(|_| single_unjoined_from && !is_cte)
+                                .and_then(|(name, alias)| {
+                                    let columns = self.static_columns(&name, &alias)?;
+                                    self.describe_key_lookup(&name, &columns, we)
+                                });
                             out.push((
                                 format!("{label}:where"),
-                                if single_unjoined_from {
-                                    "row-by-row (no secondary index for this table)"
-                                } else {
-                                    "row-by-row (full predicate re-evaluated after join)"
-                                }
-                                .to_string(),
+                                match lookup {
+                                    Some(lookup) => lookup,
+                                    None if single_unjoined_from => {
+                                        "row-by-row (no secondary index for this table)".into()
+                                    }
+                                    None => {
+                                        "row-by-row (full predicate re-evaluated after join)".into()
+                                    }
+                                },
                             ));
                         }
                         None => {

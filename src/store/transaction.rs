@@ -1,6 +1,10 @@
 use super::*;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// How long a waiting change sleeps before it looks for an abandoned transaction.
+const BUSY_POLL: Duration = Duration::from_millis(20);
 
 /// The one open transaction. Its changes are invisible to other sessions, which
 /// read the committed catalog.
@@ -17,6 +21,20 @@ pub(crate) struct Transaction {
     owner_alive: Option<Weak<()>>,
     /// The owner changed something that `COMMIT` must publish.
     pub(super) flush_pending: bool,
+}
+
+/// A `READ ONLY` transaction: any number may be open beside the one that writes.
+pub(crate) struct ReadTransaction {
+    /// As of `BEGIN`.
+    catalog: Arc<Catalog>,
+    /// As in [`Transaction`].
+    owner_alive: Option<Weak<()>>,
+}
+
+fn is_abandoned(owner_alive: &Option<Weak<()>>) -> bool {
+    owner_alive
+        .as_ref()
+        .is_some_and(|alive| alive.strong_count() == 0)
 }
 
 /// Documents change in place, so rolling back puts these back.
@@ -48,10 +66,20 @@ fn no_transaction() -> MqdbError {
 }
 
 impl DocumentStore {
+    /// How long a change waits for another session's transaction to end before it
+    /// fails with [`MqdbError::Busy`]; zero, the default, does not wait. A time
+    /// limit on the statement applies as well. Changes to documents never wait: they
+    /// hold the store exclusively, so nobody else could end the transaction.
+    pub fn set_busy_timeout(&mut self, timeout: Duration) {
+        self.busy_timeout = timeout;
+    }
+
     /// Fails with [`MqdbError::Busy`] while another session's transaction is open:
-    /// its changes and this one could not both be kept.
+    /// its changes and this one could not both be kept. Also fails in a `READ ONLY`
+    /// transaction of `session`.
     pub(crate) fn check_not_busy(&self, session: u64) -> Result<(), MqdbError> {
         self.discard_abandoned();
+        self.check_not_read_only(session, "change data")?;
 
         match self.transaction.lock().unwrap().as_ref() {
             Some(tx) if tx.owner != session => Err(MqdbError::Busy),
@@ -59,21 +87,125 @@ impl DocumentStore {
         }
     }
 
-    /// Serializes `session`'s change with other writers. Hold until
-    /// [`store_catalog`](Self::store_catalog) returns.
-    pub(crate) fn lock_catalog(&self, session: u64) -> Result<MutexGuard<'_, ()>, MqdbError> {
-        let guard = self.catalog_commit.lock().unwrap();
-        self.check_not_busy(session)?;
-        Ok(guard)
+    /// Fails in a `READ ONLY` transaction of `session`, which cannot do `what`.
+    pub(crate) fn check_not_read_only(&self, session: u64, what: &str) -> Result<(), MqdbError> {
+        if self.read_version(session).is_some() {
+            return Err(MqdbError::SqlExec(format!(
+                "cannot {what} in a read-only transaction"
+            )));
+        }
+
+        Ok(())
     }
 
-    /// Drops a transaction whose engine is gone, as nobody can end it.
+    /// Serializes `session`'s change with other writers. Hold until
+    /// [`store_catalog`](Self::store_catalog) returns.
+    pub(crate) fn lock_catalog(&self, session: u64) -> Result<CatalogGuard<'_>, MqdbError> {
+        let deadline = Instant::now() + self.busy_timeout;
+
+        loop {
+            match self.check_not_busy(session) {
+                Ok(()) => {
+                    if let Some(guard) = self.catalog_commit.lock_within(BUSY_POLL) {
+                        match self.check_not_busy(session) {
+                            Ok(()) => return Ok(guard),
+                            Err(MqdbError::Busy) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+                Err(MqdbError::Busy) if Instant::now() < deadline => {
+                    let open = self.transaction.lock().unwrap();
+                    let left = deadline.saturating_duration_since(Instant::now());
+
+                    if open.is_some() {
+                        let _ = self
+                            .transaction_ended
+                            .wait_timeout(open, left.min(BUSY_POLL))
+                            .unwrap();
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+
+            crate::sql::limits::check()?;
+        }
+    }
+
+    /// Drops transactions whose engine is gone, as nobody can end them.
     pub(crate) fn discard_abandoned(&self) {
-        self.transaction.lock().unwrap().take_if(|tx| {
-            tx.owner_alive
-                .as_ref()
-                .is_some_and(|alive| alive.strong_count() == 0)
-        });
+        self.transaction
+            .lock()
+            .unwrap()
+            .take_if(|tx| is_abandoned(&tx.owner_alive));
+        self.read_transactions
+            .lock()
+            .unwrap()
+            .retain(|_, tx| !is_abandoned(&tx.owner_alive));
+    }
+
+    /// Whether any transaction is open, `READ ONLY` ones included.
+    pub(crate) fn in_any_transaction(&self) -> bool {
+        self.discard_abandoned();
+        self.transaction.lock().unwrap().is_some()
+            || !self.read_transactions.lock().unwrap().is_empty()
+    }
+
+    /// Keeps the last commit for `session` to read until it ends the transaction.
+    /// Neither waits for changes nor holds them up.
+    pub(crate) fn begin_read_transaction(
+        &self,
+        session: u64,
+        alive: Option<&Arc<()>>,
+    ) -> Result<(), MqdbError> {
+        self.check_none_open(session)?;
+        self.discard_abandoned();
+
+        let tx = ReadTransaction {
+            catalog: self.committed(),
+            owner_alive: alive.map(Arc::downgrade),
+        };
+        self.read_transactions.lock().unwrap().insert(session, tx);
+        Ok(())
+    }
+
+    /// The version `session` reads in its `READ ONLY` transaction.
+    pub(super) fn read_version(&self, session: u64) -> Option<Arc<Catalog>> {
+        self.read_transactions
+            .lock()
+            .unwrap()
+            .get(&session)
+            .map(|tx| Arc::clone(&tx.catalog))
+    }
+
+    /// Ends a `READ ONLY` transaction; `false` if `session` has none.
+    fn end_read_transaction(&self, session: u64) -> bool {
+        self.read_transactions
+            .lock()
+            .unwrap()
+            .remove(&session)
+            .is_some()
+    }
+
+    fn check_none_open(&self, session: u64) -> Result<(), MqdbError> {
+        let writes = matches!(
+            self.transaction.lock().unwrap().as_ref(),
+            Some(tx) if tx.owner == session
+        );
+
+        if writes
+            || self
+                .read_transactions
+                .lock()
+                .unwrap()
+                .contains_key(&session)
+        {
+            return Err(MqdbError::SqlExec(
+                "a transaction is already in progress".into(),
+            ));
+        }
+
+        Ok(())
     }
 
     /// Does not wait for a write in progress.
@@ -130,17 +262,11 @@ impl DocumentStore {
         alive: Option<&Arc<()>>,
         documents: SavedDocuments,
     ) -> Result<(), MqdbError> {
+        self.check_none_open(session)?;
         // Not while another session is between its check and its commit.
         let _catalog_guard = self.lock_catalog(session)?;
-        let mut open = self.transaction.lock().unwrap();
 
-        if open.is_some() {
-            return Err(MqdbError::SqlExec(
-                "a transaction is already in progress".into(),
-            ));
-        }
-
-        *open = Some(Transaction {
+        *self.transaction.lock().unwrap() = Some(Transaction {
             documents,
             savepoints: Vec::new(),
             catalog: self.committed(),
@@ -154,7 +280,11 @@ impl DocumentStore {
     /// Publishes the transaction's changes; on failure it stays open, except
     /// after [`MqdbError::CommitUncertain`].
     pub(crate) fn commit_transaction(&self, session: u64) -> Result<(), MqdbError> {
-        let _catalog_guard = self.catalog_commit.lock().unwrap();
+        if self.end_read_transaction(session) {
+            return Ok(());
+        }
+
+        let _catalog_guard = self.catalog_commit.lock();
         let changed = match self.transaction.lock().unwrap().as_ref() {
             Some(tx) if tx.owner == session => tx.flush_pending.then(|| Arc::clone(&tx.catalog)),
             _ => return Err(no_transaction()),
@@ -166,7 +296,7 @@ impl DocumentStore {
             if let Err(e) = self.write_catalog(&mut next, true) {
                 if matches!(e, MqdbError::CommitUncertain(_)) {
                     // Only reopening tells whether it applied.
-                    self.transaction.lock().unwrap().take();
+                    self.end_transaction();
                 }
 
                 return Err(e);
@@ -175,27 +305,43 @@ impl DocumentStore {
             *self.catalog.write().unwrap() = Arc::new(next);
         }
 
-        self.transaction.lock().unwrap().take();
+        self.end_transaction();
         Ok(())
     }
 
+    fn end_transaction(&self) {
+        self.transaction.lock().unwrap().take();
+        self.transaction_ended.notify_all();
+    }
+
     fn take_transaction_of(&self, session: u64) -> Result<Transaction, MqdbError> {
-        let _catalog_guard = self.catalog_commit.lock().unwrap();
-        self.transaction
+        let _catalog_guard = self.catalog_commit.lock();
+        let tx = self
+            .transaction
             .lock()
             .unwrap()
             .take_if(|tx| tx.owner == session)
-            .ok_or_else(no_transaction)
+            .ok_or_else(no_transaction)?;
+        self.transaction_ended.notify_all();
+        Ok(tx)
     }
 
     /// Waits for a write in progress, which could otherwise publish the changes
     /// rolled back.
     pub(crate) fn rollback_transaction_tables_only(&self, session: u64) -> Result<(), MqdbError> {
+        if self.end_read_transaction(session) {
+            return Ok(());
+        }
+
         self.take_transaction_of(session).map(|_| ())
     }
 
     /// Returns the source files that write-back already changed.
     pub(crate) fn rollback_transaction(&mut self, session: u64) -> Result<Vec<String>, MqdbError> {
+        if self.end_read_transaction(session) {
+            return Ok(Vec::new());
+        }
+
         let tx = self.take_transaction_of(session)?;
         Ok(self.restore_documents(tx.documents))
     }
@@ -208,6 +354,9 @@ impl DocumentStore {
     ) -> Result<T, MqdbError> {
         match self.transaction.lock().unwrap().as_mut() {
             Some(tx) if tx.owner == session => f(tx),
+            _ if self.read_version(session).is_some() => Err(MqdbError::SqlExec(
+                "a read-only transaction has no savepoints".into(),
+            )),
             _ => Err(no_transaction()),
         }
     }
@@ -237,7 +386,7 @@ impl DocumentStore {
     /// Undoes tables, views and vector indexes back to the savepoint, which stays.
     /// Returns the documents to put back.
     fn roll_back_catalog_to(&self, session: u64, name: &str) -> Result<SavedDocuments, MqdbError> {
-        let _catalog_guard = self.catalog_commit.lock().unwrap();
+        let _catalog_guard = self.catalog_commit.lock();
         self.in_transaction(session, |tx| {
             let at = tx.savepoint(name)?;
             tx.savepoints.truncate(at + 1);

@@ -9,15 +9,17 @@
 | `INSERT INTO name VALUES (…)` | Insert a row into a custom table |
 | `UPDATE name SET col = expr, … [WHERE …]` | Change rows of a custom table. Every expression sees the row as it was before the statement, so `SET a = b, b = a` swaps |
 | `DELETE FROM name [WHERE …]` | Delete rows of a custom table |
+| `ALTER TABLE name ADD COLUMN col TYPE …` | [Add a column](#adding-columns) to a custom table |
 | `DROP TABLE name` | Drop a custom table |
 | `SHOW TABLES` | List all custom tables and views |
 | `DESC name` | Show the schema of a custom table or view |
 | `CREATE VIEW name AS SELECT …` | Create a live (non-materialized) [view](#views) |
 | `CREATE OR REPLACE VIEW name AS …` | Overwrite an existing view's definition |
 | `DROP VIEW name` | Drop a view |
+| `CREATE INDEX [name] ON t (col, …)` | [Index columns](#indexes) of a custom table |
 | `CREATE INDEX [name] ON t USING hnsw (col)` | Build a [vector index](vector-search.md#hnsw-index) on a column of JSON-array vectors |
-| `DROP INDEX name` | Drop a vector index |
-| `SHOW INDEXES` | List vector indexes and whether each is current |
+| `DROP INDEX name` | Drop an index |
+| `SHOW INDEXES` | List indexes and whether each is current |
 | `ATTACH DATABASE 'path' AS alias` | Mount another `.mq-db` store as `alias.<table>` |
 | `DETACH alias` | Unmount a previously attached store |
 
@@ -34,6 +36,34 @@ A column declared as an integer (`INTEGER`, `BIGINT`, …) or a real number (`RE
 - Tables created by earlier versions have no types; all their columns are text. Writing to a store with an earlier version drops the types.
 
 In arithmetic a text cell holding a number counts as that number.
+
+### Defaults
+
+`DEFAULT` gives the value of a column that an `INSERT` leaves out, or names as `DEFAULT` in `VALUES`. An explicit `NULL` stays `NULL`. It is a constant, or `CURRENT_TIMESTAMP`, `CURRENT_DATE` or `CURRENT_TIME`, which give the time of the `INSERT`:
+
+```sql
+CREATE TABLE tasks (id INTEGER PRIMARY KEY, state TEXT NOT NULL DEFAULT 'open', added TEXT DEFAULT CURRENT_TIMESTAMP)
+```
+
+`DESC` shows the defaults of a table that has any. Writing to a store with an earlier version drops them, like the types.
+
+### Adding columns
+
+```sql
+ALTER TABLE tasks ADD COLUMN priority INTEGER NOT NULL DEFAULT 0, ADD COLUMN note TEXT
+```
+
+The columns go last, and earlier rows get the default, or `NULL` without one. `NOT NULL` needs a default if the table has rows. `ADD COLUMN IF NOT EXISTS` skips a column that is there. All rows are written again, so it takes longer on a large table; vector indexes are kept. A view shows the new columns where it says `SELECT *`, unless it was created with column names (`CREATE VIEW v (a, b) AS …`): it keeps the columns it had, and where that is not possible, such as when it reads another view that grows, the `ALTER TABLE` is refused. `UNIQUE` and `PRIMARY KEY` cannot be added, and no other form of `ALTER TABLE` is supported.
+
+### Indexes
+
+```sql
+CREATE INDEX tasks_state ON tasks (state)
+```
+
+`SELECT`, `UPDATE` and `DELETE` then find the rows for `state = 'open'` or `state IN ('open', 'late')` without reading the whole table. An index on several columns is used when `WHERE` sets all of them. It does not help with `<`, `BETWEEN`, `LIKE` or `ORDER BY`, and is left aside when more than half of the rows match. `EXPLAIN` shows whether it is used, as `index lookup tasks_state (state)`.
+
+Without a name it is called `<table>_<columns>_idx`; vector indexes share the names. `CREATE UNIQUE INDEX` is not supported: declare `UNIQUE` in `CREATE TABLE`, which is an index as well. Only the definition is stored. The index is built in memory the first time it is needed after a start, takes 16 bytes or more per row, and is kept up to date by every change. Writing to a store with an earlier version drops it.
 
 ## Conflicts and `RETURNING`
 
@@ -71,12 +101,16 @@ ROLLBACK TO before_import;
 COMMIT;
 ```
 
-One session at a time can have a transaction open. This matters when a program shares one `DocumentStore` between several `SqlEngine`s, each of which is its own session:
+`BEGIN READ ONLY` starts a transaction that only reads. Every statement in it sees the tables, views and vector indexes of the last commit before it, whatever is committed meanwhile, so several queries give one consistent picture. Any number can be open at once, and they neither wait for changes nor hold them up. Changes, savepoints, `ATTACH` and `DETACH` in it are errors; end it with `COMMIT` or `ROLLBACK`.
 
-- **Changes by other sessions are refused** until the transaction ends, with `MqdbError::Busy` ("the store is busy"). Nothing was changed, so retry later. This covers SQL, `BEGIN`, changes to documents, and `register_table` and `unregister_table`; `vacuum` is refused too.
+`ISOLATION LEVEL …` is accepted with any level: transactions are always serializable, which meets all of them.
+
+One session at a time can have a transaction open that writes. This matters when a program shares one `DocumentStore` between several `SqlEngine`s, each of which is its own session:
+
+- **Changes by other sessions are refused** until the transaction ends, with `MqdbError::Busy` ("the store is busy"). Nothing was changed, so retry later, or call `DocumentStore::set_busy_timeout` to have SQL wait that long first. This covers SQL, `BEGIN`, changes to documents, and `register_table` and `unregister_table`. `vacuum` is refused while any transaction is open, `READ ONLY` ones included.
 - **Only the session that ran `BEGIN` can `COMMIT` or `ROLLBACK`.** If its engine is dropped first, the transaction is rolled back. A session made with `DocumentStore::new_session_id` can outlive its engines, so its transaction stays open until that session ends it.
 - **Reads do not wait for changes and never see uncommitted tables, views or vector indexes.** Outside a transaction, each statement reads the last commit as of its start, whatever is committed while it runs (read committed). Inside one, a session sees the state at `BEGIN` plus its own changes; as nobody else can write meanwhile, transactions are serializable. The one wait: the first search with a vector index after opening a store reads it from the file, after any write in progress.
-- **Documents are the exception.** Write-back changes the Markdown file at once, so changes to `blocks` made by `execute_sql_mut` in an open transaction are visible to other sessions of the same `DocumentStore`.
+- **Documents are the exception.** They are not part of the version a transaction reads. Write-back changes the Markdown file at once, so changes to `blocks` made by `execute_sql_mut` in an open transaction are visible to other sessions of the same `DocumentStore`.
 
 A separate process, or a store opened separately, only ever sees committed data. The HTTP server runs each change alone, so its requests never see uncommitted data either.
 

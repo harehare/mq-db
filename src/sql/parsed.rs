@@ -4,6 +4,7 @@ use super::aggregate::{agg_kind, percentile_fraction};
 use super::aggregate_kind::AggKind;
 use super::copy::writes_files;
 use super::desugar::desugar;
+use super::output::QueryOutput;
 use super::rows::{ColumnNeeds, ReferencedColumns};
 use super::table_function::TableFunction;
 use super::write_back::statement_writes_markdown;
@@ -23,6 +24,8 @@ use std::sync::Arc;
 #[derive(Debug, Clone)]
 pub struct ParsedStatement {
     pub(super) kind: Kind,
+    /// Rows it must change or return when run in a transaction.
+    expected_rows: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -71,6 +74,7 @@ impl ParsedStatement {
             Statement::CreateTable(_) | Statement::CreateIndex(_) | Statement::CreateView(_) => {
                 "create"
             }
+            Statement::AlterTable(_) => "alter",
             Statement::Drop { .. } => "drop",
             Statement::Explain { .. } => "explain",
             _ => "other",
@@ -113,6 +117,7 @@ impl ParsedStatement {
 
             return Ok(Self {
                 kind: Kind::Meta(trimmed.to_string()),
+                expected_rows: None,
             });
         }
         super::nesting::check(sql)?;
@@ -126,7 +131,51 @@ impl ParsedStatement {
         let facts = StatementFacts::of(&stmt);
         Ok(Self {
             kind: Kind::Sql(Box::new(stmt), facts),
+            expected_rows: None,
         })
+    }
+
+    /// Makes [`execute_transaction`](super::SqlEngine::execute_transaction) fail with
+    /// [`MqdbError::UnexpectedRows`] unless the statement changes (`INSERT`,
+    /// `UPDATE`, `DELETE`) or returns (`SELECT`) exactly `n` rows. Other
+    /// statements are refused. Running it outside a transaction checks nothing.
+    pub fn expect_rows(mut self, n: usize) -> Result<Self, MqdbError> {
+        let counts_rows = matches!(&self.kind, Kind::Sql(stmt, _) if matches!(
+            **stmt,
+            Statement::Query(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_)
+        ));
+
+        if !counts_rows {
+            return Err(MqdbError::SqlExec(
+                "a row count can be expected only of SELECT, INSERT, UPDATE and DELETE".into(),
+            ));
+        }
+
+        self.expected_rows = Some(n);
+        Ok(self)
+    }
+
+    /// Fails if `out`, its result, breaks [`expect_rows`](Self::expect_rows).
+    pub(super) fn check_expected_rows(&self, out: &QueryOutput) -> Result<(), MqdbError> {
+        let (Some(expected), Kind::Sql(stmt, _)) = (self.expected_rows, &self.kind) else {
+            return Ok(());
+        };
+        let reports_count = match &**stmt {
+            Statement::Insert(i) => i.returning.is_none(),
+            Statement::Update(u) => u.returning.is_none(),
+            Statement::Delete(d) => d.returning.is_none(),
+            _ => false,
+        };
+        let actual = match out.rows.first().and_then(|r| r.first()) {
+            Some(super::value::Value::Int(n)) if reports_count => *n as usize,
+            _ => out.rows.len(),
+        };
+
+        if actual == expected {
+            Ok(())
+        } else {
+            Err(MqdbError::UnexpectedRows { expected, actual })
+        }
     }
 
     /// Replaces each `$1`, `$2`, ... with the matching entry of `params`, as a
@@ -254,6 +303,28 @@ impl ParsedStatement {
                     | Statement::Pragma { .. }
             ),
         }
+    }
+
+    /// Whether this is an `INSERT ... VALUES`, `UPDATE` or `DELETE` of table rows
+    /// without a subquery, so that other changes can share its commit without
+    /// waiting long for it.
+    pub fn is_short_change(&self) -> bool {
+        let Kind::Sql(stmt, facts) = &self.kind else {
+            return false;
+        };
+        let short = match &**stmt {
+            // The `VALUES` itself is a query.
+            Statement::Insert(i) => {
+                facts.queries <= 1
+                    && i.source
+                        .as_ref()
+                        .is_some_and(|q| matches!(*q.body, SetExpr::Values(_)))
+            }
+            Statement::Update(_) | Statement::Delete(_) => facts.queries == 0,
+            _ => false,
+        };
+
+        short && self.can_roll_back()
     }
 
     /// Whether the outcome depends on stored rows and so reveals data: a key

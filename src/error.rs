@@ -28,6 +28,11 @@ pub enum MqdbError {
     #[error("the store is busy: another session has a transaction open")]
     Busy,
 
+    /// A statement given [`expect_rows`](crate::sql::ParsedStatement::expect_rows)
+    /// changed or returned another number of rows.
+    #[error("expected {expected} row(s), got {actual}")]
+    UnexpectedRows { expected: usize, actual: usize },
+
     #[error("Document not found: id={0}")]
     DocumentNotFound(u32),
 

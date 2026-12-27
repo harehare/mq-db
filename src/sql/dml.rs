@@ -5,6 +5,7 @@ use super::column::qualified_columns;
 use super::compiled::{CompiledExpr, eval_once};
 use super::ddl::require_unqualified;
 use super::engine::SqlEngine;
+use super::key_lookup::KeyLookup;
 use super::limits;
 use super::output::QueryOutput;
 use super::rows::{Cell, cell_is_missing, row_values, typed_cell};
@@ -17,9 +18,10 @@ use crate::store::{Catalog, CustomTableState};
 use sqlparser::ast::{
     Assignment, AssignmentTarget, Delete, Expr, FromTable, TableFactor, TableWithJoins, Update,
 };
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
-const BUILT_IN: [&str; 3] = ["blocks", "documents", "links"];
+pub(super) const BUILT_IN: [&str; 3] = ["blocks", "documents", "links"];
 
 /// Target table name and the column prefix (alias if any).
 fn target(twj: &TableWithJoins) -> Result<(String, String), MqdbError> {
@@ -151,8 +153,7 @@ impl SqlEngine<'_> {
         let old_rows = &state.rows;
 
         let mut hits = Vec::new();
-        let mut new_rows = Rows::default();
-        let mut fates = vec![Fate::Same; old_rows.len()];
+        let mut change = TableChange::of(&state);
 
         let columns = qualified_columns(prefix, &state.columns);
         // Only a correlated subquery has to run again for each row.
@@ -163,12 +164,19 @@ impl SqlEngine<'_> {
         };
         let predicate = resolved.as_ref().map(|e| CompiledExpr::new(e, &columns));
         let _memo = self.memoize_subqueries(correlated);
+        let filter = resolved.as_ref().or(correlated);
+        let found = KeyLookup::plan(&state, &columns, filter).map(|l| l.positions(&state));
+        let positions: Box<dyn Iterator<Item = usize>> = match found {
+            Some(found) => Box::new(found.into_iter()),
+            None => Box::new(0..old_rows.len()),
+        };
 
-        for (i, cells) in old_rows.iter().enumerate() {
+        for i in positions {
             if limits::stop() {
                 limits::check()?;
             }
 
+            let cells = &old_rows[i];
             let row = Row {
                 columns: Arc::clone(&columns),
                 values: row_values(cells, types),
@@ -182,57 +190,149 @@ impl SqlEngine<'_> {
                 (None, None) => true,
             };
             if !hit {
-                new_rows.push(Arc::clone(cells));
                 continue;
             }
 
             let mut updated = Vec::clone(cells);
 
-            if !edit(&row, &mut updated) {
-                fates[i] = Fate::Deleted;
-                hits.push(updated);
+            if edit(&row, &mut updated) {
+                change.set(i, updated.clone());
             } else {
-                if updated != **cells {
-                    fates[i] = Fate::Changed;
-                }
-
-                hits.push(updated.clone());
-                new_rows.push(updated);
+                change.delete(i);
             }
+
+            hits.push(updated);
         }
 
         limits::check()?;
-
-        if hits.is_empty() {
-            return Ok(hits);
-        }
-
-        let new_segments = surviving_segments(&state.segments, &fates);
-        self.replace_rows(next, table, new_rows, new_segments)?;
+        self.apply(next, table, change)?;
         Ok(hits)
     }
 
-    /// Stores `next` with the rows of `table` replaced.
-    pub(super) fn replace_rows(
+    /// Stores `next` with `change` made to `table`, if it changes anything.
+    pub(super) fn apply(
         &self,
         mut next: Catalog,
         table: &str,
-        new_rows: Rows,
-        new_segments: Vec<RowSegment>,
+        change: TableChange,
     ) -> Result<(), MqdbError> {
+        if change.is_empty() {
+            return Ok(());
+        }
+
         let state = next.table_mut(table)?;
-        check_constraints(table, state, &new_rows)?;
+        let old_len = state.rows.len();
+        let done = change.finish();
+        check_rows(table, state, &done.rows, &done.touched)?;
         limits::commit_point()?;
-        state.rows = new_rows;
-        state.segments = new_segments;
-        next.drop_vector_indexes_of(table);
+        state.segments = surviving_segments(&state.segments, &done.fates);
+        state.rows = done.rows;
+
+        match done.changed_columns {
+            Some(columns) => {
+                next.drop_vector_indexes_on(table, &columns);
+                self.store.extend_vector_indexes(&mut next, table, old_len);
+            }
+            None => next.drop_vector_indexes_of(table),
+        }
+
         self.store_change(next)
+    }
+}
+
+/// Changes to the rows of a table, kept apart from the version it starts from.
+/// Rows keep their positions until [`finish`](Self::finish).
+pub(super) struct TableChange {
+    pub(super) rows: Rows,
+    /// What became of each earlier row.
+    fates: Vec<Fate>,
+    /// Changed and new rows.
+    touched: BTreeSet<usize>,
+    deleted: BTreeSet<usize>,
+    changed_columns: BTreeSet<usize>,
+}
+
+struct FinishedChange {
+    rows: Rows,
+    fates: Vec<Fate>,
+    /// Final positions of the changed and new rows.
+    touched: Vec<usize>,
+    /// Columns that changed in an earlier row; `None` if rows have moved.
+    changed_columns: Option<Vec<usize>>,
+}
+
+impl TableChange {
+    pub(super) fn of(state: &CustomTableState) -> Self {
+        Self {
+            rows: state.rows.clone(),
+            fates: vec![Fate::Same; state.rows.len()],
+            touched: BTreeSet::new(),
+            deleted: BTreeSet::new(),
+            changed_columns: BTreeSet::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.touched.is_empty() && self.deleted.is_empty()
+    }
+
+    pub(super) fn push(&mut self, row: Vec<Cell>) {
+        self.touched.insert(self.rows.len());
+        self.rows.push(row);
+    }
+
+    pub(super) fn set(&mut self, at: usize, row: Vec<Cell>) {
+        let old = &self.rows[at];
+
+        if **old == row {
+            return;
+        }
+
+        if let Some(fate) = self.fates.get_mut(at) {
+            let differs = |&c: &usize| old[c] != row[c];
+            self.changed_columns.extend((0..row.len()).filter(differs));
+            *fate = Fate::Changed;
+        }
+
+        self.touched.insert(at);
+        self.rows.set(at, row);
+    }
+
+    pub(super) fn delete(&mut self, at: usize) {
+        self.touched.remove(&at);
+        self.deleted.insert(at);
+
+        if let Some(fate) = self.fates.get_mut(at) {
+            *fate = Fate::Deleted;
+        }
+    }
+
+    pub(super) fn is_deleted(&self, at: usize) -> bool {
+        self.deleted.contains(&at)
+    }
+
+    fn finish(mut self) -> FinishedChange {
+        let deleted: Vec<usize> = self.deleted.into_iter().collect();
+        self.rows.remove(&deleted);
+
+        FinishedChange {
+            rows: self.rows,
+            fates: self.fates,
+            touched: self
+                .touched
+                .into_iter()
+                .map(|at| at - deleted.partition_point(|d| *d < at))
+                .collect(),
+            changed_columns: deleted
+                .is_empty()
+                .then(|| self.changed_columns.into_iter().collect()),
+        }
     }
 }
 
 /// Segment layout after a statement: untouched segments stay clean. Empty
 /// (rewrite all) if `old` doesn't match the previous rows.
-pub(super) fn surviving_segments(old: &[RowSegment], fates: &[Fate]) -> Vec<RowSegment> {
+fn surviving_segments(old: &[RowSegment], fates: &[Fate]) -> Vec<RowSegment> {
     if old.iter().map(|s| s.len as usize).sum::<usize>() != fates.len() {
         return Vec::new();
     }
@@ -285,19 +385,21 @@ pub(super) fn resolve_assignments(
         .collect()
 }
 
-/// Mirrors the checks `INSERT` applies, over the whole resulting table.
-pub(super) fn check_constraints(
+/// Mirrors the checks `INSERT` applies, over the rows at `touched`. The others
+/// were valid before, so a clash always involves one of these.
+fn check_rows(
     table: &str,
     state: &CustomTableState,
     rows: &Rows,
+    touched: &[usize],
 ) -> Result<(), MqdbError> {
-    for row in rows.iter() {
+    for &at in touched {
         if limits::stop() {
             limits::check()?;
         }
 
         for &idx in &state.not_null {
-            if cell_is_missing(row.get(idx)) {
+            if cell_is_missing(rows[at].get(idx)) {
                 return Err(MqdbError::SqlExec(format!(
                     "NOT NULL constraint failed: {}.{}",
                     table, state.columns[idx]
@@ -306,32 +408,30 @@ pub(super) fn check_constraints(
         }
     }
 
-    for group in &state.unique {
-        let mut seen = std::collections::HashSet::new();
-
-        for row in rows.iter() {
+    for group in 0..state.unique.len() {
+        for &at in touched {
             if limits::stop() {
                 limits::check()?;
             }
 
-            let key: Vec<&Cell> = group.iter().map(|&i| &row[i]).collect();
-            // NULLs are distinct from each other, so a key holding one never clashes.
-            if key.iter().any(|c| c.is_none()) {
-                continue;
-            }
-
-            if !seen.insert(key) {
-                let cols: Vec<&str> = group.iter().map(|&i| state.columns[i].as_str()).collect();
-                return Err(MqdbError::SqlExec(format!(
-                    "UNIQUE constraint failed: {}.{}",
-                    table,
-                    cols.join(", ")
-                )));
+            if rows
+                .holders(&state.unique, group, &rows[at])
+                .any(|holder| holder != at)
+            {
+                return Err(unique_failed(table, &state.columns, &state.unique[group]));
             }
         }
     }
 
     Ok(())
+}
+
+pub(super) fn unique_failed(table: &str, columns: &[String], group: &[usize]) -> MqdbError {
+    let names: Vec<&str> = group.iter().map(|&i| columns[i].as_str()).collect();
+    MqdbError::SqlExec(format!(
+        "UNIQUE constraint failed: {table}.{}",
+        names.join(", ")
+    ))
 }
 
 fn count_result(label: &str, n: usize) -> QueryOutput {

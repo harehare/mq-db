@@ -2,13 +2,15 @@
 
 use super::analysis::ident_value;
 use super::column::qualified_columns;
-use super::dml::{check_constraints, surviving_segments};
+use super::defaults;
+use super::dml::unique_failed;
 use super::engine::SqlEngine;
 use super::limits;
+use super::named_view;
 use super::output::ok_result;
 use super::output::{QueryOutput, text_cells};
 use super::rows::{Cell, cell_is_missing, typed_cell};
-use super::upsert::{self, Fate, Merged, OnClash};
+use super::upsert::{self, OnClash};
 use super::value::Value;
 use super::wildcard::Wildcard;
 use crate::MqdbError;
@@ -94,22 +96,17 @@ fn table_constraints(
     (not_null, unique)
 }
 
-/// The column types `CREATE TABLE` declares; empty when all are text.
-fn declared_types(columns: &[ColumnDef]) -> Vec<ColumnType> {
-    let types = columns.iter().map(|column| {
-        let name = column.data_type.to_string().to_ascii_uppercase();
+pub(super) fn declared_type(column: &ColumnDef) -> ColumnType {
+    let name = column.data_type.to_string().to_ascii_uppercase();
 
-        match name.split([' ', '(']).next().unwrap_or("") {
-            "INT" | "INTEGER" | "BIGINT" | "SMALLINT" | "TINYINT" | "MEDIUMINT" | "INT2"
-            | "INT4" | "INT8" => ColumnType::Integer,
-            "REAL" | "FLOAT" | "FLOAT4" | "FLOAT8" | "DOUBLE" | "DECIMAL" | "DEC" | "NUMERIC" => {
-                ColumnType::Real
-            }
-            _ => ColumnType::Text,
+    match name.split([' ', '(']).next().unwrap_or("") {
+        "INT" | "INTEGER" | "BIGINT" | "SMALLINT" | "TINYINT" | "MEDIUMINT" | "INT2" | "INT4"
+        | "INT8" => ColumnType::Integer,
+        "REAL" | "FLOAT" | "FLOAT4" | "FLOAT8" | "DOUBLE" | "DECIMAL" | "DEC" | "NUMERIC" => {
+            ColumnType::Real
         }
-    });
-
-    typed_or_empty(types.collect())
+        _ => ColumnType::Text,
+    }
 }
 
 /// The types of `CREATE TABLE AS`: those `copied` from the source, else numeric
@@ -140,7 +137,7 @@ fn result_types(copied: &[Option<ColumnType>], rows: &[Vec<Value>]) -> Vec<Colum
     typed_or_empty(types.collect())
 }
 
-fn typed_or_empty(types: Vec<ColumnType>) -> Vec<ColumnType> {
+pub(super) fn typed_or_empty(types: Vec<ColumnType>) -> Vec<ColumnType> {
     if types.iter().all(|t| *t == ColumnType::Text) {
         Vec::new()
     } else {
@@ -229,6 +226,8 @@ impl<'a> SqlEngine<'a> {
             ));
         }
 
+        self.store
+            .check_not_read_only(self.session_id, "detach a database")?;
         limits::commit_point()?;
 
         if !self.store.detach(alias) {
@@ -291,23 +290,34 @@ impl<'a> SqlEngine<'a> {
         let catalog = self.catalog();
 
         if let Some(state) = catalog.tables.get(table_name) {
+            let has_defaults = !state.defaults.is_empty();
+            let mut columns = vec!["column".to_string(), "type".to_string()];
+
+            if has_defaults {
+                columns.push("default".to_string());
+            }
+
             let rows = state
                 .columns
                 .iter()
                 .enumerate()
                 .map(|(i, c)| {
+                    let default = state.defaults.iter().find(|(at, _)| *at == i);
                     let ty = match state.types.get(i).copied().unwrap_or_default() {
                         ColumnType::Text => "text",
                         ColumnType::Integer => "integer",
                         ColumnType::Real => "real",
                     };
-                    vec![Value::str(c.as_str()), Value::str(ty)]
+                    let mut row = vec![Value::str(c.as_str()), Value::str(ty)];
+
+                    if has_defaults {
+                        row.push(default.map_or(Value::Null, |(_, sql)| Value::str(sql.as_str())));
+                    }
+
+                    row
                 })
                 .collect();
-            return Ok(QueryOutput {
-                columns: vec!["column".to_string(), "type".to_string()],
-                rows,
-            });
+            return Ok(QueryOutput { columns, rows });
         }
 
         if let Some(sql_text) = catalog.views.get(table_name) {
@@ -408,6 +418,8 @@ impl<'a> SqlEngine<'a> {
                     not_null: vec![],
                     unique: vec![],
                     types,
+                    defaults: vec![],
+                    indexes: vec![],
                 }),
             );
             self.store_change(next)?;
@@ -439,7 +451,13 @@ impl<'a> SqlEngine<'a> {
             )));
         }
 
-        let types = declared_types(&ct.columns);
+        let types = typed_or_empty(ct.columns.iter().map(declared_type).collect());
+        let mut defaults = Vec::new();
+
+        for (at, column) in ct.columns.iter().enumerate() {
+            defaults.extend(defaults::declared(column)?.map(|e| (at, e.to_string())));
+        }
+
         let (not_null, unique) = table_constraints(&columns, &ct.columns, &ct.constraints);
         limits::commit_point()?;
         next.tables.insert(
@@ -453,6 +471,8 @@ impl<'a> SqlEngine<'a> {
                 not_null,
                 unique,
                 types,
+                defaults,
+                indexes: vec![],
             }),
         );
         self.store_change(next)?;
@@ -511,16 +531,7 @@ impl<'a> SqlEngine<'a> {
         let sql_text = if cv.columns.is_empty() {
             cv.query.to_string()
         } else {
-            let cols: Vec<String> = cv
-                .columns
-                .iter()
-                .map(|c| format!("\"{}\"", c.name.value.replace('"', "\"\"")))
-                .collect();
-            format!(
-                "WITH __view({}) AS ({}) SELECT * FROM __view",
-                cols.join(", "),
-                cv.query
-            )
+            named_view::definition(cv.columns.iter().map(|c| c.name.value.as_str()), &cv.query)
         };
         if sql_text.len() > u16::MAX as usize {
             return Err(MqdbError::SqlExec(
@@ -597,7 +608,6 @@ impl<'a> SqlEngine<'a> {
             .as_ref()
             .ok_or_else(|| MqdbError::SqlExec("INSERT requires VALUES or SELECT".into()))?;
         let (_guard, next) = self.start_change()?;
-        let values_out = self.exec_query(source)?;
         let state = Arc::clone(next.table(&table_name)?);
         let CustomTableState {
             columns,
@@ -623,6 +633,13 @@ impl<'a> SqlEngine<'a> {
             Some(indices?)
         };
 
+        let column_at = |at: usize| match &col_indices {
+            None => Some(at),
+            Some(indices) => indices.get(at).copied(),
+        };
+        let filled = defaults::fill_values(source, &state, column_at)?;
+        let values_out = self.exec_query(filled.as_ref().unwrap_or(source))?;
+        let blank = defaults::default_row(&state)?;
         let clash = OnClash::of(ins, &table_name, columns, unique)?;
         // Checked before anything is written.
         if let Some(items) = &ins.returning {
@@ -638,7 +655,7 @@ impl<'a> SqlEngine<'a> {
                 limits::check()?;
             }
 
-            let mut row: Vec<Cell> = vec![None; ncols];
+            let mut row = blank.clone();
 
             match &col_indices {
                 None => {
@@ -694,58 +711,35 @@ impl<'a> SqlEngine<'a> {
         }
 
         if !matches!(clash, OnClash::Fail) {
-            let merged = upsert::merge(
-                &table_name,
-                columns,
-                types,
-                unique,
-                &state.rows,
-                new_rows,
-                &clash,
-            )?;
+            let merged = upsert::merge(&table_name, &state, new_rows, &clash)?;
             let output = match &ins.returning {
                 Some(items) => {
                     upsert::returning(items, &table_name, columns, types, &merged.written)?
                 }
                 None => upsert::affected(merged.written.len()),
             };
-            self.store_merged(next, &table_name, merged)?;
+            self.apply(next, &table_name, merged.change)?;
             return Ok(output);
         }
 
-        for group in &state.unique {
-            // NULLs are distinct from each other, so a key holding one never clashes.
-            let key = |row: &[Cell]| -> Option<Vec<Cell>> {
-                let key: Vec<Cell> = group.iter().map(|&i| row[i].clone()).collect();
-                (!key.iter().any(|c| c.is_none())).then_some(key)
-            };
-            let mut seen = std::collections::HashSet::with_capacity(state.rows.len());
-
-            for row in state.rows.iter() {
-                if limits::stop() {
-                    limits::check()?;
-                }
-
-                if let Some(k) = key(row) {
-                    seen.insert(k);
-                }
-            }
+        for (g, group) in state.unique.iter().enumerate() {
+            let mut seen = std::collections::HashSet::with_capacity(new_rows.len());
 
             for row in &new_rows {
                 if limits::stop() {
                     limits::check()?;
                 }
 
-                if let Some(k) = key(row)
-                    && !seen.insert(k)
-                {
-                    let cols: Vec<&str> =
-                        group.iter().map(|&i| state.columns[i].as_str()).collect();
-                    return Err(MqdbError::SqlExec(format!(
-                        "UNIQUE constraint failed: {}.{}",
-                        table_name,
-                        cols.join(", ")
-                    )));
+                let key: Vec<&Cell> = group.iter().map(|&i| &row[i]).collect();
+                // NULLs are distinct from each other, so a key holding one never clashes.
+                if key.iter().any(|c| c.is_none()) {
+                    continue;
+                }
+
+                let held = state.rows.holders(&state.unique, g, row).next().is_some();
+
+                if held || !seen.insert(key) {
+                    return Err(unique_failed(&table_name, columns, group));
                 }
             }
         }
@@ -779,29 +773,6 @@ impl<'a> SqlEngine<'a> {
         self.store
             .extend_vector_indexes(&mut next, table_name, first_new_row);
         self.store_change(next)
-    }
-
-    /// Stores the outcome of a conflict clause.
-    fn store_merged(
-        &self,
-        next: Catalog,
-        table_name: &str,
-        merged: Merged,
-    ) -> Result<(), MqdbError> {
-        let state = Arc::clone(next.table(table_name)?);
-
-        if merged.fates.iter().any(|f| *f != Fate::Same) {
-            let segments = surviving_segments(&state.segments, &merged.fates);
-            return self.replace_rows(next, table_name, merged.rows, segments);
-        }
-
-        check_constraints(table_name, &state, &merged.rows)?;
-        limits::commit_point()?;
-        self.append_rows(
-            next,
-            table_name,
-            merged.rows.iter().skip(state.rows.len()).cloned(),
-        )
     }
 
     pub(super) fn exec_drop_tables(
