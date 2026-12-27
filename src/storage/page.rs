@@ -642,7 +642,6 @@ pub struct PageFile {
     pub num_pages: u32,
     /// Whether `num_pages` grew since the header was written. Commits never rewrite
     /// the header; file length is authoritative.
-    header_dirty: bool,
     /// File-format version from the header.
     pub version: FormatVersion,
     /// Redo log every page write is copied to, when the store has one.
@@ -675,7 +674,6 @@ impl PageFile {
             file,
             read_ahead: ReadAhead::default(),
             num_pages: 1,
-            header_dirty: false,
             version: FormatVersion::CURRENT,
             wal: None,
             read_log: None,
@@ -705,7 +703,6 @@ impl PageFile {
             file,
             read_ahead: ReadAhead::default(),
             num_pages: 1,
-            header_dirty: false,
             version: base.version,
             wal: None,
             read_log: None,
@@ -950,7 +947,6 @@ impl PageFile {
                 + branch
                     .as_ref()
                     .map_or(0, |(r, _)| r.pages - FIRST_DATA_PAGE),
-            header_dirty: false,
             version,
             wal: None,
             read_log: None,
@@ -1086,7 +1082,6 @@ impl PageFile {
             .num_pages
             .checked_add(1)
             .ok_or_else(|| invalid_data("page count overflow"))?;
-        self.header_dirty = true;
         Ok(page_id)
     }
 
@@ -1127,21 +1122,15 @@ impl PageFile {
         self.write_file_header()
     }
 
-    /// Persists `num_pages` if it changed since the last write. Must run
-    /// before the file is reopened from disk (see `Storage::flush_catalog`).
+    /// Finishes a file built page by page.
+    #[cfg(test)]
     pub fn sync_header(&mut self) -> Result<(), MqdbError> {
         if self.version.has_superblocks() {
-            // Still make data durable for direct `PageFile` users.
             fsio::sync_all(&self.file)?;
             return Ok(());
         }
 
-        if self.header_dirty {
-            self.write_file_header()?;
-            self.header_dirty = false;
-        }
-
-        Ok(())
+        self.write_file_header()
     }
 
     /// Writes a page at `page_id` even past the current end (growing the

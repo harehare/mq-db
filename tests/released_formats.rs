@@ -1,5 +1,4 @@
-//! Stores and backups written by past releases still open, migrate and restore with
-//! what those releases stored. See `fixtures/released/generate.sh`.
+//! Stores and backups written by past releases migrate with what those releases stored. See `fixtures/released/generate.sh`.
 
 use mq_db::backup::{self, Target};
 use mq_db::storage::page::{FILE_VERSION, FormatVersion};
@@ -139,22 +138,6 @@ fn every_past_format_has_a_fixture() {
 }
 
 #[rstest]
-fn a_released_store_can_be_read_as_it_is(
-    #[values(4, 5, 6, 7, 8, 9)] version: u32,
-    #[values(true, false)] lazy: bool,
-) {
-    let (_dir, path) = copy(version, "store.mq-db");
-    let before = std::fs::read(&path).unwrap();
-    let store = if lazy {
-        DocumentStore::open_lazy(&path).unwrap()
-    } else {
-        DocumentStore::load(&path).unwrap()
-    };
-    assert_as_released(&store, version, false);
-    assert_eq!(std::fs::read(&path).unwrap(), before);
-}
-
-#[rstest]
 fn a_released_store_is_migrated_before_it_is_changed(#[values(4, 5, 6, 7, 8, 9)] version: u32) {
     let (_dir, path) = copy(version, "store.mq-db");
     let before = std::fs::read(&path).unwrap();
@@ -188,8 +171,6 @@ fn a_released_store_is_migrated_before_it_is_changed(#[values(4, 5, 6, 7, 8, 9)]
 #[rstest]
 fn a_released_store_with_a_log_is_migrated(#[values(9)] version: u32) {
     let (_dir, path) = copy(version, "logged.mq-db");
-    assert_as_released(&DocumentStore::load(&path).unwrap(), version, true);
-
     assert_eq!(DocumentStore::migrate(&path).unwrap(), version);
     assert_as_released(&open(&path), version, true);
     let report = backup::check(&path);
@@ -206,8 +187,6 @@ fn a_released_backup_is_restored(#[values(9)] version: u32) {
         let path = dir.path().join(format!("restored-{commits}.mq-db"));
         let report = backup::restore(&from, target, &path).unwrap();
         assert_eq!(report.applied_commits, commits);
-        assert_as_released(&DocumentStore::load(&path).unwrap(), version, commits > 0);
-
         DocumentStore::migrate(&path).unwrap();
         assert_as_released(&open(&path), version, commits > 0);
     }

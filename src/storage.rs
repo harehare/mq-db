@@ -20,7 +20,7 @@ use crate::{
     storage::{
         catalog::{
             CatalogData, CatalogRef, CatalogSegment, append_catalog, catalog_fingerprint,
-            read_catalog, read_catalog_segments, write_catalog,
+            read_catalog, read_catalog_segments,
         },
         codec::{Cell, decode_blocks, decode_table_rows, encode_block, encode_table_rows},
         page::{
@@ -1835,19 +1835,13 @@ impl Storage {
         self.check_commit_certain()?;
         let version = self.page_file.version;
 
-        if version.has_superblocks() && !version.is_current() && !self.writes_v9 {
+        if !version.is_current() && !self.writes_v9 {
             return Err(invalid_data(format!(
                 "store file is format v{version}; migrate it before writing"
             )));
         }
 
         self.flush_records()?;
-
-        if !version.has_superblocks() {
-            sources.write()?;
-            write_catalog(&mut self.page_file, catalog)?;
-            return self.page_file.sync_header();
-        }
 
         let (catalog_root, segments) =
             append_catalog(&mut self.page_file, &self.catalog_segments, catalog)?;

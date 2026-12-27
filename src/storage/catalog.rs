@@ -489,6 +489,8 @@ fn decode_columns(decoder: &mut Decoder<'_>, width: usize) -> Result<Vec<usize>,
     Ok(columns)
 }
 
+/// The layout before v8, which this build only reads.
+#[cfg(test)]
 pub fn write_catalog(pf: &mut PageFile, catalog: &CatalogRef) -> Result<(), MqdbError> {
     if pf.num_pages < 2 {
         return Err(invalid_data("catalog start page is missing"));
