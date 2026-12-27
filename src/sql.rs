@@ -72,6 +72,7 @@ mod explain;
 mod external;
 mod fts;
 mod function;
+mod group;
 mod hybrid;
 mod inline_edit;
 mod join;
@@ -113,6 +114,7 @@ mod write_roots;
 
 pub use analysis::statement_needs_blocks;
 pub use engine::SqlEngine;
+pub use group::GroupedChange;
 pub use limits::QueryLimits;
 pub use output::{QueryOutput, html_escape};
 pub use parsed::{ParsedStatement, StatementClass};

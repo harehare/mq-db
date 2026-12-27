@@ -24,10 +24,11 @@ use axum::{
 use futures_util::stream;
 use mq_db::{
     DocumentStore, MqdbError, QueryOutput, SqlEngine,
-    sql::{ParsedStatement, StatementClass, integrity_check},
+    sql::{GroupedChange, ParsedStatement, StatementClass, integrity_check},
 };
 use serde::Deserialize;
 
+use super::group::ChangeQueue;
 use super::keys::{Access, Scope};
 use super::preconditions::{Preconditions, etag};
 use super::security::{KeyId, RequestTimeout};
@@ -36,6 +37,8 @@ use super::shared::{ChangeGuard, SharedStore};
 #[derive(Clone)]
 pub(crate) struct ServeState {
     pub(crate) store: SharedStore,
+    /// Changes that can share a commit.
+    pub(crate) changes: ChangeQueue,
     pub(crate) writable: bool,
     /// Bounds how many `/sql` statements run at once; the rest wait.
     pub(crate) sql_slots: Arc<Semaphore>,
@@ -427,6 +430,15 @@ pub(crate) async fn serve_sql(
         return respond(joined.map_err(panicked)?, &headers);
     }
 
+    if parsed.is_short_change() {
+        let change = GroupedChange {
+            statement: parsed,
+            limits,
+            cancel: flag,
+        };
+        return respond(change_in_group(state, deadline, change).await?, &headers);
+    }
+
     // Held by the work until it ends, not just until the client is answered.
     let run = move |store: &DocumentStore, permit: OwnedSemaphorePermit| {
         let _permit = permit;
@@ -469,6 +481,43 @@ pub(crate) async fn serve_sql(
         .map_err(panicked)?;
 
     respond(out, &headers)
+}
+
+/// Applies the change when its turn comes, together with those waiting behind it, or
+/// before that as part of such a group.
+async fn change_in_group(
+    state: ServeState,
+    deadline: Option<Instant>,
+    change: GroupedChange,
+) -> Result<Result<QueryOutput, MqdbError>, Refusal> {
+    let timed_out = || err(StatusCode::REQUEST_TIMEOUT, "Request timed out");
+    let lost = |_| err(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+    let store = state.store;
+    let mut ticket = state.changes.join(change);
+    let turn = tokio::select! {
+        biased;
+        outcome = &mut ticket.outcome => return outcome.map_err(lost),
+        turn = before(deadline, store.turn()) => turn,
+    };
+    // Awaited past the deadline once it runs, as only the engine knows whether it
+    // committed.
+    let Some(mine) = ticket.take() else {
+        drop(turn);
+        return (&mut ticket.outcome).await.map_err(lost);
+    };
+    let turn = turn.ok_or_else(timed_out)?;
+    let permit = before(deadline, state.sql_slots.acquire_owned())
+        .await
+        .ok_or_else(timed_out)?
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let guard = before(deadline, store.for_tables(turn))
+        .await
+        .ok_or_else(timed_out)?;
+
+    state
+        .changes
+        .run(mine, store, guard, permit, state.recovering, state.metrics);
+    (&mut ticket.outcome).await.map_err(lost)
 }
 
 fn respond(
@@ -990,6 +1039,7 @@ mod tests {
     fn serving(store: &SharedStore) -> ServeState {
         ServeState {
             store: store.clone(),
+            changes: Default::default(),
             writable: true,
             sql_slots: Arc::new(Semaphore::new(1)),
             max_intermediate_rows: None,
@@ -1204,6 +1254,157 @@ mod tests {
         }
 
         assert!(document.await.unwrap());
+    }
+
+    /// Has `statements` wait for the turn that `held` keeps, then lets them run.
+    async fn run_together(
+        state: &ServeState,
+        held: super::super::shared::Turn,
+        statements: &[String],
+    ) -> Vec<StatusCode> {
+        let mut tasks = Vec::new();
+
+        for (i, statement) in statements.iter().enumerate() {
+            let (state, statement) = (state.clone(), statement.clone());
+            let queue = state.changes.clone();
+
+            tasks.push(tokio::spawn(async move {
+                match sql(&state, &statement, None).await {
+                    Ok(response) => response.status(),
+                    Err((status, _)) => status,
+                }
+            }));
+
+            bounded(async {
+                while queue.len() <= i {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+        }
+
+        drop(held);
+        let mut out = Vec::new();
+
+        for task in tasks {
+            out.push(task.await.unwrap());
+        }
+
+        out
+    }
+
+    #[tokio::test]
+    async fn changes_that_wait_together_share_a_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.mq-db");
+        DocumentStore::new().save(&path).unwrap();
+        let store = SharedStore::default();
+        *store.exclusive().await = DocumentStore::open(&path).unwrap();
+        let state = serving(&store);
+        sql(&state, "CREATE TABLE t (n INTEGER PRIMARY KEY)", None)
+            .await
+            .unwrap();
+        let before = store.read().await.generation().unwrap().get();
+
+        let mut statements: Vec<String> = (0..20)
+            .map(|i| format!("INSERT INTO t VALUES ({i})"))
+            .collect();
+        statements.push("INSERT INTO t VALUES (3)".into());
+        statements.push("UPDATE t SET n = 100 WHERE n = 4".into());
+        statements.push("DELETE FROM t WHERE n = 5".into());
+        let held = store.turn().await;
+        let out = run_together(&state, held, &statements).await;
+
+        for (i, status) in out.iter().enumerate() {
+            let expected = if i == 20 {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::OK
+            };
+            assert_eq!(*status, expected, "{}", statements[i]);
+        }
+
+        let guard = store.exclusive().await;
+        assert_eq!(guard.generation().unwrap().get(), before + 1);
+        drop(guard);
+        *store.exclusive().await = DocumentStore::new();
+        let reopened = DocumentStore::open(&path).unwrap();
+        let rows = SqlEngine::new(&reopened)
+            .unwrap()
+            .execute("SELECT count(*), max(n), sum(n) FROM t")
+            .unwrap()
+            .text_rows();
+        assert_eq!(rows, [["19", "100", "281"]]);
+    }
+
+    #[tokio::test]
+    async fn a_change_whose_client_left_or_timed_out_waiting_is_in_no_group() {
+        let store = SharedStore::default();
+        let state = serving(&store);
+        sql(&state, "CREATE TABLE t (n INT)", None).await.unwrap();
+        let held = store.turn().await;
+
+        let (status, _) = sql(&state, "INSERT INTO t VALUES (1)", Some(50))
+            .await
+            .unwrap_err();
+        assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
+
+        let gone = tokio::spawn({
+            let state = state.clone();
+            async move { sql(&state, "INSERT INTO t VALUES (2)", None).await.is_ok() }
+        });
+        bounded(async {
+            while state.changes.len() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        gone.abort();
+        assert!(gone.await.is_err());
+        assert_eq!(state.changes.len(), 0);
+
+        let out = run_together(&state, held, &["INSERT INTO t VALUES (3)".into()]).await;
+        assert_eq!(out, [StatusCode::OK]);
+        let guard = store.exclusive().await;
+        let engine = SqlEngine::new(&guard).unwrap();
+        assert_eq!(
+            engine.execute("SELECT n FROM t").unwrap().text_rows(),
+            [["3"]]
+        );
+    }
+
+    /// The first client has the turn; the rest must still get their changes made.
+    #[tokio::test]
+    async fn a_group_outlives_the_client_that_started_it() {
+        let store = SharedStore::default();
+        let state = serving(&store);
+        sql(&state, "CREATE TABLE t (n INT)", None).await.unwrap();
+        // Readers hold no group up, so stop it where it waits for its slot.
+        let slot = Arc::clone(&state.sql_slots).acquire_owned().await.unwrap();
+        let send = |n: u32| {
+            let state = state.clone();
+            tokio::spawn(async move {
+                sql(&state, &format!("INSERT INTO t VALUES ({n})"), None)
+                    .await
+                    .is_ok()
+            })
+        };
+        let first = send(1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let others = [send(2), send(3)];
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        first.abort();
+        assert!(first.await.is_err());
+        drop(slot);
+
+        for other in others {
+            assert!(bounded(other).await.unwrap());
+        }
+
+        let guard = store.exclusive().await;
+        let engine = SqlEngine::new(&guard).unwrap();
+        let rows = engine.execute("SELECT n FROM t ORDER BY n").unwrap();
+        assert_eq!(rows.text_rows(), [["2"], ["3"]]);
     }
 
     #[tokio::test]

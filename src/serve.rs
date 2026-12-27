@@ -20,6 +20,7 @@ use mq_db::DocumentStore;
 
 use crate::{cli::*, open::*};
 
+mod group;
 mod handlers;
 pub(crate) mod keys;
 mod limits;
@@ -127,6 +128,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
     let state = ServeState {
         metrics: metrics.clone(),
         store: store.clone(),
+        changes: Default::default(),
         writable,
         sql_slots: Arc::new(Semaphore::new(
             max_concurrent_queries.map_or(Semaphore::MAX_PERMITS, |n| n.get().into()),

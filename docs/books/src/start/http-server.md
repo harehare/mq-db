@@ -135,6 +135,8 @@ A change that a browser sends from another site's page (`Sec-Fetch-Site`) withou
 
 `path` is only a name inside the store: it must be relative, with no `..`, `.`, empty parts, backslashes or control characters (otherwise `400`). Nothing is written to the server's file system, and the change is durable when the request returns. Changes are one at a time and hold up no queries: a query that is already running goes on with the documents and tables it started with, and later ones see the change. Only an automatic vacuum after a change, and reopening the store after a failed commit, make queries wait. The first change after a start loads all documents, so it takes longer.
 
+An `INSERT ... VALUES`, `UPDATE` or `DELETE` without a subquery, sent to `/sql` while another change runs, is written to disk together with the others that wait: many clients can then change data far faster than one. Each still succeeds or fails on its own, and is answered only once it is durable.
+
 ### Changing a document only if nobody else has
 
 `GET`, and `PUT` in its response, give a document's version as an `ETag`. Send it back in `If-Match` with `PUT` or `DELETE`, and the change is made only if the document is still at that version; otherwise the answer is `412` and nothing changes.

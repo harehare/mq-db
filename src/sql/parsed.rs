@@ -305,6 +305,28 @@ impl ParsedStatement {
         }
     }
 
+    /// Whether this is an `INSERT ... VALUES`, `UPDATE` or `DELETE` of table rows
+    /// without a subquery, so that other changes can share its commit without
+    /// waiting long for it.
+    pub fn is_short_change(&self) -> bool {
+        let Kind::Sql(stmt, facts) = &self.kind else {
+            return false;
+        };
+        let short = match &**stmt {
+            // The `VALUES` itself is a query.
+            Statement::Insert(i) => {
+                facts.queries <= 1
+                    && i.source
+                        .as_ref()
+                        .is_some_and(|q| matches!(*q.body, SetExpr::Values(_)))
+            }
+            Statement::Update(_) | Statement::Delete(_) => facts.queries == 0,
+            _ => false,
+        };
+
+        short && self.can_roll_back()
+    }
+
     /// Whether the outcome depends on stored rows and so reveals data: a key
     /// without read access must be refused.
     pub fn reads_existing_data(&self) -> bool {
