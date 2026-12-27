@@ -2765,3 +2765,104 @@ fn an_empty_credential_stops_the_server_starting(#[case] args: &[&str], #[case] 
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains(message), "{stderr}");
 }
+
+/// Sends a document request with `headers`; returns the status and `ETag`.
+fn document(
+    addr: &str,
+    method: &str,
+    path: &str,
+    headers: &str,
+    content: Option<&str>,
+) -> (u16, Option<String>) {
+    let (target, body) = match content {
+        Some(c) => (
+            "/documents".to_string(),
+            serde_json::json!({ "path": path, "content": c }).to_string(),
+        ),
+        None => (format!("/documents?path={path}"), String::new()),
+    };
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(
+        s,
+        "{method} {target} HTTP/1.1\r\nHost: x\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    let etag = out
+        .lines()
+        .find_map(|l| l.strip_prefix("etag: "))
+        .map(str::to_owned);
+    (out[9..12].parse().unwrap(), etag)
+}
+
+#[test]
+fn a_document_changed_meanwhile_is_not_overwritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let srv = start(&db, |c| {
+        c.args(["--port", "0", "--writable"]);
+    });
+    let a = &srv.addr;
+
+    let (code, first) = document(a, "GET", "a.md", "", None);
+    assert_eq!(code, 200);
+    let read = format!("If-Match: {}\r\n", first.clone().unwrap());
+
+    let (code, second) = document(a, "PUT", "a.md", &read, Some("# mine\n"));
+    assert_eq!(code, 200);
+    assert_ne!(first, second);
+    assert_eq!(document(a, "GET", "a.md", "", None), (200, second.clone()));
+
+    // Both start from the version replaced above.
+    assert_eq!(document(a, "PUT", "a.md", &read, Some("# theirs\n")).0, 412);
+    assert_eq!(document(a, "DELETE", "a.md", &read, None).0, 412);
+    assert_eq!(document(a, "GET", "a.md", "", None), (200, second.clone()));
+
+    let create = "If-None-Match: *\r\n";
+    assert_eq!(document(a, "PUT", "a.md", create, Some("# no\n")).0, 412);
+    assert_eq!(document(a, "PUT", "b.md", create, Some("# b\n")).0, 200);
+    assert_eq!(
+        document(a, "PUT", "b.md", "If-Match: b\r\n", Some("")).0,
+        400
+    );
+
+    let latest = format!("If-Match: {}\r\n", second.unwrap());
+    assert_eq!(document(a, "DELETE", "a.md", &latest, None).0, 200);
+    assert_eq!(document(a, "GET", "a.md", "", None), (404, None));
+}
+
+#[test]
+fn a_transaction_is_undone_when_a_row_count_is_not_met() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let srv = start(&db, |c| {
+        c.args(["--port", "0", "--writable"]);
+    });
+    post_sql(
+        &srv.addr,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
+    );
+    post_sql(&srv.addr, "INSERT INTO t VALUES (1, 10)");
+    let update = |from: i64| {
+        serde_json::json!({ "statements": [
+            { "query": "INSERT INTO t VALUES ($1, 0)", "params": [from] },
+            {
+                "query": "UPDATE t SET v = v + 1 WHERE id = 1 AND v = $1",
+                "params": [from],
+                "expect_rows": 1
+            }
+        ]})
+    };
+
+    assert_eq!(post_json(&srv.addr, "/sql/transaction", &update(10)).0, 200);
+    let (code, body) = post_json(&srv.addr, "/sql/transaction", &update(12));
+    assert_eq!((code, body["statement"].as_u64()), (409, Some(2)), "{body}");
+    let (_, rows) = post_sql(&srv.addr, "SELECT id, v FROM t ORDER BY id");
+    assert_eq!(
+        rows,
+        serde_json::json!([{"id": 1, "v": 11}, {"id": 10, "v": 0}])
+    );
+}

@@ -25,6 +25,7 @@ pub(crate) mod keys;
 mod limits;
 #[cfg(feature = "watch")]
 mod live;
+mod preconditions;
 mod security;
 mod shared;
 mod tls;
@@ -220,7 +221,9 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         .route("/branches/{name}/merge", post(serve_merge_branch))
         .route(
             "/documents",
-            axum::routing::put(serve_put_document).delete(serve_delete_document),
+            get(serve_get_document)
+                .put(serve_put_document)
+                .delete(serve_delete_document),
         )
         .with_state(state)
         .merge(

@@ -118,7 +118,11 @@ impl SqlEngine<'_> {
         let applied = statements
             .iter()
             .enumerate()
-            .map(|(i, s)| self.execute_parsed(s).map_err(|e| at(Some(i), e)))
+            .map(|(i, s)| {
+                self.execute_parsed(s)
+                    .and_then(|out| s.check_expected_rows(&out).map(|()| out))
+                    .map_err(|e| at(Some(i), e))
+            })
             .collect::<Result<Vec<_>, _>>()
             .and_then(|out| {
                 limits::check()

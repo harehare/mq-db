@@ -8,6 +8,50 @@ fn column(engine: &SqlEngine, sql: &str) -> Vec<String> {
 }
 
 #[rstest::rstest]
+#[case::update("UPDATE t SET x = 9 WHERE x = 1", 1, 0)]
+#[case::update_returning("UPDATE t SET x = x + 10 RETURNING x", 2, 3)]
+#[case::insert("INSERT INTO t VALUES (3), (4)", 2, 1)]
+#[case::delete("DELETE FROM t WHERE x = 7", 0, 1)]
+#[case::select("SELECT x FROM t WHERE x > 0", 2, 1)]
+#[case::select_one_number("SELECT count(*) FROM t", 1, 2)]
+fn a_transaction_is_undone_unless_the_expected_rows_are_met(
+    #[case] sql: &str,
+    #[case] met: usize,
+    #[case] unmet: usize,
+) {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    engine.execute("CREATE TABLE t (x INT)").unwrap();
+    engine.execute("CREATE TABLE done (n INT)").unwrap();
+    engine.execute("INSERT INTO t VALUES (1), (2)").unwrap();
+    let run = |n: usize| {
+        engine.execute_transaction(&[
+            ParsedStatement::parse("INSERT INTO done VALUES (1)").unwrap(),
+            ParsedStatement::parse(sql).unwrap().expect_rows(n).unwrap(),
+        ])
+    };
+
+    let failed = run(unmet).unwrap_err();
+    assert_eq!(failed.statement, Some(1));
+    assert!(matches!(
+        failed.error,
+        MqdbError::UnexpectedRows { expected, actual } if (expected, actual) == (unmet, met)
+    ));
+    assert_eq!(column(&engine, "SELECT x FROM t ORDER BY x"), ["1", "2"]);
+    assert_eq!(column(&engine, "SELECT count(*) FROM done"), ["0"]);
+
+    run(met).unwrap();
+    assert_eq!(column(&engine, "SELECT count(*) FROM done"), ["1"]);
+}
+
+#[rstest::rstest]
+fn a_row_count_is_refused_for_other_statements(
+    #[values("CREATE TABLE t (x INT)", "SHOW TABLES", "EXPLAIN SELECT 1")] sql: &str,
+) {
+    assert!(ParsedStatement::parse(sql).unwrap().expect_rows(1).is_err());
+}
+
+#[rstest::rstest]
 #[case("CREATE TABLE audit (id TEXT)")]
 #[case("CREATE TABLE audit AS SELECT * FROM t")]
 #[case("CREATE TABLE IF NOT EXISTS t (x INT)")]
@@ -377,7 +421,7 @@ fn on_disk_count(path: &std::path::Path, table: &str) -> String {
         .clone()
 }
 
-fn empty_store_file() -> (tempfile::TempDir, std::path::PathBuf) {
+pub(super) fn empty_store_file() -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store.mq-db");
     DocumentStore::new().save(&path).unwrap();

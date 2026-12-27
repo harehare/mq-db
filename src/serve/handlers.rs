@@ -29,6 +29,7 @@ use mq_db::{
 use serde::Deserialize;
 
 use super::keys::{Access, Scope};
+use super::preconditions::{Preconditions, etag};
 use super::security::{KeyId, RequestTimeout};
 use super::shared::{ChangeGuard, SharedStore};
 
@@ -132,12 +133,23 @@ pub(crate) struct TransactionRequest {
     pub(crate) statements: Vec<TransactionStatement>,
 }
 
-/// Plain SQL text, or `{query, params}`.
+/// A statement with parameters or a row count that must hold.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BoundStatement {
+    pub(crate) query: String,
+    #[serde(default)]
+    pub(crate) params: Vec<serde_json::Value>,
+    /// Undoes the transaction unless the statement changes or returns this many rows.
+    pub(crate) expect_rows: Option<usize>,
+}
+
+/// Plain SQL text, or `{query, params, expect_rows}`.
 #[derive(Deserialize)]
 #[serde(untagged)]
 pub(crate) enum TransactionStatement {
     Sql(String),
-    Bound(SqlRequest),
+    Bound(BoundStatement),
 }
 
 fn require_for_statement(
@@ -165,6 +177,7 @@ fn failure_status(e: &MqdbError) -> StatusCode {
     match e {
         MqdbError::CommitUncertain(_) | MqdbError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
         MqdbError::ReopenRequired => StatusCode::SERVICE_UNAVAILABLE,
+        MqdbError::UnexpectedRows { .. } => StatusCode::CONFLICT,
         _ => StatusCode::BAD_REQUEST,
     }
 }
@@ -204,12 +217,16 @@ pub(crate) async fn serve_transaction(
     let mut statements = Vec::new();
 
     for (i, statement) in req.statements.iter().enumerate() {
-        let (sql, params): (&str, &[serde_json::Value]) = match statement {
-            TransactionStatement::Sql(sql) => (sql, &[]),
-            TransactionStatement::Bound(r) => (&r.query, &r.params),
+        let (sql, params, rows): (&str, &[serde_json::Value], _) = match statement {
+            TransactionStatement::Sql(sql) => (sql, &[], None),
+            TransactionStatement::Bound(r) => (&r.query, &r.params, r.expect_rows),
         };
         let parsed = ParsedStatement::parse_single(sql)
             .and_then(|p| p.bind(params))
+            .and_then(|p| match rows {
+                Some(n) => p.expect_rows(n),
+                None => Ok(p),
+            })
             .map_err(|e| statement_err(StatusCode::BAD_REQUEST, Some(i), e))?;
 
         require_for_statement(&access, &parsed)?;
@@ -666,23 +683,70 @@ async fn change_within<T: Send + 'static>(
         .map_err(panicked)
 }
 
+type Refusal = (StatusCode, Json<serde_json::Value>);
+
+fn precondition_failed() -> Refusal {
+    err(
+        StatusCode::PRECONDITION_FAILED,
+        "the document is not in the state that If-Match or If-None-Match asks for",
+    )
+}
+
+/// The `ETag` header of a document with this hash.
+fn tagged(hash: Option<u64>) -> HeaderMap {
+    hash.map(|h| (header::ETAG, etag(h))).into_iter().collect()
+}
+
+pub(crate) async fn serve_get_document(
+    State(state): State<ServeState>,
+    Extension(access): Extension<Access>,
+    axum::extract::Query(q): axum::extract::Query<DocumentPath>,
+) -> Result<(HeaderMap, Json<serde_json::Value>), Refusal> {
+    require(&access, Scope::Read)?;
+
+    let path = valid_document_path(&q.path).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let (id, hash) = state
+        .store
+        .read()
+        .await
+        .find_document(&path)
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "no document with that path"))?;
+
+    Ok((
+        tagged(hash),
+        Json(serde_json::json!({ "path": q.path, "document_id": id.get() })),
+    ))
+}
+
 pub(crate) async fn serve_put_document(
     State(state): State<ServeState>,
     Extension(access): Extension<Access>,
     Extension(timeout): Extension<RequestTimeout>,
+    headers: HeaderMap,
     Json(req): Json<PutDocument>,
-) -> ApiResult {
+) -> Result<(HeaderMap, Json<serde_json::Value>), Refusal> {
     require(&access, Scope::Documents)?;
     require_writable(&state)?;
 
     let path = valid_document_path(&req.path).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let wanted = Preconditions::of(&headers).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     let content = req.content;
-    let (id, created) = change_within(state, timeout, move |s| s.upsert_document(&path, &content))
-        .await?
-        .map_err(|e| err(failure_status(&e), e))?;
+    let (id, created, hash) = change_within(state, timeout, move |s| {
+        if !wanted.hold(s.find_document(&path).map(|(_, hash)| hash)) {
+            return Ok(None);
+        }
 
-    Ok(Json(
-        serde_json::json!({ "path": req.path, "document_id": id.get(), "created": created }),
+        let (id, created) = s.upsert_document(&path, &content)?;
+        let hash = s.find_document(&path).and_then(|(_, hash)| hash);
+        Ok(Some((id, created, hash)))
+    })
+    .await?
+    .map_err(|e| err(failure_status(&e), e))?
+    .ok_or_else(precondition_failed)?;
+
+    Ok((
+        tagged(hash),
+        Json(serde_json::json!({ "path": req.path, "document_id": id.get(), "created": created })),
     ))
 }
 
@@ -690,18 +754,27 @@ pub(crate) async fn serve_delete_document(
     State(state): State<ServeState>,
     Extension(access): Extension<Access>,
     Extension(timeout): Extension<RequestTimeout>,
+    headers: HeaderMap,
     axum::extract::Query(q): axum::extract::Query<DocumentPath>,
 ) -> ApiResult {
     require(&access, Scope::Documents)?;
     require_writable(&state)?;
 
     let path = valid_document_path(&q.path).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
-    let removed = change_within(state, timeout, move |s| s.remove_document(&path))
-        .await?
-        .map_err(|e| match e {
-            MqdbError::ReopenRequired => err(StatusCode::SERVICE_UNAVAILABLE, e),
-            e => err(StatusCode::INTERNAL_SERVER_ERROR, e),
-        })?;
+    let wanted = Preconditions::of(&headers).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let removed = change_within(state, timeout, move |s| {
+        if !wanted.hold(s.find_document(&path).map(|(_, hash)| hash)) {
+            return Ok(None);
+        }
+
+        s.remove_document(&path).map(Some)
+    })
+    .await?
+    .map_err(|e| match e {
+        MqdbError::ReopenRequired => err(StatusCode::SERVICE_UNAVAILABLE, e),
+        e => err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    })?
+    .ok_or_else(precondition_failed)?;
 
     if removed {
         Ok(Json(serde_json::json!({ "path": q.path, "deleted": true })))
@@ -886,8 +959,6 @@ mod tests {
         }
     }
 
-    type Refusal = (StatusCode, Json<serde_json::Value>);
-
     /// Bounded, so that waiting for a lock regardless fails the test.
     async fn bounded<T>(request: impl Future<Output = T>) -> T {
         tokio::time::timeout(Duration::from_secs(10), request)
@@ -909,11 +980,15 @@ mod tests {
         .await
     }
 
-    async fn put(state: &ServeState, timeout: Option<u64>) -> ApiResult {
+    async fn put(
+        state: &ServeState,
+        timeout: Option<u64>,
+    ) -> Result<(HeaderMap, Json<serde_json::Value>), Refusal> {
         bounded(serve_put_document(
             State(state.clone()),
             Extension(Access::full("test")),
             Extension(RequestTimeout(timeout.map(Duration::from_millis))),
+            HeaderMap::new(),
             Json(PutDocument {
                 path: "a.md".into(),
                 content: "# a".into(),
@@ -1142,6 +1217,7 @@ mod tests {
                 State(state.clone()),
                 Extension(Access::full("test")),
                 Extension(RequestTimeout(None)),
+                HeaderMap::new(),
                 Json(PutDocument {
                     path: "a.md".into(),
                     content: "# a".into(),
@@ -1151,6 +1227,7 @@ mod tests {
                 State(state),
                 Extension(Access::full("test")),
                 Extension(RequestTimeout(None)),
+                HeaderMap::new(),
                 axum::extract::Query(DocumentPath {
                     path: "a.md".into(),
                 }),
