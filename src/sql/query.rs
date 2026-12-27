@@ -1449,8 +1449,8 @@ impl<'a> SqlEngine<'a> {
             // Without WHERE the block counts answer `count(*)` unread.
             if where_expr.is_none() {
                 let timer = profile::Timer::start();
-                let docs = 0..self.store.documents().len();
-                let rows = docs.map(|i| self.store.doc_block_len(i)).sum();
+                let docs = 0..self.docs.documents.len();
+                let rows = docs.map(|i| self.docs.block_len(i)).sum();
 
                 if agg.count_rows(rows) {
                     timer.finish("scan", rows as u64, || "block counts only".to_string());

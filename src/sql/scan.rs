@@ -431,12 +431,12 @@ impl<'a> SqlEngine<'a> {
         let mut global_idx: u32 = 0;
         let zone = ZoneFilter::new(zone_filter, "document_id");
 
-        for i in 0..self.store.documents().len() {
+        for i in 0..self.docs.documents.len() {
             *docs += 1;
-            let doc_len = self.store.doc_block_len(i) as u32;
+            let doc_len = self.docs.block_len(i) as u32;
             // Checked before `doc_view`, so a skipped document is never read.
             if zone_filter.is_some() {
-                let skip = zone.skips(&self.store.documents()[i]);
+                let skip = zone.skips(&self.docs.documents[i]);
 
                 if count {
                     stats::ZONE_MAP_CHECKED.fetch_add(1, Relaxed);
@@ -559,9 +559,9 @@ impl<'a> SqlEngine<'a> {
                 let mut global_idx: u32 = 0;
                 let zone = ZoneFilter::new(zone_filter, "document_id");
 
-                for (di, doc) in self.store.documents().iter().enumerate() {
+                for (di, doc) in self.docs.documents.iter().enumerate() {
                     if zone.skips_id(doc) {
-                        global_idx += self.store.doc_block_len(di) as u32;
+                        global_idx += self.docs.block_len(di) as u32;
                         continue;
                     }
 
@@ -609,7 +609,7 @@ impl<'a> SqlEngine<'a> {
                 let columns = qualified_columns(prefix, DOCUMENT_COLUMNS);
                 let zone = ZoneFilter::new(zone_filter, "id");
 
-                for doc in self.store.documents().iter() {
+                for doc in self.docs.documents.iter() {
                     if zone.skips_id(doc) {
                         continue;
                     }

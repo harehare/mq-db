@@ -118,7 +118,7 @@ impl SqlEngine<'_> {
         if statements.iter().all(|s| s.class() == StatementClass::Read) {
             self.store.begin_read_transaction(self.session_id, alive)
         } else {
-            self.store.begin_table_transaction(self.session_id, alive)
+            self.store.begin_transaction(self.session_id, alive)
         }
         .map_err(|e| at(None, e))?;
         let applied = statements

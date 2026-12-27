@@ -101,7 +101,7 @@ ROLLBACK TO before_import;
 COMMIT;
 ```
 
-`BEGIN READ ONLY` starts a transaction that only reads. Every statement in it sees the tables, views and vector indexes of the last commit before it, whatever is committed meanwhile, so several queries give one consistent picture. Any number can be open at once, and they neither wait for changes nor hold them up. Changes, savepoints, `ATTACH` and `DETACH` in it are errors; end it with `COMMIT` or `ROLLBACK`.
+`BEGIN READ ONLY` starts a transaction that only reads. Every statement in it sees the documents, tables, views and vector indexes of the last commit before it, whatever is committed meanwhile, so several queries give one consistent picture. Any number can be open at once, and they neither wait for changes nor hold them up. Changes, savepoints, `ATTACH` and `DETACH` in it are errors; end it with `COMMIT` or `ROLLBACK`.
 
 `ISOLATION LEVEL …` is accepted with any level: transactions are always serializable, which meets all of them.
 
@@ -109,8 +109,8 @@ One session at a time can have a transaction open that writes. This matters when
 
 - **Changes by other sessions are refused** until the transaction ends, with `MqdbError::Busy` ("the store is busy"). Nothing was changed, so retry later, or call `DocumentStore::set_busy_timeout` to have SQL wait that long first. This covers SQL, `BEGIN`, changes to documents, and `register_table` and `unregister_table`. `vacuum` is refused while any transaction is open, `READ ONLY` ones included.
 - **Only the session that ran `BEGIN` can `COMMIT` or `ROLLBACK`.** If its engine is dropped first, the transaction is rolled back. A session made with `DocumentStore::new_session_id` can outlive its engines, so its transaction stays open until that session ends it.
-- **Reads do not wait for changes and never see uncommitted tables, views or vector indexes.** Outside a transaction, each statement reads the last commit as of its start, whatever is committed while it runs (read committed). Inside one, a session sees the state at `BEGIN` plus its own changes; as nobody else can write meanwhile, transactions are serializable. The one wait: the first search with a vector index after opening a store reads it from the file, after any write in progress.
-- **Documents are the exception.** They are not part of the version a transaction reads. Changes to `blocks` made by `execute_sql_mut` in an open transaction are visible to other sessions of the same `DocumentStore`, although the Markdown files are only written by `COMMIT`.
+- **Reads do not wait for changes and never see uncommitted changes**, be it to documents, tables, views or vector indexes. Outside a transaction, each statement reads the last commit as of its start, whatever is committed while it runs (read committed). Inside one, a session sees the state at `BEGIN` plus its own changes; as nobody else can write meanwhile, transactions are serializable. The one wait: the first search with a vector index after opening a store reads it from the file, after any write in progress.
+- **Only `execute_sql_mut` changes `blocks`**, always as the same session. Until its transaction ends, other sessions query the documents from before it, and `save` writes those. `DocumentStore::documents` and the other methods that read documents directly include its changes.
 
 A separate process, or a store opened separately, only ever sees committed data. The HTTP server runs each change alone, so its requests never see uncommitted data either.
 

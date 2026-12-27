@@ -328,7 +328,7 @@ fn a_failed_record_page_commits_nothing(#[values(0, 1, 2, 3)] ok: u32) {
         "{result:?}"
     );
     assert!(store.reopen_if_uncertain().unwrap());
-    assert!(store.documents.is_empty());
+    assert!(store.docs.documents.is_empty());
     let problems = crate::storage::integrity::inspect(&db).unwrap().problems;
     assert!(problems.is_empty(), "{problems:?}");
 }

@@ -68,7 +68,7 @@ impl SqlEngine<'_> {
         let mut lexical: Vec<(BlockRef, f64)> = Vec::new();
         let mut semantic: Vec<(BlockRef, f64)> = Vec::new();
 
-        for di in 0..self.store.documents().len() {
+        for di in 0..self.docs.documents.len() {
             limits::check()?;
             let view = self.doc_view(di)?;
 
@@ -146,10 +146,10 @@ impl SqlEngine<'_> {
         let columns = qualified_columns(prefix, BLOCK_COLUMNS.iter().chain(&["score"]));
         let mut builder = BlockRowBuilder::new(columns);
         // Block ids number the blocks across all documents.
-        let mut first_ids = Vec::with_capacity(self.store.documents().len());
+        let mut first_ids = Vec::with_capacity(self.docs.documents.len());
         let mut next_id: u32 = 0;
 
-        for doc in self.store.documents() {
+        for doc in &self.docs.documents {
             first_ids.push(next_id);
             next_id += doc.block_count;
         }

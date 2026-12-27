@@ -134,7 +134,7 @@ impl Bm25Corpus {
         let mut total_tokens: u64 = 0;
         let mut df: FxHashMap<String, u32> = FxHashMap::default();
 
-        for i in 0..engine.store.documents().len() {
+        for i in 0..engine.docs.documents.len() {
             limits::check()?;
             let view = engine.doc_view(i)?;
             let idx = view.index()?;

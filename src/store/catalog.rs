@@ -164,7 +164,7 @@ impl DocumentStore {
             let catalog = CatalogRef {
                 entries: &self.catalog_entries(),
                 custom_tables: &custom,
-                content_hashes: &self.content_hash_pairs(),
+                content_hashes: &content_hash_pairs(&self.docs),
                 views: &next.view_entries(),
                 tokenizer: self.tokenizer,
                 vector_indexes: &vector,

@@ -107,11 +107,11 @@ fn persisted_index_round_trip() {
     opened.load_all_indexes().unwrap();
 
     assert!(!opened.documents()[0].blocks.is_empty(), "blocks loaded");
-    assert!(opened.get_doc_index(0).is_some(), "index cached");
+    assert!(opened.docs.indexes[0].is_some(), "index cached");
 
     // Index round-trip: verify the loaded index matches a freshly built one
     for (i, doc) in opened.documents().iter().enumerate() {
-        let from_file = opened.get_doc_index(i).unwrap().clone();
+        let from_file = opened.docs.indexes[i].as_deref().unwrap().clone();
         let from_blocks = DocumentIndex::build(&doc.blocks, crate::indexes::TokenizerKind::Word);
         assert_eq!(
             from_file.to_bytes(),
@@ -175,7 +175,7 @@ fn persisted_index_round_trip_large_block_content() {
     opened.load_all_indexes().unwrap();
 
     let doc = &opened.documents()[0];
-    let from_file = opened.get_doc_index(0).unwrap().clone();
+    let from_file = opened.docs.indexes[0].as_deref().unwrap().clone();
     let from_blocks = DocumentIndex::build(&doc.blocks, crate::indexes::TokenizerKind::Word);
     assert_eq!(from_file.to_bytes(), from_blocks.to_bytes());
 

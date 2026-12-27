@@ -143,11 +143,12 @@ impl DocumentStore {
         let fork = views(&storage.catalog_at(root)?);
         let head = views(&storage.load_catalog()?);
         let current: Map<PathBuf, View> = base
+            .docs
             .documents
             .iter()
             .filter_map(|d| {
                 let view = View {
-                    hash: base.content_hashes.get(&d.id).copied(),
+                    hash: base.docs.content_hashes.get(&d.id).copied(),
                     at: d.blocks_at,
                     blocks: d.block_count,
                 };
@@ -285,11 +286,12 @@ impl DocumentStore {
             )
         };
         let current: Map<PathBuf, View> = self
+            .docs
             .documents
             .iter()
             .filter_map(|d| {
                 let view = View {
-                    hash: self.content_hashes.get(&d.id).copied(),
+                    hash: self.docs.content_hashes.get(&d.id).copied(),
                     at: d.blocks_at,
                     blocks: d.block_count,
                 };

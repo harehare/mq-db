@@ -13,7 +13,7 @@ use super::rows::{ColumnNeeds, QUERY_COLUMNS, QUERY_NEEDS, ReferencedColumns};
 use crate::indexes::{DocumentIndex, TokenizerKind};
 use crate::stats;
 use crate::store::lazy::DocView;
-use crate::store::{Catalog, CatalogGuard, DatabaseAlias};
+use crate::store::{Catalog, CatalogGuard, DatabaseAlias, DocumentVersion};
 use crate::{DocumentStore, MqdbError};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sqlparser::ast::{ObjectType, Statement, TransactionAccessMode, TransactionMode};
@@ -70,9 +70,10 @@ impl Drop for PinScope<'_> {
 /// SQL engine over a [`DocumentStore`]; secondary indexes are built once.
 pub struct SqlEngine<'a> {
     pub(super) store: &'a DocumentStore,
-    /// Per-document indexes parallel to `store.documents()`; `None` if loaded on
-    /// demand (see [`Self::doc_view`]).
-    pub(super) indexes: Vec<Option<std::borrow::Cow<'a, DocumentIndex>>>,
+    /// The documents this session sees.
+    pub(super) docs: Arc<DocumentVersion>,
+    /// Indexes, by position, of documents in memory that `docs` has none for.
+    built_indexes: FxHashMap<usize, DocumentIndex>,
     /// CTE scopes, one frame per nested query, searched innermost first.
     pub(super) cte_scopes: std::cell::RefCell<Vec<FxHashMap<String, std::rc::Rc<QueryOutput>>>>,
     /// CTEs (keyed by `Rc` address) read exactly once by their query, so the
@@ -112,27 +113,18 @@ impl<'a> SqlEngine<'a> {
     /// engine can be continued or rolled back by a later one. While it is open,
     /// changes by other sessions fail with [`MqdbError::Busy`].
     pub fn with_session(store: &'a DocumentStore, session_id: u64) -> Result<Self, MqdbError> {
-        let indexes = store
-            .documents()
-            .iter()
-            .enumerate()
-            .map(|(i, doc)| {
-                if store.is_lazy_doc(i) {
-                    return None;
-                }
-
-                Some(match store.get_doc_index(i) {
-                    Some(idx) => std::borrow::Cow::Borrowed(idx),
-                    None => std::borrow::Cow::Owned(DocumentIndex::build(
-                        &doc.blocks,
-                        store.tokenizer(),
-                    )),
-                })
+        let docs = store.documents_for(session_id);
+        let built_indexes = (0..docs.documents.len())
+            .filter(|&i| docs.indexes[i].is_none() && !docs.is_lazy_doc(i))
+            .map(|i| {
+                let index = DocumentIndex::build(&docs.documents[i].blocks, store.tokenizer());
+                (i, index)
             })
             .collect();
         Ok(Self {
             store,
-            indexes,
+            docs,
+            built_indexes,
             cte_scopes: std::cell::RefCell::new(Vec::new()),
             cte_single_use: std::cell::RefCell::new(FxHashMap::default()),
             view_stack: std::cell::RefCell::new(Vec::new()),
@@ -184,12 +176,16 @@ impl<'a> SqlEngine<'a> {
     /// Document `i`, whose blocks and index are read from disk on first use if
     /// the store is lazy.
     pub(super) fn doc_view(&self, i: usize) -> Result<DocView<'_>, MqdbError> {
-        let doc = &self.store.documents()[i];
+        let doc = &self.docs.documents[i];
+        let index = self.docs.indexes[i]
+            .as_deref()
+            .filter(|_| !self.docs.is_lazy_doc(i))
+            .or_else(|| self.built_indexes.get(&i));
 
-        match &self.indexes[i] {
+        match index {
             Some(index) => Ok(DocView::Resident { doc, index }),
             None => {
-                let (view, cached) = self.store.lazy_doc_view(i)?;
+                let (view, cached) = self.docs.lazy_view(i, self.store.tokenizer())?;
 
                 if self.read_docs.borrow_mut().insert(i) {
                     let counter = if cached {

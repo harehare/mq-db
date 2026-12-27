@@ -59,7 +59,7 @@ fn reindex_reparses_documents_hashed_by_an_older_block_model() {
         .unwrap()
         .as_bytes()
         .hash(&mut hasher);
-    store.content_hashes.insert(doc_id, hasher.finish());
+    store.docs.content_hashes.insert(doc_id, hasher.finish());
 
     let report = store
         .reindex_paths(std::slice::from_ref(&a), false)
@@ -356,7 +356,7 @@ fn a_failed_flush_leaves_the_store_as_it_was() {
     store.load_all_blocks().unwrap();
     store.load_all_indexes().unwrap();
     let before: Vec<_> = store.documents().to_vec();
-    let hashes_before = store.content_hashes.clone();
+    let hashes_before = store.docs.content_hashes.clone();
     std::fs::write(&a, "# A edited\n").unwrap();
     std::fs::remove_file(&b).unwrap();
     let c = write_md(&dir, "c.md", "# C\n");
@@ -370,7 +370,7 @@ fn a_failed_flush_leaves_the_store_as_it_was() {
 
     assert!(store.reindex_changed(&[a.clone(), b.clone(), c]).is_err());
     assert_eq!(store.documents(), &before[..]);
-    assert_eq!(store.content_hashes, hashes_before);
+    assert_eq!(store.docs.content_hashes, hashes_before);
     // The store refuses further writes until reopened; its memory is unchanged.
 }
 

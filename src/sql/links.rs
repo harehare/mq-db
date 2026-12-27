@@ -20,8 +20,8 @@ pub(super) struct LinkResolver {
 impl LinkResolver {
     pub(super) fn new(engine: &SqlEngine) -> Self {
         let paths = engine
-            .store
-            .documents()
+            .docs
+            .documents
             .iter()
             .enumerate()
             .filter_map(|(i, doc)| Some((normalize(doc.path.as_deref()?), i)))
@@ -51,7 +51,7 @@ impl LinkResolver {
         let target = if path.is_empty() {
             Some(source)
         } else {
-            let base = engine.store.documents()[source]
+            let base = engine.docs.documents[source]
                 .path
                 .as_deref()
                 .and_then(Path::parent);
@@ -61,7 +61,7 @@ impl LinkResolver {
         let Some(target) = target else {
             return Ok(unresolved);
         };
-        let id = Value::Int(i64::from(engine.store.documents()[target].id.get()));
+        let id = Value::Int(i64::from(engine.docs.documents[target].id.get()));
 
         if fragment.is_empty() {
             return Ok((id, Value::Null));

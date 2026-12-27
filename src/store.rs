@@ -33,6 +33,7 @@ use mq_markdown::Markdown;
 
 mod catalog;
 mod catalog_lock;
+mod documents;
 mod ingest;
 mod merge;
 pub use ingest::DocumentChange;
@@ -42,6 +43,8 @@ mod persist;
 mod transaction;
 pub(crate) use catalog::Catalog;
 pub(crate) use catalog_lock::{CatalogGuard, CatalogLock};
+pub(crate) use documents::DocumentVersion;
+use documents::Documents;
 use transaction::{ReadTransaction, Transaction};
 mod vector_indexes;
 pub(crate) use vector_indexes::VectorIndexState;
@@ -216,8 +219,8 @@ impl AutoVacuum {
 /// assert_eq!(store.len(), 1);
 /// ```
 pub struct DocumentStore {
-    /// Shared with copies of this store until changed.
-    documents: Vec<Arc<Document>>,
+    /// Includes the changes of an open transaction.
+    pub(crate) docs: Documents,
     next_doc_id: DocumentId,
     /// When `false`, source line/column spans are discarded after parsing.
     store_spans: bool,
@@ -228,19 +231,11 @@ pub struct DocumentStore {
     /// The flag of `storage`, readable while a write holds that lock.
     pub(crate) must_reopen: Arc<AtomicBool>,
     pub(crate) source: Option<PathBuf>,
-    /// Index cache, parallel to `documents`; `None` = not built yet.
-    pub(crate) doc_indexes: Vec<Option<Arc<DocumentIndex>>>,
-    /// Set by [`DocumentStore::open_lazy`]: documents with no blocks in
-    /// memory are read from here on demand.
-    pub(crate) lazy: Option<Arc<lazy::LazySource>>,
     /// The last committed tables, views and vector indexes. Locked only to swap or
     /// clone the `Arc`, so DDL works with `&DocumentStore`.
     pub(crate) catalog: RwLock<Arc<Catalog>>,
     /// `ATTACH`ed stores; never persisted.
     pub(crate) attached: Arc<RwLock<FxHashMap<DatabaseAlias, DocumentStore>>>,
-    /// Source content hashes for [`reindex_paths`](DocumentStore::reindex_paths);
-    /// a missing entry means "always reindex".
-    pub(crate) content_hashes: FxHashMap<DocumentId, u64>,
     pub(crate) transaction: Mutex<Option<Transaction>>,
     /// By session.
     read_transactions: Mutex<FxHashMap<u64, ReadTransaction>>,
@@ -262,18 +257,15 @@ static NEXT_SESSION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 impl Default for DocumentStore {
     fn default() -> Self {
         Self {
-            documents: Vec::new(),
+            docs: Documents::default(),
             next_doc_id: DocumentId::new(0),
             store_spans: true,
             tokenizer: TokenizerKind::Word,
             must_reopen: Default::default(),
             storage: Arc::default(),
             source: None,
-            doc_indexes: Vec::new(),
-            lazy: None,
             catalog: RwLock::default(),
             attached: Arc::default(),
-            content_hashes: FxHashMap::default(),
             transaction: Mutex::new(None),
             read_transactions: Mutex::default(),
             transaction_ended: Condvar::new(),
@@ -340,7 +332,7 @@ impl DocumentStore {
 
     /// Sets the tokenizer. Errors once documents exist, as cached indexes depend on it.
     pub fn set_tokenizer(&mut self, kind: TokenizerKind) -> Result<(), MqdbError> {
-        if !self.documents.is_empty() {
+        if !self.docs.documents.is_empty() {
             return Err(MqdbError::Storage(
                 "cannot change tokenizer on a store that already has documents".into(),
             ));
@@ -399,18 +391,15 @@ impl DocumentStore {
     #[doc(hidden)]
     pub fn next_version(&self) -> Self {
         Self {
-            documents: self.documents.clone(),
+            docs: Documents::from(self.committed_documents()),
             next_doc_id: self.next_doc_id,
             store_spans: self.store_spans,
             tokenizer: self.tokenizer,
             storage: Arc::clone(&self.storage),
             must_reopen: Arc::clone(&self.must_reopen),
             source: self.source.clone(),
-            doc_indexes: self.doc_indexes.clone(),
-            lazy: self.lazy.clone(),
             catalog: RwLock::new(self.committed()),
             attached: Arc::clone(&self.attached),
-            content_hashes: self.content_hashes.clone(),
             transaction: Mutex::new(None),
             read_transactions: Mutex::default(),
             transaction_ended: Condvar::new(),
@@ -447,24 +436,30 @@ impl DocumentStore {
             .is_some()
     }
 
-    /// All documents.
+    /// All documents, with the changes of a transaction that
+    /// [`execute_sql_mut`](Self::execute_sql_mut) has open. Queries of other
+    /// sessions do not see those.
     pub fn documents(&self) -> &[Arc<Document>] {
-        &self.documents
+        &self.docs.documents
     }
 
     /// Looks up a document by ID.
     pub fn get_document(&self, id: DocumentId) -> Option<&Document> {
-        self.documents.iter().find(|d| d.id == id).map(Arc::as_ref)
+        self.docs
+            .documents
+            .iter()
+            .find(|d| d.id == id)
+            .map(Arc::as_ref)
     }
 
     /// Number of documents.
     pub fn len(&self) -> usize {
-        self.documents.len()
+        self.docs.documents.len()
     }
 
     /// Whether there are no documents.
     pub fn is_empty(&self) -> bool {
-        self.documents.is_empty()
+        self.docs.documents.is_empty()
     }
 
     /// Block-type and code-language statistics. Lazy stores count no blocks until
@@ -474,7 +469,7 @@ impl DocumentStore {
         let mut lang_counts: FxHashMap<String, usize> = FxHashMap::default();
         let mut total_blocks = 0usize;
 
-        for doc in &self.documents {
+        for doc in &self.docs.documents {
             total_blocks += doc.blocks.len();
 
             for block in &doc.blocks {
@@ -493,7 +488,7 @@ impl DocumentStore {
         code_lang_counts.sort_by_key(|(_, v)| std::cmp::Reverse(*v));
 
         StoreStats {
-            documents: self.documents.len(),
+            documents: self.docs.documents.len(),
             blocks: total_blocks,
             block_type_counts,
             code_lang_counts,
@@ -506,10 +501,15 @@ impl DocumentStore {
     ///
     /// No-op when the store was built in memory or fully loaded via `load()`.
     pub fn load_all_blocks(&mut self) -> Result<(), MqdbError> {
-        match self.storage.lock().unwrap().as_mut() {
-            Some(storage) => persist::load_missing_blocks(storage, &mut self.documents),
-            None => Ok(()),
-        }
+        let storage = Arc::clone(&self.storage);
+        let mut guard = storage.lock().unwrap();
+        let Some(storage) = guard.as_mut() else {
+            return Ok(());
+        };
+
+        persist::load_missing_blocks(storage, &mut self.docs.documents)?;
+        self.saved_documents()
+            .try_for_each(|d| persist::load_missing_blocks(storage, &mut d.documents))
     }
 
     /// Builds or loads and caches every document's index. Call after
@@ -519,10 +519,11 @@ impl DocumentStore {
             && storage.file_version().has_current_index()
         {
             let (positions, pages): (Vec<usize>, Vec<BlobRef>) = self
+                .docs
                 .documents
                 .iter()
                 .enumerate()
-                .filter(|&(i, _)| self.doc_indexes[i].is_none())
+                .filter(|&(i, _)| self.docs.indexes[i].is_none())
                 .filter_map(|(i, doc)| Some((i, doc.index_at?)))
                 .unzip();
 
@@ -530,30 +531,27 @@ impl DocumentStore {
                 .into_iter()
                 .zip(persist::load_indexes(storage, &pages)?)
             {
-                self.doc_indexes[i] = Some(Arc::new(index));
+                self.docs.indexes[i] = Some(Arc::new(index));
             }
         }
 
-        let missing: Vec<usize> = (0..self.documents.len())
-            .filter(|&i| self.doc_indexes[i].is_none())
+        let missing: Vec<usize> = (0..self.docs.documents.len())
+            .filter(|&i| self.docs.indexes[i].is_none())
             .collect();
         let built = parallel::map(&missing, persist::MIN_DOCS_PER_THREAD, |&i| {
-            DocumentIndex::build(&self.documents[i].blocks, self.tokenizer)
+            DocumentIndex::build(&self.docs.documents[i].blocks, self.tokenizer)
         });
 
         for (i, index) in missing.into_iter().zip(built) {
-            self.doc_indexes[i] = Some(Arc::new(index));
+            self.docs.indexes[i] = Some(Arc::new(index));
         }
 
         Ok(())
     }
 
-    pub(crate) fn get_doc_index(&self, i: usize) -> Option<&DocumentIndex> {
-        self.doc_indexes.get(i)?.as_deref()
-    }
-
     fn catalog_entries(&self) -> Vec<CatalogEntry> {
-        self.documents
+        self.docs
+            .documents
             .iter()
             .filter(|d| d.blocks_at.is_some() || d.block_count == 0)
             .map(|d| CatalogEntry {
@@ -570,21 +568,22 @@ impl DocumentStore {
     /// `(path, bytes)` of documents whose file still holds the indexed bytes, so a
     /// stored path can't be used to read a file the store did not index.
     pub fn verified_file_contents(&self) -> Vec<(PathBuf, String)> {
-        self.documents
+        self.docs
+            .documents
             .iter()
             .filter_map(|d| {
                 let path = d.path.as_deref()?;
-                let want = self.content_hashes.get(&d.id)?;
+                let want = self.docs.content_hashes.get(&d.id)?;
                 let bytes = std::fs::read(path).ok()?;
                 (hash_bytes(&bytes) == *want).then_some(())?;
                 Some((path.to_path_buf(), String::from_utf8(bytes).ok()?))
             })
             .collect()
     }
+}
 
-    fn content_hash_pairs(&self) -> Vec<(DocumentId, u64)> {
-        self.content_hashes.iter().map(|(k, v)| (*k, *v)).collect()
-    }
+fn content_hash_pairs(docs: &DocumentVersion) -> Vec<(DocumentId, u64)> {
+    docs.content_hashes.iter().map(|(k, v)| (*k, *v)).collect()
 }
 
 #[cfg(test)]

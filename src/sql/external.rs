@@ -402,7 +402,7 @@ impl SqlEngine<'_> {
         };
         let mut rows = Vec::new();
 
-        for (i, d) in self.store.documents().iter().enumerate() {
+        for (i, d) in self.docs.documents.iter().enumerate() {
             if only.is_some_and(|id| i64::from(d.id.get()) != id) {
                 continue;
             }

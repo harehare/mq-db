@@ -293,7 +293,7 @@ fn a_document_with_deeply_nested_properties_stays_usable() {
             let mut store = DocumentStore::new();
             store.add_str("text").unwrap();
             let deep = (0..1024).fold(PropertyValue::Null, |v, _| PropertyValue::Array(vec![v]));
-            Arc::make_mut(&mut store.documents[0]).blocks[0]
+            Arc::make_mut(&mut store.docs.documents[0]).blocks[0]
                 .properties
                 .set("deep", deep);
             store.save(&db).unwrap();

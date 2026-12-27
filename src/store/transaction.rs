@@ -10,8 +10,8 @@ const BUSY_POLL: Duration = Duration::from_millis(20);
 /// The one open transaction. Its changes are invisible to other sessions, which
 /// read the committed catalog.
 pub(crate) struct Transaction {
-    /// As of `BEGIN`.
-    documents: SavedDocuments,
+    /// As of `BEGIN`: what other sessions see, and a rollback puts back.
+    pub(super) documents: Arc<DocumentVersion>,
     /// Oldest first.
     savepoints: Vec<Savepoint>,
     /// The version its owner sees and changes.
@@ -29,6 +29,7 @@ pub(crate) struct Transaction {
 pub(crate) struct ReadTransaction {
     /// As of `BEGIN`.
     catalog: Arc<Catalog>,
+    documents: Arc<DocumentVersion>,
     /// As in [`Transaction`].
     owner_alive: Option<Weak<()>>,
 }
@@ -39,16 +40,10 @@ fn is_abandoned(owner_alive: &Option<Weak<()>>) -> bool {
         .is_some_and(|alive| alive.strong_count() == 0)
 }
 
-/// Documents change in place, so rolling back puts these back.
-struct SavedDocuments {
-    documents: Vec<Arc<Document>>,
-    content_hashes: FxHashMap<DocumentId, u64>,
-}
-
 /// The state of a transaction at `SAVEPOINT name`.
 struct Savepoint {
     name: String,
-    documents: SavedDocuments,
+    documents: Arc<DocumentVersion>,
     catalog: Arc<Catalog>,
     flush_pending: bool,
     sources: SourceChanges,
@@ -166,6 +161,7 @@ impl DocumentStore {
 
         let tx = ReadTransaction {
             catalog: self.committed(),
+            documents: self.committed_documents(),
             owner_alive: alive.map(Arc::downgrade),
         };
         self.read_transactions.lock().unwrap().insert(session, tx);
@@ -179,6 +175,29 @@ impl DocumentStore {
             .unwrap()
             .get(&session)
             .map(|tx| Arc::clone(&tx.catalog))
+    }
+
+    /// The documents `session` reads in its `READ ONLY` transaction.
+    pub(super) fn read_documents(&self, session: u64) -> Option<Arc<DocumentVersion>> {
+        self.read_transactions
+            .lock()
+            .unwrap()
+            .get(&session)
+            .map(|tx| Arc::clone(&tx.documents))
+    }
+
+    /// The documents that open transactions keep.
+    pub(super) fn saved_documents(&mut self) -> impl Iterator<Item = &mut DocumentVersion> {
+        let writing = self.transaction.get_mut().unwrap().iter_mut();
+        let reading = self.read_transactions.get_mut().unwrap().values_mut();
+
+        writing
+            .flat_map(|tx| {
+                let savepoints = tx.savepoints.iter_mut().map(|s| &mut s.documents);
+                std::iter::once(&mut tx.documents).chain(savepoints)
+            })
+            .chain(reading.map(|tx| &mut tx.documents))
+            .map(Arc::make_mut)
     }
 
     /// Ends a `READ ONLY` transaction; `false` if `session` has none.
@@ -221,46 +240,12 @@ impl DocumentStore {
         session: u64,
         alive: Option<&Arc<()>>,
     ) -> Result<(), MqdbError> {
-        self.begin_with(session, alive, self.save_documents())
-    }
-
-    fn save_documents(&self) -> SavedDocuments {
-        SavedDocuments {
-            documents: self.documents.clone(),
-            content_hashes: self.content_hashes.clone(),
-        }
-    }
-
-    fn restore_documents(&mut self, saved: SavedDocuments) {
-        self.documents = saved.documents;
-        self.doc_indexes = vec![None; self.documents.len()];
-        self.content_hashes = saved.content_hashes;
-    }
-
-    pub(crate) fn begin_table_transaction(
-        &self,
-        session: u64,
-        alive: Option<&Arc<()>>,
-    ) -> Result<(), MqdbError> {
-        let nothing = SavedDocuments {
-            documents: Vec::new(),
-            content_hashes: FxHashMap::default(),
-        };
-        self.begin_with(session, alive, nothing)
-    }
-
-    fn begin_with(
-        &self,
-        session: u64,
-        alive: Option<&Arc<()>>,
-        documents: SavedDocuments,
-    ) -> Result<(), MqdbError> {
         self.check_none_open(session)?;
         // Not while another session is between its check and its commit.
         let _catalog_guard = self.lock_catalog(session)?;
 
         *self.transaction.lock().unwrap() = Some(Transaction {
-            documents,
+            documents: self.docs.version(),
             savepoints: Vec::new(),
             catalog: self.committed(),
             owner: session,
@@ -363,7 +348,7 @@ impl DocumentStore {
         }
 
         let tx = self.take_transaction_of(session)?;
-        self.restore_documents(tx.documents);
+        self.docs = tx.documents.into();
         Ok(())
     }
 
@@ -387,7 +372,7 @@ impl DocumentStore {
         self.in_transaction(session, |tx| {
             tx.savepoints.push(Savepoint {
                 name: name.into(),
-                documents: self.save_documents(),
+                documents: self.docs.version(),
                 catalog: Arc::clone(&tx.catalog),
                 flush_pending: tx.flush_pending,
                 sources: tx.sources.clone(),
@@ -407,7 +392,11 @@ impl DocumentStore {
 
     /// Undoes tables, views and vector indexes back to the savepoint, which stays.
     /// Returns the documents to put back.
-    fn roll_back_catalog_to(&self, session: u64, name: &str) -> Result<SavedDocuments, MqdbError> {
+    fn roll_back_catalog_to(
+        &self,
+        session: u64,
+        name: &str,
+    ) -> Result<Arc<DocumentVersion>, MqdbError> {
         let _catalog_guard = self.catalog_commit.lock();
         self.in_transaction(session, |tx| {
             let at = tx.savepoint(name)?;
@@ -418,10 +407,7 @@ impl DocumentStore {
             tx.flush_pending = saved.flush_pending;
             tx.sources = saved.sources.clone();
 
-            Ok(SavedDocuments {
-                documents: saved.documents.documents.clone(),
-                content_hashes: saved.documents.content_hashes.clone(),
-            })
+            Ok(Arc::clone(&saved.documents))
         })
     }
 
@@ -431,7 +417,7 @@ impl DocumentStore {
 
     pub(crate) fn roll_back_to(&mut self, session: u64, name: &str) -> Result<(), MqdbError> {
         let saved = self.roll_back_catalog_to(session, name)?;
-        self.restore_documents(saved);
+        self.docs = saved.into();
         Ok(())
     }
 }
