@@ -10,7 +10,7 @@ use crate::error::MqdbError;
 use crate::source_changes::SourceChanges;
 use crate::sql::write_roots::link_count;
 use crate::storage::page::{Generation, PageId};
-use crate::{fsio, sql};
+use crate::{fsio, sql, wal};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -52,7 +52,8 @@ pub(crate) struct UndoJournal {
     path: PathBuf,
 }
 
-fn path_for(db: &Path) -> PathBuf {
+/// Where the journal of `db` goes.
+pub(crate) fn path_for(db: &Path) -> PathBuf {
     let resolved = std::fs::canonicalize(db).unwrap_or_else(|_| db.to_path_buf());
     let mut s = resolved.into_os_string();
     s.push(".undo");
@@ -117,16 +118,30 @@ impl UndoJournal {
     }
 
     /// The journal of `db`, if there is a readable one. If the store file has several
-    /// hard links, its journal may be beside `db` under the name of another link.
-    pub(crate) fn find(db: &Path, store: Option<&str>) -> Result<Option<Self>, MqdbError> {
+    /// names, its journal may be under another one: at `noted`, the place recorded in
+    /// the store, or beside `db` if the directory was moved since.
+    pub(crate) fn find(
+        db: &Path,
+        store: Option<&str>,
+        noted: Option<&Path>,
+    ) -> Result<Option<Self>, MqdbError> {
         let path = path_for(db);
+        let matches = |journal: &Self| store == Some(&*journal.store);
+        let own = Self::read(&path)?;
 
-        if let Some(journal) = Self::read(&path)? {
+        if own.as_ref().is_some_and(matches) {
+            return Ok(own);
+        }
+
+        if let Some(noted) = noted
+            && let Some(journal) = Self::read(noted)?
+            && matches(&journal)
+        {
             return Ok(Some(journal));
         }
 
         if link_count(db).is_none_or(|n| n < 2) {
-            return Ok(None);
+            return Ok(own);
         }
 
         for entry in std::fs::read_dir(directory_of(&path))? {
@@ -134,13 +149,35 @@ impl UndoJournal {
 
             if other.extension().is_some_and(|e| e == "undo")
                 && let Some(journal) = Self::read(&other)?
-                && store == Some(&*journal.store)
+                && matches(&journal)
             {
                 return Ok(Some(journal));
             }
         }
 
-        Ok(None)
+        Ok(own)
+    }
+
+    /// Fails if the journal is under another name of the store that has a write-ahead
+    /// log. The log may hold the commit, and only opening that name replays it.
+    pub(crate) fn check_log(&self, db: &Path, now: CommitId) -> Result<(), MqdbError> {
+        if self.path == path_for(db) || (now != self.before && now != self.after) {
+            return Ok(());
+        }
+
+        let name = self.path.with_extension("");
+
+        if !wal::path_for(&name).try_exists()? {
+            return Ok(());
+        }
+
+        Err(MqdbError::Storage(format!(
+            "an unfinished commit must be recovered under the name it was made with: open {} \
+             for writing first (rename the store back if it was moved), or delete {} to leave \
+             the Markdown files as they are",
+            name.display(),
+            self.path.display()
+        )))
     }
 
     fn read(path: &Path) -> Result<Option<Self>, MqdbError> {

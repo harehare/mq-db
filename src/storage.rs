@@ -12,7 +12,7 @@ pub(crate) mod wire;
 
 use self::rows::Rows;
 use crate::sql::write_roots::link_count;
-use crate::undo_journal::{CommitId, UndoJournal};
+use crate::undo_journal::{self, CommitId, UndoJournal};
 use crate::{
     block::Block,
     document::Document,
@@ -384,6 +384,27 @@ pub(crate) struct Superblock {
     pub generation: Generation,
     pub catalog_root: PageId,
     pub committed_pages: u32,
+}
+
+/// Bytes of a superblock's body that [`SuperblockFields`] take.
+const SUPERBLOCK_FIELDS_LEN: usize = 20;
+
+/// Where a superblock page may note the path of an undo journal, as `len u16 | utf-8`.
+const JOURNAL_NOTE_OFFSET: usize = PAGE_HEADER_SIZE + SUPERBLOCK_FIELDS_LEN;
+
+/// The undo journal noted in the store, whatever name the store is opened by.
+fn noted_journal(page_file: &mut PageFile) -> Option<PathBuf> {
+    Slot::BOTH.into_iter().find_map(|slot| {
+        let page = page_file.read_page(slot.page()).ok()?;
+        let (len, rest) = page[JOURNAL_NOTE_OFFSET..].split_first_chunk()?;
+        let path = rest.get(..usize::from(u16::from_le_bytes(*len)))?;
+
+        if path.is_empty() {
+            return None;
+        }
+
+        std::str::from_utf8(path).ok().map(PathBuf::from)
+    })
 }
 
 /// The body fields of a superblock page as stored, before any validation.
@@ -846,6 +867,21 @@ fn log_in_step(
     }
 }
 
+/// The undo journal to act on when opening the store at `path` for writing.
+fn find_journal(path: &Path, page_file: &mut PageFile) -> Result<Option<UndoJournal>, MqdbError> {
+    let store = journal_identity(page_file.file());
+    let noted = noted_journal(page_file);
+    let journal = UndoJournal::find(path, store.as_deref(), noted.as_deref())?;
+
+    if let Some(journal) = &journal
+        && let Some((sb, ..)) = newest_commit(page_file)
+    {
+        journal.check_log(path, CommitId::new(sb.generation, sb.catalog_root))?;
+    }
+
+    Ok(journal)
+}
+
 /// The committed state a store file is in right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommitState {
@@ -1048,6 +1084,11 @@ impl Storage {
         {
             return Err(MqdbError::Storage(REPLACED_WHILE_OPENING.into()));
         }
+        // Before the log is recovered, which could already lose the commit.
+        let journal = match &lock {
+            Some(_) => find_journal(path, &mut page_file)?,
+            None => None,
+        };
         if lock.is_some()
             && page_file.version.is_current()
             && let Some(w) = recover_wal(path, &mut page_file)?
@@ -1061,7 +1102,6 @@ impl Storage {
             generation,
             ..
         } = newest;
-        let writable = lock.is_some();
         let mut storage = Self {
             page_file,
             _lock: lock,
@@ -1082,8 +1122,8 @@ impl Storage {
             fail_record_io_after: None,
         };
 
-        if writable {
-            storage.finish_interrupted_commit()?;
+        if let Some(journal) = journal {
+            storage.finish_interrupted_commit(journal)?;
         }
 
         Ok(storage)
@@ -1887,7 +1927,7 @@ impl Storage {
 
     /// Closes the store if some files could not be put back, so that no commit
     /// follows before the journal is used.
-    fn write_sources(&self, sources: &SourceChanges, after: CommitId) -> Result<(), MqdbError> {
+    fn write_sources(&mut self, sources: &SourceChanges, after: CommitId) -> Result<(), MqdbError> {
         // Without an identity a journal could not be told from a copied one.
         let store = journal_identity(self.page_file.file());
         let journaled = store.is_some();
@@ -1903,6 +1943,13 @@ impl Storage {
             }
 
             UndoJournal::write(&self.path, store, self.commit_id(), after, sources)?;
+            // Durable before any file changes, for names the store is given later.
+            self.note_journal(Some(&undo_journal::path_for(&self.path)))
+                .and_then(|()| self.page_file.sync_all())
+                .inspect_err(|_| {
+                    UndoJournal::remove(&self.path);
+                    self.close();
+                })?;
         }
 
         match sources.write() {
@@ -1913,16 +1960,39 @@ impl Storage {
             }
             Err(failed) => {
                 UndoJournal::remove(&self.path);
+                let _ = self.note_journal(None);
                 Err(failed.error)
             }
         }
     }
 
-    fn finish_interrupted_commit(&mut self) -> Result<(), MqdbError> {
-        let store = journal_identity(self.page_file.file());
-        let Some(journal) = UndoJournal::find(&self.path, store.as_deref())? else {
-            return Ok(());
+    /// Notes where the undo journal is, or that there is none, in the superblock the
+    /// next commit replaces. The commit that superblock holds stays readable.
+    fn note_journal(&mut self, journal: Option<&Path>) -> Result<(), MqdbError> {
+        let next = self
+            .generation
+            .next()
+            .ok_or_else(|| invalid_data("catalog generation overflow"))?;
+        let page_id = Slot::for_generation(next).page();
+        let mut body = match self.page_file.read_page(page_id) {
+            Ok(page) => page[PAGE_HEADER_SIZE..JOURNAL_NOTE_OFFSET].to_vec(),
+            Err(_) => vec![0; SUPERBLOCK_FIELDS_LEN],
         };
+
+        // Without a note the journal is still found beside the store.
+        if let Some(path) = journal.and_then(Path::to_str)
+            && path.len() <= PAGE_BODY_SIZE - SUPERBLOCK_FIELDS_LEN - 2
+        {
+            body.extend_from_slice(&(path.len() as u16).to_le_bytes());
+            body.extend_from_slice(path.as_bytes());
+        }
+
+        let page = make_page(PageType::Superblock, page_id, None, &body);
+        self.page_file.write_page_unlogged(page_id, &page)
+    }
+
+    fn finish_interrupted_commit(&mut self, journal: UndoJournal) -> Result<(), MqdbError> {
+        let store = journal_identity(self.page_file.file());
 
         if journal.is_committed(store.as_deref(), self.commit_id()) {
             // The journal may go only once the commit cannot be lost any more.
@@ -1932,6 +2002,12 @@ impl Storage {
         }
 
         journal.discard();
+
+        // Best effort: a note without its journal is ignored.
+        if noted_journal(&mut self.page_file).is_some() {
+            let _ = self.note_journal(None);
+        }
+
         Ok(())
     }
 

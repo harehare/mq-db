@@ -83,9 +83,13 @@ A superblock is the commit record. It has `page_type = 8`, `page_id` `1` (A) or 
 | 4              | 8    | `generation`      | `u64 LE` | Commit number, starting at `1` |
 | 12             | 4    | `catalog_root`    | `u32 LE` | First page of this commit's catalog |
 | 16             | 4    | `committed_pages` | `u32 LE` | Pages in the file as of this commit |
-| 20             | 8156 | `reserved`        |          | All zero bytes |
+| 20             | 2    | `journal_len`     | `u16 LE` | Length of `journal`; `0` if there is none |
+| 22             | `journal_len` | `journal` | UTF-8   | Path of the undo journal of an unfinished [write-back](write-back.md) |
+| after `journal` | rest | `reserved`       |          | All zero bytes |
 
 Each commit increments `generation`. Odd generations are written to superblock A and even ones to superblock B, so the previous commit's superblock is left untouched.
+
+A commit that also replaces Markdown files first rewrites the older superblock, the one it is about to replace, with `journal` set and the other fields unchanged. This leads to the journal from any name of the store. The path is ignored if no journal made for this store file is there.
 
 A superblock is valid if its checksum, `page_type`, `page_id`, `next_page` and `magic` are correct, `generation` is not `0`, and `3 <= catalog_root < committed_pages <= pages in the file`. The valid superblock with the highest generation is the current state. A torn superblock write therefore leaves the store at the previous generation. A store with no valid superblock cannot be opened. This selection checks only the superblocks: damage to a catalog page is reported as an error and does not fall back to the older generation.
 

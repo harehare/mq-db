@@ -22,12 +22,22 @@ fn mq_db(dir: &Path, args: &[&str], fail_commit: Option<&Path>) -> Output {
 
 /// A store whose write-back stopped after the file and before the commit.
 fn interrupted() -> (tempfile::TempDir, PathBuf) {
+    interrupted_with(false)
+}
+
+/// [`interrupted`], where a write-ahead log, if there is one, has the commit already.
+fn interrupted_with(logged: bool) -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("work");
     std::fs::create_dir(&dir).unwrap();
     std::fs::write(dir.join("doc.md"), OLD).unwrap();
     let out = mq_db(&dir, &["index", "doc.md", "-o", "s.mq-db"], None);
     assert!(out.status.success(), "{out:?}");
+
+    if logged {
+        let store = mq_db::DocumentStore::open(dir.join("s.mq-db")).unwrap();
+        store.enable_wal().unwrap();
+    }
 
     let update = "UPDATE blocks SET content = 'New' WHERE block_type = 'heading'";
     let args = ["sql", update, "--db", "s.mq-db", "--write-back"];
@@ -121,4 +131,85 @@ fn opening_another_hard_link_puts_the_file_back() {
     assert_eq!(read(&dir), OLD);
     assert!(!dir.join("s.mq-db.undo").exists());
     assert!(dir.join("a.undo").exists());
+}
+
+const CREATE: &str = "CREATE TABLE IF NOT EXISTS t (a TEXT)";
+
+/// Links the store as `alias.mq-db`, beside it or in a directory of its own.
+fn link(dir: &Path, elsewhere: bool) -> PathBuf {
+    let to = if elsewhere {
+        dir.parent().unwrap().join("elsewhere")
+    } else {
+        dir.to_path_buf()
+    };
+    std::fs::create_dir_all(&to).unwrap();
+    let alias = to.join("alias.mq-db");
+    std::fs::hard_link(dir.join("s.mq-db"), &alias).unwrap();
+    alias
+}
+
+#[test]
+fn opening_a_hard_link_in_another_directory_puts_the_file_back() {
+    let (_tmp, dir) = interrupted();
+    let alias = link(&dir, true);
+    let args = ["sql", CREATE, "--db", alias.to_str().unwrap()];
+    let out = mq_db(&dir, &args, None);
+
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(read(&dir), OLD);
+    assert!(!dir.join("s.mq-db.undo").exists());
+}
+
+#[test]
+fn opening_a_renamed_store_puts_the_file_back() {
+    let (_tmp, dir) = interrupted();
+    std::fs::rename(dir.join("s.mq-db"), dir.join("moved.mq-db")).unwrap();
+    let out = mq_db(&dir, &["sql", CREATE, "--db", "moved.mq-db"], None);
+
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(read(&dir), OLD);
+    assert!(!dir.join("s.mq-db.undo").exists());
+}
+
+/// Undoing the files would contradict the commit that the log still replays.
+#[rstest::rstest]
+fn a_hard_link_does_not_undo_a_commit_in_the_log(#[values(false, true)] elsewhere: bool) {
+    let (_tmp, dir) = interrupted_with(true);
+    let alias = link(&dir, elsewhere);
+    let before = std::fs::read(&alias).unwrap();
+    let args = ["sql", CREATE, "--db", alias.to_str().unwrap()];
+    let out = mq_db(&dir, &args, None);
+
+    assert!(!out.status.success(), "{out:?}");
+    let message = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(message.contains("s.mq-db for writing first"), "{message}");
+    assert_eq!(read(&dir), NEW);
+    assert!(dir.join("s.mq-db.undo").exists());
+    assert!(std::fs::read(&alias).unwrap() == before);
+
+    let out = mq_db(&dir, &["index", "doc.md", "-o", "s.mq-db"], None);
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("1 unchanged"));
+    assert_eq!(read(&dir), NEW);
+    assert!(!dir.join("s.mq-db.undo").exists());
+
+    let out = mq_db(&dir, &args, None);
+    assert!(out.status.success(), "{out:?}");
+}
+
+/// The note shares a page with the previous commit, which must stay valid.
+#[test]
+fn an_interrupted_write_back_leaves_a_sound_store() {
+    let (_tmp, dir) = interrupted();
+    let out = mq_db(&dir, &["check", "--db", "s.mq-db"], None);
+    assert!(out.status.success(), "{out:?}");
+
+    let page =
+        |id: usize| std::fs::read(dir.join("s.mq-db")).unwrap()[id * 8192..][..8192].to_vec();
+    let noted = |page: Vec<u8>| page.windows(12).any(|w| w == b"s.mq-db.undo");
+    assert!(noted(page(1)) || noted(page(2)));
+
+    let out = mq_db(&dir, &["index", "doc.md", "-o", "s.mq-db"], None);
+    assert!(out.status.success(), "{out:?}");
+    assert!(!noted(page(1)) && !noted(page(2)));
 }
