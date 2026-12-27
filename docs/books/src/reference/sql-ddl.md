@@ -9,6 +9,7 @@
 | `INSERT INTO name VALUES (…)` | Insert a row into a custom table |
 | `UPDATE name SET col = expr, … [WHERE …]` | Change rows of a custom table. Every expression sees the row as it was before the statement, so `SET a = b, b = a` swaps |
 | `DELETE FROM name [WHERE …]` | Delete rows of a custom table |
+| `ALTER TABLE name ADD COLUMN col TYPE …` | [Add a column](#adding-columns) to a custom table |
 | `DROP TABLE name` | Drop a custom table |
 | `SHOW TABLES` | List all custom tables and views |
 | `DESC name` | Show the schema of a custom table or view |
@@ -34,6 +35,24 @@ A column declared as an integer (`INTEGER`, `BIGINT`, …) or a real number (`RE
 - Tables created by earlier versions have no types; all their columns are text. Writing to a store with an earlier version drops the types.
 
 In arithmetic a text cell holding a number counts as that number.
+
+### Defaults
+
+`DEFAULT` gives the value of a column that an `INSERT` leaves out, or names as `DEFAULT` in `VALUES`. An explicit `NULL` stays `NULL`. It is a constant, or `CURRENT_TIMESTAMP`, `CURRENT_DATE` or `CURRENT_TIME`, which give the time of the `INSERT`:
+
+```sql
+CREATE TABLE tasks (id INTEGER PRIMARY KEY, state TEXT NOT NULL DEFAULT 'open', added TEXT DEFAULT CURRENT_TIMESTAMP)
+```
+
+`DESC` shows the defaults of a table that has any. Writing to a store with an earlier version drops them, like the types.
+
+### Adding columns
+
+```sql
+ALTER TABLE tasks ADD COLUMN priority INTEGER NOT NULL DEFAULT 0, ADD COLUMN note TEXT
+```
+
+The columns go last, and earlier rows get the default, or `NULL` without one. `NOT NULL` needs a default if the table has rows. `ADD COLUMN IF NOT EXISTS` skips a column that is there. All rows are written again, so it takes longer on a large table; vector indexes are kept. `UNIQUE` and `PRIMARY KEY` cannot be added, and no other form of `ALTER TABLE` is supported.
 
 ## Conflicts and `RETURNING`
 

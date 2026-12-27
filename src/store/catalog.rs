@@ -72,6 +72,7 @@ fn persist_unsaved_table_rows(
             not_null: state.not_null.clone(),
             unique: state.unique.clone(),
             types: state.types.clone(),
+            defaults: state.defaults.clone(),
         })
         .collect())
 }

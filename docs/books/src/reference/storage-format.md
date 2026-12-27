@@ -136,7 +136,9 @@ The catalog holds document entries, custom tables, content hashes, view definiti
 | Views            | `num_views: u32`, then per view: `name_len: u16` + `name`, `sql_len: u16` + `sql`                |
 | Tokenizer        | `tokenizer: u8` (`0=Word`, `1=Bigram`, `2=Trigram`)                                               |
 | Vector indexes   | `num_indexes: u32`, then per index: `name`, `table`, `column` (each `len: u16` + bytes), `first_page: u32`, `table_rows: u32`. Only written when at least one index or constraint exists. |
-| Constraints      | `num_tables: u32`, then per table: `name` (`len: u16` + bytes), the `NOT NULL` columns, `num_unique_groups: u16` and each group's columns. A column list is `len: u16` + `u16` positions. Only written when a table has a constraint. |
+| Constraints      | `num_tables: u32`, then per table: `name` (`len: u16` + bytes), the `NOT NULL` columns, `num_unique_groups: u16` and each group's columns. A column list is `len: u16` + `u16` positions. Only written when a table has a constraint, type or default. |
+| Column types     | `num_tables: u32`, then per table: `name`, `num_columns: u16`, and a `u8` per column (`0` text, `1` integer, `2` real). Only written when a table has a type or default. |
+| Defaults         | `num_tables: u32`, then per table: `name`, `num_defaults: u16`, and per default the column's position (`u16`) and its SQL text (`len: u16` + bytes). Only written when a table has a default. |
 
 A `ref` says where bytes are stored: `page: u32`, then, unless `page` is `0` (nothing stored), `offset: u16` and `len: u32`. See [Record pages](#record-pages). Before v10 it is the `page: u32` alone, the first page of a chain that holds nothing else.
 
@@ -146,7 +148,7 @@ A `ref` says where bytes are stored: `page: u32`, then, unless `page` is `0` (no
 
 Each vector index is one blob in its own page chain (an `Index` page followed by `Overflow` pages, like a document's secondary index), starting at `first_page`. The blob is `MQVI`, a format byte (`1`), then little-endian `dim`, `m`, `ef_construction`, `node_count`, `entry_point` (`0xFFFFFFFF` if empty) and `max_level` as `u32`s, the table row number of each node (`u32`), the unit-length vectors (`f32`, `dim` per node), and for each node its level count (`u8`) followed by, per level, a neighbour count (`u16`) and the neighbour node ids (`u32`). The blob is padded to a whole page; readers validate every count and id against the buffer before use.
 
-`table_rows` is how many of the table's rows, counted from the first, the index covers. Rows appended since are not in it: `vector_search()` compares them one by one, and an `INSERT` that leaves too many of them (an eighth of the covered rows, at least 64 and at most 1024) writes a new index of all rows. An `UPDATE` or `DELETE` removes the index. In files older than version 10, a table with any other number of rows means the index is stale and ignored.
+`table_rows` is how many of the table's rows, counted from the first, the index covers. Rows appended since are not in it: `vector_search()` compares them one by one, and an `INSERT` that leaves too many of them (an eighth of the covered rows, at least 64 and at most 1024) writes a new index of all rows. An `UPDATE` of the indexed column or a `DELETE` removes the index. In files older than version 10, a table with any other number of rows means the index is stale and ignored.
 
 ## Record Pages
 

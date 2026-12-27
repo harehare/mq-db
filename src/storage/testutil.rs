@@ -128,16 +128,20 @@ fn arb_custom_table(name: String) -> impl Strategy<Value = CustomTableEntry> {
                         width
                     ),
                 ],
+                prop::collection::vec((0..width, arb_text()), 0..=width),
             )
-                .prop_map(move |(not_null, unique, types)| CustomTableEntry {
-                    name: name.clone(),
-                    columns: columns.clone(),
-                    first_row_page,
-                    last_row_page,
-                    num_rows,
-                    not_null,
-                    unique,
-                    types,
+                .prop_map(move |(not_null, unique, types, defaults)| {
+                    CustomTableEntry {
+                        name: name.clone(),
+                        columns: columns.clone(),
+                        first_row_page,
+                        last_row_page,
+                        num_rows,
+                        not_null,
+                        unique,
+                        types,
+                        defaults,
+                    }
                 })
         })
 }

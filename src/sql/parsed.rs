@@ -74,6 +74,7 @@ impl ParsedStatement {
             Statement::CreateTable(_) | Statement::CreateIndex(_) | Statement::CreateView(_) => {
                 "create"
             }
+            Statement::AlterTable(_) => "alter",
             Statement::Drop { .. } => "drop",
             Statement::Explain { .. } => "explain",
             _ => "other",

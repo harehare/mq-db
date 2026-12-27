@@ -21,7 +21,7 @@ use sqlparser::ast::{
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-const BUILT_IN: [&str; 3] = ["blocks", "documents", "links"];
+pub(super) const BUILT_IN: [&str; 3] = ["blocks", "documents", "links"];
 
 /// Target table name and the column prefix (alias if any).
 fn target(twj: &TableWithJoins) -> Result<(String, String), MqdbError> {

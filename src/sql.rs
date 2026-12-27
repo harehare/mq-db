@@ -55,6 +55,7 @@
 
 mod aggregate;
 mod aggregate_kind;
+mod alter;
 mod analysis;
 mod cancel;
 mod column;
@@ -62,6 +63,7 @@ mod compiled;
 mod copy;
 mod datetime;
 mod ddl;
+mod defaults;
 mod desugar;
 mod dml;
 mod engine;

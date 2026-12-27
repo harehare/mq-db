@@ -7,7 +7,7 @@ use super::value::Value;
 use crate::store::CustomTableState;
 use sqlparser::ast::{BinaryOperator, Expr, InTarget, UnaryOperator};
 
-fn is_literal(expr: &Expr) -> bool {
+pub(super) fn is_literal(expr: &Expr) -> bool {
     match expr {
         Expr::Value(_) => true,
         Expr::Nested(e) => is_literal(e),

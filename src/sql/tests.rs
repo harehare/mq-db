@@ -1,3 +1,4 @@
+mod alter;
 mod attach;
 mod cancel;
 mod column_names;

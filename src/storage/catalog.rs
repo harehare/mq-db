@@ -39,7 +39,7 @@
 //!
 //! Sections follow in this order. A reader treats a section whose bytes are
 //! missing as empty, so a file written before a section existed still opens;
-//! that is why new sections may only be appended. The last three are written
+//! that is why new sections may only be appended. The last four are written
 //! only when they have content, so other stores stay byte-identical.
 //!
 //! ```text
@@ -56,6 +56,8 @@
 //!     columns = count u16 | count x column u16
 //! column types:   count u32 | count x (table name: len u16 | utf-8,
 //!                     count u16 | count x u8: 0 text, 1 integer, 2 real)
+//! defaults:       count u32 | count x (table name: len u16 | utf-8,
+//!                     count u16 | count x (column u16, sql: len u16 | utf-8))
 //! ```
 //!
 //! A page link of 0 means "none": page 0 is the file header, so no chain starts there.
@@ -102,6 +104,8 @@ pub struct CustomTableEntry {
     pub unique: Vec<Vec<usize>>,
     /// Declared types by position; empty when every column is text.
     pub types: Vec<ColumnType>,
+    /// `DEFAULT` expressions as SQL text, with the position of their column.
+    pub defaults: Vec<(usize, String)>,
 }
 
 /// How the cells of a custom table column are read.
@@ -193,6 +197,10 @@ fn check_catalog_encodable(catalog: &CatalogRef) -> Result<(), MqdbError> {
 
         for column in &table.columns {
             text("column name", column)?;
+        }
+
+        for (_, sql) in &table.defaults {
+            text("column default", sql)?;
         }
     }
 
@@ -341,7 +349,14 @@ fn serialize_tail(out: &mut Vec<u8>, catalog: &CatalogRef) {
         .iter()
         .filter(|t| !t.types.is_empty())
         .collect();
-    if !vector_indexes.is_empty() || !constrained.is_empty() || !typed.is_empty() {
+    let defaulted: Vec<&CustomTableEntry> = custom_tables
+        .iter()
+        .filter(|t| !t.defaults.is_empty())
+        .collect();
+    let has_types = !typed.is_empty() || !defaulted.is_empty();
+    let has_constraints = !constrained.is_empty() || has_types;
+
+    if !vector_indexes.is_empty() || has_constraints {
         out.put_len_u32(vector_indexes.len(), "vector index count");
 
         for vi in vector_indexes {
@@ -354,7 +369,7 @@ fn serialize_tail(out: &mut Vec<u8>, catalog: &CatalogRef) {
         }
     }
 
-    if !constrained.is_empty() || !typed.is_empty() {
+    if has_constraints {
         out.put_len_u32(constrained.len(), "constrained table count");
 
         for ct in constrained {
@@ -368,7 +383,7 @@ fn serialize_tail(out: &mut Vec<u8>, catalog: &CatalogRef) {
         }
     }
 
-    if !typed.is_empty() {
+    if has_types {
         out.put_len_u32(typed.len(), "typed table count");
 
         for ct in typed {
@@ -381,6 +396,20 @@ fn serialize_tail(out: &mut Vec<u8>, catalog: &CatalogRef) {
                     ColumnType::Integer => 1,
                     ColumnType::Real => 2,
                 });
+            }
+        }
+    }
+
+    if !defaulted.is_empty() {
+        out.put_len_u32(defaulted.len(), "table with defaults count");
+
+        for ct in defaulted {
+            out.put_str_u16(&ct.name, "table name length");
+            out.put_len_u16(ct.defaults.len(), "default count");
+
+            for (column, sql) in &ct.defaults {
+                out.put_len_u16(*column, "default column");
+                out.put_str_u16(sql, "default length");
             }
         }
     }
@@ -739,6 +768,7 @@ pub fn read_catalog_segments(
                 not_null: vec![],
                 unique: vec![],
                 types: vec![],
+                defaults: vec![],
             });
         }
 
@@ -853,6 +883,28 @@ pub fn read_catalog_segments(
                     2 => ColumnType::Real,
                     _ => return Err(invalid_data("unknown column type")),
                 });
+            }
+        }
+    }
+
+    if decoder.remaining() >= 4 {
+        let count = decoder.read_u32()?;
+
+        for _ in 0..count {
+            let name = decoder.read_str_u16()?;
+            let table = custom_tables
+                .iter_mut()
+                .find(|t| t.name == name)
+                .ok_or_else(|| invalid_data("defaults name an unknown table"))?;
+
+            for _ in 0..decoder.read_u16()? {
+                let column = usize::from(decoder.read_u16()?);
+
+                if column >= table.columns.len() {
+                    return Err(invalid_data("default column out of range"));
+                }
+
+                table.defaults.push((column, decoder.read_str_u16()?));
             }
         }
     }
@@ -1315,6 +1367,7 @@ mod golden {
                 not_null: vec![0],
                 unique: vec![vec![0, 1]],
                 types: vec![],
+                defaults: vec![],
             }],
             content_hashes: vec![(DocumentId::new(1), 0x0102_0304_0506_0708)],
             views: vec![ViewEntry {

@@ -288,6 +288,7 @@ impl<'a> SqlEngine<'a> {
         match stmt {
             Statement::Query(q) => self.exec_query(q),
             Statement::CreateTable(ct) => self.exec_create_table(ct),
+            Statement::AlterTable(alter) => self.exec_alter_table(alter),
             Statement::Insert(ins) => self.exec_insert(ins),
             Statement::Update(update) => self.exec_update(update),
             Statement::Delete(delete) => self.exec_delete(delete),
@@ -386,7 +387,7 @@ impl<'a> SqlEngine<'a> {
                 Ok(ok_result())
             }
             _ => Err(MqdbError::SqlExec(
-                "unsupported statement; supported: SELECT, COPY ... TO, CREATE TABLE, INSERT INTO, UPDATE, DELETE, DROP TABLE, CREATE VIEW, DROP VIEW, CREATE INDEX ... USING hnsw, DROP INDEX, ATTACH DATABASE, DETACH, DESC, SHOW TABLES, SHOW INDEXES, EXPLAIN, BEGIN, COMMIT, ROLLBACK, SAVEPOINT, RELEASE, PRAGMA integrity_check".into(),
+                "unsupported statement; supported: SELECT, COPY ... TO, CREATE TABLE, ALTER TABLE ... ADD COLUMN, INSERT INTO, UPDATE, DELETE, DROP TABLE, CREATE VIEW, DROP VIEW, CREATE INDEX ... USING hnsw, DROP INDEX, ATTACH DATABASE, DETACH, DESC, SHOW TABLES, SHOW INDEXES, EXPLAIN, BEGIN, COMMIT, ROLLBACK, SAVEPOINT, RELEASE, PRAGMA integrity_check".into(),
             )),
         }
     }

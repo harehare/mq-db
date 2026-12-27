@@ -24,6 +24,8 @@ pub(crate) struct CustomTableState {
     pub not_null: Vec<usize>,
     pub unique: Vec<Vec<usize>>,
     pub types: Vec<crate::storage::catalog::ColumnType>,
+    /// `DEFAULT` expressions as SQL text, with the position of their column.
+    pub defaults: Vec<(usize, String)>,
 }
 
 use mq_markdown::Markdown;
@@ -382,6 +384,7 @@ impl DocumentStore {
             not_null: vec![],
             unique: vec![],
             types: vec![],
+            defaults: vec![],
         });
         self.edit_as_writer(|c| {
             c.drop_vector_indexes_of(&name);

@@ -2,6 +2,7 @@
 
 use super::analysis::ident_value;
 use super::column::qualified_columns;
+use super::defaults;
 use super::dml::unique_failed;
 use super::engine::SqlEngine;
 use super::limits;
@@ -94,22 +95,17 @@ fn table_constraints(
     (not_null, unique)
 }
 
-/// The column types `CREATE TABLE` declares; empty when all are text.
-fn declared_types(columns: &[ColumnDef]) -> Vec<ColumnType> {
-    let types = columns.iter().map(|column| {
-        let name = column.data_type.to_string().to_ascii_uppercase();
+pub(super) fn declared_type(column: &ColumnDef) -> ColumnType {
+    let name = column.data_type.to_string().to_ascii_uppercase();
 
-        match name.split([' ', '(']).next().unwrap_or("") {
-            "INT" | "INTEGER" | "BIGINT" | "SMALLINT" | "TINYINT" | "MEDIUMINT" | "INT2"
-            | "INT4" | "INT8" => ColumnType::Integer,
-            "REAL" | "FLOAT" | "FLOAT4" | "FLOAT8" | "DOUBLE" | "DECIMAL" | "DEC" | "NUMERIC" => {
-                ColumnType::Real
-            }
-            _ => ColumnType::Text,
+    match name.split([' ', '(']).next().unwrap_or("") {
+        "INT" | "INTEGER" | "BIGINT" | "SMALLINT" | "TINYINT" | "MEDIUMINT" | "INT2" | "INT4"
+        | "INT8" => ColumnType::Integer,
+        "REAL" | "FLOAT" | "FLOAT4" | "FLOAT8" | "DOUBLE" | "DECIMAL" | "DEC" | "NUMERIC" => {
+            ColumnType::Real
         }
-    });
-
-    typed_or_empty(types.collect())
+        _ => ColumnType::Text,
+    }
 }
 
 /// The types of `CREATE TABLE AS`: those `copied` from the source, else numeric
@@ -140,7 +136,7 @@ fn result_types(copied: &[Option<ColumnType>], rows: &[Vec<Value>]) -> Vec<Colum
     typed_or_empty(types.collect())
 }
 
-fn typed_or_empty(types: Vec<ColumnType>) -> Vec<ColumnType> {
+pub(super) fn typed_or_empty(types: Vec<ColumnType>) -> Vec<ColumnType> {
     if types.iter().all(|t| *t == ColumnType::Text) {
         Vec::new()
     } else {
@@ -291,23 +287,34 @@ impl<'a> SqlEngine<'a> {
         let catalog = self.catalog();
 
         if let Some(state) = catalog.tables.get(table_name) {
+            let has_defaults = !state.defaults.is_empty();
+            let mut columns = vec!["column".to_string(), "type".to_string()];
+
+            if has_defaults {
+                columns.push("default".to_string());
+            }
+
             let rows = state
                 .columns
                 .iter()
                 .enumerate()
                 .map(|(i, c)| {
+                    let default = state.defaults.iter().find(|(at, _)| *at == i);
                     let ty = match state.types.get(i).copied().unwrap_or_default() {
                         ColumnType::Text => "text",
                         ColumnType::Integer => "integer",
                         ColumnType::Real => "real",
                     };
-                    vec![Value::str(c.as_str()), Value::str(ty)]
+                    let mut row = vec![Value::str(c.as_str()), Value::str(ty)];
+
+                    if has_defaults {
+                        row.push(default.map_or(Value::Null, |(_, sql)| Value::str(sql.as_str())));
+                    }
+
+                    row
                 })
                 .collect();
-            return Ok(QueryOutput {
-                columns: vec!["column".to_string(), "type".to_string()],
-                rows,
-            });
+            return Ok(QueryOutput { columns, rows });
         }
 
         if let Some(sql_text) = catalog.views.get(table_name) {
@@ -408,6 +415,7 @@ impl<'a> SqlEngine<'a> {
                     not_null: vec![],
                     unique: vec![],
                     types,
+                    defaults: vec![],
                 }),
             );
             self.store_change(next)?;
@@ -439,7 +447,13 @@ impl<'a> SqlEngine<'a> {
             )));
         }
 
-        let types = declared_types(&ct.columns);
+        let types = typed_or_empty(ct.columns.iter().map(declared_type).collect());
+        let mut defaults = Vec::new();
+
+        for (at, column) in ct.columns.iter().enumerate() {
+            defaults.extend(defaults::declared(column)?.map(|e| (at, e.to_string())));
+        }
+
         let (not_null, unique) = table_constraints(&columns, &ct.columns, &ct.constraints);
         limits::commit_point()?;
         next.tables.insert(
@@ -453,6 +467,7 @@ impl<'a> SqlEngine<'a> {
                 not_null,
                 unique,
                 types,
+                defaults,
             }),
         );
         self.store_change(next)?;
@@ -597,7 +612,6 @@ impl<'a> SqlEngine<'a> {
             .as_ref()
             .ok_or_else(|| MqdbError::SqlExec("INSERT requires VALUES or SELECT".into()))?;
         let (_guard, next) = self.start_change()?;
-        let values_out = self.exec_query(source)?;
         let state = Arc::clone(next.table(&table_name)?);
         let CustomTableState {
             columns,
@@ -623,6 +637,13 @@ impl<'a> SqlEngine<'a> {
             Some(indices?)
         };
 
+        let column_at = |at: usize| match &col_indices {
+            None => Some(at),
+            Some(indices) => indices.get(at).copied(),
+        };
+        let filled = defaults::fill_values(source, &state, column_at)?;
+        let values_out = self.exec_query(filled.as_ref().unwrap_or(source))?;
+        let blank = defaults::default_row(&state)?;
         let clash = OnClash::of(ins, &table_name, columns, unique)?;
         // Checked before anything is written.
         if let Some(items) = &ins.returning {
@@ -638,7 +659,7 @@ impl<'a> SqlEngine<'a> {
                 limits::check()?;
             }
 
-            let mut row: Vec<Cell> = vec![None; ncols];
+            let mut row = blank.clone();
 
             match &col_indices {
                 None => {
