@@ -197,7 +197,7 @@ impl DocumentStore {
                 std::iter::once(&mut tx.documents).chain(savepoints)
             })
             .chain(reading.map(|tx| &mut tx.documents))
-            .map(Arc::make_mut)
+            .map(DocumentVersion::edit)
     }
 
     /// Ends a `READ ONLY` transaction; `false` if `session` has none.

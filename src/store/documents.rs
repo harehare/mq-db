@@ -3,7 +3,9 @@
 
 use super::lazy::{DocView, LazySource};
 use super::*;
+use crate::indexes::CorpusStats;
 use std::ops::{Deref, DerefMut};
+use std::sync::OnceLock;
 
 /// One version. Cloning is cheap: documents and indexes are shared.
 #[derive(Clone, Default)]
@@ -17,9 +19,18 @@ pub(crate) struct DocumentVersion {
     /// Set by [`DocumentStore::open_lazy`]: documents with no blocks in memory are
     /// read from here on demand.
     pub lazy: Option<Arc<LazySource>>,
+    /// Counted by the first query that ranks with BM25.
+    pub corpus: OnceLock<Arc<CorpusStats>>,
 }
 
 impl DocumentVersion {
+    /// `version` to change, copied first if it is shared.
+    pub fn edit(version: &mut Arc<Self>) -> &mut Self {
+        let version = Arc::make_mut(version);
+        version.corpus = OnceLock::new();
+        version
+    }
+
     /// Whether document `i` has no blocks in memory and must be read on demand.
     pub fn is_lazy_doc(&self, i: usize) -> bool {
         self.lazy.is_some() && {
@@ -82,7 +93,7 @@ impl Deref for Documents {
 
 impl DerefMut for Documents {
     fn deref_mut(&mut self) -> &mut DocumentVersion {
-        Arc::make_mut(&mut self.0)
+        DocumentVersion::edit(&mut self.0)
     }
 }
 

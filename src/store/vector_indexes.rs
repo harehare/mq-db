@@ -249,6 +249,7 @@ impl Catalog {
 
 impl DocumentStore {
     /// Name of a non-stale committed index on `table.column`.
+    #[cfg(any(test, feature = "embed"))]
     pub(crate) fn find_vector_index(&self, table: &str, column: &str) -> Option<String> {
         self.committed()
             .find_vector_index(table, column)

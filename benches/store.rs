@@ -229,9 +229,49 @@ fn bench_vectors(c: &mut Criterion) {
     });
 }
 
+/// Ranking in a store that stays open, with about as many distinct words as prose has.
+fn bench_ranking(c: &mut Criterion) {
+    let mut store = DocumentStore::new();
+
+    for i in 0..DOCS {
+        let mut seed = i as u64 + 1;
+        let mut text = format!("# Document {i}\n");
+
+        for _ in 0..10 {
+            let words: Vec<String> = (0..30)
+                .map(|_| {
+                    let common = word(&mut seed);
+                    // Low numbers come up often, high ones rarely.
+                    let at = (seed >> 33) as f64 / f64::from(1u32 << 31);
+                    format!("{common}{}", (at * at * at * 2_000.0) as u32)
+                })
+                .collect();
+            text.push_str(&format!("\n{}\n", words.join(" ")));
+        }
+        store.add_str(&text).unwrap();
+    }
+
+    store.load_all_indexes().unwrap();
+
+    for (name, filter) in [
+        ("bm25_matches", "WHERE match(content, 'parser7')"),
+        ("bm25_all_blocks", ""),
+    ] {
+        let sql = format!(
+            "SELECT content FROM blocks {filter} ORDER BY bm25(content, 'parser7') DESC LIMIT 10"
+        );
+        c.bench_function(name, |b| {
+            b.iter(|| {
+                let engine = SqlEngine::new(&store).unwrap();
+                black_box(engine.execute(&sql).unwrap())
+            })
+        });
+    }
+}
+
 criterion_group! {
     name = benches;
     config = Criterion::default().sample_size(20);
-    targets = bench, bench_vectors
+    targets = bench, bench_vectors, bench_ranking
 }
 criterion_main!(benches);

@@ -174,3 +174,57 @@ fn versions_share_documents_that_did_not_change() {
     assert!(!shared(0));
     assert!(shared(1));
 }
+
+#[test]
+fn ranking_follows_the_documents() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = DocumentStore::load(two_files(&dir)).unwrap();
+    let fresh = dir.path().join("fresh.mq-db");
+    let check = |store: &DocumentStore, after: &str| {
+        store.save(&fresh).unwrap();
+        let fresh = DocumentStore::load(&fresh).unwrap();
+        assert_eq!(rows(store, 0, RANKED), rows(&fresh, 0, RANKED), "{after}");
+    };
+    check(&store, "loading");
+
+    store.add_str("old old old").unwrap();
+    check(&store, "adding");
+
+    store.execute_sql_mut(CHANGES[0]).unwrap();
+    check(&store, "changing");
+
+    store.execute_sql_mut("BEGIN").unwrap();
+    store.execute_sql_mut(CHANGES[1]).unwrap();
+    rows(&store, store.write_session, RANKED);
+    check(&store, "changing in a transaction");
+    store.execute_sql_mut("ROLLBACK").unwrap();
+    check(&store, "rolling back");
+
+    assert!(store.remove_document(&dir.path().join("b.md")).unwrap());
+    check(&store, "removing");
+}
+
+const RANKED: &str = "SELECT content, bm25(content, 'old words') FROM blocks ORDER BY 2 DESC, 1";
+
+#[test]
+fn ranking_counts_the_documents_once_per_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = DocumentStore::load(two_files(&dir)).unwrap();
+    rows(&store, 0, RANKED);
+    let counted = Arc::clone(store.docs.corpus.get().unwrap());
+    rows(&store, 1, RANKED);
+    assert!(Arc::ptr_eq(&counted, store.docs.corpus.get().unwrap()));
+
+    store.execute_sql_mut(CHANGES[0]).unwrap();
+    assert!(store.docs.corpus.get().is_none());
+}
+
+#[test]
+fn ranking_an_empty_store_does_not_fix_its_tokenizer() {
+    let mut store = DocumentStore::new();
+    rows(&store, 0, RANKED);
+    store.set_tokenizer(TokenizerKind::Bigram).unwrap();
+    store.add_str("検索の仕組み").unwrap();
+    let out = rows(&store, 0, "SELECT bm25(content, '検索') > 0 FROM blocks");
+    assert_eq!(out, [["true"]]);
+}
