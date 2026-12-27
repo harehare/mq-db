@@ -305,21 +305,6 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
     hasher.finish()
 }
 
-fn diff_written_paths(before: &[Arc<Document>], after: &[Arc<Document>]) -> Vec<String> {
-    after
-        .iter()
-        .filter_map(|a| {
-            let b = before.iter().find(|d| d.id == a.id)?;
-
-            if b.blocks != a.blocks {
-                a.path.as_ref().map(|p| p.to_string_lossy().to_string())
-            } else {
-                None
-            }
-        })
-        .collect()
-}
-
 /// Reads `files` in order, on threads.
 pub(crate) fn read_files_parallel(files: &[PathBuf]) -> Vec<Result<String, MqdbError>> {
     parallel::map(files, 1, |p| {

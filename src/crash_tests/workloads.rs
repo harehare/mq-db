@@ -375,6 +375,47 @@ fn source(name: &str, title: &str) -> String {
     format!("# {title}\n\nbody of {name}\n")
 }
 
+/// A transaction touches no source file before `COMMIT`, and a file it changed is
+/// replaced whole.
+#[test]
+fn write_back_in_a_transaction() {
+    explore(Workload {
+        setup: |root| {
+            std::fs::write(root.join("one.md"), source("one.md", "Old")).unwrap();
+            let mut s = DocumentStore::new();
+            s.add_file(root.join("one.md")).unwrap();
+            s.save(root.join(DB)).unwrap();
+        },
+        run: |root, mark| {
+            let mut s = DocumentStore::open(root.join(DB)).unwrap();
+            s.load_all_blocks().unwrap();
+            let update = |to: &str| {
+                format!("UPDATE blocks SET content = '{to}' WHERE block_type = 'heading'")
+            };
+
+            for sql in ["BEGIN", &update("Dropped"), "ROLLBACK"] {
+                s.execute_sql_mut(sql).unwrap();
+            }
+
+            mark();
+
+            for sql in ["BEGIN", &update("Draft"), &update("New"), "COMMIT"] {
+                s.execute_sql_mut(sql).unwrap();
+            }
+
+            mark();
+        },
+        check: |root, _, _| {
+            let text = std::fs::read_to_string(root.join("one.md")).map_err(|e| e.to_string())?;
+            ensure(
+                [source("one.md", "Old"), source("one.md", "New")].contains(&text),
+                || format!("neither version: {text:?}"),
+            )
+        },
+        ..Default::default()
+    });
+}
+
 /// Each file a write-back touches is replaced whole. The statement is not
 /// atomic across files, so they are checked one by one.
 #[test]

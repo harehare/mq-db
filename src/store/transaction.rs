@@ -1,4 +1,5 @@
 use super::*;
+use crate::sql::source_changes::SourceChanges;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -21,6 +22,7 @@ pub(crate) struct Transaction {
     owner_alive: Option<Weak<()>>,
     /// The owner changed something that `COMMIT` must publish.
     pub(super) flush_pending: bool,
+    sources: SourceChanges,
 }
 
 /// A `READ ONLY` transaction: any number may be open beside the one that writes.
@@ -49,6 +51,7 @@ struct Savepoint {
     documents: SavedDocuments,
     catalog: Arc<Catalog>,
     flush_pending: bool,
+    sources: SourceChanges,
 }
 
 impl Transaction {
@@ -188,12 +191,7 @@ impl DocumentStore {
     }
 
     fn check_none_open(&self, session: u64) -> Result<(), MqdbError> {
-        let writes = matches!(
-            self.transaction.lock().unwrap().as_ref(),
-            Some(tx) if tx.owner == session
-        );
-
-        if writes
+        if self.in_transaction_of(session)
             || self
                 .read_transactions
                 .lock()
@@ -233,15 +231,10 @@ impl DocumentStore {
         }
     }
 
-    /// Puts `saved` back and returns the source files that write-back changed since.
-    fn restore_documents(&mut self, saved: SavedDocuments) -> Vec<String> {
-        let unrevertable_paths = diff_written_paths(&saved.documents, &self.documents);
-
+    fn restore_documents(&mut self, saved: SavedDocuments) {
         self.documents = saved.documents;
         self.doc_indexes = vec![None; self.documents.len()];
         self.content_hashes = saved.content_hashes;
-
-        unrevertable_paths
     }
 
     pub(crate) fn begin_table_transaction(
@@ -273,12 +266,13 @@ impl DocumentStore {
             owner: session,
             owner_alive: alive.map(Arc::downgrade),
             flush_pending: false,
+            sources: SourceChanges::default(),
         });
         Ok(())
     }
 
-    /// Publishes the transaction's changes; on failure it stays open, except
-    /// after [`MqdbError::CommitUncertain`].
+    /// Publishes the transaction's changes and writes its Markdown files; on failure
+    /// it stays open, except after [`MqdbError::CommitUncertain`].
     pub(crate) fn commit_transaction(&self, session: u64) -> Result<(), MqdbError> {
         if self.end_read_transaction(session) {
             return Ok(());
@@ -286,12 +280,15 @@ impl DocumentStore {
 
         let _catalog_guard = self.catalog_commit.lock();
         let changed = match self.transaction.lock().unwrap().as_ref() {
-            Some(tx) if tx.owner == session => tx.flush_pending.then(|| Arc::clone(&tx.catalog)),
+            Some(tx) if tx.owner == session => tx
+                .flush_pending
+                .then(|| (Arc::clone(&tx.catalog), tx.sources.clone())),
             _ => return Err(no_transaction()),
         };
 
-        if let Some(catalog) = changed {
+        if let Some((catalog, sources)) = changed {
             let mut next = Catalog::clone(&catalog);
+            sources.write(self)?;
 
             if let Err(e) = self.write_catalog(&mut next, true) {
                 if matches!(e, MqdbError::CommitUncertain(_)) {
@@ -299,7 +296,7 @@ impl DocumentStore {
                     self.end_transaction();
                 }
 
-                return Err(e);
+                return Err(sources.undo(e));
             }
 
             *self.catalog.write().unwrap() = Arc::new(next);
@@ -307,6 +304,37 @@ impl DocumentStore {
 
         self.end_transaction();
         Ok(())
+    }
+
+    pub(crate) fn in_transaction_of(&self, session: u64) -> bool {
+        matches!(
+            self.transaction.lock().unwrap().as_ref(),
+            Some(tx) if tx.owner == session
+        )
+    }
+
+    /// Leaves `changes` for `COMMIT` to write.
+    pub(crate) fn defer_source_changes(&mut self, changes: SourceChanges) {
+        if let Some(tx) = self.transaction.get_mut().unwrap() {
+            tx.sources.merge(changes);
+        }
+    }
+
+    /// The text `COMMIT` will write to `target`, if the open transaction changed it.
+    pub(crate) fn deferred_source(&self, target: &Path) -> Option<String> {
+        let open = self.transaction.lock().unwrap();
+        open.as_ref()?.sources.patched(target).map(str::to_string)
+    }
+
+    /// Fails while files wait for `COMMIT`: reading them again would bring back the
+    /// text from before the transaction.
+    pub(super) fn check_sources_written(&self) -> Result<(), MqdbError> {
+        match self.transaction.lock().unwrap().as_ref() {
+            Some(tx) if !tx.sources.is_empty() => Err(MqdbError::SqlExec(
+                "cannot index files while a transaction has changes to Markdown files; COMMIT or ROLLBACK first".into(),
+            )),
+            _ => Ok(()),
+        }
     }
 
     fn end_transaction(&self) {
@@ -336,14 +364,14 @@ impl DocumentStore {
         self.take_transaction_of(session).map(|_| ())
     }
 
-    /// Returns the source files that write-back already changed.
-    pub(crate) fn rollback_transaction(&mut self, session: u64) -> Result<Vec<String>, MqdbError> {
+    pub(crate) fn rollback_transaction(&mut self, session: u64) -> Result<(), MqdbError> {
         if self.end_read_transaction(session) {
-            return Ok(Vec::new());
+            return Ok(());
         }
 
         let tx = self.take_transaction_of(session)?;
-        Ok(self.restore_documents(tx.documents))
+        self.restore_documents(tx.documents);
+        Ok(())
     }
 
     /// Runs `f` on the transaction of `session`, which must have one open.
@@ -369,6 +397,7 @@ impl DocumentStore {
                 documents: self.save_documents(),
                 catalog: Arc::clone(&tx.catalog),
                 flush_pending: tx.flush_pending,
+                sources: tx.sources.clone(),
             });
             Ok(())
         })
@@ -394,6 +423,7 @@ impl DocumentStore {
             let saved = &tx.savepoints[at];
             tx.catalog = Arc::clone(&saved.catalog);
             tx.flush_pending = saved.flush_pending;
+            tx.sources = saved.sources.clone();
 
             Ok(SavedDocuments {
                 documents: saved.documents.documents.clone(),
@@ -406,13 +436,9 @@ impl DocumentStore {
         self.roll_back_catalog_to(session, name).map(|_| ())
     }
 
-    /// Returns the source files that write-back already changed.
-    pub(crate) fn roll_back_to(
-        &mut self,
-        session: u64,
-        name: &str,
-    ) -> Result<Vec<String>, MqdbError> {
+    pub(crate) fn roll_back_to(&mut self, session: u64, name: &str) -> Result<(), MqdbError> {
         let saved = self.roll_back_catalog_to(session, name)?;
-        Ok(self.restore_documents(saved))
+        self.restore_documents(saved);
+        Ok(())
     }
 }

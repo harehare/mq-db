@@ -97,6 +97,7 @@ mod rows;
 mod scalar;
 mod scan;
 mod series;
+pub(crate) mod source_changes;
 mod source_file;
 mod summarize;
 mod supported;

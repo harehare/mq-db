@@ -503,6 +503,7 @@ impl DocumentStore {
     /// matched against stored document paths as given.
     pub fn reindex_changed(&mut self, paths: &[PathBuf]) -> Result<ReindexReport, MqdbError> {
         self.check_not_busy(self.write_session)?;
+        self.check_sources_written()?;
         let mut report = ReindexReport::default();
         let mut seen = HashSet::with_capacity(paths.len());
         let paths: Vec<&PathBuf> = paths.iter().filter(|p| seen.insert(*p)).collect();
@@ -642,6 +643,7 @@ impl DocumentStore {
         prune: bool,
     ) -> Result<ReindexReport, MqdbError> {
         self.check_not_busy(self.write_session)?;
+        self.check_sources_written()?;
         let mut report = ReindexReport::default();
         let mut seen: HashSet<PathBuf> = HashSet::with_capacity(files.len());
         let contents = read_files_parallel(files);

@@ -730,7 +730,9 @@ fn rolling_back_to_a_savepoint_puts_documents_back() {
     let file = dir.path().join("a.md");
     std::fs::write(&file, "# A\n\none\n").unwrap();
     let mut store = DocumentStore::new();
-    store.reindex_paths(&[file], false).unwrap();
+    store
+        .reindex_paths(std::slice::from_ref(&file), false)
+        .unwrap();
     let mut run = |sql: &str| store.execute_sql_mut(sql).unwrap();
     let set = |s: &str| format!("UPDATE blocks SET content = '{s}' WHERE block_type = 'paragraph'");
     let read = "SELECT content FROM blocks WHERE block_type = 'paragraph'";
@@ -739,11 +741,11 @@ fn rolling_back_to_a_savepoint_puts_documents_back() {
     run(&set("two"));
     run("SAVEPOINT s");
     run(&set("three"));
-    let note = run("ROLLBACK TO s").text_rows()[0][0].clone();
-    assert!(note.contains("a.md"), "{note}");
+    run("ROLLBACK TO s");
     assert_eq!(run(read).text_rows()[0][0], "two");
     run("ROLLBACK");
     assert_eq!(run(read).text_rows()[0][0], "one");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "# A\n\none\n");
 }
 
 #[rstest::rstest]

@@ -31,7 +31,7 @@ impl DocumentStore {
 
     /// The path to write instead of `path`, or an error if it is not allowed.
     /// `in_place` writes overwrite the file itself, so hard-linked files are refused.
-    pub(super) fn writable_path(&self, path: &Path, in_place: bool) -> Result<PathBuf, MqdbError> {
+    pub(crate) fn writable_path(&self, path: &Path, in_place: bool) -> Result<PathBuf, MqdbError> {
         let Some(roots) = &self.write_roots else {
             return Ok(path.to_path_buf());
         };
