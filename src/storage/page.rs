@@ -883,8 +883,13 @@ impl PageFile {
             ..
         } = header;
         let version = FormatVersion::from_raw(raw_version).ok_or_else(|| {
+            let hint = if raw_version > FILE_VERSION {
+                "a newer mq-db wrote it, so update mq-db to open it"
+            } else {
+                "run `mq-db index` to recreate the store"
+            };
             invalid_data(format!(
-                "unsupported file version {raw_version} (expected {FILE_VERSION}); run `mq-db index` to recreate the store"
+                "unsupported file version {raw_version} (expected {FILE_VERSION}); {hint}"
             ))
         })?;
         if page_size != PAGE_SIZE as u32 {

@@ -7,3 +7,6 @@ book
 *.bak
 *.mq-db.lock
 *.mq-db.tmp.lock
+
+# Stores written by past releases, for tests/released_formats.rs
+!/tests/fixtures/released/**

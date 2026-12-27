@@ -378,7 +378,17 @@ fn a_newer_format_than_this_build_knows_is_rejected() {
     store.add_str("# A\n").unwrap();
     store.save(&path).unwrap();
     patch_version(&path, crate::storage::page::FILE_VERSION + 1);
-    assert!(DocumentStore::load(&path).is_err());
+    let before = std::fs::read(&path).unwrap();
+
+    for error in [
+        DocumentStore::load(&path).err(),
+        DocumentStore::open(&path).err(),
+        DocumentStore::migrate(&path).err(),
+    ] {
+        let error = error.unwrap().to_string();
+        assert!(error.contains("update mq-db"), "{error}");
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), before);
     cleanup(&path);
 }
 
