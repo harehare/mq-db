@@ -821,8 +821,7 @@ pub fn check(path: &Path) -> CheckReport {
     check_with(path, true)
 }
 
-/// `require_current: false` accepts older readable superblock formats (v8 and later),
-/// as in a restored snapshot.
+/// `require_current: false` accepts older readable formats, as in a restored snapshot.
 fn check_with(path: &Path, require_current: bool) -> CheckReport {
     let mut r = CheckReport {
         path: path.display().to_string(),
@@ -856,7 +855,7 @@ fn check_with(path: &Path, require_current: bool) -> CheckReport {
     let commit = if r
         .store_format
         .and_then(FormatVersion::from_raw)
-        .is_some_and(|v| v.is_current() || (!require_current && v.has_superblocks()))
+        .is_some_and(|v| v.is_current() || !require_current)
     {
         match Storage::peek_commit(path) {
             Ok(c) => {

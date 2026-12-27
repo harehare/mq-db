@@ -19,12 +19,11 @@ Multi-page values are stored as singly linked page chains using the `next_page` 
 
 | Version | Change | Access by this release |
 | ------- | ------ | ---------------------- |
-| 4 to 7  | Catalog rewritten in place at page 1 | Read only |
 | 8       | Shadow paging with two superblocks and generations | Read only |
 | 9       | Segmented catalogs, table constraints, content keys stored as 64-bit hashes | Read only |
 | 10      | Documents packed into shared record pages | Read and write |
 
-A store in an older format has to be [migrated](../start/backup.md#migrating-old-stores) before it can be written.
+A store in an older format has to be [migrated](../start/backup.md#migrating-old-stores) before it can be written. Stores before version 8 (mq-db 0.2.3 and older) are not supported: index the Markdown files again.
 
 ## Page Layout
 
@@ -72,7 +71,7 @@ A branch (see [`branch`](../start/cli.md#branch)) records its base in the reserv
 
 Pages `3..pages` are read from the base. The branch file keeps pages 0 to 2 and then its own pages from page id `pages` on, closed up behind them: page id `n >= pages` is at file position `n - pages + 3`. A branch's superblocks are its own; the first is a copy of the base's newest one.
 
-Since v8 a commit does not rewrite page 0. `num_pages` stays at its initial value: readers take the page count from the file length, and the selected superblock's `committed_pages` bounds the committed data. `catalog_start_page` only locates the catalog in v4 to v7 files.
+A commit does not rewrite page 0. `num_pages` stays at its initial value: readers take the page count from the file length, and the selected superblock's `committed_pages` bounds the committed data. `catalog_start_page` is not used.
 
 ## Superblocks and Generations (pages 1 and 2)
 
@@ -92,7 +91,7 @@ A superblock is valid if its checksum, `page_type`, `page_id`, `next_page` and `
 
 ## Catalog Pages
 
-The catalog starts at the current superblock's `catalog_root` (page 1 in v4 to v7). It is a chain of `Catalog` pages, and every commit appends a new root.
+The catalog starts at the current superblock's `catalog_root`. It is a chain of `Catalog` pages, and every commit appends a new root.
 
 ```text
 superblock.catalog_root --> Catalog --> Catalog --> 0
@@ -166,7 +165,7 @@ Each document has two records: its blocks, encoded and concatenated, and its sec
         +------------------------------------+    +----------------------+
 ```
 
-In v4 to v9, a document's blocks are a chain of their own starting with a `page_type = 3` (`BlockData`) page, and its index is one starting with a `page_type = 5` (`Index`) page. Continuation pages are `page_type = 4` (`Overflow`).
+In v8 and v9, a document's blocks are a chain of their own starting with a `page_type = 3` (`BlockData`) page, and its index is one starting with a `page_type = 5` (`Index`) page. Continuation pages are `page_type = 4` (`Overflow`).
 
 ## Block Wire Format
 

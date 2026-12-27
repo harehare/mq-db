@@ -21,8 +21,6 @@
 //!             a commit never overwrites a page the previous commit refers to
 //! ```
 //!
-//! Before format v8 page 1 was the catalog root and there were no superblocks.
-//!
 //! ## File header body (page 0)
 //!
 //! ```text
@@ -30,8 +28,8 @@
 //!      0     4  magic          FILE_MAGIC, 0x4D514442 ("MQDB" as a big-endian number)
 //!      4     4  version        a FormatVersion
 //!      8     4  page_size      must equal PAGE_SIZE
-//!     12     4  num_pages      pages in the file (authoritative only before v8; later
-//!                              the file length is)
+//!     12     4  num_pages      pages when the file was created; the file length
+//!                              tells how many there are now
 //!     16     4  catalog_start  must equal CATALOG_START_PAGE
 //!     20  ...   branch record  only in a branch, see [`BranchRecord`]
 //! ```
@@ -282,11 +280,7 @@ const FILE_MAGIC: u32 = 0x4D51_4442;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u32)]
 pub enum FormatVersion {
-    V4 = 4,
-    V5 = 5,
-    V6 = 6,
-    V7 = 7,
-    /// Persisted tokenizer tag.
+    /// Shadow paging with two superblocks.
     V8 = 8,
     /// Segmented catalogs, table constraints and hashed content keys in secondary indexes.
     V9 = 9,
@@ -298,15 +292,7 @@ impl FormatVersion {
     /// What this build writes; every other readable version is migrated to it.
     pub const CURRENT: Self = Self::V10;
 
-    const ALL: [Self; 7] = [
-        Self::V4,
-        Self::V5,
-        Self::V6,
-        Self::V7,
-        Self::V8,
-        Self::V9,
-        Self::V10,
-    ];
+    const ALL: [Self; 3] = [Self::V8, Self::V9, Self::V10];
 
     pub const fn get(self) -> u32 {
         self as u32
@@ -318,7 +304,7 @@ impl FormatVersion {
     }
 
     /// Every version this build can open, oldest first.
-    pub fn readable() -> [Self; 7] {
+    pub fn readable() -> [Self; 3] {
         Self::ALL
     }
 
@@ -339,12 +325,6 @@ impl FormatVersion {
     /// Whether stored secondary indexes can be read, rather than rebuilt from blocks.
     pub fn has_current_index(self) -> bool {
         self >= Self::V9
-    }
-
-    /// Whether commits are recorded in the two superblocks (page 1 and 2) rather
-    /// than by rewriting page 0 and the catalog in place. Introduced with v8.
-    pub fn has_superblocks(self) -> bool {
-        self >= Self::V8
     }
 }
 
@@ -904,14 +884,8 @@ impl PageFile {
         }
 
         let file_len = file.metadata()?.len();
-        // Since v8 a concurrent append may leave a partial tail page; legacy formats
-        // require page alignment.
-        if !version.has_superblocks() && file_len % PAGE_SIZE as u64 != 0 {
-            return Err(invalid_data(
-                "database file size is not aligned to page size",
-            ));
-        }
 
+        // A concurrent append may leave a partial tail page.
         if file_len < u64::from(num_pages) * PAGE_SIZE as u64 {
             return Err(invalid_data(
                 "database file is shorter than file header page count",
@@ -942,7 +916,6 @@ impl PageFile {
         Ok(Self {
             file,
             read_ahead: ReadAhead::default(),
-            // Also a safe upper bound for legacy files.
             num_pages: physical_pages
                 + branch
                     .as_ref()
@@ -1119,17 +1092,6 @@ impl PageFile {
             return Ok(());
         }
         self.version = version;
-        self.write_file_header()
-    }
-
-    /// Finishes a file built page by page.
-    #[cfg(test)]
-    pub fn sync_header(&mut self) -> Result<(), MqdbError> {
-        if self.version.has_superblocks() {
-            fsio::sync_all(&self.file)?;
-            return Ok(());
-        }
-
         self.write_file_header()
     }
 

@@ -489,7 +489,7 @@ fn decode_columns(decoder: &mut Decoder<'_>, width: usize) -> Result<Vec<usize>,
     Ok(columns)
 }
 
-/// The layout before v8, which this build only reads.
+/// The layout of v8, which this build only reads.
 #[cfg(test)]
 pub fn write_catalog(pf: &mut PageFile, catalog: &CatalogRef) -> Result<(), MqdbError> {
     if pf.num_pages < 2 {
@@ -794,55 +794,43 @@ pub fn read_catalog_segments(
         }
     }
 
-    let mut custom_tables = if decoder.remaining() >= 4 {
-        let count = decoder.read_count_u32("custom table count")?;
-        let mut tables = Vec::with_capacity(count.min(decoder.remaining()));
+    let count = decoder.read_count_u32("custom table count")?;
+    let mut custom_tables = Vec::with_capacity(count.min(decoder.remaining()));
 
-        for _ in 0..count {
-            let name = decoder.read_str_u16()?;
-            let num_cols = usize::from(decoder.read_u16()?);
-            let mut columns = Vec::with_capacity(num_cols);
+    for _ in 0..count {
+        let name = decoder.read_str_u16()?;
+        let num_cols = usize::from(decoder.read_u16()?);
+        let mut columns = Vec::with_capacity(num_cols);
 
-            for _ in 0..num_cols {
-                columns.push(decoder.read_str_u16()?);
-            }
-
-            let first_row_page = decoder.read_page_link()?;
-            let last_row_page = decoder.read_page_link()?;
-            let num_rows = decoder.read_u32()?;
-            tables.push(CustomTableEntry {
-                name,
-                columns,
-                first_row_page,
-                last_row_page,
-                num_rows,
-                not_null: vec![],
-                unique: vec![],
-                types: vec![],
-                defaults: vec![],
-                indexes: vec![],
-            });
+        for _ in 0..num_cols {
+            columns.push(decoder.read_str_u16()?);
         }
 
-        tables
-    } else {
-        vec![]
-    };
+        let first_row_page = decoder.read_page_link()?;
+        let last_row_page = decoder.read_page_link()?;
+        let num_rows = decoder.read_u32()?;
+        custom_tables.push(CustomTableEntry {
+            name,
+            columns,
+            first_row_page,
+            last_row_page,
+            num_rows,
+            not_null: vec![],
+            unique: vec![],
+            types: vec![],
+            defaults: vec![],
+            indexes: vec![],
+        });
+    }
 
-    let content_hashes = if decoder.remaining() >= 4 {
-        let count = decoder.read_count_u32("content hash count")?;
-        let mut hashes = Vec::with_capacity(count.min(decoder.remaining()));
+    let count = decoder.read_count_u32("content hash count")?;
+    let mut content_hashes = Vec::with_capacity(count.min(decoder.remaining()));
 
-        for _ in 0..count {
-            let document_id = DocumentId::new(decoder.read_u32()?);
-            let hash = decoder.read_u64()?;
-            hashes.push((document_id, hash));
-        }
-
-        hashes
-    } else {
-        vec![]
-    };
+    for _ in 0..count {
+        let document_id = DocumentId::new(decoder.read_u32()?);
+        let hash = decoder.read_u64()?;
+        content_hashes.push((document_id, hash));
+    }
     let content_hashes = if seg_hashes.is_empty() {
         content_hashes
     } else {
@@ -850,27 +838,16 @@ pub fn read_catalog_segments(
         seg_hashes
     };
 
-    let views = if decoder.remaining() >= 4 {
-        let count = decoder.read_count_u32("view count")?;
-        let mut views = Vec::with_capacity(count.min(decoder.remaining()));
+    let count = decoder.read_count_u32("view count")?;
+    let mut views = Vec::with_capacity(count.min(decoder.remaining()));
 
-        for _ in 0..count {
-            let name = decoder.read_str_u16()?;
-            let sql = decoder.read_str_u16()?;
-            views.push(ViewEntry { name, sql });
-        }
+    for _ in 0..count {
+        let name = decoder.read_str_u16()?;
+        let sql = decoder.read_str_u16()?;
+        views.push(ViewEntry { name, sql });
+    }
 
-        views
-    } else {
-        vec![]
-    };
-
-    // Older blobs have no trailing byte here; they were always `Word`.
-    let tokenizer = if decoder.remaining() >= 1 {
-        TokenizerKind::from_u8(decoder.read_u8()?)?
-    } else {
-        TokenizerKind::Word
-    };
+    let tokenizer = TokenizerKind::from_u8(decoder.read_u8()?)?;
 
     let mut vector_indexes = Vec::new();
 
@@ -1007,7 +984,6 @@ pub fn read_catalog_segments(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::page::FormatVersion;
     use crate::storage::page::{PageFile, PageType, make_page};
     use crate::storage::testutil::test_file_path;
 
@@ -1017,87 +993,6 @@ mod tests {
             offset: 40,
             len: 100,
         }
-    }
-
-    /// Encodes catalog bytes in the format that predates content-hash
-    /// tracking (entries + custom tables, no trailing hash section); this
-    /// mirrors what `.mq-db` files written by older `mq-db` versions look
-    /// like on disk, to confirm `read_catalog` still parses them.
-    fn serialize_catalog_pre_hash_format(entries: &[CatalogEntry]) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(
-            &crate::storage::wire::len_u32(entries.len(), "entry count").to_le_bytes(),
-        );
-        for entry in entries {
-            out.extend_from_slice(&entry.document_id.get().to_le_bytes());
-            match &entry.path {
-                Some(path) => {
-                    out.push(1);
-                    out.extend_from_slice(
-                        &crate::storage::wire::len_u16(path.len(), "path len").to_le_bytes(),
-                    );
-                    out.extend_from_slice(path.as_bytes());
-                }
-                None => out.push(0),
-            }
-            out.extend_from_slice(
-                &PageId::raw_link(entry.blocks_at.map(BlobRef::first_page)).to_le_bytes(),
-            );
-            out.extend_from_slice(&entry.num_blocks.to_le_bytes());
-            out.extend_from_slice(
-                &crate::storage::wire::len_u32(entry.zone_map_bytes.len(), "zone map len")
-                    .to_le_bytes(),
-            );
-            out.extend_from_slice(&entry.zone_map_bytes);
-            out.extend_from_slice(
-                &PageId::raw_link(entry.index_at.map(BlobRef::first_page)).to_le_bytes(),
-            );
-        }
-        // Pre-migration files always had a (possibly empty) custom-table
-        // count here, but no bytes at all after it.
-        out.extend_from_slice(&crate::storage::wire::len_u32(0, "table count").to_le_bytes());
-        out
-    }
-
-    #[test]
-    fn read_catalog_parses_pre_content_hash_format() {
-        let path = test_file_path("pre-hash-format");
-        let _ = std::fs::remove_file(&path);
-
-        let entry = CatalogEntry {
-            document_id: DocumentId::new(7),
-            path: Some("doc.md".to_string()),
-            blocks_at: Some(BlobRef::Chain(PageId::new(3))),
-            num_blocks: 5,
-            zone_map_bytes: vec![1, 2, 3],
-            index_at: Some(BlobRef::Chain(PageId::new(9))),
-        };
-        let bytes = serialize_catalog_pre_hash_format(std::slice::from_ref(&entry));
-
-        let mut pf = PageFile::create(&path).unwrap();
-        let page = make_page(PageType::Catalog, PageId::new(1), None, &bytes);
-        pf.append_page(&page).unwrap();
-        pf.sync_header().unwrap();
-        drop(pf);
-
-        let mut reopened = PageFile::open(&path).unwrap();
-        reopened.version = FormatVersion::V9;
-        let CatalogData {
-            entries,
-            custom_tables,
-            content_hashes,
-            views,
-            tokenizer,
-            ..
-        } = read_catalog(&mut reopened).unwrap();
-
-        assert_eq!(entries, vec![entry]);
-        assert!(custom_tables.is_empty());
-        assert!(content_hashes.is_empty());
-        assert!(views.is_empty());
-        assert_eq!(tokenizer, TokenizerKind::Word);
-
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -1131,7 +1026,7 @@ mod tests {
             },
         )
         .unwrap();
-        pf.sync_header().unwrap();
+        pf.sync_all().unwrap();
         drop(pf);
 
         let mut reopened = PageFile::open(&path).unwrap();
@@ -1193,7 +1088,7 @@ mod tests {
             },
         )
         .unwrap();
-        pf.sync_header().unwrap();
+        pf.sync_all().unwrap();
         drop(pf);
 
         let mut reopened = PageFile::open(&path).unwrap();
@@ -1247,7 +1142,7 @@ mod tests {
                 },
             )
             .unwrap();
-            pf.sync_header().unwrap();
+            pf.sync_all().unwrap();
             drop(pf);
 
             let mut reopened = PageFile::open(&path).unwrap();

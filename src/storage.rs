@@ -764,10 +764,6 @@ pub(crate) fn recover_legacy_commit(path: &Path, replay_unproven: bool) -> Resul
 
     let mut page_file = PageFile::open(path)?;
 
-    if !page_file.version.has_superblocks() {
-        return Ok(());
-    }
-
     let header = wal::read_header(&wal_path)?;
     let last = wal::last_commit(&wal_path)?;
     let db = newest_superblock(&mut page_file);
@@ -1057,13 +1053,13 @@ impl Storage {
         {
             page_file.attach_wal(w);
         }
-        let (catalog_root, generation) = match newest_commit(&mut page_file) {
-            Some((newest, ..)) => (newest.catalog_root, newest.generation),
-            None if page_file.version.has_superblocks() => {
-                return Err(invalid_data("no valid superblock found"));
-            }
-            None => (PageId::new(1), Generation::ZERO),
-        };
+        let (newest, ..) = newest_commit(&mut page_file)
+            .ok_or_else(|| invalid_data("no valid superblock found"))?;
+        let Superblock {
+            catalog_root,
+            generation,
+            ..
+        } = newest;
         let writable = lock.is_some();
         let mut storage = Self {
             page_file,

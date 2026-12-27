@@ -101,14 +101,12 @@ fn assert_as_released(store: &DocumentStore, version: u32, logged: bool) {
         ["y"]
     );
 
-    if version >= 5 {
-        assert_eq!(
-            first_column(store, "SELECT content FROM titles"),
-            ["Guide", "Long", "メモ", "次の手順"]
-        );
-    }
+    assert_eq!(
+        first_column(store, "SELECT content FROM titles"),
+        ["Guide", "Long", "メモ", "次の手順"]
+    );
 
-    if version >= 8 && !logged {
+    if !logged {
         assert_eq!(first_column(store, "SHOW INDEXES"), ["emb_v"]);
     }
 }
@@ -138,7 +136,7 @@ fn every_past_format_has_a_fixture() {
 }
 
 #[rstest]
-fn a_released_store_is_migrated_before_it_is_changed(#[values(4, 5, 6, 7, 8, 9)] version: u32) {
+fn a_released_store_is_migrated_before_it_is_changed(#[values(8, 9)] version: u32) {
     let (_dir, path) = copy(version, "store.mq-db");
     let before = std::fs::read(&path).unwrap();
     let error = DocumentStore::open(&path).err().unwrap().to_string();
