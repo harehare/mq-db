@@ -1884,9 +1884,13 @@ fn a_transaction_needs_every_statements_scope_and_a_writable_server() {
         c.args(["--port", "0"]);
     });
     assert_eq!(
-        post_transaction(&read_only.addr, None, &["SELECT 1"]).0,
+        post_transaction(&read_only.addr, None, &["DROP TABLE t"]).0,
         403
     );
+    let reads = ["SELECT count(*) AS n FROM documents", "SELECT 1 AS one"];
+    let (code, body) = post_transaction(&read_only.addr, None, &reads);
+    assert_eq!(code, 200, "{body}");
+    assert!(body.contains(r#"[[{"n":1}],[{"one":1}]]"#), "{body}");
     drop(read_only);
 
     let (writer, entry) = new_key("writer", "read,write");

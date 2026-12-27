@@ -264,6 +264,7 @@ impl DocumentStore {
         fresh.store_spans = self.store_spans;
         fresh.write_session = self.write_session;
         fresh.set_auto_vacuum(self.auto_vacuum);
+        fresh.set_busy_timeout(self.busy_timeout);
         fresh.attached = std::mem::take(&mut self.attached);
         *self = fresh;
 
@@ -273,10 +274,9 @@ impl DocumentStore {
     /// Rewrites the backing file at `path`, reclaiming dead pages. Requires a
     /// store from [`open`](Self::open) with no transaction open.
     pub fn vacuum(&mut self, path: impl AsRef<Path>) -> Result<VacuumReport, MqdbError> {
-        self.discard_abandoned();
-
-        // The rewrite would publish the uncommitted changes.
-        if self.transaction.lock().unwrap().is_some() {
+        // The rewrite would publish uncommitted changes, and drop pages that a
+        // read-only transaction may still load.
+        if self.in_any_transaction() {
             return Err(MqdbError::Storage(
                 "cannot vacuum while a transaction is open".into(),
             ));
@@ -396,9 +396,7 @@ impl DocumentStore {
     }
 
     fn auto_vacuum_target(&self) -> Option<PathBuf> {
-        self.discard_abandoned();
-
-        if self.transaction.lock().unwrap().is_some() {
+        if self.in_any_transaction() {
             return None;
         }
 
@@ -555,6 +553,9 @@ impl DocumentStore {
             attached: Arc::default(),
             content_hashes: content_hashes.into_iter().collect(),
             transaction: Mutex::new(None),
+            read_transactions: Mutex::default(),
+            transaction_ended: Default::default(),
+            busy_timeout: Default::default(),
             catalog_commit: Mutex::new(()),
             write_session: DocumentStore::new_session_id(),
             write_roots: None,
@@ -678,6 +679,9 @@ impl DocumentStore {
             attached: Arc::default(),
             content_hashes: content_hashes.into_iter().collect(),
             transaction: Mutex::new(None),
+            read_transactions: Mutex::default(),
+            transaction_ended: Default::default(),
+            busy_timeout: Default::default(),
             catalog_commit: Mutex::new(()),
             write_session: DocumentStore::new_session_id(),
             write_roots: None,
@@ -731,6 +735,9 @@ impl DocumentStore {
             attached: Arc::default(),
             content_hashes: content_hashes.into_iter().collect(),
             transaction: Mutex::new(None),
+            read_transactions: Mutex::default(),
+            transaction_ended: Default::default(),
+            busy_timeout: Default::default(),
             catalog_commit: Mutex::new(()),
             write_session: DocumentStore::new_session_id(),
             write_roots: None,

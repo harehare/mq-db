@@ -129,7 +129,7 @@ A change that a browser sends from another site's page (`Sec-Fetch-Site`) withou
 | `POST` | `/branches/{name}/merge` | none | Merge the branch into the served store by document path (see [`branch merge`](cli.md#branch-merge)) and return `{"name","added","changed","deleted","already_applied"}`. A conflict is a `409` with `conflicts: [{"path","reason"}]` and merges nothing. Needs the `schema` and `documents` scopes and `--writable`; the branch must not be served by another process |
 | `GET` | `/metrics` | (none) | Prometheus text format; requires the API key like the query endpoints. See below |
 | `POST` | `/sql` | `{"query":"SELECT …","params":[…]}` | Execute a SQL query, returns JSON rows. `params` is optional (see below) |
-| `POST` | `/sql/transaction` | `{"statements":["…",{"query":"…","params":[…],"expect_rows":1}]}` | Apply several statements together or none of them. `--writable` only. Returns `{"results":[…]}` |
+| `POST` | `/sql/transaction` | `{"statements":["…",{"query":"…","params":[…],"expect_rows":1}]}` | Apply several statements together or none of them, or read one version of the data with several queries. Changes need `--writable`. Returns `{"results":[…]}` |
 
 `/sql` returns values with their JSON types (numbers, strings, booleans, `null`). It rejects with `403` any statement that reads or writes files on the server: `read_markdown()`, `read_csv()`, `read_json()`, `COPY ... TO 'file'` and `ATTACH`.
 
@@ -183,6 +183,8 @@ A statement that matches no rows is not a failure, so the ones after it still ru
 ```
 
 Each array entry must be a single statement. If the commit fails after it may have reached the disk, the answer is `500` with "commit outcome unknown". The server then reopens the store before running any later statement, which settles whether it applied, so read the data back before retrying. Reopening also rewrites and syncs the commit it finds, so what you read back survives a power loss. If reopening fails, SQL is refused with `503`, readiness fails, and the server keeps retrying. A request holds 1 to 100 statements, and other changes wait while it runs; queries do not, and see its changes only once all are published. `ATTACH`, `DETACH`, `COPY`, `PRAGMA`, file functions and `PUT /documents` cannot be part of a transaction.
+
+If every statement only reads, they all see the same version of the documents and tables. Such a request also works without `--writable`, and neither waits for changes nor holds them up.
 
 ### Large results
 

@@ -3,7 +3,7 @@ use std::{
     collections::HashSet,
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, RwLock, Weak, atomic::AtomicBool},
+    sync::{Arc, Condvar, Mutex, RwLock, Weak, atomic::AtomicBool},
 };
 
 use rustc_hash::FxHashMap;
@@ -37,7 +37,7 @@ pub(crate) mod lazy;
 mod persist;
 mod transaction;
 pub(crate) use catalog::Catalog;
-use transaction::Transaction;
+use transaction::{ReadTransaction, Transaction};
 mod vector_indexes;
 pub(crate) use vector_indexes::VectorIndexState;
 
@@ -237,6 +237,11 @@ pub struct DocumentStore {
     /// a missing entry means "always reindex".
     pub(crate) content_hashes: FxHashMap<DocumentId, u64>,
     pub(crate) transaction: Mutex<Option<Transaction>>,
+    /// By session.
+    read_transactions: Mutex<FxHashMap<u64, ReadTransaction>>,
+    /// Signalled when `transaction` ends.
+    transaction_ended: Condvar,
+    busy_timeout: std::time::Duration,
     /// Held by a change from reading the version it starts from until its own is
     /// stored, so none is lost.
     pub(crate) catalog_commit: Mutex<()>,
@@ -265,6 +270,9 @@ impl Default for DocumentStore {
             attached: Arc::default(),
             content_hashes: FxHashMap::default(),
             transaction: Mutex::new(None),
+            read_transactions: Mutex::default(),
+            transaction_ended: Condvar::new(),
+            busy_timeout: Default::default(),
             catalog_commit: Mutex::new(()),
             write_session: DocumentStore::new_session_id(),
             write_roots: None,
@@ -412,6 +420,9 @@ impl DocumentStore {
             attached: Arc::clone(&self.attached),
             content_hashes: self.content_hashes.clone(),
             transaction: Mutex::new(None),
+            read_transactions: Mutex::default(),
+            transaction_ended: Condvar::new(),
+            busy_timeout: self.busy_timeout,
             catalog_commit: Mutex::new(()),
             write_session: self.write_session,
             write_roots: self.write_roots.clone(),

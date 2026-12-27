@@ -16,7 +16,7 @@ use crate::store::lazy::DocView;
 use crate::store::{Catalog, DatabaseAlias};
 use crate::{DocumentStore, MqdbError};
 use rustc_hash::{FxHashMap, FxHashSet};
-use sqlparser::ast::{ObjectType, Statement};
+use sqlparser::ast::{ObjectType, Statement, TransactionAccessMode, TransactionMode};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, MutexGuard};
 
@@ -332,8 +332,17 @@ impl<'a> SqlEngine<'a> {
             Statement::Vacuum(_) => Err(MqdbError::SqlExec(
                 "VACUUM is a CLI command, not a SQL statement here — run `mq-db vacuum --db <path>`".into(),
             )),
-            Statement::StartTransaction { .. } => {
-                self.store.begin_transaction(self.session_id, self.alive.as_ref())?;
+            // Every isolation level is met, as transactions are serializable.
+            Statement::StartTransaction { modes, .. } => {
+                let read_only = TransactionMode::AccessMode(TransactionAccessMode::ReadOnly);
+                let alive = self.alive.as_ref();
+
+                if modes.contains(&read_only) {
+                    self.store.begin_read_transaction(self.session_id, alive)?;
+                } else {
+                    self.store.begin_transaction(self.session_id, alive)?;
+                }
+
                 Ok(ok_result())
             }
             Statement::Commit { .. } => {

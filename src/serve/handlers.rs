@@ -23,7 +23,7 @@ use axum::{
 };
 use futures_util::stream;
 use mq_db::{
-    DocumentStore, MqdbError, SqlEngine,
+    DocumentStore, MqdbError, QueryOutput, SqlEngine,
     sql::{ParsedStatement, StatementClass, integrity_check},
 };
 use serde::Deserialize;
@@ -213,7 +213,6 @@ pub(crate) async fn serve_transaction(
         ));
     }
 
-    require_writable(&state)?;
     let mut statements = Vec::new();
 
     for (i, statement) in req.statements.iter().enumerate() {
@@ -238,8 +237,43 @@ pub(crate) async fn serve_transaction(
         statements.push(parsed);
     }
 
+    let reads_only = statements.iter().all(|s| s.class() == StatementClass::Read);
+
+    if !reads_only {
+        require_writable(&state)?;
+    }
+
     let deadline = timeout.map(|d| Instant::now() + d);
     let timed_out = || err(StatusCode::REQUEST_TIMEOUT, "Request timed out");
+    let limits = QueryLimits {
+        deadline,
+        max_intermediate_rows: state.max_intermediate_rows,
+    };
+    let cancel = CancelOnDrop::default();
+    let flag = Arc::clone(&cancel.0);
+    let metrics = Arc::clone(&state.metrics);
+    let run = move |store: &DocumentStore, permit: OwnedSemaphorePermit| {
+        let _permit = permit;
+        let started = Instant::now();
+        let out = SqlEngine::new(store)
+            .map_err(TransactionError::from)
+            .and_then(|e| {
+                e.deny_files()
+                    .with_limits(limits)
+                    .cancel_on(Arc::clone(&flag))
+                    .execute_transaction(&statements)
+            });
+
+        metrics.observe_query("transaction", started.elapsed());
+        out
+    };
+
+    if reads_only {
+        let lost = |e: &TransactionError| matches!(e.error, MqdbError::ReopenRequired);
+        let out = read_shared(&state, deadline, run, lost).await?;
+        return transaction_response(out);
+    }
+
     // Before the slot, so changes waiting for each other leave slots to reads.
     let turn = before(deadline, state.store.turn())
         .await
@@ -251,31 +285,56 @@ pub(crate) async fn serve_transaction(
     let guard = before(deadline, state.store.for_tables(turn))
         .await
         .ok_or_else(timed_out)?;
-    let limits = QueryLimits {
-        deadline,
-        max_intermediate_rows: state.max_intermediate_rows,
-    };
-    let cancel = CancelOnDrop::default();
-    let flag = Arc::clone(&cancel.0);
-    let metrics = state.metrics;
-    let task = state
+    let out = state
         .store
-        .change_tables(guard, state.recovering, move |store| {
-            let _permit = permit;
-            let started = Instant::now();
-            let out = SqlEngine::new(store)
-                .map_err(TransactionError::from)
-                .and_then(|e| {
-                    e.deny_files()
-                        .with_limits(limits)
-                        .cancel_on(flag)
-                        .execute_transaction(&statements)
-                });
+        .change_tables(guard, state.recovering, move |store| run(store, permit))
+        .await
+        .map_err(panicked)?;
 
-            metrics.observe_query("transaction", started.elapsed());
-            out
-        });
-    let results = task.await.map_err(panicked)?.map_err(|e| {
+    transaction_response(out)
+}
+
+/// Runs `run` on the current version of the store, beside other reads and changes.
+/// Runs it again if it fails with an error `lost` says a reopen will settle.
+async fn read_shared<T: Send + 'static, E: Send + 'static>(
+    state: &ServeState,
+    deadline: Option<Instant>,
+    run: impl Fn(&DocumentStore, OwnedSemaphorePermit) -> Result<T, E> + Send + Sync + 'static,
+    lost: impl Fn(&E) -> bool,
+) -> Result<Result<T, E>, Refusal> {
+    let timed_out = || err(StatusCode::REQUEST_TIMEOUT, "Request timed out");
+    let run = Arc::new(run);
+    let read = || async {
+        let permit = before(deadline, Arc::clone(&state.sql_slots).acquire_owned())
+            .await
+            .ok_or_else(timed_out)?
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        let guard = before(deadline, state.store.read())
+            .await
+            .ok_or_else(timed_out)?;
+        let run = Arc::clone(&run);
+        let task = tokio::task::spawn_blocking(move || run(&guard, permit));
+
+        before(deadline, task)
+            .await
+            .ok_or_else(timed_out)?
+            .map_err(panicked)
+    };
+    let out = read().await?;
+
+    // A commit has just failed: read again once the store is reopened.
+    if out.as_ref().is_err_and(lost) {
+        before(deadline, state.store.turn())
+            .await
+            .ok_or_else(timed_out)?;
+        return read().await;
+    }
+
+    Ok(out)
+}
+
+fn transaction_response(out: Result<Vec<QueryOutput>, TransactionError>) -> ApiResult {
+    let results = out.map_err(|e| {
         if e.error.is_timeout() {
             statement_err(
                 StatusCode::REQUEST_TIMEOUT,
@@ -318,8 +377,6 @@ pub(crate) async fn serve_sql(
         ));
     }
 
-    let store = state.store;
-
     if parsed.touches_files() {
         return Err(err(StatusCode::FORBIDDEN, FILES_REFUSED));
     }
@@ -333,7 +390,7 @@ pub(crate) async fn serve_sql(
     // Dropped with this future: on client disconnect, or at a read's deadline.
     let cancel = CancelOnDrop::default();
     let flag = Arc::clone(&cancel.0);
-    let metrics = state.metrics;
+    let metrics = Arc::clone(&state.metrics);
     let slot = || async {
         before(deadline, Arc::clone(&state.sql_slots).acquire_owned())
             .await
@@ -351,7 +408,7 @@ pub(crate) async fn serve_sql(
 
         let check_permit = permit.map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
         let permit = slot().await?;
-        let db = before(deadline, store.read())
+        let db = before(deadline, state.store.read())
             .await
             .ok_or_else(timed_out)?
             .backing_path()
@@ -386,31 +443,14 @@ pub(crate) async fn serve_sql(
     };
 
     if class == StatementClass::Read {
-        let run = Arc::new(run);
-        let read = || async {
-            let permit = slot().await?;
-            let guard = before(deadline, store.read()).await.ok_or_else(timed_out)?;
-            let run = Arc::clone(&run);
-            let task = tokio::task::spawn_blocking(move || run(&guard, permit));
-
-            before(deadline, task)
-                .await
-                .ok_or_else(timed_out)?
-                .map_err(panicked)
-        };
-        let mut out = read().await?;
-
-        // A commit has just failed: read again once the store is reopened.
-        if matches!(out, Err(MqdbError::ReopenRequired)) {
-            before(deadline, store.turn()).await.ok_or_else(timed_out)?;
-            out = read().await?;
-        }
-
+        let lost = |e: &MqdbError| matches!(e, MqdbError::ReopenRequired);
+        let out = read_shared(&state, deadline, run, lost).await?;
         return respond(out, &headers);
     }
 
     // Before the slot, so changes waiting for each other leave slots to reads.
     // Nothing has started while waiting, so a change may give up here too.
+    let store = state.store;
     let turn = before(deadline, store.turn()).await.ok_or_else(timed_out)?;
     let permit = slot().await?;
     let guard = before(deadline, async {

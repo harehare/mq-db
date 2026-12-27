@@ -17,8 +17,8 @@ use sqlparser::ast::{
     Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments,
     GroupByExpr, InTarget, Insert, JoinOperator, LimitClause, OnConflictAction, OnInsert,
     OrderByKind, Query, Select, SelectFlavor, SelectItem, SetExpr, SetQuantifier, SqliteOnConflict,
-    Statement, TableConstraint, TableFactor, UnaryOperator, Update, Visit, Visitor,
-    WildcardAdditionalOptions, visit_expressions,
+    Statement, TableConstraint, TableFactor, TransactionMode, UnaryOperator, Update, Visit,
+    Visitor, WildcardAdditionalOptions, visit_expressions,
 };
 use std::ops::ControlFlow;
 
@@ -71,7 +71,11 @@ impl Visitor for Checker {
             Statement::StartTransaction {
                 modes, statements, ..
             } => {
-                reject(!modes.is_empty(), "transaction modes")?;
+                let access = |m: &&TransactionMode| matches!(m, TransactionMode::AccessMode(_));
+                reject(
+                    modes.iter().filter(access).count() > 1,
+                    "more than one access mode",
+                )?;
                 reject(!statements.is_empty(), "BEGIN ... END blocks")
             }
             Statement::Commit { chain, .. } => reject(*chain, "COMMIT AND CHAIN"),
