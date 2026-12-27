@@ -1,35 +1,324 @@
 use super::*;
+use crate::MqdbError;
+
+fn headings(store: &DocumentStore) -> Vec<String> {
+    store
+        .documents()
+        .iter()
+        .flat_map(|d| &d.blocks)
+        .filter(|b| b.block_type == BlockType::Heading)
+        .map(|b| b.content.clone())
+        .collect()
+}
+
+fn set_heading(store: &mut DocumentStore, from: &str, to: &str) -> Result<(), MqdbError> {
+    let sql = format!(
+        "UPDATE blocks SET content = '{to}' WHERE block_type = 'heading' AND content = '{from}'"
+    );
+    let out = store.execute_sql_mut(&sql)?;
+    assert_eq!(out.text_rows()[0][0], "1");
+    Ok(())
+}
+
+fn read(path: &std::path::Path) -> String {
+    std::fs::read_to_string(path).unwrap()
+}
 
 #[test]
-fn write_back_transaction_rollback_reverts_in_memory_blocks_but_flags_file() {
+fn write_back_rollback_leaves_the_file_as_it_was() {
     let dir = tempfile::tempdir().unwrap();
-    let path = write_md(&dir, "doc.md", "# Old Title\n\nBody text\n");
-
+    let path = write_md(&dir, "doc.md", "# Old\n\nBody\n");
     let mut store = DocumentStore::new();
     store.add_file(&path).unwrap();
 
     store.execute_sql_mut("BEGIN").unwrap();
+    set_heading(&mut store, "Old", "New").unwrap();
+    assert_eq!(headings(&store), ["New"]);
+    assert_eq!(read(&path), "# Old\n\nBody\n");
+    store.execute_sql_mut("ROLLBACK").unwrap();
+
+    assert_eq!(headings(&store), ["Old"]);
+    assert_eq!(read(&path), "# Old\n\nBody\n");
+    set_heading(&mut store, "Old", "Later").unwrap();
+    assert_eq!(read(&path), "# Later\n\nBody\n");
+}
+
+#[test]
+fn write_back_commit_writes_every_change_of_the_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = write_md(&dir, "a.md", "# A\n\nBody\n");
+    let b = write_md(&dir, "b.md", "# B\n");
+    let db = dir.path().join("store.mq-db");
+    let mut store = DocumentStore::new();
+    let id = store.add_file(&a).unwrap();
+    store.add_file(&b).unwrap();
+    store.save(&db).unwrap();
+    let mut store = DocumentStore::open(&db).unwrap();
+    store.load_all_blocks().unwrap();
+
+    store.execute_sql_mut("BEGIN").unwrap();
+    set_heading(&mut store, "A", "A2").unwrap();
+    set_heading(&mut store, "A2", "A3").unwrap();
     store
-        .execute_sql_mut("UPDATE blocks SET content = 'New Title' WHERE block_type = 'heading'")
+        .execute_sql_mut(&format!(
+            "INSERT INTO blocks (document_id, block_type, content) VALUES ({id}, 'paragraph', 'End')"
+        ))
         .unwrap();
-    assert!(
-        store.documents()[0]
-            .blocks
-            .iter()
-            .any(|b| b.content == "New Title")
+    store
+        .execute_sql_mut("DELETE FROM blocks WHERE content = 'Body'")
+        .unwrap();
+    set_heading(&mut store, "B", "B2").unwrap();
+    assert_eq!(
+        (read(&a), read(&b)),
+        ("# A\n\nBody\n".into(), "# B\n".into())
     );
+    store.execute_sql_mut("COMMIT").unwrap();
 
-    let out = store.execute_sql_mut("ROLLBACK").unwrap();
-    assert!(out.text_rows()[0][0].contains("cannot be reverted"));
-
-    assert!(
-        store.documents()[0]
-            .blocks
-            .iter()
-            .any(|b| b.content == "Old Title")
+    assert_eq!(
+        (read(&a), read(&b)),
+        ("# A3\n\nEnd\n".into(), "# B2\n".into())
     );
-    let on_disk = std::fs::read_to_string(&path).unwrap();
-    assert_eq!(on_disk, "# New Title\n\nBody text\n");
+    drop(store);
+    let mut store = DocumentStore::load(&db).unwrap();
+    assert_eq!(headings(&store), ["A3", "B2"]);
+    let report = store.reindex_paths(&[a, b], false).unwrap();
+    assert_eq!(report.unchanged, 2);
+}
+
+#[test]
+fn write_back_rollback_to_a_savepoint_drops_only_later_file_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_md(&dir, "doc.md", "# One\n");
+    let mut store = DocumentStore::new();
+    store.add_file(&path).unwrap();
+
+    store.execute_sql_mut("BEGIN").unwrap();
+    set_heading(&mut store, "One", "Two").unwrap();
+    store.execute_sql_mut("SAVEPOINT s").unwrap();
+    set_heading(&mut store, "Two", "Three").unwrap();
+    store.execute_sql_mut("ROLLBACK TO s").unwrap();
+    assert_eq!(headings(&store), ["Two"]);
+    store.execute_sql_mut("COMMIT").unwrap();
+
+    assert_eq!(read(&path), "# Two\n");
+}
+
+#[test]
+fn write_back_commit_refuses_a_file_edited_meanwhile_and_writes_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = write_md(&dir, "a.md", "# A\n");
+    let b = write_md(&dir, "b.md", "# B\n");
+    let mut store = DocumentStore::new();
+    store.add_file(&a).unwrap();
+    store.add_file(&b).unwrap();
+
+    store.execute_sql_mut("BEGIN").unwrap();
+    set_heading(&mut store, "A", "A2").unwrap();
+    set_heading(&mut store, "B", "B2").unwrap();
+    std::fs::write(&b, "# Edited\n").unwrap();
+    let err = store.execute_sql_mut("COMMIT").unwrap_err().to_string();
+
+    assert!(err.contains("changed while it was being edited"), "{err}");
+    assert_eq!((read(&a), read(&b)), ("# A\n".into(), "# Edited\n".into()));
+    // The transaction is still open.
+    store.execute_sql_mut("ROLLBACK").unwrap();
+    assert_eq!(headings(&store), ["A", "B"]);
+}
+
+#[test]
+fn files_are_not_indexed_again_while_their_changes_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_md(&dir, "doc.md", "# Old\n");
+    let mut store = DocumentStore::new();
+    store.add_file(&path).unwrap();
+    let files = [path.clone()];
+
+    store.execute_sql_mut("BEGIN").unwrap();
+    set_heading(&mut store, "Old", "New").unwrap();
+    assert!(store.reindex_paths(&files, false).is_err());
+    assert!(store.reindex_changed(&files).is_err());
+    store.execute_sql_mut("COMMIT").unwrap();
+
+    store.reindex_paths(&files, false).unwrap();
+    assert_eq!(headings(&store), ["New"]);
+}
+
+fn saved_store(dir: &tempfile::TempDir, files: &[&std::path::Path]) -> DocumentStore {
+    let db = dir.path().join("store.mq-db");
+    let mut store = DocumentStore::new();
+
+    for file in files {
+        store.add_file(file).unwrap();
+    }
+
+    store.save(&db).unwrap();
+    let mut store = DocumentStore::open(&db).unwrap();
+    store.load_all_blocks().unwrap();
+    store
+}
+
+#[rstest]
+#[case::not_committed(|s: &mut crate::storage::Storage| s.fail_superblock_write_for_test(), "Old")]
+#[case::committed(|s: &mut crate::storage::Storage| s.fail_superblock_sync_for_test(), "New")]
+fn reopening_after_an_uncertain_commit_brings_file_and_store_in_step(
+    #[case] fail: fn(&mut crate::storage::Storage),
+    #[case] expected: &str,
+    #[values(false, true)] in_transaction: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_md(&dir, "doc.md", "# Old\n");
+    let mut store = saved_store(&dir, &[&path]);
+    fail(store.storage.lock().unwrap().as_mut().unwrap());
+
+    let result = if in_transaction {
+        store.execute_sql_mut("BEGIN").unwrap();
+        set_heading(&mut store, "Old", "New").unwrap();
+        store.execute_sql_mut("COMMIT").map(drop)
+    } else {
+        set_heading(&mut store, "Old", "New")
+    };
+    assert!(matches!(result, Err(MqdbError::CommitUncertain(_))));
+    assert!(dir.path().join("store.mq-db.undo").exists());
+
+    assert!(store.reopen_if_uncertain().unwrap());
+    assert_eq!(headings(&store), [expected]);
+    assert_eq!(read(&path), format!("# {expected}\n"));
+    assert!(!dir.path().join("store.mq-db.undo").exists());
+}
+
+#[test]
+fn undoing_a_commit_leaves_a_file_edited_since() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_md(&dir, "doc.md", "# Old\n");
+    let mut store = saved_store(&dir, &[&path]);
+    store
+        .storage
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .fail_superblock_write_for_test();
+    set_heading(&mut store, "Old", "New").unwrap_err();
+    std::fs::write(&path, "# Edited\n").unwrap();
+
+    store.reopen_if_uncertain().unwrap();
+    assert_eq!(read(&path), "# Edited\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_that_cannot_be_written_aborts_the_commit() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("z");
+    std::fs::create_dir(&sub).unwrap();
+    let a = write_md(&dir, "a.md", "# A\n");
+    let b = sub.join("b.md");
+    std::fs::write(&b, "# B\n").unwrap();
+    let mut store = saved_store(&dir, &[&a, &b]);
+    let mode = |m| std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(m)).unwrap();
+
+    store.execute_sql_mut("BEGIN").unwrap();
+    set_heading(&mut store, "A", "A2").unwrap();
+    set_heading(&mut store, "B", "B2").unwrap();
+    mode(0o500);
+    // Root ignores permissions.
+    let writable = std::fs::write(sub.join("probe"), "").is_ok();
+    let result = store.execute_sql_mut("COMMIT");
+    mode(0o700);
+
+    if writable {
+        return;
+    }
+
+    result.unwrap_err();
+    assert_eq!((read(&a), read(&b)), ("# A\n".into(), "# B\n".into()));
+    assert!(!dir.path().join("store.mq-db.undo").exists());
+    store.execute_sql_mut("COMMIT").unwrap();
+    assert_eq!((read(&a), read(&b)), ("# A2\n".into(), "# B2\n".into()));
+}
+
+#[test]
+fn files_that_could_not_be_put_back_close_the_store_until_they_are() {
+    use crate::sql::source_file::WRITES_LEFT;
+    let dir = tempfile::tempdir().unwrap();
+    let a = write_md(&dir, "a.md", "# A\n");
+    let b = write_md(&dir, "b.md", "# B\n");
+    let mut store = saved_store(&dir, &[&a, &b]);
+    let undo = dir.path().join("store.mq-db.undo");
+
+    store.execute_sql_mut("BEGIN").unwrap();
+    set_heading(&mut store, "A", "A2").unwrap();
+    set_heading(&mut store, "B", "B2").unwrap();
+    // Replaces `a.md`, then neither replaces `b.md` nor puts `a.md` back.
+    WRITES_LEFT.set(Some(1));
+    let failed = store.execute_sql_mut("COMMIT").unwrap_err();
+
+    assert!(matches!(failed, MqdbError::CommitUncertain(_)), "{failed}");
+    assert_eq!((read(&a), read(&b)), ("# A2\n".into(), "# B\n".into()));
+    assert!(matches!(
+        store.execute_sql_mut("CREATE TABLE t (x TEXT)"),
+        Err(MqdbError::ReopenRequired)
+    ));
+
+    store.reopen_if_uncertain().unwrap_err();
+    assert!(store.needs_reopen());
+    assert!(undo.exists());
+
+    WRITES_LEFT.set(None);
+    assert!(store.reopen_if_uncertain().unwrap());
+    assert_eq!((read(&a), read(&b)), ("# A\n".into(), "# B\n".into()));
+    assert_eq!(headings(&store), ["A", "B"]);
+    assert!(!undo.exists());
+}
+
+#[cfg(unix)]
+#[rstest]
+fn write_back_refuses_a_link_that_leads_elsewhere_since(#[values(false, true)] dangling: bool) {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let draft = write_md(&dir, "draft.md", "# Old\n");
+    let published = write_md(&dir, "published.md", "# Published\n");
+    let link = dir.path().join("current.md");
+    symlink(&draft, &link).unwrap();
+    let mut store = saved_store(&dir, &[&link]);
+
+    store.execute_sql_mut("BEGIN").unwrap();
+    set_heading(&mut store, "Old", "New").unwrap();
+    std::fs::remove_file(&link).unwrap();
+    let elsewhere = if dangling {
+        dir.path().join("missing.md")
+    } else {
+        published.clone()
+    };
+    symlink(elsewhere, &link).unwrap();
+    let err = store.execute_sql_mut("COMMIT").unwrap_err().to_string();
+
+    assert!(err.contains("no longer leads to"), "{err}");
+    assert_eq!(read(&draft), "# Old\n");
+    assert_eq!(read(&published), "# Published\n");
+    store.execute_sql_mut("ROLLBACK").unwrap();
+    assert_eq!(headings(&store), ["Old"]);
+}
+
+#[test]
+fn write_back_refuses_a_store_with_several_hard_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_md(&dir, "doc.md", "# Old\n");
+    let mut store = saved_store(&dir, &[&path]);
+    let alias = dir.path().join("alias.mq-db");
+    std::fs::hard_link(dir.path().join("store.mq-db"), &alias).unwrap();
+
+    let err = set_heading(&mut store, "Old", "New")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("several hard links"), "{err}");
+    assert_eq!(read(&path), "# Old\n");
+    assert_eq!(headings(&store), ["Old"]);
+
+    std::fs::remove_file(&alias).unwrap();
+    set_heading(&mut store, "Old", "New").unwrap();
+    assert_eq!(read(&path), "# New\n");
 }
 
 #[test]
@@ -1398,6 +1687,7 @@ fn write_back_transaction_without_commit_leaves_store_file_unchanged() {
         .unwrap();
     assert_eq!(out.text_rows()[0][0], "1");
     drop(store);
+    assert_eq!(read(&md), "# Old Title\n\nBody text\n");
 
     let mut reopened = DocumentStore::load(&path).unwrap();
     reopened.load_all_blocks().unwrap();

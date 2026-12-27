@@ -41,7 +41,7 @@ notify = { version = "9", default-features = false, features = ["macos_fsevent"]
 md5 = { package = "md-5", version = "0.11" }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
 
 [dev-dependencies]
 tempfile = "3"

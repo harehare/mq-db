@@ -58,8 +58,10 @@ impl DocumentStore {
         write_lock_held: bool,
         version: FormatVersion,
     ) -> Result<Replacement, MqdbError> {
+        let docs = self.committed_documents();
+
         // `add_str` accepts documents too large to encode.
-        for doc in &self.documents {
+        for doc in &docs.documents {
             super::ingest::check_document_encodable(doc).map_err(|e| match &doc.path {
                 Some(p) => MqdbError::Storage(format!("{}: {e}", p.display())),
                 None => e,
@@ -98,12 +100,12 @@ impl DocumentStore {
             if version == FormatVersion::V9 {
                 storage.write_as_v9()?;
             }
-            let mut entries = Vec::with_capacity(self.documents.len());
+            let mut entries = Vec::with_capacity(docs.documents.len());
 
             // Phase 1: write block data
             let mut unloaded = FxHashMap::default();
 
-            for (i, doc) in self.documents.iter().enumerate() {
+            for (i, doc) in docs.documents.iter().enumerate() {
                 // Writing a lazy document's empty block list would erase it.
                 let doc = if doc.blocks.is_empty() && doc.block_count > 0 {
                     let mut full = Document::clone(doc);
@@ -133,8 +135,8 @@ impl DocumentStore {
             }
 
             // Phase 2: write secondary indexes
-            for (i, doc) in self.documents.iter().enumerate() {
-                let idx = if let Some(cached) = self.doc_indexes.get(i).and_then(|o| o.as_deref()) {
+            for (i, doc) in docs.documents.iter().enumerate() {
+                let idx = if let Some(cached) = docs.indexes.get(i).and_then(|o| o.as_deref()) {
                     std::borrow::Cow::Borrowed(cached)
                 } else {
                     let blocks = unloaded.get(&i).unwrap_or(&doc.blocks);
@@ -193,7 +195,7 @@ impl DocumentStore {
             storage.flush_catalog(&CatalogRef {
                 entries: &entries,
                 custom_tables: &custom,
-                content_hashes: &self.content_hash_pairs(),
+                content_hashes: &content_hash_pairs(&docs),
                 views: &self.committed_view_entries(),
                 tokenizer: self.tokenizer,
                 vector_indexes: &vector_entries,
@@ -335,7 +337,7 @@ impl DocumentStore {
         self.must_reopen = adopted.reopen_flag();
         *self.storage.lock().unwrap() = Some(adopted);
 
-        for doc in &mut self.documents {
+        for doc in &mut self.docs.documents {
             if let Some((blocks, index)) = documents.get(&doc.id) {
                 let doc = Arc::make_mut(doc);
                 doc.blocks_at = *blocks;
@@ -542,7 +544,13 @@ impl DocumentStore {
             states_from_entries(vector_index_entries, &custom_tables, storage.file_version());
 
         Ok(Self {
-            documents,
+            docs: Documents::new(DocumentVersion {
+                documents,
+                indexes: vec![None; cap],
+                content_hashes: content_hashes.into_iter().collect(),
+                lazy: None,
+                corpus: Default::default(),
+            }),
             next_doc_id: next_document_id
                 .max(max_doc_id.map_or(DocumentId::new(0), DocumentId::next)),
             store_spans: true,
@@ -550,15 +558,12 @@ impl DocumentStore {
             must_reopen: storage.reopen_flag(),
             storage: Arc::new(Mutex::new(Some(storage))),
             source: Some(path.to_path_buf()),
-            doc_indexes: vec![None; cap],
-            lazy: None,
             catalog: RwLock::new(Arc::new(Catalog {
                 tables: custom_tables,
                 views,
                 vector_indexes,
             })),
             attached: Arc::default(),
-            content_hashes: content_hashes.into_iter().collect(),
             transaction: Mutex::new(None),
             read_transactions: Mutex::default(),
             transaction_ended: Default::default(),
@@ -576,7 +581,7 @@ impl DocumentStore {
     pub fn open_deferred(path: impl AsRef<Path>) -> Result<Self, MqdbError> {
         let mut store = Self::open(path.as_ref())?;
 
-        store.lazy = Some(Arc::new(super::lazy::LazySource::new(
+        store.docs.lazy = Some(Arc::new(super::lazy::LazySource::new(
             Storage::open_read_only(path.as_ref())?,
         )));
         Ok(store)
@@ -672,7 +677,13 @@ impl DocumentStore {
         }
 
         Ok(Self {
-            documents,
+            docs: Documents::new(DocumentVersion {
+                documents,
+                indexes: vec![None; cap],
+                content_hashes: content_hashes.into_iter().collect(),
+                lazy: lazy.then(|| Arc::new(super::lazy::LazySource::new(storage))),
+                corpus: Default::default(),
+            }),
             next_doc_id: next_document_id
                 .max(max_doc_id.map_or(DocumentId::new(0), DocumentId::next)),
             store_spans: true,
@@ -680,15 +691,12 @@ impl DocumentStore {
             must_reopen: Default::default(),
             storage: Arc::default(),
             source: Some(path.to_path_buf()),
-            doc_indexes: vec![None; cap],
             catalog: RwLock::new(Arc::new(Catalog {
                 tables: custom_tables,
                 views,
                 vector_indexes: vector_states,
             })),
-            lazy: lazy.then(|| Arc::new(super::lazy::LazySource::new(storage))),
             attached: Arc::default(),
-            content_hashes: content_hashes.into_iter().collect(),
             transaction: Mutex::new(None),
             read_transactions: Mutex::default(),
             transaction_ended: Default::default(),
@@ -734,7 +742,13 @@ impl DocumentStore {
         }
 
         Ok(Self {
-            documents,
+            docs: Documents::new(DocumentVersion {
+                documents,
+                indexes: vec![None; cap],
+                content_hashes: content_hashes.into_iter().collect(),
+                lazy: None,
+                corpus: Default::default(),
+            }),
             next_doc_id: next_document_id
                 .max(max_doc_id.map_or(DocumentId::new(0), DocumentId::next)),
             store_spans: true,
@@ -742,11 +756,8 @@ impl DocumentStore {
             must_reopen: Default::default(),
             storage: Arc::default(),
             source: Some(path.as_ref().to_path_buf()),
-            doc_indexes: vec![None; cap],
-            lazy: None,
             catalog: RwLock::default(),
             attached: Arc::default(),
-            content_hashes: content_hashes.into_iter().collect(),
             transaction: Mutex::new(None),
             read_transactions: Mutex::default(),
             transaction_ended: Default::default(),

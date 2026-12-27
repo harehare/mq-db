@@ -13,10 +13,11 @@ use super::rows::{ColumnNeeds, QUERY_COLUMNS, QUERY_NEEDS, ReferencedColumns};
 use crate::indexes::{DocumentIndex, TokenizerKind};
 use crate::stats;
 use crate::store::lazy::DocView;
-use crate::store::{Catalog, CatalogGuard, DatabaseAlias};
+use crate::store::{Catalog, CatalogGuard, DatabaseAlias, DocumentVersion};
 use crate::{DocumentStore, MqdbError};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sqlparser::ast::{ObjectType, Statement, TransactionAccessMode, TransactionMode};
+use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -58,6 +59,38 @@ impl Drop for QueryColumnsScope {
     }
 }
 
+/// The documents a statement reads, with the indexes `version` has none for.
+pub(super) struct PinnedDocuments {
+    version: Arc<DocumentVersion>,
+    /// By position, of documents in memory.
+    built_indexes: FxHashMap<usize, DocumentIndex>,
+}
+
+impl PinnedDocuments {
+    fn new(version: Arc<DocumentVersion>, tokenizer: TokenizerKind) -> Self {
+        let built_indexes = (0..version.documents.len())
+            .filter(|&i| version.indexes[i].is_none() && !version.is_lazy_doc(i))
+            .map(|i| {
+                let index = DocumentIndex::build(&version.documents[i].blocks, tokenizer);
+                (i, index)
+            })
+            .collect();
+
+        Self {
+            version,
+            built_indexes,
+        }
+    }
+}
+
+impl Deref for PinnedDocuments {
+    type Target = DocumentVersion;
+
+    fn deref(&self) -> &DocumentVersion {
+        &self.version
+    }
+}
+
 /// Lets go of the statement's version on drop.
 struct PinScope<'e>(&'e std::cell::RefCell<Option<Arc<Catalog>>>);
 
@@ -67,12 +100,12 @@ impl Drop for PinScope<'_> {
     }
 }
 
-/// SQL engine over a [`DocumentStore`]; secondary indexes are built once.
+/// SQL engine over a [`DocumentStore`]; secondary indexes are built once per version
+/// of the documents.
 pub struct SqlEngine<'a> {
     pub(super) store: &'a DocumentStore,
-    /// Per-document indexes parallel to `store.documents()`; `None` if loaded on
-    /// demand (see [`Self::doc_view`]).
-    pub(super) indexes: Vec<Option<std::borrow::Cow<'a, DocumentIndex>>>,
+    /// The documents this session saw when the last statement started.
+    docs: std::cell::RefCell<Arc<PinnedDocuments>>,
     /// CTE scopes, one frame per nested query, searched innermost first.
     pub(super) cte_scopes: std::cell::RefCell<Vec<FxHashMap<String, std::rc::Rc<QueryOutput>>>>,
     /// CTEs (keyed by `Rc` address) read exactly once by their query, so the
@@ -112,27 +145,10 @@ impl<'a> SqlEngine<'a> {
     /// engine can be continued or rolled back by a later one. While it is open,
     /// changes by other sessions fail with [`MqdbError::Busy`].
     pub fn with_session(store: &'a DocumentStore, session_id: u64) -> Result<Self, MqdbError> {
-        let indexes = store
-            .documents()
-            .iter()
-            .enumerate()
-            .map(|(i, doc)| {
-                if store.is_lazy_doc(i) {
-                    return None;
-                }
-
-                Some(match store.get_doc_index(i) {
-                    Some(idx) => std::borrow::Cow::Borrowed(idx),
-                    None => std::borrow::Cow::Owned(DocumentIndex::build(
-                        &doc.blocks,
-                        store.tokenizer(),
-                    )),
-                })
-            })
-            .collect();
+        let docs = PinnedDocuments::new(store.documents_for(session_id), store.tokenizer());
         Ok(Self {
             store,
-            indexes,
+            docs: std::cell::RefCell::new(Arc::new(docs)),
             cte_scopes: std::cell::RefCell::new(Vec::new()),
             cte_single_use: std::cell::RefCell::new(FxHashMap::default()),
             view_stack: std::cell::RefCell::new(Vec::new()),
@@ -181,15 +197,38 @@ impl<'a> SqlEngine<'a> {
         Ok(())
     }
 
-    /// Document `i`, whose blocks and index are read from disk on first use if
-    /// the store is lazy.
-    pub(super) fn doc_view(&self, i: usize) -> Result<DocView<'_>, MqdbError> {
-        let doc = &self.store.documents()[i];
+    /// The documents the statement reads.
+    pub(super) fn docs(&self) -> Arc<PinnedDocuments> {
+        Arc::clone(&self.docs.borrow())
+    }
 
-        match &self.indexes[i] {
+    /// Follows the session to other documents, as when its transaction has ended.
+    fn pin_documents(&self) {
+        let version = self.store.documents_for(self.session_id);
+
+        if !Arc::ptr_eq(&version, &self.docs.borrow().version) {
+            let docs = PinnedDocuments::new(version, self.store.tokenizer());
+            *self.docs.borrow_mut() = Arc::new(docs);
+        }
+    }
+
+    /// Document `i` of `docs`, whose blocks and index are read from disk on first use if
+    /// the store is lazy.
+    pub(super) fn doc_view<'d>(
+        &self,
+        docs: &'d PinnedDocuments,
+        i: usize,
+    ) -> Result<DocView<'d>, MqdbError> {
+        let doc = &docs.documents[i];
+        let index = docs.indexes[i]
+            .as_deref()
+            .filter(|_| !docs.is_lazy_doc(i))
+            .or_else(|| docs.built_indexes.get(&i));
+
+        match index {
             Some(index) => Ok(DocView::Resident { doc, index }),
             None => {
-                let (view, cached) = self.store.lazy_doc_view(i)?;
+                let (view, cached) = docs.lazy_view(i, self.store.tokenizer())?;
 
                 if self.read_docs.borrow_mut().insert(i) {
                     let counter = if cached {
@@ -239,6 +278,7 @@ impl<'a> SqlEngine<'a> {
 
         if outermost {
             *self.pinned.borrow_mut() = Some(self.store.catalog_for(self.session_id));
+            self.pin_documents();
         }
 
         let _pin = outermost.then_some(PinScope(&self.pinned));

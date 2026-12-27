@@ -344,18 +344,6 @@ fn sync_dir(path: &Path) -> Result<(), MqdbError> {
     Ok(())
 }
 
-/// Options for a file only the owner may read or write (`0600` on Unix).
-pub(crate) fn private_options() -> OpenOptions {
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut o = OpenOptions::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        o.mode(0o600);
-    }
-    o
-}
-
 /// Creates a durable new log, failing if one exists. Needs the write lock.
 pub fn create(path: &Path, header: Header) -> Result<(), MqdbError> {
     if path.try_exists()? {
@@ -375,12 +363,7 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 /// leaves a whole log or the previous one.
 fn start(path: &Path, header: Header) -> Result<(), MqdbError> {
     let tmp = with_suffix(path, ".tmp");
-
-    if tmp.try_exists()? {
-        fsio::remove_file(&tmp)?;
-    }
-
-    let f = fsio::open(private_options().write(true).create_new(true), &tmp)?;
+    let f = fsio::create_private(&tmp)?;
     fsio::write_all(&f, &header.encode())?;
     fsio::sync_all(&f)?;
     fsio::rename(&tmp, path)?;
@@ -396,10 +379,7 @@ pub(crate) fn rotate(path: &Path, header: Header) -> Result<(), MqdbError> {
     if !kept.try_exists()? && fsio::hard_link(path, &kept).is_err() {
         // No hard links on this file system.
         let tmp = with_suffix(&kept, ".tmp");
-        let f = fsio::open(
-            private_options().write(true).create(true).truncate(true),
-            &tmp,
-        )?;
+        let f = fsio::create_private(&tmp)?;
         fsio::copy(&mut File::open(path)?, &f)?;
         fsio::sync_all(&f)?;
         fsio::rename(&tmp, &kept)?;

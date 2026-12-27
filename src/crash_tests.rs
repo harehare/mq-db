@@ -63,7 +63,7 @@ fn describe(db: &Path) -> Result<String, crate::MqdbError> {
         out += &format!("vector index {name} {found}\n");
     }
 
-    let hashes: BTreeMap<_, _> = s.content_hashes.iter().collect();
+    let hashes: BTreeMap<_, _> = s.docs.content_hashes.iter().collect();
     out += &format!("hashes {hashes:?}\n");
     Ok(out)
 }

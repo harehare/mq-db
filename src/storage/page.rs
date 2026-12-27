@@ -19,9 +19,9 @@
 //! page 1, 2   superblocks A and B: commit records (see `storage::Superblock`)
 //! page 3..    catalog, document, index and table pages, appended by commits;
 //!             a commit never overwrites a page the previous commit refers to
+//! last page   while Markdown files are being replaced, the note that says where
+//!             their undo journal is; past the committed pages, cut off afterwards
 //! ```
-//!
-//! Before format v8 page 1 was the catalog root and there were no superblocks.
 //!
 //! ## File header body (page 0)
 //!
@@ -30,8 +30,8 @@
 //!      0     4  magic          FILE_MAGIC, 0x4D514442 ("MQDB" as a big-endian number)
 //!      4     4  version        a FormatVersion
 //!      8     4  page_size      must equal PAGE_SIZE
-//!     12     4  num_pages      pages in the file (authoritative only before v8; later
-//!                              the file length is)
+//!     12     4  num_pages      pages when the file was created; the file length
+//!                              tells how many there are now
 //!     16     4  catalog_start  must equal CATALOG_START_PAGE
 //!     20  ...   branch record  only in a branch, see [`BranchRecord`]
 //! ```
@@ -232,6 +232,8 @@ pub enum PageType {
     Superblock,
     /// Document records back to back (see `storage::record`).
     Packed,
+    /// Where the undo journal of an unfinished write-back is.
+    JournalNote,
     Unknown(u32),
 }
 
@@ -248,6 +250,7 @@ impl PageType {
             Self::TableDir => 7,
             Self::Superblock => 8,
             Self::Packed => 9,
+            Self::JournalNote => 10,
             Self::Unknown(raw) => raw,
         }
     }
@@ -264,6 +267,7 @@ impl PageType {
             7 => Self::TableDir,
             8 => Self::Superblock,
             9 => Self::Packed,
+            10 => Self::JournalNote,
             raw => Self::Unknown(raw),
         }
     }
@@ -282,11 +286,7 @@ const FILE_MAGIC: u32 = 0x4D51_4442;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u32)]
 pub enum FormatVersion {
-    V4 = 4,
-    V5 = 5,
-    V6 = 6,
-    V7 = 7,
-    /// Persisted tokenizer tag.
+    /// Shadow paging with two superblocks.
     V8 = 8,
     /// Segmented catalogs, table constraints and hashed content keys in secondary indexes.
     V9 = 9,
@@ -298,15 +298,7 @@ impl FormatVersion {
     /// What this build writes; every other readable version is migrated to it.
     pub const CURRENT: Self = Self::V10;
 
-    const ALL: [Self; 7] = [
-        Self::V4,
-        Self::V5,
-        Self::V6,
-        Self::V7,
-        Self::V8,
-        Self::V9,
-        Self::V10,
-    ];
+    const ALL: [Self; 3] = [Self::V8, Self::V9, Self::V10];
 
     pub const fn get(self) -> u32 {
         self as u32
@@ -318,7 +310,7 @@ impl FormatVersion {
     }
 
     /// Every version this build can open, oldest first.
-    pub fn readable() -> [Self; 7] {
+    pub fn readable() -> [Self; 3] {
         Self::ALL
     }
 
@@ -339,12 +331,6 @@ impl FormatVersion {
     /// Whether stored secondary indexes can be read, rather than rebuilt from blocks.
     pub fn has_current_index(self) -> bool {
         self >= Self::V9
-    }
-
-    /// Whether commits are recorded in the two superblocks (page 1 and 2) rather
-    /// than by rewriting page 0 and the catalog in place. Introduced with v8.
-    pub fn has_superblocks(self) -> bool {
-        self >= Self::V8
     }
 }
 
@@ -642,7 +628,6 @@ pub struct PageFile {
     pub num_pages: u32,
     /// Whether `num_pages` grew since the header was written. Commits never rewrite
     /// the header; file length is authoritative.
-    header_dirty: bool,
     /// File-format version from the header.
     pub version: FormatVersion,
     /// Redo log every page write is copied to, when the store has one.
@@ -675,7 +660,6 @@ impl PageFile {
             file,
             read_ahead: ReadAhead::default(),
             num_pages: 1,
-            header_dirty: false,
             version: FormatVersion::CURRENT,
             wal: None,
             read_log: None,
@@ -705,7 +689,6 @@ impl PageFile {
             file,
             read_ahead: ReadAhead::default(),
             num_pages: 1,
-            header_dirty: false,
             version: base.version,
             wal: None,
             read_log: None,
@@ -883,8 +866,13 @@ impl PageFile {
             ..
         } = header;
         let version = FormatVersion::from_raw(raw_version).ok_or_else(|| {
+            let hint = if raw_version > FILE_VERSION {
+                "a newer mq-db wrote it, so update mq-db to open it"
+            } else {
+                "run `mq-db index` to recreate the store"
+            };
             invalid_data(format!(
-                "unsupported file version {raw_version} (expected {FILE_VERSION}); run `mq-db index` to recreate the store"
+                "unsupported file version {raw_version} (expected {FILE_VERSION}); {hint}"
             ))
         })?;
         if page_size != PAGE_SIZE as u32 {
@@ -902,14 +890,8 @@ impl PageFile {
         }
 
         let file_len = file.metadata()?.len();
-        // Since v8 a concurrent append may leave a partial tail page; legacy formats
-        // require page alignment.
-        if !version.has_superblocks() && file_len % PAGE_SIZE as u64 != 0 {
-            return Err(invalid_data(
-                "database file size is not aligned to page size",
-            ));
-        }
 
+        // A concurrent append may leave a partial tail page.
         if file_len < u64::from(num_pages) * PAGE_SIZE as u64 {
             return Err(invalid_data(
                 "database file is shorter than file header page count",
@@ -940,12 +922,10 @@ impl PageFile {
         Ok(Self {
             file,
             read_ahead: ReadAhead::default(),
-            // Also a safe upper bound for legacy files.
             num_pages: physical_pages
                 + branch
                     .as_ref()
                     .map_or(0, |(r, _)| r.pages - FIRST_DATA_PAGE),
-            header_dirty: false,
             version,
             wal: None,
             read_log: None,
@@ -1081,8 +1061,22 @@ impl PageFile {
             .num_pages
             .checked_add(1)
             .ok_or_else(|| invalid_data("page count overflow"))?;
-        self.header_dirty = true;
         Ok(page_id)
+    }
+
+    /// Cuts off the last page, which must not be part of a commit. If that fails, the
+    /// next page appended replaces it.
+    pub(crate) fn drop_last_page(&mut self) -> Result<(), MqdbError> {
+        let last = PageId(self.num_pages.saturating_sub(1));
+
+        if !last.is_data_page() || self.is_shared(last) {
+            return Err(invalid_data(format!("page {last} cannot be cut off")));
+        }
+
+        self.read_ahead.clear();
+        self.num_pages = last.get();
+        fsio::set_len(&self.file, self.offset(last))?;
+        Ok(())
     }
 
     /// Copies the first `pages` pages to `out` as a file with no base. `slot`
@@ -1120,23 +1114,6 @@ impl PageFile {
         }
         self.version = version;
         self.write_file_header()
-    }
-
-    /// Persists `num_pages` if it changed since the last write. Must run
-    /// before the file is reopened from disk (see `Storage::flush_catalog`).
-    pub fn sync_header(&mut self) -> Result<(), MqdbError> {
-        if self.version.has_superblocks() {
-            // Still make data durable for direct `PageFile` users.
-            fsio::sync_all(&self.file)?;
-            return Ok(());
-        }
-
-        if self.header_dirty {
-            self.write_file_header()?;
-            self.header_dirty = false;
-        }
-
-        Ok(())
     }
 
     /// Writes a page at `page_id` even past the current end (growing the

@@ -8,9 +8,7 @@ fn opening_unrecognised_version_file_fails_with_clear_error() {
     let mut store = DocumentStore::new();
     store.add_str("# Hello\n\nBody\n").unwrap();
     store.save_as_v9(&path).unwrap();
-    // Not in `page::LEGACY_VERSIONS`: neither the strict `open` path nor
-    // the tolerant `load` path should accept it.
-    patch_version(&path, 2);
+    patch_version(&path, 7);
 
     let err = DocumentStore::load(&path)
         .err()
@@ -28,7 +26,7 @@ fn open_rejects_legacy_version_and_points_to_migrate() {
     let mut store = DocumentStore::new();
     store.add_str("# Hello\n\nBody\n").unwrap();
     store.save_as_v9(&path).unwrap();
-    patch_version(&path, 4);
+    patch_version(&path, 8);
 
     let err = DocumentStore::open(&path)
         .err()
@@ -50,13 +48,13 @@ fn load_reads_legacy_version_file_and_rebuilds_term_index() {
         .add_str("# Doc\n\nThe quick brown fox jumps over the lazy dog\n")
         .unwrap();
     store.save_as_v9(&path).unwrap();
-    patch_version(&path, 4);
+    patch_version(&path, 8);
 
-    assert_eq!(DocumentStore::file_version(&path).unwrap(), 4);
+    assert_eq!(DocumentStore::file_version(&path).unwrap(), 8);
 
     // `load` never trusts persisted index bytes (see `load_all_indexes`),
     // so it can read a legacy file straight away, including full-text
-    // search, which requires the TermIndex that v4 files don't have on disk.
+    // search, which needs indexes that v8 files store in another layout.
     let mut opened = DocumentStore::load(&path).unwrap();
     opened.load_all_indexes().unwrap();
     let engine = SqlEngine::new(&opened).unwrap();
@@ -64,37 +62,6 @@ fn load_reads_legacy_version_file_and_rebuilds_term_index() {
         .execute("SELECT content FROM blocks WHERE match(content, 'fox dog')")
         .unwrap();
     assert_eq!(out.text_rows().len(), 1);
-
-    cleanup(&path);
-}
-
-#[test]
-fn load_reads_v5_file_and_rebuilds_bm25_corpus_stats() {
-    use crate::SqlEngine;
-
-    let path = test_file_path("legacy-v5-load");
-    cleanup(&path);
-
-    let mut store = DocumentStore::new();
-    store
-        .add_str("# Doc\n\nThe quick brown fox jumps over the lazy dog\n")
-        .unwrap();
-    store.save_as_v9(&path).unwrap();
-    patch_version(&path, 5);
-
-    let mut opened = DocumentStore::load(&path).unwrap();
-    opened.load_all_indexes().unwrap();
-    let engine = SqlEngine::new(&opened).unwrap();
-    let out = engine
-        .execute(
-            "SELECT content FROM blocks WHERE block_type = 'paragraph'
-             ORDER BY bm25(content, 'fox') DESC LIMIT 1",
-        )
-        .unwrap();
-    assert_eq!(
-        out.text_rows()[0][0],
-        "The quick brown fox jumps over the lazy dog"
-    );
 
     cleanup(&path);
 }
@@ -378,7 +345,17 @@ fn a_newer_format_than_this_build_knows_is_rejected() {
     store.add_str("# A\n").unwrap();
     store.save(&path).unwrap();
     patch_version(&path, crate::storage::page::FILE_VERSION + 1);
-    assert!(DocumentStore::load(&path).is_err());
+    let before = std::fs::read(&path).unwrap();
+
+    for error in [
+        DocumentStore::load(&path).err(),
+        DocumentStore::open(&path).err(),
+        DocumentStore::migrate(&path).err(),
+    ] {
+        let error = error.unwrap().to_string();
+        assert!(error.contains("update mq-db"), "{error}");
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), before);
     cleanup(&path);
 }
 
@@ -392,10 +369,10 @@ fn migrate_rewrites_legacy_file_to_current_version() {
         .add_str("# Doc\n\nThe quick brown fox jumps over the lazy dog\n")
         .unwrap();
     store.save_as_v9(&path).unwrap();
-    patch_version(&path, 4);
+    patch_version(&path, 8);
 
     let old_version = DocumentStore::migrate(&path).unwrap();
-    assert_eq!(old_version, 4);
+    assert_eq!(old_version, 8);
     assert_eq!(
         DocumentStore::file_version(&path).unwrap(),
         crate::storage::page::FILE_VERSION
@@ -439,45 +416,11 @@ fn open_read_only_tolerates_a_partial_trailing_page_on_v8() {
     cleanup(&path);
 }
 
-#[test]
-fn open_rejects_unaligned_legacy_file() {
-    use crate::storage::page::PAGE_SIZE;
-    use std::io::{Seek, SeekFrom, Write};
-
-    let path = test_file_path("legacy-unaligned-tail");
-    cleanup(&path);
-
-    let mut store = DocumentStore::new();
-    store.add_str("# Hello\n\nBody\n").unwrap();
-    store.save_as_v9(&path).unwrap();
-    patch_version(&path, 4);
-
-    let mut file = OpenOptions::new().write(true).open(&path).unwrap();
-    file.seek(SeekFrom::End(0)).unwrap();
-    file.write_all(&[0u8; PAGE_SIZE / 2]).unwrap();
-    drop(file);
-
-    let err = Storage::open_read_only(&path)
-        .err()
-        .expect("legacy formats still require page-aligned files");
-    assert!(err.to_string().contains("not aligned"));
-    cleanup(&path);
-}
-
 /// Every version this build reads is readable with `load`, and only the current
 /// one is opened for writing in place; the rest are told to migrate.
 #[rstest::rstest]
 fn only_the_current_version_opens_for_writing(
-    #[values(
-        FormatVersion::V4,
-        FormatVersion::V5,
-        FormatVersion::V6,
-        FormatVersion::V7,
-        FormatVersion::V8,
-        FormatVersion::V9,
-        FormatVersion::V10
-    )]
-    version: FormatVersion,
+    #[values(FormatVersion::V8, FormatVersion::V9, FormatVersion::V10)] version: FormatVersion,
 ) {
     let path = test_file_path(&format!("readable-v{version}"));
     cleanup(&path);
@@ -508,5 +451,5 @@ fn only_the_current_version_opens_for_writing(
 /// silently left untested.
 #[test]
 fn the_version_sweep_covers_every_readable_version() {
-    assert_eq!(FormatVersion::readable().len(), 7);
+    assert_eq!(FormatVersion::readable().len(), 3);
 }

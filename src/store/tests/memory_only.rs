@@ -77,6 +77,7 @@ fn a_write_repairs_a_file_listing_a_document_without_blocks() {
     let dir = tempfile::tempdir().unwrap();
     let (db, store) = opened_with_draft(dir.path());
     let entries: Vec<_> = store
+        .docs
         .documents
         .iter()
         .map(|d| CatalogEntry {

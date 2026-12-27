@@ -319,7 +319,7 @@ fn check_passes_a_healthy_store_and_reports_a_damaged_one() {
         (ok.documents, ok.store_format),
         (Some(1), Some(mq_db::storage::page::FILE_VERSION))
     );
-    assert!(ok.readable_formats.contains(&8) && ok.readable_formats.contains(&4));
+    assert!(ok.readable_formats.contains(&8));
     assert!(ok.wal.is_none());
 
     let mut s = DocumentStore::open(&e.db).unwrap();

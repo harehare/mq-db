@@ -87,8 +87,23 @@ pub(super) fn ensure_fresh(doc: &Document, current: &str) -> Result<(), MqdbErro
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many more [`write_atomic`] calls succeed on this thread, if limited.
+    pub(crate) static WRITES_LEFT: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Atomic replace via a temporary file, keeping permissions and symlinks.
-pub(super) fn write_atomic(path: &Path, contents: &str) -> Result<(), MqdbError> {
+pub(crate) fn write_atomic(path: &Path, contents: &str) -> Result<(), MqdbError> {
+    #[cfg(test)]
+    if let Some(left) = WRITES_LEFT.get() {
+        let left = left
+            .checked_sub(1)
+            .ok_or_else(|| err("injected write failure"))?;
+        WRITES_LEFT.set(Some(left));
+    }
+
     let target = std::fs::canonicalize(path)?;
     let permissions = std::fs::metadata(&target)?.permissions();
     let dir = target
@@ -98,7 +113,9 @@ pub(super) fn write_atomic(path: &Path, contents: &str) -> Result<(), MqdbError>
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let tmp = dir.join(format!(".{name}.mq-db-{}.tmp", std::process::id()));
+    // Not the process id: a crashed process may have left a file under the same one.
+    let unique = getrandom::u64().map_err(|e| err(format!("no random numbers: {e}")))?;
+    let tmp = dir.join(format!(".{name}.mq-db-{unique:016x}.tmp"));
 
     let result = (|| -> std::io::Result<()> {
         let mut options = std::fs::OpenOptions::new();
@@ -123,6 +140,37 @@ pub(super) fn write_atomic(path: &Path, contents: &str) -> Result<(), MqdbError>
     if let Err(e) = result {
         let _ = fsio::remove_file(&tmp);
         return Err(err(format!("cannot write {}: {e}", target.display())));
+    }
+
+    Ok(())
+}
+
+/// Gives `path` its `original` text again if `is_patched` recognises what it holds.
+/// A file edited, moved or deleted since is left alone.
+pub(crate) fn put_back(
+    path: &Path,
+    original: &str,
+    is_patched: impl FnOnce(&[u8]) -> bool,
+) -> Result<(), MqdbError> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+
+    let text = match std::fs::read(path) {
+        Ok(text) => text,
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => return Ok(()),
+        Err(e) => return Err(err(format!("cannot read {}: {e}", path.display()))),
+    };
+
+    if text == original.as_bytes() {
+        // An earlier attempt may have failed between the rename and this sync.
+        if let Some(dir) = path.parent() {
+            let _ = fsio::sync_dir(dir);
+        }
+
+        return Ok(());
+    }
+
+    if is_patched(&text) {
+        write_atomic(path, original)?;
     }
 
     Ok(())

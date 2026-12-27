@@ -11,14 +11,17 @@ pub(crate) mod testutil;
 pub(crate) mod wire;
 
 use self::rows::Rows;
+use crate::sql::write_roots::link_count;
+use crate::undo_journal::{CommitId, JournalNote, UndoJournal};
 use crate::{
     block::Block,
     document::Document,
     error::MqdbError,
+    source_changes::SourceChanges,
     storage::{
         catalog::{
             CatalogData, CatalogRef, CatalogSegment, append_catalog, catalog_fingerprint,
-            read_catalog, read_catalog_segments, write_catalog,
+            read_catalog, read_catalog_segments,
         },
         codec::{Cell, decode_blocks, decode_table_rows, encode_block, encode_table_rows},
         page::{
@@ -188,6 +191,15 @@ pub(crate) fn file_inode_key(file: &File) -> Option<String> {
 #[cfg(not(any(unix, windows)))]
 pub(crate) fn file_inode_key(_file: &File) -> Option<String> {
     None
+}
+
+fn journal_identity(file: &File) -> Option<String> {
+    // Crash tests rebuild the store as another file.
+    if cfg!(test) {
+        return Some("test".into());
+    }
+
+    file_inode_key(file)
 }
 
 /// True if both paths exist and name the same file, including through links.
@@ -372,6 +384,27 @@ pub(crate) struct Superblock {
     pub generation: Generation,
     pub catalog_root: PageId,
     pub committed_pages: u32,
+}
+
+/// The page that notes where the undo journal is. No commit overwrites it, so a torn
+/// one cannot lose the note.
+fn journal_note_page(page_file: &mut PageFile) -> Option<[u8; page::PAGE_SIZE]> {
+    let (newest, ..) = newest_commit(page_file)?;
+    let last = PageId::new(page_file.num_pages.checked_sub(1)?);
+
+    if last.is_within(newest.committed_pages) {
+        return None;
+    }
+
+    let page = page_file.probe_page(last).ok()?;
+    (parse_page_header(&page).page_type == PageType::JournalNote).then_some(page)
+}
+
+/// Best effort: a note without its journal is ignored.
+fn remove_journal_note(page_file: &mut PageFile) {
+    if journal_note_page(page_file).is_some() {
+        let _ = page_file.drop_last_page();
+    }
 }
 
 /// The body fields of a superblock page as stored, before any validation.
@@ -753,10 +786,6 @@ pub(crate) fn recover_legacy_commit(path: &Path, replay_unproven: bool) -> Resul
 
     let mut page_file = PageFile::open(path)?;
 
-    if !page_file.version.has_superblocks() {
-        return Ok(());
-    }
-
     let header = wal::read_header(&wal_path)?;
     let last = wal::last_commit(&wal_path)?;
     let db = newest_superblock(&mut page_file);
@@ -836,6 +865,22 @@ fn log_in_step(
         }
         _ => false,
     }
+}
+
+/// The undo journal to act on when opening the store at `path` for writing.
+fn find_journal(path: &Path, page_file: &mut PageFile) -> Result<Option<UndoJournal>, MqdbError> {
+    let store = journal_identity(page_file.file());
+    let note =
+        journal_note_page(page_file).and_then(|p| JournalNote::decode(&p[PAGE_HEADER_SIZE..]));
+    let journal = UndoJournal::find(path, store.as_deref(), note.as_ref())?;
+
+    if let Some(journal) = &journal
+        && let Some((sb, ..)) = newest_commit(page_file)
+    {
+        journal.check_log(path, CommitId::new(sb.generation, sb.catalog_root))?;
+    }
+
+    Ok(journal)
 }
 
 /// The committed state a store file is in right now.
@@ -1040,20 +1085,25 @@ impl Storage {
         {
             return Err(MqdbError::Storage(REPLACED_WHILE_OPENING.into()));
         }
+        // Before the log is recovered, which could already lose the commit.
+        let journal = match &lock {
+            Some(_) => find_journal(path, &mut page_file)?,
+            None => None,
+        };
         if lock.is_some()
             && page_file.version.is_current()
             && let Some(w) = recover_wal(path, &mut page_file)?
         {
             page_file.attach_wal(w);
         }
-        let (catalog_root, generation) = match newest_commit(&mut page_file) {
-            Some((newest, ..)) => (newest.catalog_root, newest.generation),
-            None if page_file.version.has_superblocks() => {
-                return Err(invalid_data("no valid superblock found"));
-            }
-            None => (PageId::new(1), Generation::ZERO),
-        };
-        Ok(Self {
+        let (newest, ..) = newest_commit(&mut page_file)
+            .ok_or_else(|| invalid_data("no valid superblock found"))?;
+        let Superblock {
+            catalog_root,
+            generation,
+            ..
+        } = newest;
+        let mut storage = Self {
             page_file,
             _lock: lock,
             path: path.to_path_buf(),
@@ -1071,7 +1121,17 @@ impl Storage {
             fail_page_sync: false,
             #[cfg(test)]
             fail_record_io_after: None,
-        })
+        };
+
+        if let Some(journal) = journal {
+            storage.finish_interrupted_commit(journal)?;
+        }
+
+        if storage._lock.is_some() {
+            remove_journal_note(&mut storage.page_file);
+        }
+
+        Ok(storage)
     }
     /// Create a new empty database file. Writes file header + empty catalog.
     pub fn create(path: &Path) -> Result<Self, MqdbError> {
@@ -1804,21 +1864,26 @@ impl Storage {
 
     /// Save catalog (call after all write_document calls).
     pub fn flush_catalog(&mut self, catalog: &CatalogRef) -> Result<(), MqdbError> {
+        self.flush_catalog_and_files(catalog, &SourceChanges::default())
+    }
+
+    /// [`flush_catalog`](Self::flush_catalog) that also replaces the Markdown files in
+    /// `sources`. After a crash, opening the store for writing finds both or neither.
+    pub(crate) fn flush_catalog_and_files(
+        &mut self,
+        catalog: &CatalogRef,
+        sources: &SourceChanges,
+    ) -> Result<(), MqdbError> {
         self.check_commit_certain()?;
         let version = self.page_file.version;
 
-        if version.has_superblocks() && !version.is_current() && !self.writes_v9 {
+        if !version.is_current() && !self.writes_v9 {
             return Err(invalid_data(format!(
                 "store file is format v{version}; migrate it before writing"
             )));
         }
 
         self.flush_records()?;
-
-        if !version.has_superblocks() {
-            write_catalog(&mut self.page_file, catalog)?;
-            return self.page_file.sync_header();
-        }
 
         let (catalog_root, segments) =
             append_catalog(&mut self.page_file, &self.catalog_segments, catalog)?;
@@ -1838,7 +1903,13 @@ impl Storage {
         let record = self
             .page_file
             .wal_record(generation, catalog_root, slot, &commit)?;
-        // From here a failure leaves the commit possibly durable.
+
+        if !sources.is_empty() {
+            self.write_sources(sources, CommitId::new(generation, catalog_root))?;
+        }
+
+        // From here a failure leaves the commit possibly durable, and the undo
+        // journal for the next open to act on.
         if let Err(e) = self.write_commit(record, slot, &commit) {
             self.close();
             return Err(MqdbError::CommitUncertain(e.to_string()));
@@ -1847,6 +1918,80 @@ impl Storage {
         self.catalog_root = catalog_root;
         self.generation = generation;
         self.catalog_segments = segments;
+
+        if !sources.is_empty() {
+            UndoJournal::remove(&self.path);
+            remove_journal_note(&mut self.page_file);
+        }
+
+        Ok(())
+    }
+
+    fn commit_id(&self) -> CommitId {
+        CommitId::new(self.generation, self.catalog_root)
+    }
+
+    /// Closes the store if some files could not be put back, so that no commit
+    /// follows before the journal is used.
+    fn write_sources(&mut self, sources: &SourceChanges, after: CommitId) -> Result<(), MqdbError> {
+        // Without an identity a journal could not be told from a copied one.
+        let store = journal_identity(self.page_file.file());
+        let journaled = store.is_some();
+
+        if let Some(store) = store {
+            // Another name for the store would not lead to its journal.
+            if link_count(&self.path).is_some_and(|n| n > 1) {
+                return Err(MqdbError::Storage(format!(
+                    "cannot change Markdown files through {}: it has several hard links; \
+                     copy it to a file of its own first",
+                    self.path.display()
+                )));
+            }
+
+            let note = JournalNote::new(&self.path, store.clone()).encode()?;
+            UndoJournal::write(&self.path, store, self.commit_id(), after, sources)?;
+            // Durable before any file changes, for names the store is given later.
+            self.append_journal_note(&note)
+                .and_then(|()| self.page_file.sync_all())
+                .inspect_err(|_| {
+                    UndoJournal::remove(&self.path);
+                    self.close();
+                })?;
+        }
+
+        match sources.write() {
+            Ok(()) => Ok(()),
+            Err(failed) if journaled && !failed.restored => {
+                self.close();
+                Err(MqdbError::CommitUncertain(failed.error.to_string()))
+            }
+            Err(failed) => {
+                UndoJournal::remove(&self.path);
+                remove_journal_note(&mut self.page_file);
+                Err(failed.error)
+            }
+        }
+    }
+
+    /// Not logged: the note is no part of the commit.
+    fn append_journal_note(&mut self, note: &[u8]) -> Result<(), MqdbError> {
+        let page_id = PageId::new(self.page_file.num_pages);
+        let page = make_page(PageType::JournalNote, page_id, None, note);
+        self.page_file.append_page_unlogged(&page)?;
+        Ok(())
+    }
+
+    fn finish_interrupted_commit(&mut self, journal: UndoJournal) -> Result<(), MqdbError> {
+        let store = journal_identity(self.page_file.file());
+
+        if journal.is_committed(store.as_deref(), self.commit_id()) {
+            // The journal may go only once the commit cannot be lost any more.
+            self.settle_commit()?;
+        } else {
+            journal.undo(store.as_deref(), self.commit_id())?;
+        }
+
+        journal.discard();
         Ok(())
     }
 

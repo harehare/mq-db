@@ -1,5 +1,6 @@
 use super::*;
 use crate::block::Block;
+use crate::source_changes::SourceChanges;
 
 pub(super) fn check_document_encodable(doc: &Document) -> Result<(), MqdbError> {
     use crate::storage::codec::{check_block_encodable, check_zone_map_encodable};
@@ -77,8 +78,8 @@ impl DocumentStore {
 
     fn push_in_memory(&mut self, doc: Document) -> DocumentId {
         let doc_id = doc.id;
-        self.documents.push(Arc::new(doc));
-        self.doc_indexes.push(None);
+        self.docs.documents.push(Arc::new(doc));
+        self.docs.indexes.push(None);
         doc_id
     }
 
@@ -170,12 +171,12 @@ impl DocumentStore {
                 None
             }
         };
-        self.doc_indexes.push(idx_opt);
-        self.documents.push(Arc::new(doc));
+        self.docs.indexes.push(idx_opt);
+        self.docs.documents.push(Arc::new(doc));
 
         if flush && let Err(err) = self.flush_catalog_to_storage() {
-            self.documents.pop();
-            self.doc_indexes.pop();
+            self.docs.documents.pop();
+            self.docs.indexes.pop();
             self.next_doc_id = doc_id;
             return Err(err);
         }
@@ -196,29 +197,41 @@ impl DocumentStore {
     }
 
     /// Replaces several documents with one catalog flush, all or nothing.
+    #[cfg(test)]
     pub(crate) fn replace_documents(
         &mut self,
         items: &[(DocumentId, String, Option<PathBuf>)],
+    ) -> Result<(), MqdbError> {
+        self.replace_documents_and_files(items, SourceChanges::default())
+    }
+
+    /// [`replace_documents`](Self::replace_documents) together with Markdown files,
+    /// which wait for `COMMIT` in a transaction.
+    pub(crate) fn replace_documents_and_files(
+        &mut self,
+        items: &[(DocumentId, String, Option<PathBuf>)],
+        sources: SourceChanges,
     ) -> Result<(), MqdbError> {
         self.check_not_busy(self.write_session)?;
         let mut saved = Vec::with_capacity(items.len());
 
         for (id, _, _) in items {
             let pos = self
+                .docs
                 .documents
                 .iter()
                 .position(|d| d.id == *id)
                 .ok_or_else(|| MqdbError::Storage(format!("no such document: {id}")))?;
             saved.push((
                 pos,
-                self.documents[pos].clone(),
-                self.doc_indexes[pos].clone(),
+                self.docs.documents[pos].clone(),
+                self.docs.indexes[pos].clone(),
             ));
         }
 
         let saved_hashes: Vec<_> = items
             .iter()
-            .map(|(id, _, _)| (*id, self.content_hashes.get(id).copied()))
+            .map(|(id, _, _)| (*id, self.docs.content_hashes.get(id).copied()))
             .collect();
         let result = items
             .iter()
@@ -227,25 +240,29 @@ impl DocumentStore {
                 self.do_replace_at(*pos, *id, content, path.clone(), false)?;
                 // Keep the hash in step so the file stays verified.
                 if path.is_some() {
-                    self.content_hashes
+                    self.docs
+                        .content_hashes
                         .insert(*id, super::hash_bytes(content.as_bytes()));
                 }
 
                 Ok(())
             })
-            .and_then(|()| self.flush_catalog_to_storage());
+            .and_then(|()| {
+                let next = Catalog::clone(&self.catalog_for(self.write_session));
+                self.store_catalog_and_files(self.write_session, next, sources)
+            });
 
         if result.is_err() {
             for (id, hash) in saved_hashes {
                 match hash {
-                    Some(h) => self.content_hashes.insert(id, h),
-                    None => self.content_hashes.remove(&id),
+                    Some(h) => self.docs.content_hashes.insert(id, h),
+                    None => self.docs.content_hashes.remove(&id),
                 };
             }
 
             for (pos, doc, idx) in saved {
-                self.documents[pos] = doc;
-                self.doc_indexes[pos] = idx;
+                self.docs.documents[pos] = doc;
+                self.docs.indexes[pos] = idx;
             }
         }
 
@@ -263,6 +280,7 @@ impl DocumentStore {
     ) -> Result<(), MqdbError> {
         self.check_not_busy(self.write_session)?;
         let pos = self
+            .docs
             .documents
             .iter()
             .position(|d| d.id == doc_id)
@@ -320,12 +338,12 @@ impl DocumentStore {
             }
         };
 
-        let previous_doc = std::mem::replace(&mut self.documents[pos], Arc::new(doc));
-        let previous_idx = std::mem::replace(&mut self.doc_indexes[pos], idx_opt);
+        let previous_doc = std::mem::replace(&mut self.docs.documents[pos], Arc::new(doc));
+        let previous_idx = std::mem::replace(&mut self.docs.indexes[pos], idx_opt);
 
         if flush && let Err(err) = self.flush_catalog_to_storage() {
-            self.documents[pos] = previous_doc;
-            self.doc_indexes[pos] = previous_idx;
+            self.docs.documents[pos] = previous_doc;
+            self.docs.indexes[pos] = previous_idx;
             return Err(err);
         }
 
@@ -342,6 +360,7 @@ impl DocumentStore {
         self.check_not_busy(self.write_session)?;
         let hash = hash_bytes(content.as_bytes());
         let existing = self
+            .docs
             .documents
             .iter()
             .find(|d| d.path.as_deref() == Some(path))
@@ -350,12 +369,12 @@ impl DocumentStore {
         // The flush publishes the hash, so set it first.
         match existing {
             Some(id) => {
-                let previous = self.content_hashes.insert(id, hash);
+                let previous = self.docs.content_hashes.insert(id, hash);
 
                 if let Err(e) = self.do_replace(id, content, Some(path.to_path_buf()), true) {
                     match previous {
-                        Some(h) => self.content_hashes.insert(id, h),
-                        None => self.content_hashes.remove(&id),
+                        Some(h) => self.docs.content_hashes.insert(id, h),
+                        None => self.docs.content_hashes.remove(&id),
                     };
                     return Err(e);
                 }
@@ -365,7 +384,7 @@ impl DocumentStore {
             None => {
                 let id = self.next_doc_id;
 
-                self.content_hashes.insert(id, hash);
+                self.docs.content_hashes.insert(id, hash);
 
                 let added = if self.storage.lock().unwrap().is_some() {
                     self.do_append(content, Some(path.to_path_buf()), true)
@@ -379,7 +398,7 @@ impl DocumentStore {
                         Ok((id, true))
                     }
                     Err(e) => {
-                        self.content_hashes.remove(&id);
+                        self.docs.content_hashes.remove(&id);
                         Err(e)
                     }
                 }
@@ -393,9 +412,9 @@ impl DocumentStore {
     pub fn apply_changes(&mut self, changes: Vec<DocumentChange>) -> Result<(), MqdbError> {
         self.check_not_busy(self.write_session)?;
         let saved = (
-            self.documents.clone(),
-            self.doc_indexes.clone(),
-            self.content_hashes.clone(),
+            self.docs.documents.clone(),
+            self.docs.indexes.clone(),
+            self.docs.content_hashes.clone(),
             self.next_doc_id,
         );
         let result = changes
@@ -404,9 +423,9 @@ impl DocumentStore {
             .and_then(|()| self.flush_catalog_to_storage());
         if result.is_err() {
             (
-                self.documents,
-                self.doc_indexes,
-                self.content_hashes,
+                self.docs.documents,
+                self.docs.indexes,
+                self.docs.content_hashes,
                 self.next_doc_id,
             ) = saved;
         }
@@ -415,16 +434,17 @@ impl DocumentStore {
 
     fn apply_change(&mut self, change: DocumentChange) -> Result<(), MqdbError> {
         let position = |s: &Self, path: &Path| {
-            s.documents
+            s.docs
+                .documents
                 .iter()
                 .position(|d| d.path.as_deref() == Some(path))
         };
         match change {
             DocumentChange::Remove { path } => {
                 if let Some(pos) = position(self, &path) {
-                    let doc = self.documents.remove(pos);
-                    self.doc_indexes.remove(pos);
-                    self.content_hashes.remove(&doc.id);
+                    let doc = self.docs.documents.remove(pos);
+                    self.docs.indexes.remove(pos);
+                    self.docs.content_hashes.remove(&doc.id);
                 }
                 Ok(())
             }
@@ -434,7 +454,7 @@ impl DocumentStore {
                 hash,
             } => {
                 let id = match position(self, &path) {
-                    Some(pos) => self.documents[pos].id,
+                    Some(pos) => self.docs.documents[pos].id,
                     None => self.next_doc_id,
                 };
                 for block in &mut blocks {
@@ -448,8 +468,8 @@ impl DocumentStore {
                     }
                 }
                 match hash {
-                    Some(h) => self.content_hashes.insert(id, h),
-                    None => self.content_hashes.remove(&id),
+                    Some(h) => self.docs.content_hashes.insert(id, h),
+                    None => self.docs.content_hashes.remove(&id),
                 };
                 Ok(())
             }
@@ -460,11 +480,12 @@ impl DocumentStore {
     /// `None` for one added without recording it.
     pub fn find_document(&self, path: &Path) -> Option<(DocumentId, Option<u64>)> {
         let doc = self
+            .docs
             .documents
             .iter()
             .find(|d| d.path.as_deref() == Some(path))?;
 
-        Some((doc.id, self.content_hashes.get(&doc.id).copied()))
+        Some((doc.id, self.docs.content_hashes.get(&doc.id).copied()))
     }
 
     /// Removes the document at `path` and flushes; `false` if absent. A failed
@@ -472,6 +493,7 @@ impl DocumentStore {
     pub fn remove_document(&mut self, path: &Path) -> Result<bool, MqdbError> {
         self.check_not_busy(self.write_session)?;
         let Some(pos) = self
+            .docs
             .documents
             .iter()
             .position(|d| d.path.as_deref() == Some(path))
@@ -479,17 +501,17 @@ impl DocumentStore {
             return Ok(false);
         };
 
-        let doc = self.documents.remove(pos);
-        let idx = self.doc_indexes.remove(pos);
-        let hash = self.content_hashes.remove(&doc.id);
+        let doc = self.docs.documents.remove(pos);
+        let idx = self.docs.indexes.remove(pos);
+        let hash = self.docs.content_hashes.remove(&doc.id);
 
         if let Err(err) = self.flush_catalog_to_storage() {
             if let Some(h) = hash {
-                self.content_hashes.insert(doc.id, h);
+                self.docs.content_hashes.insert(doc.id, h);
             }
 
-            self.documents.insert(pos, doc);
-            self.doc_indexes.insert(pos, idx);
+            self.docs.documents.insert(pos, doc);
+            self.docs.indexes.insert(pos, idx);
             return Err(err);
         }
 
@@ -503,6 +525,7 @@ impl DocumentStore {
     /// matched against stored document paths as given.
     pub fn reindex_changed(&mut self, paths: &[PathBuf]) -> Result<ReindexReport, MqdbError> {
         self.check_not_busy(self.write_session)?;
+        self.check_sources_written()?;
         let mut report = ReindexReport::default();
         let mut seen = HashSet::with_capacity(paths.len());
         let paths: Vec<&PathBuf> = paths.iter().filter(|p| seen.insert(*p)).collect();
@@ -524,6 +547,7 @@ impl DocumentStore {
 
         for (path, read) in paths.into_iter().zip(reads) {
             let position = self
+                .docs
                 .documents
                 .iter()
                 .position(|d| d.path.as_deref() == Some(path.as_path()));
@@ -548,9 +572,9 @@ impl DocumentStore {
             };
             let Some(content) = read else {
                 if let Some(pos) = position {
-                    let doc = self.documents.remove(pos);
-                    let idx = self.doc_indexes.remove(pos);
-                    let hash = self.content_hashes.remove(&doc.id);
+                    let doc = self.docs.documents.remove(pos);
+                    let idx = self.docs.indexes.remove(pos);
+                    let hash = self.docs.content_hashes.remove(&doc.id);
                     report.removed.push(path.clone());
                     undo.push(Undo::Removed(pos, doc, idx, hash));
                 }
@@ -563,17 +587,18 @@ impl DocumentStore {
 
                 match position {
                     Some(pos)
-                        if self.content_hashes.get(&self.documents[pos].id) == Some(&hash) =>
+                        if self.docs.content_hashes.get(&self.docs.documents[pos].id)
+                            == Some(&hash) =>
                     {
                         report.unchanged += 1;
                     }
                     Some(pos) => {
-                        let id = self.documents[pos].id;
-                        let old_doc = self.documents[pos].clone();
-                        let old_idx = self.doc_indexes[pos].clone();
-                        let old_hash = self.content_hashes.get(&id).copied();
+                        let id = self.docs.documents[pos].id;
+                        let old_doc = self.docs.documents[pos].clone();
+                        let old_idx = self.docs.indexes[pos].clone();
+                        let old_hash = self.docs.content_hashes.get(&id).copied();
                         self.do_replace_at(pos, id, &content, Some(path.clone()), false)?;
-                        self.content_hashes.insert(id, hash);
+                        self.docs.content_hashes.insert(id, hash);
                         undo.push(Undo::Replaced(id, old_doc, old_idx, old_hash));
                         report.updated.push(path.clone());
                     }
@@ -583,7 +608,7 @@ impl DocumentStore {
                         } else {
                             self.add_storable(&content, path.clone())?
                         };
-                        self.content_hashes.insert(id, hash);
+                        self.docs.content_hashes.insert(id, hash);
                         undo.push(Undo::Added(id));
                         report.added.push(path.clone());
                     }
@@ -604,25 +629,25 @@ impl DocumentStore {
             for step in undo.into_iter().rev() {
                 match step {
                     Undo::Replaced(id, doc, idx, hash) => {
-                        if let Some(pos) = self.documents.iter().position(|d| d.id == id) {
-                            self.documents[pos] = doc;
-                            self.doc_indexes[pos] = idx;
+                        if let Some(pos) = self.docs.documents.iter().position(|d| d.id == id) {
+                            self.docs.documents[pos] = doc;
+                            self.docs.indexes[pos] = idx;
                         }
 
-                        restore_hash(&mut self.content_hashes, id, hash);
+                        restore_hash(&mut self.docs.content_hashes, id, hash);
                     }
                     Undo::Added(id) => {
-                        if let Some(pos) = self.documents.iter().position(|d| d.id == id) {
-                            self.documents.remove(pos);
-                            self.doc_indexes.remove(pos);
+                        if let Some(pos) = self.docs.documents.iter().position(|d| d.id == id) {
+                            self.docs.documents.remove(pos);
+                            self.docs.indexes.remove(pos);
                         }
 
-                        self.content_hashes.remove(&id);
+                        self.docs.content_hashes.remove(&id);
                     }
                     Undo::Removed(pos, doc, idx, hash) => {
-                        restore_hash(&mut self.content_hashes, doc.id, hash);
-                        self.documents.insert(pos, doc);
-                        self.doc_indexes.insert(pos, idx);
+                        restore_hash(&mut self.docs.content_hashes, doc.id, hash);
+                        self.docs.documents.insert(pos, doc);
+                        self.docs.indexes.insert(pos, idx);
                     }
                 }
             }
@@ -642,14 +667,16 @@ impl DocumentStore {
         prune: bool,
     ) -> Result<ReindexReport, MqdbError> {
         self.check_not_busy(self.write_session)?;
+        self.check_sources_written()?;
         let mut report = ReindexReport::default();
         let mut seen: HashSet<PathBuf> = HashSet::with_capacity(files.len());
         let contents = read_files_parallel(files);
-        let documents_snapshot = self.documents.clone();
-        let content_hashes_snapshot = self.content_hashes.clone();
+        let documents_snapshot = self.docs.documents.clone();
+        let content_hashes_snapshot = self.docs.content_hashes.clone();
 
         // Avoids an O(N) scan per file.
         let mut by_path: FxHashMap<PathBuf, (DocumentId, usize)> = self
+            .docs
             .documents
             .iter()
             .enumerate()
@@ -665,12 +692,12 @@ impl DocumentStore {
                 let existing = by_path.get(path).copied();
 
                 match existing {
-                    Some((doc_id, _)) if self.content_hashes.get(&doc_id) == Some(&hash) => {
+                    Some((doc_id, _)) if self.docs.content_hashes.get(&doc_id) == Some(&hash) => {
                         report.unchanged += 1;
                     }
                     Some((doc_id, pos)) => {
                         self.do_replace_at(pos, doc_id, &content, Some(path.clone()), false)?;
-                        self.content_hashes.insert(doc_id, hash);
+                        self.docs.content_hashes.insert(doc_id, hash);
                         report.updated.push(path.clone());
                     }
                     None => {
@@ -679,8 +706,8 @@ impl DocumentStore {
                         } else {
                             self.add_storable(&content, path.clone())?
                         };
-                        self.content_hashes.insert(doc_id, hash);
-                        by_path.insert(path.clone(), (doc_id, self.documents.len() - 1));
+                        self.docs.content_hashes.insert(doc_id, hash);
+                        by_path.insert(path.clone(), (doc_id, self.docs.documents.len() - 1));
                         report.added.push(path.clone());
                     }
                 }
@@ -695,6 +722,7 @@ impl DocumentStore {
 
         if prune {
             let to_remove: Vec<(usize, DocumentId)> = self
+                .docs
                 .documents
                 .iter()
                 .enumerate()
@@ -703,9 +731,9 @@ impl DocumentStore {
                 .collect();
             // Remove back-to-front so earlier indices stay valid.
             for (i, doc_id) in to_remove.into_iter().rev() {
-                let removed_doc = self.documents.remove(i);
-                self.doc_indexes.remove(i);
-                self.content_hashes.remove(&doc_id);
+                let removed_doc = self.docs.documents.remove(i);
+                self.docs.indexes.remove(i);
+                self.docs.content_hashes.remove(&doc_id);
 
                 if let Some(p) = removed_doc.path.clone() {
                     report.removed.push(p);
@@ -714,9 +742,9 @@ impl DocumentStore {
         }
 
         if let Err(err) = self.flush_catalog_to_storage() {
-            self.documents = documents_snapshot;
-            self.doc_indexes = vec![None; self.documents.len()];
-            self.content_hashes = content_hashes_snapshot;
+            self.docs.documents = documents_snapshot;
+            self.docs.indexes = vec![None; self.docs.documents.len()];
+            self.docs.content_hashes = content_hashes_snapshot;
             return Err(err);
         }
 

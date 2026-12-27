@@ -9,6 +9,7 @@ mod cte;
 mod ddl;
 mod dml;
 mod document_pruning;
+mod document_versions;
 mod explain;
 mod fts;
 mod function_coverage;

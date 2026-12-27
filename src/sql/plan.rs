@@ -468,19 +468,20 @@ impl<'a> SqlEngine<'a> {
         zone_filter: Option<&Expr>,
     ) -> Result<Vec<u64>, MqdbError> {
         let mut totals = vec![0; hints.len()];
+        let docs = self.docs();
         let zone = ZoneFilter::new(zone_filter, "document_id");
         // Documents outside, hints inside: a lazy store reads each one once.
-        for (i, doc) in self.store.documents().iter().enumerate() {
+        for (i, doc) in docs.documents.iter().enumerate() {
             if zone.skips(doc) {
                 continue;
             }
             limits::check()?;
-            let view = self.doc_view(i)?;
+            let view = self.doc_view(&docs, i)?;
 
             for (total, hint) in totals.iter_mut().zip(hints) {
                 // The scan itself reports a document that cannot be read.
                 let picked = view.index().ok().and_then(|index| hint.resolve(index));
-                *total += picked.map_or(self.store.doc_block_len(i), |v| v.len()) as u64;
+                *total += picked.map_or(docs.block_len(i), |v| v.len()) as u64;
             }
         }
 
@@ -494,7 +495,7 @@ impl<'a> SqlEngine<'a> {
         zone_filter: Option<&Expr>,
     ) -> Result<IndexHint, MqdbError> {
         // Pricing would load every index of a lazy store, where a first scan needs only that of `match()`.
-        if candidates.len() <= 1 || self.store.is_lazy() {
+        if candidates.len() <= 1 || self.docs().lazy.is_some() {
             let best = candidates
                 .into_iter()
                 .min_by_key(|hint| !matches!(hint, IndexHint::TermMatch(_)));

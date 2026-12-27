@@ -401,13 +401,14 @@ impl SqlEngine<'_> {
             }
         };
         let mut rows = Vec::new();
+        let docs = self.docs();
 
-        for (i, d) in self.store.documents().iter().enumerate() {
+        for (i, d) in docs.documents.iter().enumerate() {
             if only.is_some_and(|id| i64::from(d.id.get()) != id) {
                 continue;
             }
 
-            let view = self.doc_view(i)?;
+            let view = self.doc_view(&docs, i)?;
             let path = d
                 .path
                 .as_ref()

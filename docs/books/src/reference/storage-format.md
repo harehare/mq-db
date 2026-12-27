@@ -19,12 +19,11 @@ Multi-page values are stored as singly linked page chains using the `next_page` 
 
 | Version | Change | Access by this release |
 | ------- | ------ | ---------------------- |
-| 4 to 7  | Catalog rewritten in place at page 1 | Read only |
 | 8       | Shadow paging with two superblocks and generations | Read only |
 | 9       | Segmented catalogs, table constraints, content keys stored as 64-bit hashes | Read only |
 | 10      | Documents packed into shared record pages | Read and write |
 
-A store in an older format has to be [migrated](../start/backup.md#migrating-old-stores) before it can be written.
+A store in an older format has to be [migrated](../start/backup.md#migrating-old-stores) before it can be written. Stores before version 8 (mq-db 0.2.3 and older) are not supported: index the Markdown files again.
 
 ## Page Layout
 
@@ -34,7 +33,7 @@ Each page is exactly 8192 bytes.
 
 | Offset | Size | Field       | Type     | Description                                                         |
 | ------ | ---- | ----------- | -------- | -------------------------------------------------------------------- |
-| 0      | 4    | `page_type` | `u32 LE` | `0=Free`, `1=FileHeader`, `2=Catalog`, `3=BlockData`, `4=Overflow`, `5=Index`, `6=TableData`, `7=TableDir`, `8=Superblock` (pages 1 and 2; older files used `7`), `9=Packed` |
+| 0      | 4    | `page_type` | `u32 LE` | `0=Free`, `1=FileHeader`, `2=Catalog`, `3=BlockData`, `4=Overflow`, `5=Index`, `6=TableData`, `7=TableDir`, `8=Superblock` (pages 1 and 2; older files used `7`), `9=Packed`, `10=JournalNote` |
 | 4      | 4    | `checksum`  | `u32 LE` | Wrapping sum of all page bytes except bytes `4..8`                  |
 | 8      | 4    | `page_id`   | `u32 LE` | Zero-based page index                                               |
 | 12     | 4    | `next_page` | `u32 LE` | `0` means end of chain; otherwise next page index                   |
@@ -72,7 +71,7 @@ A branch (see [`branch`](../start/cli.md#branch)) records its base in the reserv
 
 Pages `3..pages` are read from the base. The branch file keeps pages 0 to 2 and then its own pages from page id `pages` on, closed up behind them: page id `n >= pages` is at file position `n - pages + 3`. A branch's superblocks are its own; the first is a copy of the base's newest one.
 
-Since v8 a commit does not rewrite page 0. `num_pages` stays at its initial value: readers take the page count from the file length, and the selected superblock's `committed_pages` bounds the committed data. `catalog_start_page` only locates the catalog in v4 to v7 files.
+A commit does not rewrite page 0. `num_pages` stays at its initial value: readers take the page count from the file length, and the selected superblock's `committed_pages` bounds the committed data. `catalog_start_page` is not used.
 
 ## Superblocks and Generations (pages 1 and 2)
 
@@ -84,15 +83,26 @@ A superblock is the commit record. It has `page_type = 8`, `page_id` `1` (A) or 
 | 4              | 8    | `generation`      | `u64 LE` | Commit number, starting at `1` |
 | 12             | 4    | `catalog_root`    | `u32 LE` | First page of this commit's catalog |
 | 16             | 4    | `committed_pages` | `u32 LE` | Pages in the file as of this commit |
-| 20             | 8156 | `reserved`        |          | All zero bytes |
+| 20             | rest | `reserved`        |          | All zero bytes |
 
 Each commit increments `generation`. Odd generations are written to superblock A and even ones to superblock B, so the previous commit's superblock is left untouched.
 
 A superblock is valid if its checksum, `page_type`, `page_id`, `next_page` and `magic` are correct, `generation` is not `0`, and `3 <= catalog_root < committed_pages <= pages in the file`. The valid superblock with the highest generation is the current state. A torn superblock write therefore leaves the store at the previous generation. A store with no valid superblock cannot be opened. This selection checks only the superblocks: damage to a catalog page is reported as an error and does not fall back to the older generation.
 
+## Journal Note
+
+A commit that also replaces Markdown files (see [write-back](write-back.md)) first appends a page with `page_type = 10` that says where its undo journal is, so that the journal is found from any name of the store. The page comes after the pages of the commit and is not counted in `committed_pages`. It is cut off once the commit is done or undone, so it exists only during a write-back and after a crash in one, and is then the last page of the file.
+
+| Offset in body | Size | Field       | Type     | Description |
+| -------------- | ---- | ----------- | -------- | ----------- |
+| 0              | 2    | `store_len` | `u16 LE` | Length of `store` |
+| 2              | `store_len` | `store` | UTF-8  | Identity of the store file. In a copy of the file it does not match, and the note is ignored |
+| after `store`  | 2    | `path_len`  | `u16 LE` | Length of `path` in bytes |
+| after `path_len` | `path_len` | `path` |     | Absolute path of the journal: the bytes of the path on Unix, UTF-16 LE on Windows |
+
 ## Catalog Pages
 
-The catalog starts at the current superblock's `catalog_root` (page 1 in v4 to v7). It is a chain of `Catalog` pages, and every commit appends a new root.
+The catalog starts at the current superblock's `catalog_root`. It is a chain of `Catalog` pages, and every commit appends a new root.
 
 ```text
 superblock.catalog_root --> Catalog --> Catalog --> 0
@@ -166,7 +176,7 @@ Each document has two records: its blocks, encoded and concatenated, and its sec
         +------------------------------------+    +----------------------+
 ```
 
-In v4 to v9, a document's blocks are a chain of their own starting with a `page_type = 3` (`BlockData`) page, and its index is one starting with a `page_type = 5` (`Index`) page. Continuation pages are `page_type = 4` (`Overflow`).
+In v8 and v9, a document's blocks are a chain of their own starting with a `page_type = 3` (`BlockData`) page, and its index is one starting with a `page_type = 5` (`Index`) page. Continuation pages are `page_type = 4` (`Overflow`).
 
 ## Block Wire Format
 

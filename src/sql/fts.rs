@@ -4,10 +4,11 @@ use super::analysis::ident_value;
 use super::engine::SqlEngine;
 use super::external::{markdown_store, read_markdown_pattern};
 use super::limits;
-use crate::indexes::{TokenizerKind, for_each_token, tokenize};
+use crate::indexes::{CorpusStats, TokenizerKind, for_each_token, tokenize};
 use crate::{DocumentStore, MqdbError};
 use rustc_hash::FxHashMap;
 use sqlparser::ast::TableFactor;
+use std::sync::Arc;
 
 const BM25_K1: f64 = 1.2;
 
@@ -118,50 +119,41 @@ impl Drop for TableBm25Scope {
 }
 
 pub(super) struct Bm25Corpus {
-    pub(super) n: u64,
-    avgdl: f64,
-    df: FxHashMap<String, u32>,
+    stats: Arc<CorpusStats>,
     pub(super) tokenizer: TokenizerKind,
     /// Tokens of the last scored query; `score` runs once per row with the
     /// same query.
     last_query: std::cell::RefCell<Option<(String, std::rc::Rc<Vec<String>>)>>,
 }
 
+/// Counts one document at a time, keeping one lazy document loaded.
+fn count_corpus(engine: &SqlEngine<'_>) -> Result<CorpusStats, MqdbError> {
+    let mut stats = CorpusStats::default();
+    let docs = engine.docs();
+
+    for i in 0..docs.documents.len() {
+        limits::check()?;
+        stats.add(&engine.doc_view(&docs, i)?.index()?.term);
+    }
+
+    Ok(stats)
+}
+
 impl Bm25Corpus {
-    /// Counts one document at a time, keeping one lazy document loaded.
+    /// Shares the counts of the documents the engine reads, made on first use.
     pub(super) fn from_engine(engine: &SqlEngine<'_>) -> Result<Self, MqdbError> {
-        let mut n: u64 = 0;
-        let mut total_tokens: u64 = 0;
-        let mut df: FxHashMap<String, u32> = FxHashMap::default();
-
-        for i in 0..engine.store.documents().len() {
-            limits::check()?;
-            let view = engine.doc_view(i)?;
-            let idx = view.index()?;
-            n += u64::from(idx.term.block_count);
-            total_tokens += idx.term.total_token_count;
-
-            for (term, count) in idx.term.document_frequencies() {
-                // `entry()` would allocate the key on every call.
-                if let Some(slot) = df.get_mut(term) {
-                    *slot += count;
-                } else {
-                    df.insert(term.to_string(), count);
-                }
+        let docs = engine.docs();
+        let stats = match docs.corpus.get() {
+            Some(stats) => Arc::clone(stats),
+            None => {
+                let stats = Arc::new(count_corpus(engine)?);
+                Arc::clone(docs.corpus.get_or_init(|| stats))
             }
-        }
-
-        let tokenizer = engine.store.tokenizer();
-        let avgdl = if n == 0 {
-            0.0
-        } else {
-            total_tokens as f64 / n as f64
         };
+
         Ok(Self {
-            n,
-            avgdl,
-            df,
-            tokenizer,
+            stats,
+            tokenizer: engine.store.tokenizer(),
             last_query: std::cell::RefCell::new(None),
         })
     }
@@ -178,10 +170,11 @@ impl Bm25Corpus {
     }
 
     pub(super) fn score(&self, content: &str, query: &str) -> f64 {
-        if self.n == 0 {
+        if self.stats.blocks == 0 {
             return 0.0;
         }
 
+        let avgdl = self.stats.tokens as f64 / self.stats.blocks as f64;
         let query_tokens = self.query_tokens(query);
         // Count only the query terms.
         let mut counts = vec![0u32; query_tokens.len()];
@@ -211,10 +204,10 @@ impl Bm25Corpus {
                     return 0.0;
                 }
 
-                let df = f64::from(*self.df.get(qt.as_str()).unwrap_or(&0));
-                let idf = ((self.n as f64 - df + 0.5) / (df + 0.5) + 1.0).ln();
+                let df = f64::from(*self.stats.block_frequencies.get(qt.as_str()).unwrap_or(&0));
+                let idf = ((self.stats.blocks as f64 - df + 0.5) / (df + 0.5) + 1.0).ln();
                 let numer = f * (BM25_K1 + 1.0);
-                let denom = f + BM25_K1 * (1.0 - BM25_B + BM25_B * dl / self.avgdl);
+                let denom = f + BM25_K1 * (1.0 - BM25_B + BM25_B * dl / avgdl);
                 idf * numer / denom
             })
             .sum()

@@ -214,17 +214,15 @@ pub(crate) fn inspect(path: &Path) -> Result<Inspection, MqdbError> {
 
     let mut committed = storage.page_file.num_pages;
 
-    if version.has_superblocks() {
-        if let Some(sb) = inspect_superblocks(&mut storage.page_file, &mut out) {
-            storage.generation = sb.generation;
-            storage.catalog_root = sb.catalog_root;
-            committed = sb.committed_pages;
-        }
+    if let Some(sb) = inspect_superblocks(&mut storage.page_file, &mut out) {
+        storage.generation = sb.generation;
+        storage.catalog_root = sb.catalog_root;
+        committed = sb.committed_pages;
+    }
 
-        if length % PAGE_SIZE as u64 != 0 {
-            out.warnings
-                .push("the file ends in a partial page".to_string());
-        }
+    if length % PAGE_SIZE as u64 != 0 {
+        out.warnings
+            .push("the file ends in a partial page".to_string());
     }
 
     let mut owners = Owners {
@@ -347,11 +345,7 @@ pub(crate) fn inspect(path: &Path) -> Result<Inspection, MqdbError> {
         }
     }
 
-    let first_data_page = if version.has_superblocks() {
-        PageId::new(Slot::B.page().get() + 1)
-    } else {
-        PageId::new(1)
-    };
+    let first_data_page = PageId::new(Slot::B.page().get() + 1);
     let mut damaged = Vec::new();
 
     for id in (first_data_page.get()..storage.page_file.num_pages).map(PageId::new) {

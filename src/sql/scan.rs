@@ -425,18 +425,19 @@ impl<'a> SqlEngine<'a> {
         sink: &mut dyn FnMut(&Row) -> ControlFlow<()>,
         counts: (&mut u64, &mut u64, &mut u64),
     ) -> Result<(), MqdbError> {
-        let (docs, pruned, emitted) = counts;
+        let (visited, pruned, emitted) = counts;
+        let docs = self.docs();
         let mut builder = BlockRowBuilder::new(Arc::clone(columns));
         let mut row = builder.scratch();
         let mut global_idx: u32 = 0;
         let zone = ZoneFilter::new(zone_filter, "document_id");
 
-        for i in 0..self.store.documents().len() {
-            *docs += 1;
-            let doc_len = self.store.doc_block_len(i) as u32;
+        for i in 0..docs.documents.len() {
+            *visited += 1;
+            let doc_len = docs.block_len(i) as u32;
             // Checked before `doc_view`, so a skipped document is never read.
             if zone_filter.is_some() {
-                let skip = zone.skips(&self.store.documents()[i]);
+                let skip = zone.skips(&docs.documents[i]);
 
                 if count {
                     stats::ZONE_MAP_CHECKED.fetch_add(1, Relaxed);
@@ -450,7 +451,7 @@ impl<'a> SqlEngine<'a> {
                 }
             }
 
-            let view = self.doc_view(i)?;
+            let view = self.doc_view(&docs, i)?;
             let picked = view.candidates(hint)?;
 
             if picked.as_ref().is_some_and(Vec::is_empty) {
@@ -554,18 +555,19 @@ impl<'a> SqlEngine<'a> {
                 self.scan_blocks_counted(&columns, hint, zone_filter, count, sink)?;
             }
             "links" => {
+                let docs = self.docs();
                 let columns = qualified_columns(prefix, LINK_COLUMNS);
                 let mut resolver = LinkResolver::new(self);
                 let mut global_idx: u32 = 0;
                 let zone = ZoneFilter::new(zone_filter, "document_id");
 
-                for (di, doc) in self.store.documents().iter().enumerate() {
+                for (di, doc) in docs.documents.iter().enumerate() {
                     if zone.skips_id(doc) {
-                        global_idx += self.store.doc_block_len(di) as u32;
+                        global_idx += docs.block_len(di) as u32;
                         continue;
                     }
 
-                    let view = self.doc_view(di)?;
+                    let view = self.doc_view(&docs, di)?;
                     let blocks = view.blocks()?;
                     let definitions = definitions(blocks);
 
@@ -609,7 +611,7 @@ impl<'a> SqlEngine<'a> {
                 let columns = qualified_columns(prefix, DOCUMENT_COLUMNS);
                 let zone = ZoneFilter::new(zone_filter, "id");
 
-                for doc in self.store.documents().iter() {
+                for doc in self.docs().documents.iter() {
                     if zone.skips_id(doc) {
                         continue;
                     }

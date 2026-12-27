@@ -375,21 +375,91 @@ fn source(name: &str, title: &str) -> String {
     format!("# {title}\n\nbody of {name}\n")
 }
 
-/// Each file a write-back touches is replaced whole. The statement is not
-/// atomic across files, so they are checked one by one.
+/// Every source file holds the text the store was committed with.
+fn sources_match_the_store(root: &Path) -> Result<(), String> {
+    let mut s = DocumentStore::load(root.join(DB)).map_err(|e| e.to_string())?;
+    s.load_all_blocks().map_err(|e| e.to_string())?;
+    let headings: Vec<_> = s
+        .documents()
+        .iter()
+        .flat_map(|d| &d.blocks)
+        .filter(|b| b.block_type == crate::block::BlockType::Heading)
+        .map(|b| b.content.clone())
+        .collect();
+    ensure(headings.len() == SOURCES.len(), || {
+        format!("headings {headings:?}")
+    })?;
+
+    for (name, title) in SOURCES.iter().zip(&headings) {
+        let text = std::fs::read_to_string(root.join(name)).map_err(|e| e.to_string())?;
+        ensure(text == source(name, title), || {
+            format!("the store has {title:?} but {name} holds {text:?}")
+        })?;
+    }
+
+    Ok(())
+}
+
+fn index_sources(root: &Path) {
+    let mut s = DocumentStore::new();
+
+    for name in SOURCES {
+        std::fs::write(root.join(name), source(name, "Old")).unwrap();
+        s.add_file(root.join(name)).unwrap();
+    }
+
+    s.save(root.join(DB)).unwrap();
+}
+
+fn write_back_transactions(root: &Path, mark: &mut dyn FnMut()) {
+    let mut s = DocumentStore::open(root.join(DB)).unwrap();
+    s.load_all_blocks().unwrap();
+    let update =
+        |to: &str| format!("UPDATE blocks SET content = '{to}' WHERE block_type = 'heading'");
+
+    for sql in ["BEGIN", &update("Dropped"), "ROLLBACK"] {
+        s.execute_sql_mut(sql).unwrap();
+    }
+
+    mark();
+
+    for sql in ["BEGIN", &update("Draft"), &update("New"), "COMMIT"] {
+        s.execute_sql_mut(sql).unwrap();
+    }
+
+    mark();
+}
+
+#[test]
+fn write_back_in_a_transaction() {
+    explore(Workload {
+        setup: index_sources,
+        run: write_back_transactions,
+        check: |root, _, _| sources_match_the_store(root),
+        ..Default::default()
+    });
+}
+
+#[test]
+fn write_back_in_a_transaction_with_a_log() {
+    explore(Workload {
+        setup: |root| {
+            index_sources(root);
+            let s = DocumentStore::open(root.join(DB)).unwrap();
+            s.enable_wal().unwrap();
+        },
+        run: write_back_transactions,
+        check: |root, _, _| sources_match_the_store(root),
+        ..Default::default()
+    });
+}
+
+/// A statement that changes several files applies to all of them and the store, or
+/// to none.
 #[test]
 fn write_back_to_source_files() {
     explore(Workload {
-        setup: |root| {
-            let mut s = DocumentStore::new();
-
-            for name in SOURCES {
-                std::fs::write(root.join(name), source(name, "Old")).unwrap();
-                s.add_file(root.join(name)).unwrap();
-            }
-
-            s.save(root.join(DB)).unwrap();
-        },
+        setup: index_sources,
         run: |root, mark| {
             let mut s = DocumentStore::open(root.join(DB)).unwrap();
             s.load_all_blocks().unwrap();
@@ -402,17 +472,7 @@ fn write_back_to_source_files() {
 
             mark();
         },
-        check: |root, _, _| {
-            for name in SOURCES {
-                let text = std::fs::read_to_string(root.join(name)).map_err(|e| e.to_string())?;
-                ensure(
-                    [source(name, "Old"), source(name, "New")].contains(&text),
-                    || format!("{name} holds neither version: {text:?}"),
-                )?;
-            }
-
-            Ok(())
-        },
+        check: |root, _, _| sources_match_the_store(root),
         ..Default::default()
     });
 }

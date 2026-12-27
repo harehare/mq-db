@@ -6,6 +6,8 @@ use std::path::Path;
 
 use crate::stats;
 
+mod private;
+
 #[cfg(test)]
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) mod trace;
@@ -31,6 +33,31 @@ pub(crate) fn open(options: &OpenOptions, path: &Path) -> io::Result<File> {
     }
 
     Ok(file)
+}
+
+/// Creates `path` for reading and writing, replacing any file there. Only the
+/// current user may open it, whatever its directory allows.
+pub(crate) fn create_private(path: &Path) -> io::Result<File> {
+    if path.try_exists()? {
+        remove_file(path)?;
+    }
+
+    let file = private::create_new(path)?;
+    #[cfg(test)]
+    record(|| Op::Create {
+        path: trace::resolve(path),
+        ino: trace::ino(&file),
+    });
+    Ok(file)
+}
+
+/// Opens a lock file, creating it if needed. Not recorded, as it holds no data.
+pub(crate) fn open_lock_file(path: &Path) -> io::Result<File> {
+    private::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
 }
 
 /// Creates `tmp` with `existing`'s permissions and group before writing data,
@@ -248,6 +275,24 @@ pub(crate) fn remove_file(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_private_file_replaces_one_that_others_may_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        std::fs::write(&path, "stale").unwrap();
+
+        let file = create_private(&path).unwrap();
+        write_all(&file, b"new").unwrap();
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = file.metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
 
     #[test]
     fn rename_replaces_a_file_at_a_long_path() {

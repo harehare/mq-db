@@ -39,8 +39,8 @@ fn document_changes_are_refused_during_another_sessions_transaction(
     };
     run(&store, "BEGIN");
     let before = (
-        store.documents.clone(),
-        store.content_hashes.clone(),
+        store.docs.documents.clone(),
+        store.docs.content_hashes.clone(),
         store.next_doc_id,
         pages(&store),
     );
@@ -92,8 +92,8 @@ fn document_changes_are_refused_during_another_sessions_transaction(
         let result = change(&mut store);
         assert!(matches!(result, Err(MqdbError::Busy)), "{name}: {result:?}");
         let now = (
-            store.documents.clone(),
-            store.content_hashes.clone(),
+            store.docs.documents.clone(),
+            store.docs.content_hashes.clone(),
             store.next_doc_id,
             pages(&store),
         );

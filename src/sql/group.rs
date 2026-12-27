@@ -58,7 +58,7 @@ impl DocumentStore {
         let alive = Arc::new(());
         let mut changes = vec![first, second];
 
-        if self.begin_table_transaction(session, Some(&alive)).is_err() {
+        if self.begin_transaction(session, Some(&alive)).is_err() {
             changes.extend(std::iter::from_fn(next));
             return changes.iter().map(|c| self.run_alone(c)).collect();
         }

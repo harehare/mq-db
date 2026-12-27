@@ -151,6 +151,23 @@ impl LazySource {
         ))
     }
 
+    /// `doc`, loaded on demand, and whether it was already cached.
+    pub(super) fn view<'a>(
+        &'a self,
+        doc: &'a Document,
+        tokenizer: TokenizerKind,
+    ) -> (DocView<'a>, bool) {
+        let (data, cached) = self.entry(doc.id);
+        let view = DocView::Lazy {
+            doc,
+            data,
+            source: self,
+            tokenizer,
+        };
+
+        (view, cached)
+    }
+
     /// The document's cache entry, and whether it was already cached.
     fn entry(&self, id: DocumentId) -> (Arc<LoadedDoc>, bool) {
         let mut cache = self.cache.lock().unwrap();
@@ -235,7 +252,7 @@ impl DocumentStore {
 
     /// Whether documents are still loaded on demand.
     pub(crate) fn is_lazy(&self) -> bool {
-        self.lazy.is_some()
+        self.docs.lazy.is_some()
     }
 
     /// Whether every document is in memory, as changes need. See
@@ -247,7 +264,7 @@ impl DocumentStore {
     /// Bounds how many lazily loaded documents stay in memory. Ignored by
     /// stores that are not lazy. Defaults to unbounded.
     pub fn set_doc_cache_capacity(&self, capacity: usize) {
-        if let Some(lazy) = &self.lazy {
+        if let Some(lazy) = &self.docs.lazy {
             let mut cache = lazy.cache.lock().unwrap();
 
             cache.capacity = capacity.max(1);
@@ -263,28 +280,29 @@ impl DocumentStore {
     /// Reads every lazily loaded document into memory and ends lazy mode.
     pub fn make_resident(&mut self) -> Result<(), MqdbError> {
         // Keep the source until all loads succeed.
-        let Some(lazy) = self.lazy.as_ref() else {
+        let Some(lazy) = self.docs.lazy.clone() else {
             return Ok(());
         };
 
-        for i in 0..self.documents.len() {
-            let doc = &self.documents[i];
+        for i in 0..self.docs.documents.len() {
+            let doc = &self.docs.documents[i];
 
             if doc.blocks.is_empty() && doc.block_count > 0 {
                 let (blocks, index) = lazy.take(doc, self.tokenizer)?;
-                self.doc_indexes[i] = Some(Arc::new(index));
-                Arc::make_mut(&mut self.documents[i]).blocks = blocks;
+                self.docs.indexes[i] = Some(Arc::new(index));
+                Arc::make_mut(&mut self.docs.documents[i]).blocks = blocks;
             }
         }
 
-        self.lazy = None;
+        self.docs.lazy = None;
         Ok(())
     }
 
     /// Documents currently held by the lazy cache.
     #[cfg(test)]
     pub(crate) fn lazy_loaded_count(&self) -> usize {
-        self.lazy
+        self.docs
+            .lazy
             .as_ref()
             .map_or(0, |l| l.cache.lock().unwrap().entries.len())
     }
@@ -292,43 +310,9 @@ impl DocumentStore {
     /// Documents read from disk so far.
     #[cfg(test)]
     pub(crate) fn lazy_load_total(&self) -> usize {
-        self.lazy
-            .as_ref()
-            .map_or(0, |l| l.cache.lock().unwrap().loads)
-    }
-
-    /// Whether document `i` has no blocks in memory and must be read on demand.
-    pub(crate) fn is_lazy_doc(&self, i: usize) -> bool {
-        self.lazy.is_some() && {
-            let d = &self.documents[i];
-            d.blocks.is_empty() && d.block_count > 0
-        }
-    }
-
-    /// Block count of document `i` without loading it.
-    pub(crate) fn doc_block_len(&self, i: usize) -> usize {
-        if self.is_lazy_doc(i) {
-            self.documents[i].block_count as usize
-        } else {
-            self.documents[i].blocks.len()
-        }
-    }
-
-    /// A view of the lazily loaded document `i`, and whether it was already cached.
-    pub(crate) fn lazy_doc_view(&self, i: usize) -> Result<(DocView<'_>, bool), MqdbError> {
-        let source = self
+        self.docs
             .lazy
             .as_ref()
-            .ok_or_else(|| MqdbError::Storage("store is not lazy".into()))?;
-        let doc = &self.documents[i];
-        let (data, cached) = source.entry(doc.id);
-        let view = DocView::Lazy {
-            doc,
-            data,
-            source,
-            tokenizer: self.tokenizer,
-        };
-
-        Ok((view, cached))
+            .map_or(0, |l| l.cache.lock().unwrap().loads)
     }
 }

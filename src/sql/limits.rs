@@ -93,7 +93,7 @@ pub(crate) fn check() -> Result<(), MqdbError> {
 
 /// Call right before applying a change: the last chance to abort it. After this
 /// the statement runs to the end, so it is never half applied.
-pub(super) fn commit_point() -> Result<(), MqdbError> {
+pub(crate) fn commit_point() -> Result<(), MqdbError> {
     check()?;
     set_committed();
     Ok(())

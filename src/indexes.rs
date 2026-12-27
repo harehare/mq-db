@@ -846,6 +846,31 @@ impl IndexHint {
     }
 }
 
+/// Term counts over all blocks of a set of documents, as BM25 needs them.
+#[derive(Debug, Default)]
+pub(crate) struct CorpusStats {
+    pub blocks: u64,
+    pub tokens: u64,
+    /// In how many blocks each term occurs.
+    pub block_frequencies: FxHashMap<String, u32>,
+}
+
+impl CorpusStats {
+    pub fn add(&mut self, terms: &TermIndex) {
+        self.blocks += u64::from(terms.block_count);
+        self.tokens += terms.total_token_count;
+
+        for (term, count) in terms.document_frequencies() {
+            // `entry()` would allocate the key on every call.
+            if let Some(slot) = self.block_frequencies.get_mut(term) {
+                *slot += count;
+            } else {
+                self.block_frequencies.insert(term.to_string(), count);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

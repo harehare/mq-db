@@ -19,12 +19,14 @@ use super::value::Value;
 use crate::block::DocumentId;
 use crate::block::{Block, BlockType};
 use crate::indexes::IndexHint;
+use crate::source_changes::SourceChanges;
 use crate::{DocumentStore, MqdbError};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sqlparser::ast::{
     AssignmentTarget, Expr, FromTable, Insert, SetExpr, Statement, TableFactor, TableObject,
     TableWithJoins, Values,
 };
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -495,68 +497,48 @@ fn apply_action(lines: &mut Vec<String>, action: &Action) -> Result<(), MqdbErro
 /// One document's new source text, computed and checked but not yet written.
 struct Patch {
     doc_id: DocumentId,
-    path: std::path::PathBuf,
+    path: PathBuf,
+    target: PathBuf,
     original: String,
     patched: String,
 }
 
-/// Writes every patch, then re-parses the documents. All or nothing: files
-/// already replaced are restored if a later write fails. Two documents
-/// resolving to one file are refused.
-fn commit_patches(store: &mut DocumentStore, patches: &[Patch]) -> Result<(), MqdbError> {
-    let mut seen = FxHashSet::default();
+fn commit_patches(store: &mut DocumentStore, patches: Vec<Patch>) -> Result<(), MqdbError> {
+    let mut changes = SourceChanges::default();
 
-    for p in patches {
-        store.writable_path(&p.path, false)?;
-        let target = std::fs::canonicalize(&p.path)?;
+    for p in &patches {
+        store.writable_path(&p.target, false)?;
 
-        if !seen.insert(target.clone()) {
+        if !changes.add(p.path.clone(), p.target.clone(), &p.original, &p.patched) {
             return Err(MqdbError::SqlExec(format!(
                 "several documents in this statement share the source file {}; edit them in separate statements",
-                target.display()
+                p.target.display()
             )));
         }
     }
 
     store.check_not_busy(store.write_session)?;
-    // The last chance to abort: files are written from here on.
-    limits::commit_point()?;
-    let restore = |patches: &[Patch]| -> Vec<String> {
-        patches
-            .iter()
-            .filter_map(|p| {
-                source_file::write_atomic(&p.path, &p.original)
-                    .err()
-                    .map(|e| e.to_string())
-            })
-            .collect()
-    };
-    let with_failures = |e: MqdbError, failed: Vec<String>| {
-        if failed.is_empty() {
-            e
-        } else {
-            MqdbError::SqlExec(format!("{e}; could not restore: {}", failed.join("; ")))
-        }
-    };
-    for (written, patch) in patches.iter().enumerate() {
-        if let Err(e) = source_file::write_atomic(&patch.path, &patch.patched) {
-            // The failing file may already have been replaced (e.g. the
-            // directory sync after the rename failed), so restore it too.
-            let failed = restore(&patches[..=written]);
-            return Err(with_failures(e, failed));
-        }
-    }
-
     let items: Vec<_> = patches
-        .iter()
-        .map(|p| (p.doc_id, p.patched.clone(), Some(p.path.clone())))
+        .into_iter()
+        .map(|p| (p.doc_id, p.patched, Some(p.path)))
         .collect();
-    if let Err(e) = store.replace_documents(&items) {
-        let failed = restore(patches);
-        return Err(with_failures(e, failed));
+
+    if store.in_transaction_of(store.write_session) {
+        limits::commit_point()?;
+    } else {
+        changes.prepare(store)?;
     }
 
-    Ok(())
+    store.replace_documents_and_files(&items, changes)
+}
+
+fn read_source(store: &DocumentStore, path: &Path) -> Result<(PathBuf, String), MqdbError> {
+    let target = std::fs::canonicalize(path)?;
+    let text = match store.deferred_source(&target) {
+        Some(text) => text,
+        None => std::fs::read_to_string(&target)?,
+    };
+    Ok((target, text))
 }
 
 /// Patches each affected source file from its current content and re-parses it.
@@ -576,7 +558,7 @@ fn apply_matched_edits(
 
     for (doc_id, doc_edits) in by_doc {
         limits::check()?;
-        let (path, original, mut actions) = {
+        let (path, target, original, mut actions) = {
             let doc = store
                 .get_document(doc_id)
                 .ok_or_else(|| MqdbError::SqlExec(format!("no such document: {doc_id}")))?;
@@ -586,7 +568,7 @@ fn apply_matched_edits(
                 )
             })?;
 
-            let original = std::fs::read_to_string(&path)?;
+            let (target, original) = read_source(store, &path)?;
             source_file::ensure_fresh(doc, &original)?;
 
             let matched: FxHashSet<u32> = doc_edits.iter().map(|e| e.pre).collect();
@@ -601,7 +583,7 @@ fn apply_matched_edits(
                 actions.push(plan_edit(&doc.blocks, block, edit, &matched, &original)?);
             }
 
-            (path, original, actions)
+            (path, target, original, actions)
         };
 
         let mut source = source_file::SourceLines::parse(&original)?;
@@ -616,13 +598,14 @@ fn apply_matched_edits(
         patches.push(Patch {
             doc_id,
             path,
+            target,
             original,
             patched: source.join(),
         });
     }
 
-    // Everything is planned and checked; only now touch any file.
-    commit_patches(store, &patches)?;
+    // Everything is planned and checked; only now change anything.
+    commit_patches(store, patches)?;
     Ok(affected)
 }
 
@@ -855,7 +838,7 @@ fn apply_new_blocks(
 
     for (doc_id, doc_specs) in by_doc {
         limits::check()?;
-        let (path, original, mut insertions) = {
+        let (path, target, original, mut insertions) = {
             let doc = store
                 .get_document(doc_id)
                 .ok_or_else(|| MqdbError::SqlExec(format!("no such document: {doc_id}")))?;
@@ -865,7 +848,7 @@ fn apply_new_blocks(
                 )
             })?;
 
-            let original = std::fs::read_to_string(&path)?;
+            let (target, original) = read_source(store, &path)?;
             source_file::ensure_fresh(doc, &original)?;
 
             let mut insertions = Vec::with_capacity(doc_specs.len());
@@ -931,7 +914,7 @@ fn apply_new_blocks(
                 });
             }
 
-            (path, original, insertions)
+            (path, target, original, insertions)
         };
 
         let mut source = source_file::SourceLines::parse(&original)?;
@@ -988,13 +971,14 @@ fn apply_new_blocks(
         patches.push(Patch {
             doc_id,
             path,
+            target,
             original,
             patched: source.join(),
         });
     }
 
-    // Everything is planned and checked; only now touch any file.
-    commit_patches(store, &patches)?;
+    // Everything is planned and checked; only now change anything.
+    commit_patches(store, patches)?;
     Ok(inserted)
 }
 
@@ -1140,23 +1124,12 @@ impl DocumentStore {
                 }
             }
             Statement::Rollback { savepoint, .. } => {
-                let unrevertable = match savepoint {
+                match savepoint {
                     Some(name) => self.roll_back_to(self.write_session, &name.value)?,
                     None => self.rollback_transaction(self.write_session)?,
-                };
-
-                if unrevertable.is_empty() {
-                    Ok(ok_result())
-                } else {
-                    Ok(QueryOutput {
-                        columns: vec!["result".to_string()],
-                        rows: vec![vec![Value::str(format!(
-                            "rolled back (note: {} source file(s) were already modified by write-back and cannot be reverted: {})",
-                            unrevertable.len(),
-                            unrevertable.join(", ")
-                        ))]],
-                    })
                 }
+
+                Ok(ok_result())
             }
             _ => SqlEngine::with_session(self, self.write_session)?.execute_parsed(parsed),
         }
