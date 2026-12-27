@@ -274,7 +274,7 @@ impl<'a> SqlEngine<'a> {
         Ok(())
     }
 
-    /// How a custom table is read by a `UNIQUE` key, if `filter` allows it.
+    /// How a custom table is read by a `UNIQUE` key or an index, if `filter` allows it.
     fn describe_key_lookup(&self, table: &str, columns: &Columns, filter: &Expr) -> Option<String> {
         let catalog = self.catalog();
         let state = catalog.tables.get(table)?;

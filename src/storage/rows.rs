@@ -3,6 +3,7 @@
 use std::ops::Index;
 use std::sync::{Arc, OnceLock};
 
+use super::catalog::TableIndex;
 use super::codec::Cell;
 use super::key_index::{KeyGroups, KeyIndex};
 use crate::sql::Value;
@@ -16,8 +17,11 @@ const CHUNK_ROWS: usize = 1024;
 pub(crate) struct Rows {
     /// All but the last hold [`CHUNK_ROWS`] rows, and none is empty.
     chunks: Vec<Arc<Vec<Arc<Vec<Cell>>>>>,
-    /// Built on first use, then kept up to date by every change.
+    /// Finds rows by their `UNIQUE` keys. Built on first use, then kept up to date
+    /// by every change.
     keys: OnceLock<Arc<KeyIndex>>,
+    /// The same for the indexes of the table.
+    indexes: OnceLock<Arc<KeyIndex>>,
 }
 
 impl Rows {
@@ -25,6 +29,14 @@ impl Rows {
         self.chunks
             .last()
             .map_or(0, |last| (self.chunks.len() - 1) * CHUNK_ROWS + last.len())
+    }
+
+    /// Both indexes, as far as they are built.
+    fn built(&mut self) -> impl Iterator<Item = &mut KeyIndex> {
+        [self.keys.get_mut(), self.indexes.get_mut()]
+            .into_iter()
+            .flatten()
+            .map(Arc::make_mut)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -35,8 +47,8 @@ impl Rows {
         let row = row.into();
         let at = self.len();
 
-        if let Some(keys) = self.keys.get_mut() {
-            Arc::make_mut(keys).add(at, &row);
+        for index in self.built() {
+            index.add(at, &row);
         }
 
         match self.chunks.last_mut() {
@@ -47,9 +59,10 @@ impl Rows {
 
     /// Replaces the row at `at`.
     pub fn set(&mut self, at: usize, row: Vec<Cell>) {
-        if let Some(keys) = self.keys.get_mut() {
-            let old = &self.chunks[at / CHUNK_ROWS][at % CHUNK_ROWS];
-            Arc::make_mut(keys).replace(at, old, &row);
+        let old = Arc::clone(&self[at]);
+
+        for index in self.built() {
+            index.replace(at, &old, &row);
         }
 
         Arc::make_mut(&mut self.chunks[at / CHUNK_ROWS])[at % CHUNK_ROWS] = Arc::new(row);
@@ -62,7 +75,7 @@ impl Rows {
         };
         let mut left = Self {
             chunks: self.chunks[..first / CHUNK_ROWS].to_vec(),
-            keys: OnceLock::new(),
+            ..Self::default()
         };
         let mut gone_rows = gone.iter().peekable();
 
@@ -72,18 +85,51 @@ impl Rows {
             }
         }
 
-        if let Some(mut keys) = self.keys.take() {
-            Arc::make_mut(&mut keys).remove(gone);
-            left.keys = OnceLock::from(keys);
+        for index in self.built() {
+            index.remove(gone);
         }
+
+        left.keys = std::mem::take(&mut self.keys);
+        left.indexes = std::mem::take(&mut self.indexes);
 
         *self = left;
     }
 
     /// `groups` must be the same in every call for the same table.
     fn keys(&self, groups: &KeyGroups) -> &KeyIndex {
-        self.keys
-            .get_or_init(|| Arc::new(KeyIndex::build(groups, self.iter())))
+        self.keys.get_or_init(|| {
+            let groups: Vec<&[usize]> = groups.iter().map(Vec::as_slice).collect();
+            Arc::new(KeyIndex::build(&groups, self.iter()))
+        })
+    }
+
+    /// `indexes` must be the same in every call for the same table, unless
+    /// [`forget_indexes`](Self::forget_indexes) comes between.
+    fn indexes(&self, indexes: &[TableIndex]) -> &KeyIndex {
+        self.indexes.get_or_init(|| {
+            let groups: Vec<&[usize]> = indexes.iter().map(|i| i.columns.as_slice()).collect();
+            Arc::new(KeyIndex::build(&groups, self.iter()))
+        })
+    }
+
+    /// To be called when the table gets or loses an index.
+    pub fn forget_indexes(&mut self) {
+        self.indexes = OnceLock::new();
+    }
+
+    /// Like [`candidates`](Self::candidates), by `indexes[at]`.
+    pub fn indexed(
+        &self,
+        indexes: &[TableIndex],
+        at: usize,
+        values: &[Value],
+    ) -> impl Iterator<Item = usize> + '_ {
+        self.indexes(indexes).like_values(at, values)
+    }
+
+    /// How many rows [`indexed`](Self::indexed) gives.
+    pub fn count_indexed(&self, indexes: &[TableIndex], at: usize, values: &[Value]) -> usize {
+        self.indexes(indexes).count(at, values)
     }
 
     /// Positions of the rows with the same cells as `row` in the key `groups[group]`.
@@ -235,6 +281,71 @@ mod tests {
         assert_eq!(rows.holders(&groups, 0, &row(3)).count(), 1);
         rows.extend((10..20_000).map(row));
         assert!((0..20_000).all(|i| rows.holders(&groups, 0, &row(i)).eq([i])));
+    }
+
+    /// Most rows have one of a few keys, which then fill many leaves.
+    #[test]
+    fn an_index_follows_changes_to_repeated_keys() {
+        let indexes = [TableIndex {
+            name: "i".into(),
+            columns: vec![0],
+        }];
+        let cells = |key: usize| vec![(key != 9).then(|| key.to_string())];
+        let find = |rows: &Rows, key: usize| -> Vec<usize> {
+            let value = [Value::str(key.to_string())];
+            let found: Vec<_> = rows.indexed(&indexes, 0, &value).collect();
+            assert_eq!(rows.count_indexed(&indexes, 0, &value), found.len());
+            found
+        };
+        let mut model: Vec<usize> = (0..10_000).map(|i| [0, 0, 0, 1, 2][i % 5]).collect();
+        let mut rows: Rows = model.iter().map(|k| cells(*k)).collect();
+        let old = rows.clone();
+        assert_eq!(find(&rows, 0).len(), 6000);
+        find(&old, 0);
+        let mut seed = 5usize;
+
+        for step in 0..12_000 {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345) & 0x7fff_ffff;
+            let (at, key) = ((seed >> 8) % model.len(), [0, 1, 2, 9][(seed >> 4) % 4]);
+
+            match step % 4 {
+                0 => {
+                    model.push(key);
+                    rows.push(cells(key));
+                }
+                _ if step % 3000 == 1 => {
+                    let gone: Vec<usize> = (at..model.len()).step_by(3).collect();
+                    for &g in gone.iter().rev() {
+                        model.remove(g);
+                    }
+
+                    rows.remove(&gone);
+                }
+                _ => {
+                    model[at] = key;
+                    rows.set(at, cells(key));
+                }
+            }
+        }
+
+        // Empties whole leaves, then fills them again.
+        for key in [1, 2] {
+            for (at, held) in model.iter_mut().enumerate() {
+                *held = key;
+                rows.set(at, cells(key));
+            }
+
+            for key in 0..4 {
+                let expected: Vec<_> = (0..model.len()).filter(|&i| model[i] == key).collect();
+                assert_eq!(find(&rows, key), expected);
+            }
+        }
+
+        assert_eq!(find(&old, 0).len(), 6000);
+        rows.remove(&(0..model.len()).collect::<Vec<_>>());
+        assert!(find(&rows, 2).is_empty());
+        rows.push(cells(2));
+        assert_eq!(find(&rows, 2), [0]);
     }
 
     #[test]

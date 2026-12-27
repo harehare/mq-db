@@ -416,6 +416,7 @@ impl<'a> SqlEngine<'a> {
                     unique: vec![],
                     types,
                     defaults: vec![],
+                    indexes: vec![],
                 }),
             );
             self.store_change(next)?;
@@ -468,6 +469,7 @@ impl<'a> SqlEngine<'a> {
                 unique,
                 types,
                 defaults,
+                indexes: vec![],
             }),
         );
         self.store_change(next)?;

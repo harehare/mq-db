@@ -129,8 +129,12 @@ fn arb_custom_table(name: String) -> impl Strategy<Value = CustomTableEntry> {
                     ),
                 ],
                 prop::collection::vec((0..width, arb_text()), 0..=width),
+                prop::collection::vec(
+                    (arb_text(), prop::collection::vec(0..width, 1..=width)),
+                    0..3,
+                ),
             )
-                .prop_map(move |(not_null, unique, types, defaults)| {
+                .prop_map(move |(not_null, unique, types, defaults, indexes)| {
                     CustomTableEntry {
                         name: name.clone(),
                         columns: columns.clone(),
@@ -141,6 +145,13 @@ fn arb_custom_table(name: String) -> impl Strategy<Value = CustomTableEntry> {
                         unique,
                         types,
                         defaults,
+                        indexes: indexes
+                            .into_iter()
+                            .map(|(name, columns)| crate::storage::catalog::TableIndex {
+                                name,
+                                columns,
+                            })
+                            .collect(),
                     }
                 })
         })

@@ -39,7 +39,7 @@
 //!
 //! Sections follow in this order. A reader treats a section whose bytes are
 //! missing as empty, so a file written before a section existed still opens;
-//! that is why new sections may only be appended. The last four are written
+//! that is why new sections may only be appended. The last five are written
 //! only when they have content, so other stores stay byte-identical.
 //!
 //! ```text
@@ -58,6 +58,8 @@
 //!                     count u16 | count x u8: 0 text, 1 integer, 2 real)
 //! defaults:       count u32 | count x (table name: len u16 | utf-8,
 //!                     count u16 | count x (column u16, sql: len u16 | utf-8))
+//! table indexes:  count u32 | count x (table name: len u16 | utf-8,
+//!                     count u16 | count x (name: len u16 | utf-8, columns))
 //! ```
 //!
 //! A page link of 0 means "none": page 0 is the file header, so no chain starts there.
@@ -106,6 +108,15 @@ pub struct CustomTableEntry {
     pub types: Vec<ColumnType>,
     /// `DEFAULT` expressions as SQL text, with the position of their column.
     pub defaults: Vec<(usize, String)>,
+    pub indexes: Vec<TableIndex>,
+}
+
+/// An index on columns of a custom table. Only its definition is stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableIndex {
+    pub name: String,
+    /// By position, at least one.
+    pub columns: Vec<usize>,
 }
 
 /// How the cells of a custom table column are read.
@@ -201,6 +212,12 @@ fn check_catalog_encodable(catalog: &CatalogRef) -> Result<(), MqdbError> {
 
         for (_, sql) in &table.defaults {
             text("column default", sql)?;
+        }
+
+        count("indexes", table.indexes.len())?;
+
+        for index in &table.indexes {
+            text("index name", &index.name)?;
         }
     }
 
@@ -353,7 +370,12 @@ fn serialize_tail(out: &mut Vec<u8>, catalog: &CatalogRef) {
         .iter()
         .filter(|t| !t.defaults.is_empty())
         .collect();
-    let has_types = !typed.is_empty() || !defaulted.is_empty();
+    let indexed: Vec<&CustomTableEntry> = custom_tables
+        .iter()
+        .filter(|t| !t.indexes.is_empty())
+        .collect();
+    let has_defaults = !defaulted.is_empty() || !indexed.is_empty();
+    let has_types = !typed.is_empty() || has_defaults;
     let has_constraints = !constrained.is_empty() || has_types;
 
     if !vector_indexes.is_empty() || has_constraints {
@@ -400,7 +422,7 @@ fn serialize_tail(out: &mut Vec<u8>, catalog: &CatalogRef) {
         }
     }
 
-    if !defaulted.is_empty() {
+    if has_defaults {
         out.put_len_u32(defaulted.len(), "table with defaults count");
 
         for ct in defaulted {
@@ -410,6 +432,20 @@ fn serialize_tail(out: &mut Vec<u8>, catalog: &CatalogRef) {
             for (column, sql) in &ct.defaults {
                 out.put_len_u16(*column, "default column");
                 out.put_str_u16(sql, "default length");
+            }
+        }
+    }
+
+    if !indexed.is_empty() {
+        out.put_len_u32(indexed.len(), "indexed table count");
+
+        for ct in indexed {
+            out.put_str_u16(&ct.name, "table name length");
+            out.put_len_u16(ct.indexes.len(), "index count");
+
+            for index in &ct.indexes {
+                out.put_str_u16(&index.name, "index name length");
+                encode_columns(out, &index.columns);
             }
         }
     }
@@ -769,6 +805,7 @@ pub fn read_catalog_segments(
                 unique: vec![],
                 types: vec![],
                 defaults: vec![],
+                indexes: vec![],
             });
         }
 
@@ -905,6 +942,29 @@ pub fn read_catalog_segments(
                 }
 
                 table.defaults.push((column, decoder.read_str_u16()?));
+            }
+        }
+    }
+
+    if decoder.remaining() >= 4 {
+        let count = decoder.read_u32()?;
+
+        for _ in 0..count {
+            let name = decoder.read_str_u16()?;
+            let table = custom_tables
+                .iter_mut()
+                .find(|t| t.name == name)
+                .ok_or_else(|| invalid_data("indexes name an unknown table"))?;
+
+            for _ in 0..decoder.read_u16()? {
+                let name = decoder.read_str_u16()?;
+                let columns = decode_columns(&mut decoder, table.columns.len())?;
+
+                if columns.is_empty() {
+                    return Err(invalid_data("an index has no columns"));
+                }
+
+                table.indexes.push(TableIndex { name, columns });
             }
         }
     }
@@ -1368,6 +1428,7 @@ mod golden {
                 unique: vec![vec![0, 1]],
                 types: vec![],
                 defaults: vec![],
+                indexes: vec![],
             }],
             content_hashes: vec![(DocumentId::new(1), 0x0102_0304_0506_0708)],
             views: vec![ViewEntry {

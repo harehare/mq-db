@@ -1,4 +1,4 @@
-//! Finding the rows of a custom table by a `UNIQUE` key instead of a scan.
+//! Finding the rows of a custom table by a `UNIQUE` key or an index instead of a scan.
 
 use super::column::Column;
 use super::compiled::{column_index, eval_const};
@@ -49,21 +49,61 @@ fn fixed_column(conjunct: &Expr, columns: &[Column]) -> Option<(usize, Vec<Value
     }
 }
 
-/// A `UNIQUE` key of which a `WHERE` allows only some values.
+/// Every way to pick one value for each of `columns`; `None` if one of them is not
+/// `fixed`, or there are more than `most`.
+fn allowed_keys(
+    columns: &[usize],
+    fixed: &[(usize, Vec<Value>)],
+    most: usize,
+) -> Option<Vec<Vec<Value>>> {
+    let mut keys: Vec<Vec<Value>> = vec![Vec::new()];
+
+    for column in columns {
+        // Any conjunct will do for a column, as the rows found are checked again.
+        let (_, allowed) = fixed.iter().find(|(c, _)| c == column)?;
+
+        if keys.len().checked_mul(allowed.len())? > most {
+            return None;
+        }
+
+        keys = keys
+            .iter()
+            .flat_map(|key| {
+                allowed.iter().map(|v| {
+                    let mut key = key.clone();
+                    key.push(v.clone());
+                    key
+                })
+            })
+            .collect();
+    }
+
+    Some(keys)
+}
+
+#[derive(Clone, Copy)]
+enum By {
+    /// Position in [`CustomTableState::unique`].
+    Unique(usize),
+    /// Position in [`CustomTableState::indexes`].
+    Index(usize),
+}
+
+/// A `UNIQUE` key or an index, of whose columns a `WHERE` allows only some values.
 pub(super) struct KeyLookup {
-    group: usize,
+    by: By,
     keys: Vec<Vec<Value>>,
 }
 
 impl KeyLookup {
     /// The most selective lookup for `filter`; `None` if it fixes no whole key, or
-    /// allows so many that a scan is as good.
+    /// allows so many rows that a scan is as good.
     pub(super) fn plan(
         state: &CustomTableState,
         columns: &[Column],
         filter: Option<&Expr>,
     ) -> Option<Self> {
-        if state.unique.is_empty() {
+        if state.unique.is_empty() && state.indexes.is_empty() {
             return None;
         }
 
@@ -71,60 +111,73 @@ impl KeyLookup {
             .into_iter()
             .filter_map(|c| fixed_column(c, columns))
             .collect();
-        // Any conjunct will do for a column, as the rows found are checked again.
-        let values = |column: &usize| fixed.iter().find(|(c, _)| c == column).map(|(_, v)| v);
-        let (count, group) = state
-            .unique
-            .iter()
-            .enumerate()
-            .filter_map(|(at, group)| {
-                let count = group
-                    .iter()
-                    .try_fold(1usize, |n, c| n.checked_mul(values(c)?.len()))?;
-                Some((count, at))
-            })
-            .min()?;
 
-        if count > 1 && count > state.rows.len() / 4 {
+        if fixed.is_empty() {
             return None;
         }
 
-        let mut keys: Vec<Vec<Value>> = vec![Vec::new()];
+        let len = state.rows.len();
+        let most = (len / 4).max(1);
+        // Each key has one row at most.
+        let unique = state.unique.iter().enumerate().filter_map(|(at, group)| {
+            let keys = allowed_keys(group, &fixed, most)?;
+            Some((keys.len(), By::Unique(at), keys))
+        });
 
-        for allowed in state.unique[group].iter().filter_map(values) {
-            keys = keys
-                .iter()
-                .flat_map(|key| {
-                    allowed.iter().map(|v| {
-                        let mut key = key.clone();
-                        key.push(v.clone());
-                        key
-                    })
-                })
-                .collect();
+        if let Some((_, by, keys)) = unique.min_by_key(|(rows, ..)| *rows) {
+            return Some(Self { by, keys });
         }
 
-        Some(Self { group, keys })
+        state
+            .indexes
+            .iter()
+            .enumerate()
+            .filter_map(|(at, index)| {
+                let keys = allowed_keys(&index.columns, &fixed, most)?;
+                let rows: usize = keys
+                    .iter()
+                    .map(|key| state.rows.count_indexed(&state.indexes, at, key))
+                    .sum();
+                Some((rows, By::Index(at), keys))
+            })
+            .min_by_key(|(rows, ..)| *rows)
+            .filter(|(rows, ..)| *rows <= len / 2)
+            .map(|(_, by, keys)| Self { by, keys })
     }
 
     /// Positions, in order, of every row that can match.
     pub(super) fn positions(&self, state: &CustomTableState) -> Vec<usize> {
-        let mut found: Vec<usize> = self
-            .keys
-            .iter()
-            .flat_map(|key| state.rows.candidates(&state.unique, self.group, key))
-            .collect();
+        let mut found: Vec<usize> = Vec::new();
+
+        for key in &self.keys {
+            match self.by {
+                By::Unique(at) => found.extend(state.rows.candidates(&state.unique, at, key)),
+                By::Index(at) => found.extend(state.rows.indexed(&state.indexes, at, key)),
+            }
+        }
+
         found.sort_unstable();
         found.dedup();
         found
     }
 
-    /// The key columns, for `EXPLAIN`.
+    /// The columns used, for `EXPLAIN`.
     pub(super) fn describe(&self, state: &CustomTableState) -> String {
-        let names: Vec<&str> = state.unique[self.group]
-            .iter()
-            .map(|&c| state.columns[c].as_str())
-            .collect();
-        format!("unique key lookup ({})", names.join(", "))
+        match self.by {
+            By::Unique(at) => {
+                format!(
+                    "unique key lookup ({})",
+                    state.column_names(&state.unique[at])
+                )
+            }
+            By::Index(at) => {
+                let index = &state.indexes[at];
+                format!(
+                    "index lookup {} ({})",
+                    index.name,
+                    state.column_names(&index.columns)
+                )
+            }
+        }
     }
 }

@@ -16,9 +16,10 @@
 | `CREATE VIEW name AS SELECT …` | Create a live (non-materialized) [view](#views) |
 | `CREATE OR REPLACE VIEW name AS …` | Overwrite an existing view's definition |
 | `DROP VIEW name` | Drop a view |
+| `CREATE INDEX [name] ON t (col, …)` | [Index columns](#indexes) of a custom table |
 | `CREATE INDEX [name] ON t USING hnsw (col)` | Build a [vector index](vector-search.md#hnsw-index) on a column of JSON-array vectors |
-| `DROP INDEX name` | Drop a vector index |
-| `SHOW INDEXES` | List vector indexes and whether each is current |
+| `DROP INDEX name` | Drop an index |
+| `SHOW INDEXES` | List indexes and whether each is current |
 | `ATTACH DATABASE 'path' AS alias` | Mount another `.mq-db` store as `alias.<table>` |
 | `DETACH alias` | Unmount a previously attached store |
 
@@ -53,6 +54,16 @@ ALTER TABLE tasks ADD COLUMN priority INTEGER NOT NULL DEFAULT 0, ADD COLUMN not
 ```
 
 The columns go last, and earlier rows get the default, or `NULL` without one. `NOT NULL` needs a default if the table has rows. `ADD COLUMN IF NOT EXISTS` skips a column that is there. All rows are written again, so it takes longer on a large table; vector indexes are kept. `UNIQUE` and `PRIMARY KEY` cannot be added, and no other form of `ALTER TABLE` is supported.
+
+### Indexes
+
+```sql
+CREATE INDEX tasks_state ON tasks (state)
+```
+
+`SELECT`, `UPDATE` and `DELETE` then find the rows for `state = 'open'` or `state IN ('open', 'late')` without reading the whole table. An index on several columns is used when `WHERE` sets all of them. It does not help with `<`, `BETWEEN`, `LIKE` or `ORDER BY`, and is left aside when more than half of the rows match. `EXPLAIN` shows whether it is used, as `index lookup tasks_state (state)`.
+
+Without a name it is called `<table>_<columns>_idx`; vector indexes share the names. `CREATE UNIQUE INDEX` is not supported: declare `UNIQUE` in `CREATE TABLE`, which is an index as well. Only the definition is stored. The index is built in memory the first time it is needed after a start, takes 16 bytes or more per row, and is kept up to date by every change. Writing to a store with an earlier version drops it.
 
 ## Conflicts and `RETURNING`
 

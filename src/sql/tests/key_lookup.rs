@@ -1,6 +1,6 @@
 use super::*;
 
-/// `keyed`, and `plain` with the same rows but no key to look them up by.
+/// `keyed` and `indexed`, and `plain` with the same rows but nothing to look them up by.
 fn store() -> DocumentStore {
     let store = DocumentStore::new();
     let engine = SqlEngine::new(&store).unwrap();
@@ -8,7 +8,11 @@ fn store() -> DocumentStore {
                ('9007199254740993','f',2), ('9007199254740992','g',2), ('1e3','h',2), \
                ('true','i',3), ('','j',3), ('NULL','k',3), ('x','l',3), ('X','m',3)";
 
-    for (table, key) in [("keyed", ", UNIQUE (k), UNIQUE (n, s)"), ("plain", "")] {
+    for (table, key) in [
+        ("keyed", ", UNIQUE (k), UNIQUE (n, s)"),
+        ("indexed", ""),
+        ("plain", ""),
+    ] {
         engine
             .execute(&format!(
                 "CREATE TABLE {table} (k TEXT, s TEXT, n INTEGER{key})"
@@ -28,6 +32,14 @@ fn store() -> DocumentStore {
                 "INSERT INTO {table} VALUES (NULL,'z',5), (NULL,'z',NULL)"
             ))
             .unwrap();
+    }
+
+    for sql in [
+        "CREATE INDEX by_k ON indexed (k)",
+        "CREATE INDEX by_ns ON indexed (n, s)",
+        "CREATE INDEX by_s ON indexed USING hash (s)",
+    ] {
+        engine.execute(sql).unwrap();
     }
 
     store
@@ -68,6 +80,10 @@ fn rows(engine: &SqlEngine, sql: &str) -> Vec<Vec<String>> {
 #[case("n IN (250, 251) AND s IN ('s0', 's1')")]
 #[case("n = 250")]
 #[case("n = 5 AND s = 'z'")]
+#[case("s = 's3'")]
+#[case("s IN ('s3', 's4', 'a')")]
+#[case("s = 's3' AND n > 300")]
+#[case("s = 's3' AND k = 'r203'")]
 #[case("k = (SELECT 'r250')")]
 #[case("k = 'r250' AND EXISTS (SELECT 1 FROM plain p WHERE p.n = t.n)")]
 fn a_lookup_finds_what_a_scan_does(#[case] filter: &str) {
@@ -87,11 +103,13 @@ fn a_lookup_finds_what_a_scan_does(#[case] filter: &str) {
         }
 
         let sql = |table: &str| query.replace("{}", table).replace("{f}", filter);
-        assert_eq!(
-            rows(&engine, &sql("keyed")),
-            rows(&engine, &sql("plain")),
-            "{query}"
-        );
+        for table in ["keyed", "indexed"] {
+            assert_eq!(
+                rows(&engine, &sql(table)),
+                rows(&engine, &sql("plain")),
+                "{query}"
+            );
+        }
     }
 
     for change in [
@@ -100,7 +118,7 @@ fn a_lookup_finds_what_a_scan_does(#[case] filter: &str) {
     ] {
         let mut left = Vec::new();
 
-        for table in ["keyed", "plain"] {
+        for table in ["keyed", "indexed", "plain"] {
             engine.execute("BEGIN").unwrap();
             let sql = change.replace("{}", table).replace("{f}", filter);
             // Some of these changes break the key, which only one table has.
@@ -115,8 +133,10 @@ fn a_lookup_finds_what_a_scan_does(#[case] filter: &str) {
         }
 
         if left[0].0 {
-            assert_eq!(left[0], left[1], "{change}");
+            assert_eq!(left[0], left[2], "{change}");
         }
+
+        assert_eq!(left[1], left[2], "{change}");
     }
 }
 
@@ -270,4 +290,114 @@ fn a_vector_index_outlives_changes_to_other_columns(#[case] sql: &str, #[case] k
             assert_eq!(rows(&engine, nearest), [["2"]]);
         }
     }
+}
+
+fn error(engine: &SqlEngine, sql: &str) -> String {
+    engine.execute(sql).unwrap_err().to_string()
+}
+
+#[test]
+fn explain_names_the_index() {
+    let store = store();
+    let engine = SqlEngine::new(&store).unwrap();
+    let plan = |sql: &str| format!("{:?}", rows(&engine, &format!("EXPLAIN {sql}")));
+
+    for (filter, expected) in [
+        ("s = 's3'", "index lookup by_s (s)"),
+        ("k = 'r250' AND s = 's0'", "index lookup by_k (k)"),
+        ("s = 's0' AND n = 250", "index lookup by_ns (n, s)"),
+    ] {
+        let found = plan(&format!("SELECT * FROM indexed WHERE {filter}"));
+        assert!(found.contains(expected), "{filter}: {found}");
+    }
+
+    // A scan is as good for most of the rows.
+    let all: Vec<String> = (0..10).map(|i| format!("'s{i}'")).collect();
+    let most = format!("SELECT * FROM indexed WHERE s IN ({})", all.join(", "));
+    assert!(!plan(&most).contains("index lookup"));
+}
+
+#[test]
+fn an_index_is_kept_and_dropped() {
+    let (_dir, path) = super::transaction::empty_store_file();
+    let store = DocumentStore::open(&path).unwrap();
+    let engine = SqlEngine::new(&store).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, state TEXT, v TEXT)",
+        "INSERT INTO t SELECT value, 's' || (value % 50), '[1,' || value || ']' \
+         FROM generate_series(1, 3000)",
+        "CREATE INDEX ON t (State)",
+        "CREATE INDEX IF NOT EXISTS t_state_idx ON t (id)",
+        "CREATE INDEX i ON t (id, state)",
+        "CREATE INDEX vectors ON t USING hnsw (v)",
+        "UPDATE t SET state = 'done' WHERE state = 's7'",
+        "ALTER TABLE t ADD COLUMN n INTEGER DEFAULT 1",
+        "BEGIN",
+        "DROP INDEX t_state_idx",
+        "CREATE INDEX other ON t (n)",
+        "ROLLBACK",
+    ] {
+        engine.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let reopened = DocumentStore::load(&path).unwrap();
+
+    for store in [&store, &reopened] {
+        let engine = SqlEngine::new(store).unwrap();
+        assert_eq!(
+            rows(&engine, "SHOW INDEXES"),
+            [
+                ["i", "t", "id, state", "hash", "ready"],
+                ["t_state_idx", "t", "state", "hash", "ready"],
+                ["vectors", "t", "v", "hnsw", "ready"],
+            ]
+        );
+        assert_eq!(
+            rows(&engine, "SELECT count(*) FROM t WHERE state = 'done'"),
+            [["60"]]
+        );
+        assert_eq!(
+            rows(&engine, "SELECT count(*) FROM t WHERE state = 's7'"),
+            [["0"]]
+        );
+        let plan = format!(
+            "{:?}",
+            rows(&engine, "EXPLAIN SELECT * FROM t WHERE state = 's8'")
+        );
+        assert!(plan.contains("index lookup t_state_idx (state)"), "{plan}");
+    }
+
+    assert!(error(&engine, "CREATE INDEX vectors ON t (n)").contains("already exists"));
+    assert!(error(&engine, "CREATE INDEX i ON t USING hnsw (v)").contains("already exists"));
+    assert!(error(&engine, "DROP INDEX i, nope").contains("does not exist"));
+    engine.execute("DROP INDEX i, vectors").unwrap();
+    assert_eq!(rows(&engine, "SHOW INDEXES").len(), 1);
+    drop(engine);
+    drop(store);
+    drop(reopened);
+
+    let mut store = DocumentStore::open(&path).unwrap();
+    store.vacuum(&path).unwrap();
+    let engine = SqlEngine::new(&store).unwrap();
+    assert_eq!(rows(&engine, "SHOW INDEXES").len(), 1);
+    engine.execute("DROP TABLE t").unwrap();
+    assert!(rows(&engine, "SHOW INDEXES").is_empty());
+}
+
+#[rstest::rstest]
+#[case("CREATE INDEX i ON t (nope)", "no column")]
+#[case("CREATE INDEX i ON t (a, A)", "twice")]
+#[case("CREATE INDEX i ON t (a DESC)", "no order")]
+#[case("CREATE INDEX i ON t (lower(a))", "plain column")]
+#[case("CREATE INDEX i ON t USING btree (a)", "USING hnsw")]
+#[case("CREATE INDEX i ON t (a) WHERE a = 1", "takes only")]
+#[case("CREATE UNIQUE INDEX i ON t (a)", "UNIQUE")]
+#[case("CREATE INDEX i ON missing (a)", "missing")]
+#[case("CREATE INDEX i ON blocks (content)", "built-in")]
+fn a_wrong_index_is_refused(#[case] sql: &str, #[case] reason: &str) {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    engine.execute("CREATE TABLE t (a INT)").unwrap();
+    let error = error(&engine, sql);
+    assert!(error.contains(reason), "{error}");
+    assert!(rows(&engine, "SHOW INDEXES").is_empty());
 }

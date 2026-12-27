@@ -166,6 +166,7 @@ impl DocumentStore {
                     unique: state.unique.clone(),
                     types: state.types.clone(),
                     defaults: state.defaults.clone(),
+                    indexes: state.indexes.clone(),
                 });
             }
 
@@ -523,6 +524,7 @@ impl DocumentStore {
                     unique: ct.unique,
                     types: ct.types,
                     defaults: ct.defaults,
+                    indexes: ct.indexes,
                 }),
             );
         }
@@ -644,6 +646,7 @@ impl DocumentStore {
                     unique: ct.unique,
                     types: ct.types,
                     defaults: ct.defaults,
+                    indexes: ct.indexes,
                 }),
             );
         }

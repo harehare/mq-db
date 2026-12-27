@@ -515,6 +515,7 @@ mod tests {
             unique: vec![],
             types: vec![],
             defaults: vec![],
+            indexes: vec![],
         };
         storage
             .flush_catalog(&CatalogRef {
@@ -540,6 +541,7 @@ mod tests {
             unique: vec![],
             types: vec![],
             defaults: vec![],
+            indexes: vec![],
         }
     }
 

@@ -100,6 +100,7 @@ mod source_file;
 mod summarize;
 mod supported;
 mod table_function;
+mod table_index;
 #[cfg(test)]
 mod tests;
 mod text_edit;
