@@ -197,6 +197,17 @@ fn a_hard_link_does_not_undo_a_commit_in_the_log(#[values(false, true)] elsewher
     assert!(out.status.success(), "{out:?}");
 }
 
+/// Whether `bytes` have the journal's name as a note stores it: UTF-16 on Windows.
+fn noted(bytes: &[u8]) -> bool {
+    let name = "s.mq-db.undo";
+    let name: Vec<u8> = if cfg!(windows) {
+        name.encode_utf16().flat_map(u16::to_le_bytes).collect()
+    } else {
+        name.into()
+    };
+    bytes.windows(name.len()).any(|w| w == name)
+}
+
 /// The note is past the committed pages, which must stay valid.
 #[test]
 fn an_interrupted_write_back_leaves_a_sound_store() {
@@ -205,7 +216,6 @@ fn an_interrupted_write_back_leaves_a_sound_store() {
     assert!(out.status.success(), "{out:?}");
 
     let bytes = || std::fs::read(dir.join("s.mq-db")).unwrap();
-    let noted = |bytes: &[u8]| bytes.windows(12).any(|w| w == b"s.mq-db.undo");
     let before = bytes();
     assert!(noted(&before[before.len() - PAGE..]));
     assert!(!noted(&before[..before.len() - PAGE]));
@@ -231,7 +241,7 @@ fn a_finished_write_back_leaves_no_note() {
 
     assert_eq!(read(tmp.path()), NEW);
     let bytes = std::fs::read(tmp.path().join("s.mq-db")).unwrap();
-    assert!(!bytes.windows(12).any(|w| w == b"s.mq-db.undo"));
+    assert!(!noted(&bytes));
 }
 
 const PAGE: usize = 8192;
