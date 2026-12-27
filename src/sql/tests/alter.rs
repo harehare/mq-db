@@ -197,6 +197,47 @@ fn an_added_column_rolls_back() {
 #[case::union("(x)", "SELECT * FROM t UNION SELECT a FROM u", &["1"])]
 #[case::own_exclude("(x)", "SELECT * EXCLUDE (a) FROM u, t WHERE t.a = 1", &["5"])]
 #[case::no_star("(x)", "SELECT a FROM t", &["1"])]
+#[case::shadowed_by_a_cte(
+    "(x, n)",
+    "SELECT base.*, s.n FROM t AS base CROSS JOIN (WITH t(b, c) AS (VALUES (1, 0), (2, 0)) \
+     SELECT count(*) AS n FROM (SELECT DISTINCT * FROM t) AS d) AS s",
+    &["1", "2"]
+)]
+#[case::cte_reads_the_table_it_shadows(
+    "(x)",
+    "WITH t AS (SELECT * FROM t) SELECT * FROM t",
+    &["1"]
+)]
+#[case::later_cte_is_shadowed(
+    "(x, n)",
+    "WITH k AS (SELECT * FROM t), t(b, c) AS (VALUES (1, 0), (2, 0)), \
+     d AS (SELECT DISTINCT * FROM t) SELECT k.*, (SELECT count(*) FROM d) FROM k",
+    &["1", "2"]
+)]
+#[case::cte_scope_ends(
+    "(n, x)",
+    "SELECT s.n, base.* FROM (WITH t(b) AS (VALUES (1), (2)) SELECT count(*) AS n FROM t) AS s \
+     CROSS JOIN t AS base",
+    &["2", "1"]
+)]
+#[case::recursive_term(
+    "(x, n)",
+    "SELECT base.*, s.n FROM t AS base CROSS JOIN (WITH RECURSIVE t(b, c) AS (SELECT 1, 0 \
+     UNION ALL SELECT d.b + 1, d.c FROM (SELECT 1) AS o CROSS JOIN t AS d WHERE d.b < 3) \
+     SELECT count(*) AS n FROM (SELECT DISTINCT * FROM t) AS q) AS s",
+    &["1", "3"]
+)]
+#[case::recursive_anchor(
+    "(x)",
+    "WITH RECURSIVE t AS (SELECT * FROM (SELECT * FROM t) AS s UNION SELECT * FROM t) \
+     SELECT * FROM t",
+    &["1"]
+)]
+#[case::recursive_without_recursion(
+    "(x)",
+    "WITH RECURSIVE t AS (SELECT * FROM t) SELECT * FROM t",
+    &["1"]
+)]
 fn a_view_with_column_names_survives_an_added_column(
     #[case] names: &str,
     #[case] query: &str,
@@ -222,6 +263,36 @@ fn a_view_with_column_names_survives_an_added_column(
         assert_eq!(rows(store, "SELECT * FROM v"), [expected]);
         assert_eq!(rows(store, "SELECT * FROM t"), [["1", "9", "9"]]);
     }
+}
+
+#[rstest::rstest]
+#[case::direct(&["z (x) AS SELECT * FROM t", "a (y) AS SELECT * FROM z"])]
+#[case::through_an_unnamed_view(&[
+    "z (x) AS SELECT * FROM t",
+    "m AS SELECT * FROM z",
+    "a (y) AS SELECT * FROM m",
+])]
+#[case::both_rewritten(&[
+    "z (x) AS SELECT * FROM t",
+    "a (y) AS SELECT t.* FROM t JOIN z ON t.a = z.x",
+])]
+#[case::input_named_like_a_cte(&[
+    "z (x) AS SELECT * FROM t",
+    "a (y) AS WITH z AS (SELECT * FROM z) SELECT * FROM z",
+])]
+fn views_are_kept_after_the_views_they_read(#[case] views: &[&str]) {
+    let store = DocumentStore::new();
+    rows(&store, "CREATE TABLE t (a INT)");
+    rows(&store, "INSERT INTO t VALUES (1)");
+
+    for view in views {
+        rows(&store, &format!("CREATE VIEW {view}"));
+    }
+
+    rows(&store, "ALTER TABLE t ADD COLUMN b INT DEFAULT 9");
+    assert_eq!(rows(&store, "SELECT y FROM a"), [["1"]]);
+    assert_eq!(rows(&store, "SELECT * FROM a"), [["1"]]);
+    assert_eq!(rows(&store, "SELECT * FROM z"), [["1"]]);
 }
 
 #[test]

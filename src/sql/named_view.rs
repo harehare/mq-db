@@ -3,11 +3,12 @@
 
 use super::analysis::ident_value;
 use super::engine::SqlEngine;
+use super::query::recursive_union;
 use crate::MqdbError;
 use crate::store::Catalog;
 use sqlparser::ast::{
     ExcludeSelectItem, Ident, ObjectName, Query, Select, SelectItem,
-    SelectItemQualifiedWildcardKind, Statement, TableFactor, VisitMut, VisitorMut,
+    SelectItemQualifiedWildcardKind, Statement, TableFactor, Visit, VisitMut, Visitor, VisitorMut,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
@@ -29,7 +30,118 @@ pub(super) fn definition<'n>(names: impl Iterator<Item = &'n str>, query: &Query
     )
 }
 
+#[derive(Default)]
+struct CteScope {
+    ctes: Vec<String>,
+    recursive: bool,
+    bound: usize,
+    own_name: Option<String>,
+    finished_selects: usize,
+}
+
+#[derive(Default)]
+struct CteScopes(Vec<CteScope>);
+
+impl CteScopes {
+    fn enter(&mut self, query: &Query) {
+        let own_name = self
+            .0
+            .last()
+            .filter(|parent| parent.recursive)
+            .and_then(|parent| parent.ctes.get(parent.bound))
+            .filter(|name| recursive_union(name, query).is_some())
+            .cloned();
+        let ctes = query.with.iter().flat_map(|w| &w.cte_tables);
+
+        self.0.push(CteScope {
+            ctes: ctes.map(|c| c.alias.name.value.to_lowercase()).collect(),
+            recursive: query.with.as_ref().is_some_and(|w| w.recursive),
+            own_name,
+            ..CteScope::default()
+        });
+    }
+
+    fn leave(&mut self) {
+        self.0.pop();
+
+        if let Some(parent) = self.0.last_mut() {
+            parent.bound = (parent.bound + 1).min(parent.ctes.len());
+        }
+    }
+
+    fn leave_select(&mut self) {
+        if let Some(scope) = self.0.last_mut() {
+            scope.finished_selects += 1;
+        }
+    }
+
+    fn binds(&self, name: &str) -> bool {
+        self.0.iter().any(|scope| {
+            let in_recursive_term = scope.finished_selects == 1;
+
+            scope.ctes[..scope.bound].iter().any(|cte| cte == name)
+                || (in_recursive_term && scope.own_name.as_deref() == Some(name))
+        })
+    }
+
+    fn catalog_name(&self, factor: &TableFactor) -> Option<String> {
+        let TableFactor::Table {
+            name, args: None, ..
+        } = factor
+        else {
+            return None;
+        };
+        let [part] = name.0.as_slice() else {
+            return None;
+        };
+        let name = ident_value(part).to_lowercase();
+
+        (!self.binds(&name)).then_some(name)
+    }
+}
+
+#[derive(Default)]
+struct References {
+    scopes: CteScopes,
+    names: Vec<String>,
+}
+
+impl Visitor for References {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+        self.scopes.enter(query);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+        self.scopes.leave();
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_select(&mut self, _: &Select) -> ControlFlow<()> {
+        self.scopes.leave_select();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        self.names.extend(self.scopes.catalog_name(factor));
+        ControlFlow::Continue(())
+    }
+}
+
+fn references(sql: &str) -> Vec<String> {
+    let mut found = References::default();
+
+    if let Ok(statements) = Parser::parse_sql(&GenericDialect {}, sql) {
+        let _ = statements.visit(&mut found);
+    }
+
+    found.names
+}
+
 struct HideAdded<'a> {
+    scopes: CteScopes,
     table: &'a str,
     added: &'a [String],
 }
@@ -43,9 +155,8 @@ impl HideAdded<'_> {
                 std::iter::once(&from.relation).chain(from.joins.iter().map(|j| &j.relation))
             })
             .filter_map(|factor| match factor {
-                TableFactor::Table { name, alias, .. }
-                    if name.0.len() == 1
-                        && ident_value(&name.0[0]).to_lowercase() == self.table =>
+                TableFactor::Table { alias, .. }
+                    if self.scopes.catalog_name(factor).as_deref() == Some(self.table) =>
                 {
                     Some(match alias {
                         Some(alias) => alias.name.clone(),
@@ -60,6 +171,21 @@ impl HideAdded<'_> {
 
 impl VisitorMut for HideAdded<'_> {
     type Break = ();
+
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        self.scopes.enter(query);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+        self.scopes.leave();
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_select(&mut self, _: &mut Select) -> ControlFlow<()> {
+        self.scopes.leave_select();
+        ControlFlow::Continue(())
+    }
 
     fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
         let qualifiers = self.qualifiers(select);
@@ -109,10 +235,37 @@ fn without_added(sql: &str, table: &str, added: &[String]) -> Option<String> {
     let [Statement::Query(query)] = statements.as_mut_slice() else {
         return None;
     };
-    let _ = query.visit(&mut HideAdded { table, added });
+    let _ = query.visit(&mut HideAdded {
+        scopes: CteScopes::default(),
+        table,
+        added,
+    });
     let sql = query.to_string();
 
     (sql.len() <= usize::from(u16::MAX)).then_some(sql)
+}
+
+fn push_after_inputs<'c>(
+    view: &'c str,
+    catalog: &'c Catalog,
+    pending: &mut HashSet<&'c str>,
+    ordered: &mut Vec<String>,
+) {
+    if !pending.remove(view) {
+        return;
+    }
+
+    let sql = &catalog.views[view];
+
+    for input in references(sql) {
+        if let Some((input, _)) = catalog.views.get_key_value(&input) {
+            push_after_inputs(input, catalog, pending, ordered);
+        }
+    }
+
+    if sql.starts_with(PREFIX) {
+        ordered.push(view.to_owned());
+    }
 }
 
 fn dependents(catalog: &Catalog, table: &str) -> Vec<String> {
@@ -134,13 +287,15 @@ fn dependents(catalog: &Catalog, table: &str) -> Vec<String> {
         }
     }
 
-    let mut named: Vec<String> = reached
-        .into_iter()
-        .filter(|view| catalog.views[*view].starts_with(PREFIX))
-        .map(str::to_owned)
-        .collect();
-    named.sort_unstable();
-    named
+    let mut views: Vec<&str> = reached.iter().copied().collect();
+    views.sort_unstable();
+    let mut ordered = Vec::new();
+
+    for view in views {
+        push_after_inputs(view, catalog, &mut reached, &mut ordered);
+    }
+
+    ordered
 }
 
 impl SqlEngine<'_> {
