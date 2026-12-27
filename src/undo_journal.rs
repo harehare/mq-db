@@ -8,7 +8,6 @@
 use crate::error::MqdbError;
 use crate::source_changes::SourceChanges;
 use crate::storage::page::{Generation, PageId};
-use crate::wal::private_options;
 use crate::{fsio, sql};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -70,12 +69,7 @@ fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-
-    if tmp.try_exists()? {
-        fsio::remove_file(&tmp)?;
-    }
-
-    let file = fsio::open(private_options().write(true).create_new(true), &tmp)?;
+    let file = fsio::create_private(&tmp)?;
     fsio::write_all(&file, bytes)?;
     fsio::sync_all(&file)?;
     drop(file);

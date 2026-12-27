@@ -146,13 +146,7 @@ pub fn take_backup(db: &Path, dir: &Path) -> Result<BackupInfo, MqdbError> {
         let tmp = dir.join(format!(".{name}.tmp"));
         let (bytes, sha) = {
             let mut src = File::open(db)?;
-            let out = fsio::open(
-                crate::wal::private_options()
-                    .write(true)
-                    .create(true)
-                    .truncate(true),
-                &tmp,
-            )?;
+            let out = fsio::create_private(&tmp)?;
             let mut left = u64::from(before.committed_pages) * PAGE_SIZE as u64;
             let total = left;
             let mut h = Sha256::new();
@@ -200,13 +194,7 @@ pub fn take_backup(db: &Path, dir: &Path) -> Result<BackupInfo, MqdbError> {
         fsio::rename(&tmp, &dir.join(&name))?;
 
         let json_tmp = dir.join(format!(".{name}.json.tmp"));
-        let j = fsio::open(
-            crate::wal::private_options()
-                .write(true)
-                .create(true)
-                .truncate(true),
-            &json_tmp,
-        )?;
+        let j = fsio::create_private(&json_tmp)?;
         fsio::write_all(
             &j,
             serde_json::to_string_pretty(&info)
@@ -333,19 +321,14 @@ pub fn archive_wal(db: &Path, dir: &Path) -> Result<Vec<ArchivedLog>, MqdbError>
             s.seek(SeekFrom::Start(have))?;
             let mut chunk = s.take(end - have);
             // A new mirror appears whole or not at all.
-            let target = if have == 0 {
-                mirror.with_extension("wal.tmp")
+            let (target, out) = if have == 0 {
+                let target = mirror.with_extension("wal.tmp");
+                let out = fsio::create_private(&target)?;
+                (target, out)
             } else {
-                mirror.clone()
+                let out = fsio::open(fs::OpenOptions::new().append(true), &mirror)?;
+                (mirror.clone(), out)
             };
-            let mut options = crate::wal::private_options();
-
-            if have == 0 {
-                options.write(true).create(true).truncate(true);
-            } else {
-                options.append(true);
-            }
-            let out = fsio::open(&options, &target)?;
             fsio::copy(&mut chunk, &out)?;
             fsio::sync_all(&out)?;
 
@@ -363,12 +346,7 @@ pub fn archive_wal(db: &Path, dir: &Path) -> Result<Vec<ArchivedLog>, MqdbError>
 
 /// Waits for exclusive use of one archived log, across processes.
 fn lock_mirror(dir: &Path, timeline: wal::Timeline) -> Result<File, MqdbError> {
-    // Not through `fsio`: a lock file holds no data to recover.
-    let file = crate::wal::private_options()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join(format!(".{timeline}.lock")))?;
+    let file = fsio::open_lock_file(&dir.join(format!(".{timeline}.lock")))?;
     fs2::FileExt::lock_exclusive(&file)?;
     Ok(file)
 }
@@ -690,14 +668,7 @@ pub fn restore(dir: &Path, target: Target, output: &Path) -> Result<RestoreRepor
     let result = (|| -> Result<(u64, u64), MqdbError> {
         // Not `fs::copy`, which would carry over read-only permissions. Owner-only,
         // never reusing a stale staging file.
-        let _ = fsio::remove_file(&tmp);
-        let mut f = fsio::open(
-            wal::private_options()
-                .read(true)
-                .write(true)
-                .create_new(true),
-            &tmp,
-        )?;
+        let mut f = fsio::create_private(&tmp)?;
         fsio::copy(&mut File::open(&base_path)?, &f)?;
         let mut last_millis = plan.base.taken_unix_millis;
         let mut final_pages = plan.base.committed_pages;
