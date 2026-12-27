@@ -12,7 +12,7 @@ pub(crate) mod wire;
 
 use self::rows::Rows;
 use crate::sql::write_roots::link_count;
-use crate::undo_journal::{self, CommitId, UndoJournal};
+use crate::undo_journal::{CommitId, JournalNote, UndoJournal};
 use crate::{
     block::Block,
     document::Document,
@@ -386,25 +386,25 @@ pub(crate) struct Superblock {
     pub committed_pages: u32,
 }
 
-/// Bytes of a superblock's body that [`SuperblockFields`] take.
-const SUPERBLOCK_FIELDS_LEN: usize = 20;
+/// The page that notes where the undo journal is. No commit overwrites it, so a torn
+/// one cannot lose the note.
+fn journal_note_page(page_file: &mut PageFile) -> Option<[u8; page::PAGE_SIZE]> {
+    let (newest, ..) = newest_commit(page_file)?;
+    let last = PageId::new(page_file.num_pages.checked_sub(1)?);
 
-/// Where a superblock page may note the path of an undo journal, as `len u16 | utf-8`.
-const JOURNAL_NOTE_OFFSET: usize = PAGE_HEADER_SIZE + SUPERBLOCK_FIELDS_LEN;
+    if last.is_within(newest.committed_pages) {
+        return None;
+    }
 
-/// The undo journal noted in the store, whatever name the store is opened by.
-fn noted_journal(page_file: &mut PageFile) -> Option<PathBuf> {
-    Slot::BOTH.into_iter().find_map(|slot| {
-        let page = page_file.read_page(slot.page()).ok()?;
-        let (len, rest) = page[JOURNAL_NOTE_OFFSET..].split_first_chunk()?;
-        let path = rest.get(..usize::from(u16::from_le_bytes(*len)))?;
+    let page = page_file.probe_page(last).ok()?;
+    (parse_page_header(&page).page_type == PageType::JournalNote).then_some(page)
+}
 
-        if path.is_empty() {
-            return None;
-        }
-
-        std::str::from_utf8(path).ok().map(PathBuf::from)
-    })
+/// Best effort: a note without its journal is ignored.
+fn remove_journal_note(page_file: &mut PageFile) {
+    if journal_note_page(page_file).is_some() {
+        let _ = page_file.drop_last_page();
+    }
 }
 
 /// The body fields of a superblock page as stored, before any validation.
@@ -870,8 +870,9 @@ fn log_in_step(
 /// The undo journal to act on when opening the store at `path` for writing.
 fn find_journal(path: &Path, page_file: &mut PageFile) -> Result<Option<UndoJournal>, MqdbError> {
     let store = journal_identity(page_file.file());
-    let noted = noted_journal(page_file);
-    let journal = UndoJournal::find(path, store.as_deref(), noted.as_deref())?;
+    let note =
+        journal_note_page(page_file).and_then(|p| JournalNote::decode(&p[PAGE_HEADER_SIZE..]));
+    let journal = UndoJournal::find(path, store.as_deref(), note.as_ref())?;
 
     if let Some(journal) = &journal
         && let Some((sb, ..)) = newest_commit(page_file)
@@ -1124,6 +1125,10 @@ impl Storage {
 
         if let Some(journal) = journal {
             storage.finish_interrupted_commit(journal)?;
+        }
+
+        if storage._lock.is_some() {
+            remove_journal_note(&mut storage.page_file);
         }
 
         Ok(storage)
@@ -1916,6 +1921,7 @@ impl Storage {
 
         if !sources.is_empty() {
             UndoJournal::remove(&self.path);
+            remove_journal_note(&mut self.page_file);
         }
 
         Ok(())
@@ -1942,9 +1948,10 @@ impl Storage {
                 )));
             }
 
+            let note = JournalNote::new(&self.path, store.clone()).encode()?;
             UndoJournal::write(&self.path, store, self.commit_id(), after, sources)?;
             // Durable before any file changes, for names the store is given later.
-            self.note_journal(Some(&undo_journal::path_for(&self.path)))
+            self.append_journal_note(&note)
                 .and_then(|()| self.page_file.sync_all())
                 .inspect_err(|_| {
                     UndoJournal::remove(&self.path);
@@ -1960,35 +1967,18 @@ impl Storage {
             }
             Err(failed) => {
                 UndoJournal::remove(&self.path);
-                let _ = self.note_journal(None);
+                remove_journal_note(&mut self.page_file);
                 Err(failed.error)
             }
         }
     }
 
-    /// Notes where the undo journal is, or that there is none, in the superblock the
-    /// next commit replaces. The commit that superblock holds stays readable.
-    fn note_journal(&mut self, journal: Option<&Path>) -> Result<(), MqdbError> {
-        let next = self
-            .generation
-            .next()
-            .ok_or_else(|| invalid_data("catalog generation overflow"))?;
-        let page_id = Slot::for_generation(next).page();
-        let mut body = match self.page_file.read_page(page_id) {
-            Ok(page) => page[PAGE_HEADER_SIZE..JOURNAL_NOTE_OFFSET].to_vec(),
-            Err(_) => vec![0; SUPERBLOCK_FIELDS_LEN],
-        };
-
-        // Without a note the journal is still found beside the store.
-        if let Some(path) = journal.and_then(Path::to_str)
-            && path.len() <= PAGE_BODY_SIZE - SUPERBLOCK_FIELDS_LEN - 2
-        {
-            body.extend_from_slice(&(path.len() as u16).to_le_bytes());
-            body.extend_from_slice(path.as_bytes());
-        }
-
-        let page = make_page(PageType::Superblock, page_id, None, &body);
-        self.page_file.write_page_unlogged(page_id, &page)
+    /// Not logged: the note is no part of the commit.
+    fn append_journal_note(&mut self, note: &[u8]) -> Result<(), MqdbError> {
+        let page_id = PageId::new(self.page_file.num_pages);
+        let page = make_page(PageType::JournalNote, page_id, None, note);
+        self.page_file.append_page_unlogged(&page)?;
+        Ok(())
     }
 
     fn finish_interrupted_commit(&mut self, journal: UndoJournal) -> Result<(), MqdbError> {
@@ -2002,12 +1992,6 @@ impl Storage {
         }
 
         journal.discard();
-
-        // Best effort: a note without its journal is ignored.
-        if noted_journal(&mut self.page_file).is_some() {
-            let _ = self.note_journal(None);
-        }
-
         Ok(())
     }
 

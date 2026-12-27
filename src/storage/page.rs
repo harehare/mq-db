@@ -19,6 +19,8 @@
 //! page 1, 2   superblocks A and B: commit records (see `storage::Superblock`)
 //! page 3..    catalog, document, index and table pages, appended by commits;
 //!             a commit never overwrites a page the previous commit refers to
+//! last page   while Markdown files are being replaced, the note that says where
+//!             their undo journal is; past the committed pages, cut off afterwards
 //! ```
 //!
 //! ## File header body (page 0)
@@ -230,6 +232,8 @@ pub enum PageType {
     Superblock,
     /// Document records back to back (see `storage::record`).
     Packed,
+    /// Where the undo journal of an unfinished write-back is.
+    JournalNote,
     Unknown(u32),
 }
 
@@ -246,6 +250,7 @@ impl PageType {
             Self::TableDir => 7,
             Self::Superblock => 8,
             Self::Packed => 9,
+            Self::JournalNote => 10,
             Self::Unknown(raw) => raw,
         }
     }
@@ -262,6 +267,7 @@ impl PageType {
             7 => Self::TableDir,
             8 => Self::Superblock,
             9 => Self::Packed,
+            10 => Self::JournalNote,
             raw => Self::Unknown(raw),
         }
     }
@@ -1056,6 +1062,21 @@ impl PageFile {
             .checked_add(1)
             .ok_or_else(|| invalid_data("page count overflow"))?;
         Ok(page_id)
+    }
+
+    /// Cuts off the last page, which must not be part of a commit. If that fails, the
+    /// next page appended replaces it.
+    pub(crate) fn drop_last_page(&mut self) -> Result<(), MqdbError> {
+        let last = PageId(self.num_pages.saturating_sub(1));
+
+        if !last.is_data_page() || self.is_shared(last) {
+            return Err(invalid_data(format!("page {last} cannot be cut off")));
+        }
+
+        self.read_ahead.clear();
+        self.num_pages = last.get();
+        fsio::set_len(&self.file, self.offset(last))?;
+        Ok(())
     }
 
     /// Copies the first `pages` pages to `out` as a file with no base. `slot`

@@ -197,19 +197,193 @@ fn a_hard_link_does_not_undo_a_commit_in_the_log(#[values(false, true)] elsewher
     assert!(out.status.success(), "{out:?}");
 }
 
-/// The note shares a page with the previous commit, which must stay valid.
+/// The note is past the committed pages, which must stay valid.
 #[test]
 fn an_interrupted_write_back_leaves_a_sound_store() {
     let (_tmp, dir) = interrupted();
     let out = mq_db(&dir, &["check", "--db", "s.mq-db"], None);
     assert!(out.status.success(), "{out:?}");
 
-    let page =
-        |id: usize| std::fs::read(dir.join("s.mq-db")).unwrap()[id * 8192..][..8192].to_vec();
-    let noted = |page: Vec<u8>| page.windows(12).any(|w| w == b"s.mq-db.undo");
-    assert!(noted(page(1)) || noted(page(2)));
+    let bytes = || std::fs::read(dir.join("s.mq-db")).unwrap();
+    let noted = |bytes: &[u8]| bytes.windows(12).any(|w| w == b"s.mq-db.undo");
+    let before = bytes();
+    assert!(noted(&before[before.len() - PAGE..]));
+    assert!(!noted(&before[..before.len() - PAGE]));
 
     let out = mq_db(&dir, &["index", "doc.md", "-o", "s.mq-db"], None);
     assert!(out.status.success(), "{out:?}");
-    assert!(!noted(page(1)) && !noted(page(2)));
+    assert!(!noted(&bytes()));
+}
+
+#[test]
+fn a_finished_write_back_leaves_no_note() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("doc.md"), OLD).unwrap();
+    let update = "UPDATE blocks SET content = 'New' WHERE block_type = 'heading'";
+
+    for args in [
+        &["index", "doc.md", "-o", "s.mq-db"][..],
+        &["sql", update, "--db", "s.mq-db", "--write-back"],
+    ] {
+        let out = mq_db(tmp.path(), args, None);
+        assert!(out.status.success(), "{out:?}");
+    }
+
+    assert_eq!(read(tmp.path()), NEW);
+    let bytes = std::fs::read(tmp.path().join("s.mq-db")).unwrap();
+    assert!(!bytes.windows(12).any(|w| w == b"s.mq-db.undo"));
+}
+
+const PAGE: usize = 8192;
+
+/// Overwrites half of the superblock that the interrupted commit was to replace.
+fn tear_superblock(db: &Path, half: usize) {
+    let mut bytes = std::fs::read(db).unwrap();
+    let generation = |page: usize| {
+        let at = page * PAGE + 16 + 4;
+        u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
+    };
+    let older = if generation(1) < generation(2) { 1 } else { 2 };
+    let start = older * PAGE + half * PAGE / 2;
+    bytes[start..start + PAGE / 2].fill(0xa5);
+    std::fs::write(db, bytes).unwrap();
+}
+
+#[rstest::rstest]
+fn a_torn_commit_does_not_lose_the_journal(#[values(0, 1)] half: usize) {
+    let (_tmp, dir) = interrupted();
+    tear_superblock(&dir.join("s.mq-db"), half);
+    std::fs::rename(dir.join("s.mq-db"), dir.join("moved.mq-db")).unwrap();
+    let out = mq_db(&dir, &["sql", CREATE, "--db", "moved.mq-db"], None);
+
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(read(&dir), OLD);
+    assert!(!dir.join("s.mq-db.undo").exists());
+}
+
+#[test]
+fn a_store_renamed_in_a_moved_directory_puts_the_file_back() {
+    let (tmp, dir) = interrupted();
+    let moved = tmp.path().join("moved");
+    std::fs::rename(&dir, &moved).unwrap();
+    std::fs::rename(moved.join("s.mq-db"), moved.join("t.mq-db")).unwrap();
+    let out = mq_db(&moved, &["sql", CREATE, "--db", "t.mq-db"], None);
+
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(read(&moved), OLD);
+    assert!(!moved.join("s.mq-db.undo").exists());
+}
+
+/// Copies only the store, whose note still leads to the journal of the original.
+fn copy_store(tmp: &Path, dir: &Path) -> PathBuf {
+    let copy = tmp.join("copy.mq-db");
+    std::fs::copy(dir.join("s.mq-db"), &copy).unwrap();
+    copy
+}
+
+#[cfg(unix)]
+#[test]
+fn a_copied_store_does_not_read_the_journal_of_the_original() {
+    use std::os::unix::fs::PermissionsExt;
+    let (tmp, dir) = interrupted();
+    let copy = copy_store(tmp.path(), &dir);
+    let journal = dir.join("s.mq-db.undo");
+    std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let args = ["sql", CREATE, "--db", copy.to_str().unwrap()];
+    let out = mq_db(&dir, &args, None);
+
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(read(&dir), NEW);
+    assert!(journal.exists());
+
+    // Root ignores permissions.
+    if std::fs::read(&journal).is_ok() {
+        return;
+    }
+
+    // The store it belongs to needs it, whatever its name.
+    std::fs::rename(dir.join("s.mq-db"), dir.join("moved.mq-db")).unwrap();
+    let out = mq_db(&dir, &["sql", CREATE, "--db", "moved.mq-db"], None);
+    assert!(!out.status.success(), "{out:?}");
+    let message = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(message.contains("cannot read"), "{message}");
+}
+
+/// Opening a pipe for reading would wait for a writer.
+#[cfg(unix)]
+#[rstest::rstest]
+fn a_pipe_in_place_of_the_journal_does_not_block(#[values(false, true)] copied: bool) {
+    let (tmp, dir) = interrupted();
+    let journal = dir.join("s.mq-db.undo");
+    std::fs::remove_file(&journal).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(&journal)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let db = if copied {
+        copy_store(tmp.path(), &dir)
+    } else {
+        let db = dir.join("moved.mq-db");
+        std::fs::rename(dir.join("s.mq-db"), &db).unwrap();
+        db
+    };
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mq-db"))
+        .args(["sql", CREATE, "--db"])
+        .arg(db)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    for _ in 0..300 {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success());
+            assert_eq!(read(&dir), NEW);
+            return;
+        }
+
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+
+    child.kill().unwrap();
+    child.wait().unwrap();
+    panic!("opening the store blocked");
+}
+
+/// Other systems may refuse such a file name.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_store_whose_name_is_not_utf8_is_recovered_after_a_rename() {
+    use std::os::unix::ffi::OsStrExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("work");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("doc.md"), OLD).unwrap();
+    let name = std::ffi::OsStr::from_bytes(b"s\xff.mq-db");
+    let run = |args: &[&str], db: &std::ffi::OsStr, fail: Option<&Path>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_mq-db"));
+        cmd.current_dir(&dir).args(args).arg(db);
+
+        if let Some(flag) = fail {
+            std::fs::write(flag, "").unwrap();
+            cmd.env("MQ_DB_TEST_FAIL_COMMIT", flag);
+        }
+
+        cmd.output().unwrap()
+    };
+    let out = run(&["index", "doc.md", "-o"], name, None);
+    assert!(out.status.success(), "{out:?}");
+
+    let update = "UPDATE blocks SET content = 'New' WHERE block_type = 'heading'";
+    let fail = tmp.path().join("fail");
+    let out = run(&["sql", update, "--write-back", "--db"], name, Some(&fail));
+    assert!(!out.status.success(), "{out:?}");
+    assert_eq!(read(&dir), NEW);
+
+    std::fs::rename(dir.join(name), dir.join("moved.mq-db")).unwrap();
+    let out = run(&["sql", CREATE, "--db"], "moved.mq-db".as_ref(), None);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(read(&dir), OLD);
 }
