@@ -30,7 +30,7 @@ use serde::Deserialize;
 
 use super::group::ChangeQueue;
 use super::keys::{Access, Scope};
-use super::preconditions::{Preconditions, etag};
+use super::preconditions::{Preconditions, Version};
 use super::security::{KeyId, RequestTimeout};
 use super::shared::{ChangeGuard, SharedStore};
 
@@ -781,9 +781,26 @@ fn precondition_failed() -> Refusal {
     )
 }
 
-/// The `ETag` header of a document with this hash.
-fn tagged(hash: Option<u64>) -> HeaderMap {
-    hash.map(|h| (header::ETAG, etag(h))).into_iter().collect()
+fn tagged(version: Option<Version>) -> HeaderMap {
+    version
+        .map(|v| (header::ETAG, v.etag()))
+        .into_iter()
+        .collect()
+}
+
+fn version_at(store: &DocumentStore, path: &std::path::Path) -> Option<Option<Version>> {
+    let (id, hash) = store.find_document(path)?;
+    Some(hash.map(|hash| Version { id, hash }))
+}
+
+fn preconditions(access: &Access, headers: &HeaderMap) -> Result<Preconditions, Refusal> {
+    let wanted = Preconditions::of(headers).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+
+    if wanted.name_a_version() {
+        require(access, Scope::Read)?;
+    }
+
+    Ok(wanted)
 }
 
 pub(crate) async fn serve_get_document(
@@ -802,7 +819,7 @@ pub(crate) async fn serve_get_document(
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "no document with that path"))?;
 
     Ok((
-        tagged(hash),
+        tagged(hash.map(|hash| Version { id, hash })),
         Json(serde_json::json!({ "path": q.path, "document_id": id.get() })),
     ))
 }
@@ -818,23 +835,22 @@ pub(crate) async fn serve_put_document(
     require_writable(&state)?;
 
     let path = valid_document_path(&req.path).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
-    let wanted = Preconditions::of(&headers).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let wanted = preconditions(&access, &headers)?;
     let content = req.content;
-    let (id, created, hash) = change_within(state, timeout, move |s| {
-        if !wanted.hold(s.find_document(&path).map(|(_, hash)| hash)) {
+    let (id, created, version) = change_within(state, timeout, move |s| {
+        if !wanted.hold(version_at(s, &path)) {
             return Ok(None);
         }
 
         let (id, created) = s.upsert_document(&path, &content)?;
-        let hash = s.find_document(&path).and_then(|(_, hash)| hash);
-        Ok(Some((id, created, hash)))
+        Ok(Some((id, created, version_at(s, &path).flatten())))
     })
     .await?
     .map_err(|e| err(failure_status(&e), e))?
     .ok_or_else(precondition_failed)?;
 
     Ok((
-        tagged(hash),
+        tagged(version),
         Json(serde_json::json!({ "path": req.path, "document_id": id.get(), "created": created })),
     ))
 }
@@ -850,9 +866,9 @@ pub(crate) async fn serve_delete_document(
     require_writable(&state)?;
 
     let path = valid_document_path(&q.path).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
-    let wanted = Preconditions::of(&headers).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let wanted = preconditions(&access, &headers)?;
     let removed = change_within(state, timeout, move |s| {
-        if !wanted.hold(s.find_document(&path).map(|(_, hash)| hash)) {
+        if !wanted.hold(version_at(s, &path)) {
             return Ok(None);
         }
 

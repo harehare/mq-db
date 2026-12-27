@@ -1,10 +1,25 @@
 //! `ETag`, `If-Match` and `If-None-Match` for documents.
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue, header};
+use mq_db::DocumentId;
 
-/// The version of a document: a hash of its Markdown.
-pub(crate) fn etag(hash: u64) -> HeaderValue {
-    HeaderValue::from_str(&format!("\"{hash:016x}\"")).expect("hex digits are a valid header")
+/// The version of a document: its id, which a new document at the same path does
+/// not share, and a hash of its Markdown.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Version {
+    pub(crate) id: DocumentId,
+    pub(crate) hash: u64,
+}
+
+impl Version {
+    fn opaque(self) -> String {
+        format!("{:x}-{:016x}", self.id.get(), self.hash)
+    }
+
+    pub(crate) fn etag(self) -> HeaderValue {
+        HeaderValue::from_str(&format!("\"{}\"", self.opaque()))
+            .expect("hex digits are a valid header")
+    }
 }
 
 /// The entity tags of one header.
@@ -35,16 +50,24 @@ impl Preconditions {
         })
     }
 
+    /// Whether the answer tells more than that the document exists, namely if it
+    /// is at a version that the client names.
+    pub(crate) fn name_a_version(&self) -> bool {
+        [&self.if_match, &self.if_none_match]
+            .into_iter()
+            .any(|tags| matches!(tags, Some(Tags::Listed(_))))
+    }
+
     /// `current` is `None` without a document, and holds `None` if its hash is unknown.
-    pub(crate) fn hold(&self, current: Option<Option<u64>>) -> bool {
+    pub(crate) fn hold(&self, current: Option<Option<Version>>) -> bool {
         let matches = |tags: &Tags, weak_too: bool| match (tags, current) {
             (_, None) => false,
             (Tags::Any, Some(_)) => true,
             (Tags::Listed(_), Some(None)) => false,
-            (Tags::Listed(tags), Some(Some(hash))) => {
-                let hash = format!("{hash:016x}");
+            (Tags::Listed(tags), Some(Some(version))) => {
+                let current = version.opaque();
                 tags.iter()
-                    .any(|t| t.opaque == hash && (weak_too || !t.weak))
+                    .any(|t| t.opaque == current && (weak_too || !t.weak))
             }
         };
 
@@ -109,8 +132,15 @@ mod tests {
     use super::*;
     use rstest::rstest;
 
-    const HASH: u64 = 0xab;
-    const TAG: &str = "\"00000000000000ab\"";
+    const NOW: Version = version(0x1f, 0xab);
+    const TAG: &str = "\"1f-00000000000000ab\"";
+
+    const fn version(id: u32, hash: u64) -> Version {
+        Version {
+            id: DocumentId::new(id),
+            hash,
+        }
+    }
 
     fn conditions(name: HeaderName, value: &str) -> Result<Preconditions, String> {
         let mut headers = HeaderMap::new();
@@ -119,33 +149,39 @@ mod tests {
     }
 
     #[test]
-    fn the_tag_is_the_quoted_hash() {
-        assert_eq!(etag(HASH), TAG);
+    fn the_tag_is_the_quoted_id_and_hash() {
+        assert_eq!(NOW.etag(), TAG);
     }
 
     #[rstest]
-    #[case::same(TAG, Some(Some(HASH)), true)]
-    #[case::changed(TAG, Some(Some(1)), false)]
+    #[case::same(TAG, Some(Some(NOW)), true)]
+    #[case::changed(TAG, Some(Some(version(0x1f, 1))), false)]
+    #[case::recreated(TAG, Some(Some(version(0x20, 0xab))), false)]
     #[case::missing(TAG, None, false)]
     #[case::unknown_hash(TAG, Some(None), false)]
-    #[case::one_of("\"x,y\" , \"00000000000000ab\"", Some(Some(HASH)), true)]
-    #[case::weak("W/\"00000000000000ab\"", Some(Some(HASH)), false)]
+    #[case::one_of("\"x,y\" , \"1f-00000000000000ab\"", Some(Some(NOW)), true)]
+    #[case::weak("W/\"1f-00000000000000ab\"", Some(Some(NOW)), false)]
     #[case::any("*", Some(None), true)]
     #[case::any_missing("*", None, false)]
-    fn if_match(#[case] value: &str, #[case] current: Option<Option<u64>>, #[case] holds: bool) {
+    fn if_match(
+        #[case] value: &str,
+        #[case] current: Option<Option<Version>>,
+        #[case] holds: bool,
+    ) {
         let c = conditions(header::IF_MATCH, value).unwrap();
         assert_eq!(c.hold(current), holds);
     }
 
     #[rstest]
-    #[case::same(TAG, Some(Some(HASH)), false)]
-    #[case::weak("W/\"00000000000000ab\"", Some(Some(HASH)), false)]
-    #[case::changed(TAG, Some(Some(1)), true)]
-    #[case::any("*", Some(Some(HASH)), false)]
+    #[case::same(TAG, Some(Some(NOW)), false)]
+    #[case::weak("W/\"1f-00000000000000ab\"", Some(Some(NOW)), false)]
+    #[case::changed(TAG, Some(Some(version(0x1f, 1))), true)]
+    #[case::recreated(TAG, Some(Some(version(0x20, 0xab))), true)]
+    #[case::any("*", Some(Some(NOW)), false)]
     #[case::any_missing("*", None, true)]
     fn if_none_match(
         #[case] value: &str,
-        #[case] current: Option<Option<u64>>,
+        #[case] current: Option<Option<Version>>,
         #[case] holds: bool,
     ) {
         let c = conditions(header::IF_NONE_MATCH, value).unwrap();
@@ -164,6 +200,6 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.append(header::IF_MATCH, "\"x\"".parse().unwrap());
         headers.append(header::IF_MATCH, TAG.parse().unwrap());
-        assert!(Preconditions::of(&headers).unwrap().hold(Some(Some(HASH))));
+        assert!(Preconditions::of(&headers).unwrap().hold(Some(Some(NOW))));
     }
 }

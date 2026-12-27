@@ -1056,3 +1056,78 @@ fn waiting_ends_at_the_timeout_or_the_statements_deadline() {
     let error = limited.execute("CREATE TABLE t (x INT)").unwrap_err();
     assert!(error.is_timeout(), "{error}");
 }
+
+#[test]
+fn waiting_ends_at_the_timeout_during_a_long_statement_of_the_transaction() {
+    let mut store = DocumentStore::new();
+    store.set_busy_timeout(Duration::from_millis(60));
+    let store = &store;
+    let session = DocumentStore::new_session_id();
+    let owner = SqlEngine::with_session(store, session).unwrap();
+    owner.execute("CREATE TABLE t (x INT)").unwrap();
+    owner.execute("BEGIN").unwrap();
+    // As a statement holds it while it runs.
+    let guard = store.lock_catalog(session).unwrap();
+    let (done, ended) = std::sync::mpsc::channel();
+
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            let engine = SqlEngine::new(store).unwrap();
+            let started = Instant::now();
+            let refused = engine.execute("INSERT INTO t VALUES (1)");
+            done.send((refused, started.elapsed())).unwrap();
+        });
+        let waited = ended.recv_timeout(Duration::from_secs(20));
+        drop(guard);
+        let (refused, elapsed) = waited.expect("still waiting for the lock");
+        assert!(matches!(refused, Err(MqdbError::Busy)));
+        assert!(elapsed >= Duration::from_millis(60));
+    });
+}
+
+#[test]
+fn a_change_outside_a_transaction_is_waited_for_without_a_timeout() {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    engine.execute("CREATE TABLE t (x INT)").unwrap();
+    let guard = store.lock_catalog(DocumentStore::new_session_id()).unwrap();
+
+    std::thread::scope(|s| {
+        let waiting = s.spawn(|| {
+            SqlEngine::new(&store)
+                .unwrap()
+                .execute("INSERT INTO t VALUES (1)")
+                .map(|_| ())
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!waiting.is_finished());
+        drop(guard);
+        waiting.join().unwrap().unwrap();
+    });
+}
+
+#[test]
+fn a_read_only_transaction_keeps_the_attached_databases() {
+    let (_dir, path) = empty_store_file();
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    let attach = |alias: &str| format!("ATTACH DATABASE '{}' AS {alias}", path.display());
+    engine.execute(&attach("other")).unwrap();
+    engine.execute("BEGIN READ ONLY").unwrap();
+
+    for sql in [attach("more").as_str(), "DETACH other"] {
+        let error = engine.execute(sql).unwrap_err().to_string();
+        assert!(error.contains("read-only transaction"), "{error}");
+    }
+
+    engine.execute("SELECT * FROM other.blocks").unwrap();
+    engine.execute("ROLLBACK").unwrap();
+    engine.execute("SELECT * FROM other.blocks").unwrap();
+    assert!(engine.execute("SELECT * FROM more.blocks").is_err());
+
+    // One that writes still allows both.
+    engine.execute("BEGIN").unwrap();
+    engine.execute("DETACH other").unwrap();
+    engine.execute(&attach("more")).unwrap();
+    engine.execute("COMMIT").unwrap();
+}

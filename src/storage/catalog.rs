@@ -39,7 +39,7 @@
 //!
 //! Sections follow in this order. A reader treats a section whose bytes are
 //! missing as empty, so a file written before a section existed still opens;
-//! that is why new sections may only be appended. The last five are written
+//! that is why new sections may only be appended. The last six are written
 //! only when they have content, so other stores stay byte-identical.
 //!
 //! ```text
@@ -60,6 +60,7 @@
 //!                     count u16 | count x (column u16, sql: len u16 | utf-8))
 //! table indexes:  count u32 | count x (table name: len u16 | utf-8,
 //!                     count u16 | count x (name: len u16 | utf-8, columns))
+//! next document:  id u32                  (absent = one after the largest id)
 //! ```
 //!
 //! A page link of 0 means "none": page 0 is the file header, so no chain starts there.
@@ -159,6 +160,8 @@ pub struct CatalogRef<'a> {
     pub views: &'a [ViewEntry],
     pub tokenizer: TokenizerKind,
     pub vector_indexes: &'a [VectorIndexEntry],
+    /// The id for the next new document. Stored only if larger than the entries tell.
+    pub next_document_id: DocumentId,
 }
 
 /// A catalog read from a page file; see [`CatalogRef`] for the fields.
@@ -170,6 +173,8 @@ pub struct CatalogData {
     pub views: Vec<ViewEntry>,
     pub tokenizer: TokenizerKind,
     pub vector_indexes: Vec<VectorIndexEntry>,
+    /// 0 if not stored.
+    pub next_document_id: DocumentId,
 }
 
 fn invalid_data(message: impl Into<String>) -> MqdbError {
@@ -320,7 +325,8 @@ fn serialize_tail(out: &mut Vec<u8>, catalog: &CatalogRef) {
         views,
         tokenizer,
         vector_indexes,
-        ..
+        next_document_id,
+        entries,
     } = *catalog;
     out.put_len_u32(custom_tables.len(), "custom table count");
 
@@ -374,7 +380,10 @@ fn serialize_tail(out: &mut Vec<u8>, catalog: &CatalogRef) {
         .iter()
         .filter(|t| !t.indexes.is_empty())
         .collect();
-    let has_defaults = !defaulted.is_empty() || !indexed.is_empty();
+    let implied = entries.iter().map(|e| e.document_id.next()).max();
+    let has_next = next_document_id > implied.unwrap_or_default();
+    let has_indexes = !indexed.is_empty() || has_next;
+    let has_defaults = !defaulted.is_empty() || has_indexes;
     let has_types = !typed.is_empty() || has_defaults;
     let has_constraints = !constrained.is_empty() || has_types;
 
@@ -436,7 +445,7 @@ fn serialize_tail(out: &mut Vec<u8>, catalog: &CatalogRef) {
         }
     }
 
-    if !indexed.is_empty() {
+    if has_indexes {
         out.put_len_u32(indexed.len(), "indexed table count");
 
         for ct in indexed {
@@ -448,6 +457,10 @@ fn serialize_tail(out: &mut Vec<u8>, catalog: &CatalogRef) {
                 encode_columns(out, &index.columns);
             }
         }
+    }
+
+    if has_next {
+        out.put_u32(next_document_id.get());
     }
 }
 
@@ -969,6 +982,12 @@ pub fn read_catalog_segments(
         }
     }
 
+    let next_document_id = DocumentId::new(if decoder.remaining() >= 4 {
+        decoder.read_u32()?
+    } else {
+        0
+    });
+
     Ok((
         CatalogData {
             entries,
@@ -977,6 +996,7 @@ pub fn read_catalog_segments(
             views,
             tokenizer,
             vector_indexes,
+            next_document_id,
         },
         segments,
     ))
@@ -1443,6 +1463,7 @@ mod golden {
                 first_page: page(8),
                 table_rows: 4,
             }],
+            next_document_id: DocumentId::new(0),
         }
     }
 
@@ -1454,6 +1475,7 @@ mod golden {
             views: &data.views,
             tokenizer: data.tokenizer,
             vector_indexes: &data.vector_indexes,
+            next_document_id: data.next_document_id,
         }
     }
 

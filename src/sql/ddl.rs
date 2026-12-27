@@ -6,6 +6,7 @@ use super::defaults;
 use super::dml::unique_failed;
 use super::engine::SqlEngine;
 use super::limits;
+use super::named_view;
 use super::output::ok_result;
 use super::output::{QueryOutput, text_cells};
 use super::rows::{Cell, cell_is_missing, typed_cell};
@@ -225,6 +226,8 @@ impl<'a> SqlEngine<'a> {
             ));
         }
 
+        self.store
+            .check_not_read_only(self.session_id, "detach a database")?;
         limits::commit_point()?;
 
         if !self.store.detach(alias) {
@@ -528,16 +531,7 @@ impl<'a> SqlEngine<'a> {
         let sql_text = if cv.columns.is_empty() {
             cv.query.to_string()
         } else {
-            let cols: Vec<String> = cv
-                .columns
-                .iter()
-                .map(|c| format!("\"{}\"", c.name.value.replace('"', "\"\"")))
-                .collect();
-            format!(
-                "WITH __view({}) AS ({}) SELECT * FROM __view",
-                cols.join(", "),
-                cv.query
-            )
+            named_view::definition(cv.columns.iter().map(|c| c.name.value.as_str()), &cv.query)
         };
         if sql_text.len() > u16::MAX as usize {
             return Err(MqdbError::SqlExec(

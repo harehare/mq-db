@@ -1,6 +1,6 @@
 use super::*;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// How long a waiting change sleeps before it looks for an abandoned transaction.
@@ -79,17 +79,7 @@ impl DocumentStore {
     /// transaction of `session`.
     pub(crate) fn check_not_busy(&self, session: u64) -> Result<(), MqdbError> {
         self.discard_abandoned();
-
-        if self
-            .read_transactions
-            .lock()
-            .unwrap()
-            .contains_key(&session)
-        {
-            return Err(MqdbError::SqlExec(
-                "cannot change data in a read-only transaction".into(),
-            ));
-        }
+        self.check_not_read_only(session, "change data")?;
 
         match self.transaction.lock().unwrap().as_ref() {
             Some(tx) if tx.owner != session => Err(MqdbError::Busy),
@@ -97,33 +87,48 @@ impl DocumentStore {
         }
     }
 
+    /// Fails in a `READ ONLY` transaction of `session`, which cannot do `what`.
+    pub(crate) fn check_not_read_only(&self, session: u64, what: &str) -> Result<(), MqdbError> {
+        if self.read_version(session).is_some() {
+            return Err(MqdbError::SqlExec(format!(
+                "cannot {what} in a read-only transaction"
+            )));
+        }
+
+        Ok(())
+    }
+
     /// Serializes `session`'s change with other writers. Hold until
     /// [`store_catalog`](Self::store_catalog) returns.
-    pub(crate) fn lock_catalog(&self, session: u64) -> Result<MutexGuard<'_, ()>, MqdbError> {
+    pub(crate) fn lock_catalog(&self, session: u64) -> Result<CatalogGuard<'_>, MqdbError> {
         let deadline = Instant::now() + self.busy_timeout;
 
         loop {
-            let guard = self.catalog_commit.lock().unwrap();
-
             match self.check_not_busy(session) {
-                Ok(()) => return Ok(guard),
-                Err(MqdbError::Busy) if Instant::now() < deadline => {}
+                Ok(()) => {
+                    if let Some(guard) = self.catalog_commit.lock_within(BUSY_POLL) {
+                        match self.check_not_busy(session) {
+                            Ok(()) => return Ok(guard),
+                            Err(MqdbError::Busy) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+                Err(MqdbError::Busy) if Instant::now() < deadline => {
+                    let open = self.transaction.lock().unwrap();
+                    let left = deadline.saturating_duration_since(Instant::now());
+
+                    if open.is_some() {
+                        let _ = self
+                            .transaction_ended
+                            .wait_timeout(open, left.min(BUSY_POLL))
+                            .unwrap();
+                    }
+                }
                 Err(e) => return Err(e),
             }
 
-            // The transaction needs the lock to end.
-            drop(guard);
             crate::sql::limits::check()?;
-
-            let open = self.transaction.lock().unwrap();
-            let left = deadline.saturating_duration_since(Instant::now());
-
-            if open.is_some() {
-                let _ = self
-                    .transaction_ended
-                    .wait_timeout(open, left.min(BUSY_POLL))
-                    .unwrap();
-            }
         }
     }
 
@@ -279,7 +284,7 @@ impl DocumentStore {
             return Ok(());
         }
 
-        let _catalog_guard = self.catalog_commit.lock().unwrap();
+        let _catalog_guard = self.catalog_commit.lock();
         let changed = match self.transaction.lock().unwrap().as_ref() {
             Some(tx) if tx.owner == session => tx.flush_pending.then(|| Arc::clone(&tx.catalog)),
             _ => return Err(no_transaction()),
@@ -310,7 +315,7 @@ impl DocumentStore {
     }
 
     fn take_transaction_of(&self, session: u64) -> Result<Transaction, MqdbError> {
-        let _catalog_guard = self.catalog_commit.lock().unwrap();
+        let _catalog_guard = self.catalog_commit.lock();
         let tx = self
             .transaction
             .lock()
@@ -381,7 +386,7 @@ impl DocumentStore {
     /// Undoes tables, views and vector indexes back to the savepoint, which stays.
     /// Returns the documents to put back.
     fn roll_back_catalog_to(&self, session: u64, name: &str) -> Result<SavedDocuments, MqdbError> {
-        let _catalog_guard = self.catalog_commit.lock().unwrap();
+        let _catalog_guard = self.catalog_commit.lock();
         self.in_transaction(session, |tx| {
             let at = tx.savepoint(name)?;
             tx.savepoints.truncate(at + 1);

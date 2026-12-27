@@ -143,6 +143,7 @@ impl DocumentStore {
                 views: &next.view_entries(),
                 tokenizer: self.tokenizer,
                 vector_indexes: &vector,
+                next_document_id: self.next_doc_id,
             })?;
         }
 

@@ -197,6 +197,7 @@ impl DocumentStore {
                 views: &self.committed_view_entries(),
                 tokenizer: self.tokenizer,
                 vector_indexes: &vector_entries,
+                next_document_id: self.next_doc_id,
             })?;
             // Validate the new file before the rename publishes it.
             let CatalogData {
@@ -482,6 +483,7 @@ impl DocumentStore {
             views: view_entries,
             tokenizer,
             vector_indexes: vector_index_entries,
+            next_document_id,
             ..
         } = storage.load_catalog()?;
         let cap = entries.len();
@@ -541,7 +543,8 @@ impl DocumentStore {
 
         Ok(Self {
             documents,
-            next_doc_id: max_doc_id.map_or(DocumentId::new(0), DocumentId::next),
+            next_doc_id: next_document_id
+                .max(max_doc_id.map_or(DocumentId::new(0), DocumentId::next)),
             store_spans: true,
             tokenizer,
             must_reopen: storage.reopen_flag(),
@@ -560,7 +563,7 @@ impl DocumentStore {
             read_transactions: Mutex::default(),
             transaction_ended: Default::default(),
             busy_timeout: Default::default(),
-            catalog_commit: Mutex::new(()),
+            catalog_commit: CatalogLock::default(),
             write_session: DocumentStore::new_session_id(),
             write_roots: None,
             auto_vacuum,
@@ -596,6 +599,7 @@ impl DocumentStore {
             views: view_entries,
             tokenizer,
             vector_indexes: vector_index_entries,
+            next_document_id,
             ..
         } = storage.load_catalog()?;
         let cap = entries.len();
@@ -669,7 +673,8 @@ impl DocumentStore {
 
         Ok(Self {
             documents,
-            next_doc_id: max_doc_id.map_or(DocumentId::new(0), DocumentId::next),
+            next_doc_id: next_document_id
+                .max(max_doc_id.map_or(DocumentId::new(0), DocumentId::next)),
             store_spans: true,
             tokenizer,
             must_reopen: Default::default(),
@@ -688,7 +693,7 @@ impl DocumentStore {
             read_transactions: Mutex::default(),
             transaction_ended: Default::default(),
             busy_timeout: Default::default(),
-            catalog_commit: Mutex::new(()),
+            catalog_commit: CatalogLock::default(),
             write_session: DocumentStore::new_session_id(),
             write_roots: None,
             auto_vacuum: AutoVacuum::default(),
@@ -705,6 +710,7 @@ impl DocumentStore {
             views: _view_entries,
             tokenizer,
             vector_indexes: _vector_indexes,
+            next_document_id,
             ..
         } = storage.load_catalog()?;
         let cap = entries.len();
@@ -729,7 +735,8 @@ impl DocumentStore {
 
         Ok(Self {
             documents,
-            next_doc_id: max_doc_id.map_or(DocumentId::new(0), DocumentId::next),
+            next_doc_id: next_document_id
+                .max(max_doc_id.map_or(DocumentId::new(0), DocumentId::next)),
             store_spans: true,
             tokenizer,
             must_reopen: Default::default(),
@@ -744,7 +751,7 @@ impl DocumentStore {
             read_transactions: Mutex::default(),
             transaction_ended: Default::default(),
             busy_timeout: Default::default(),
-            catalog_commit: Mutex::new(()),
+            catalog_commit: CatalogLock::default(),
             write_session: DocumentStore::new_session_id(),
             write_roots: None,
             auto_vacuum: AutoVacuum::default(),

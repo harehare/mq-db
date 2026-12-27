@@ -143,13 +143,13 @@ An `INSERT ... VALUES`, `UPDATE` or `DELETE` without a subquery, sent to `/sql` 
 
 ```sh
 curl -si 'http://127.0.0.1:7878/documents?path=notes/a.md' | grep -i etag
-# etag: "3f1c9a5be0d27746"
+# etag: "7-3f1c9a5be0d27746"
 curl -s -X PUT http://127.0.0.1:7878/documents \
-  -H 'Content-Type: application/json' -H 'If-Match: "3f1c9a5be0d27746"' \
+  -H 'Content-Type: application/json' -H 'If-Match: "7-3f1c9a5be0d27746"' \
   -d '{"path":"notes/a.md","content":"# Edited"}'
 ```
 
-Get the `ETag` before reading the text to edit, so that a change in between is noticed. `If-Match: *` asks only that the document exists, and `If-None-Match: *` that it does not, so `PUT` never replaces one. The version is a hash of the Markdown: putting the same text back gives the same `ETag`. A document that was stored without its hash has no `ETag`, and only `*` matches it.
+Get the `ETag` before reading the text to edit, so that a change in between is noticed. `If-Match: *` asks only that the document exists, and `If-None-Match: *` that it does not, so `PUT` never replaces one. The version covers the text and the document itself: putting the same text back gives the same `ETag`, but deleting the document and creating it again gives another one. Naming an `ETag` in either header needs the `read` scope as well (`403` otherwise), as the answer tells whether it is the current one; `*` does not. A document that was stored without its hash has no `ETag`, and only `*` matches it.
 
 ### Parameters
 

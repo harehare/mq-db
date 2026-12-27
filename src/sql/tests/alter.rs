@@ -188,3 +188,73 @@ fn an_added_column_rolls_back() {
         assert_eq!(rows(store, "SELECT * FROM t ORDER BY a"), [["1"], ["3"]]);
     }
 }
+
+#[rstest::rstest]
+#[case::star("(x)", "SELECT * FROM t", &["1"])]
+#[case::qualified("(x, y)", "SELECT T.*, 7 FROM t", &["1", "7"])]
+#[case::alias("(x, y, z)", "SELECT * FROM t AS k JOIN u ON k.a = u.a", &["1", "1", "5"])]
+#[case::nested("(x)", "SELECT * FROM (SELECT * FROM t) s", &["1"])]
+#[case::union("(x)", "SELECT * FROM t UNION SELECT a FROM u", &["1"])]
+#[case::own_exclude("(x)", "SELECT * EXCLUDE (a) FROM u, t WHERE t.a = 1", &["5"])]
+#[case::no_star("(x)", "SELECT a FROM t", &["1"])]
+fn a_view_with_column_names_survives_an_added_column(
+    #[case] names: &str,
+    #[case] query: &str,
+    #[case] expected: &[&str],
+) {
+    let (_dir, path) = super::transaction::empty_store_file();
+    let store = DocumentStore::open(&path).unwrap();
+    // `u` has a column of the same name as the one added.
+    rows(&store, "CREATE TABLE t (a INT)");
+    rows(&store, "CREATE TABLE u (a INT, b INT)");
+    rows(&store, "INSERT INTO t VALUES (1)");
+    rows(&store, "INSERT INTO u VALUES (1, 5)");
+    rows(&store, &format!("CREATE VIEW v {names} AS {query}"));
+    drop(store);
+
+    // The view was stored before.
+    let store = DocumentStore::open(&path).unwrap();
+    assert_eq!(rows(&store, "SELECT * FROM v"), [expected]);
+    rows(&store, "ALTER TABLE t ADD COLUMN b INT DEFAULT 9");
+    rows(&store, "ALTER TABLE t ADD COLUMN \"c d\" INT DEFAULT 9");
+
+    for store in [&store, &DocumentStore::load(&path).unwrap()] {
+        assert_eq!(rows(store, "SELECT * FROM v"), [expected]);
+        assert_eq!(rows(store, "SELECT * FROM t"), [["1", "9", "9"]]);
+    }
+}
+
+#[test]
+fn a_column_that_would_break_a_view_is_refused() {
+    let store = DocumentStore::new();
+    for sql in [
+        "CREATE TABLE t (a INT)",
+        "INSERT INTO t VALUES (1)",
+        "CREATE VIEW w AS SELECT * FROM t",
+        "CREATE VIEW v (x) AS SELECT * FROM w",
+    ] {
+        rows(&store, sql);
+    }
+    let error = error(&store, "ALTER TABLE t ADD COLUMN b INT");
+    assert!(error.contains("view 'v'"), "{error}");
+    assert_eq!(rows(&store, "SELECT x FROM v"), [["1"]]);
+    assert_eq!(rows(&store, "DESC t").len(), 1);
+
+    rows(&store, "DROP VIEW v");
+    rows(&store, "ALTER TABLE t ADD COLUMN b INT");
+}
+
+#[test]
+fn a_view_broken_before_does_not_prevent_an_added_column() {
+    let store = DocumentStore::new();
+    for sql in [
+        "CREATE TABLE t (a INT)",
+        "CREATE TABLE gone (a INT)",
+        "CREATE VIEW v (x) AS SELECT t.a FROM t, gone",
+        "DROP TABLE gone",
+        "ALTER TABLE t ADD COLUMN b INT",
+    ] {
+        rows(&store, sql);
+    }
+    assert_eq!(rows(&store, "DESC t").len(), 2);
+}

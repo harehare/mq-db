@@ -234,6 +234,7 @@ pub(crate) fn arb_catalog() -> impl Strategy<Value = CatalogData> {
                     views,
                     tokenizer,
                     vector_indexes,
+                    next_document_id: DocumentId::new(0),
                 }
             },
         )

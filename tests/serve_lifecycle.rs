@@ -2839,6 +2839,66 @@ fn a_document_changed_meanwhile_is_not_overwritten() {
 }
 
 #[test]
+fn a_recreated_document_is_another_version_even_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let serve = || {
+        start(&db, |c| {
+            c.args(["--port", "0", "--writable"]);
+        })
+    };
+    let srv = serve();
+    let (code, old) = document(&srv.addr, "PUT", "n.md", "", Some("# n\n"));
+    assert_eq!(code, 200);
+    let read = format!("If-Match: {}\r\n", old.clone().unwrap());
+    assert_eq!(document(&srv.addr, "DELETE", "n.md", "", None).0, 200);
+    drop(srv);
+
+    let srv = serve();
+    let a = &srv.addr;
+    let (code, new) = document(a, "PUT", "n.md", "", Some("# n\n"));
+    assert_eq!(code, 200);
+    assert_ne!(old, new);
+    assert_eq!(document(a, "DELETE", "n.md", &read, None).0, 412);
+    assert_eq!(document(a, "PUT", "n.md", &read, Some("# m\n")).0, 412);
+    assert_eq!(document(a, "GET", "n.md", "", None), (200, new));
+}
+
+#[test]
+fn naming_a_document_version_needs_the_read_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let (docs, e_docs) = new_key("docs", "documents");
+    let (editor, e_editor) = new_key("editor", "read,documents");
+    let keys = dir.path().join("keys.json");
+    write_keys(&keys, &[&e_docs, &e_editor]);
+    let srv = start(&db, |c| {
+        c.args(["--port", "0", "--writable", "--keys-file"])
+            .arg(&keys);
+    });
+    let a = &srv.addr;
+    let docs = format!("Authorization: Bearer {docs}\r\n");
+    let editor = format!("Authorization: Bearer {editor}\r\n");
+    let (code, tag) = document(a, "GET", "a.md", &editor, None);
+    assert_eq!(code, 200);
+    let tag = tag.unwrap();
+
+    // The answer is the same whether the tag is right or wrong.
+    for header in ["If-Match", "If-None-Match"] {
+        for tag in [tag.as_str(), "\"0\""] {
+            let headers = format!("{docs}{header}: {tag}\r\n");
+            assert_eq!(document(a, "PUT", "a.md", &headers, Some("# b\n")).0, 403);
+            assert_eq!(document(a, "DELETE", "a.md", &headers, None).0, 403);
+        }
+    }
+
+    let create = format!("{docs}If-None-Match: *\r\n");
+    assert_eq!(document(a, "PUT", "new.md", &create, Some("# n\n")).0, 200);
+    let current = format!("{editor}If-Match: {tag}\r\n");
+    assert_eq!(document(a, "PUT", "a.md", &current, Some("# b\n")).0, 200);
+}
+
+#[test]
 fn a_transaction_is_undone_when_a_row_count_is_not_met() {
     let dir = tempfile::tempdir().unwrap();
     let db = make_store(dir.path());

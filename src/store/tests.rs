@@ -1,6 +1,7 @@
 mod alias;
 mod busy;
 mod containing_dir;
+mod document_ids;
 mod lazy;
 mod memory_only;
 mod reindex;

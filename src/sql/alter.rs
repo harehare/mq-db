@@ -107,10 +107,12 @@ impl SqlEngine<'_> {
             rows.push(cells);
         }
 
-        limits::commit_point()?;
         // Rows keep their places, so vector indexes stay right.
         state.rows = rows;
         state.segments = Vec::new();
+        let added = state.columns[width..].to_vec();
+        self.keep_named_views(&mut next, &table, &added)?;
+        limits::commit_point()?;
         self.store_change(next)?;
 
         Ok(ok_result())

@@ -32,6 +32,7 @@ pub(crate) struct CustomTableState {
 use mq_markdown::Markdown;
 
 mod catalog;
+mod catalog_lock;
 mod ingest;
 mod merge;
 pub use ingest::DocumentChange;
@@ -40,6 +41,7 @@ pub(crate) mod lazy;
 mod persist;
 mod transaction;
 pub(crate) use catalog::Catalog;
+pub(crate) use catalog_lock::{CatalogGuard, CatalogLock};
 use transaction::{ReadTransaction, Transaction};
 mod vector_indexes;
 pub(crate) use vector_indexes::VectorIndexState;
@@ -247,7 +249,7 @@ pub struct DocumentStore {
     busy_timeout: std::time::Duration,
     /// Held by a change from reading the version it starts from until its own is
     /// stored, so none is lost.
-    pub(crate) catalog_commit: Mutex<()>,
+    pub(crate) catalog_commit: CatalogLock,
     /// Fixed session for [`execute_sql_mut`](DocumentStore::execute_sql_mut).
     pub(crate) write_session: u64,
     /// Directories SQL may write files under; `None` = anywhere.
@@ -276,7 +278,7 @@ impl Default for DocumentStore {
             read_transactions: Mutex::default(),
             transaction_ended: Condvar::new(),
             busy_timeout: Default::default(),
-            catalog_commit: Mutex::new(()),
+            catalog_commit: CatalogLock::default(),
             write_session: DocumentStore::new_session_id(),
             write_roots: None,
             auto_vacuum: AutoVacuum::default(),
@@ -428,7 +430,7 @@ impl DocumentStore {
             read_transactions: Mutex::default(),
             transaction_ended: Condvar::new(),
             busy_timeout: self.busy_timeout,
-            catalog_commit: Mutex::new(()),
+            catalog_commit: CatalogLock::default(),
             write_session: self.write_session,
             write_roots: self.write_roots.clone(),
             auto_vacuum: self.auto_vacuum,
