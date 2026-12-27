@@ -180,6 +180,7 @@ impl DocumentStore {
     }
 
     fn take_transaction_of(&self, session: u64) -> Result<Transaction, MqdbError> {
+        let _catalog_guard = self.catalog_commit.lock().unwrap();
         self.transaction
             .lock()
             .unwrap()
@@ -187,6 +188,8 @@ impl DocumentStore {
             .ok_or_else(no_transaction)
     }
 
+    /// Waits for a write in progress, which could otherwise publish the changes
+    /// rolled back.
     pub(crate) fn rollback_transaction_tables_only(&self, session: u64) -> Result<(), MqdbError> {
         self.take_transaction_of(session).map(|_| ())
     }
@@ -234,6 +237,7 @@ impl DocumentStore {
     /// Undoes tables, views and vector indexes back to the savepoint, which stays.
     /// Returns the documents to put back.
     fn roll_back_catalog_to(&self, session: u64, name: &str) -> Result<SavedDocuments, MqdbError> {
+        let _catalog_guard = self.catalog_commit.lock().unwrap();
         self.in_transaction(session, |tx| {
             let at = tx.savepoint(name)?;
             tx.savepoints.truncate(at + 1);

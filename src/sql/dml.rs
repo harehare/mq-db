@@ -12,7 +12,6 @@ use super::upsert::{self, Fate};
 use super::value::{Row, Value};
 use crate::MqdbError;
 use crate::storage::RowSegment;
-use crate::storage::catalog::ColumnType;
 use crate::storage::rows::Rows;
 use crate::store::{Catalog, CustomTableState};
 use sqlparser::ast::{
@@ -58,9 +57,11 @@ impl SqlEngine<'_> {
             ));
         }
         let (table, prefix) = target(&update.table)?;
-        let (columns, types) = self.table_schema(&table)?;
-        let assignments = resolve_assignments(&table, &columns, &update.assignments)?;
-        let row_columns = qualified_columns(&prefix, &columns);
+        let (_guard, next) = self.start_change()?;
+        let state = Arc::clone(next.table(&table)?);
+        let (columns, types) = (&state.columns, &state.types);
+        let assignments = resolve_assignments(&table, columns, &update.assignments)?;
+        let row_columns = qualified_columns(&prefix, columns);
 
         for expr in assignments.iter().map(|(_, e)| e).chain(&update.selection) {
             validate_expr_columns(expr, &row_columns)?;
@@ -71,20 +72,25 @@ impl SqlEngine<'_> {
             .map(|(idx, expr)| (*idx, CompiledExpr::new(expr, &row_columns)))
             .collect();
         if let Some(items) = &update.returning {
-            upsert::returning(items, &prefix, &columns, &types, &[])?;
+            upsert::returning(items, &prefix, columns, types, &[])?;
         }
 
-        let hits =
-            self.rewrite_rows(&table, &prefix, update.selection.as_ref(), |row, cells| {
+        let hits = self.rewrite_rows(
+            next,
+            &table,
+            &prefix,
+            update.selection.as_ref(),
+            |row, cells| {
                 for (idx, expr) in &assignments {
                     let ty = types.get(*idx).copied().unwrap_or_default();
                     cells[*idx] = typed_cell(&expr.eval(row), ty);
                 }
 
                 true
-            })?;
+            },
+        )?;
         match &update.returning {
-            Some(items) => upsert::returning(items, &prefix, &columns, &types, &hits),
+            Some(items) => upsert::returning(items, &prefix, columns, types, &hits),
             None => Ok(count_result("updated", hits.len())),
         }
     }
@@ -106,40 +112,40 @@ impl SqlEngine<'_> {
             ));
         };
         let (table, prefix) = target(twj)?;
-        let (columns, types) = self.table_schema(&table)?;
+        let (_guard, next) = self.start_change()?;
+        let state = Arc::clone(next.table(&table)?);
+        let (columns, types) = (&state.columns, &state.types);
 
         if let Some(expr) = &delete.selection {
-            validate_expr_columns(expr, &qualified_columns(&prefix, &columns))?;
+            validate_expr_columns(expr, &qualified_columns(&prefix, columns))?;
         }
 
         if let Some(items) = &delete.returning {
-            upsert::returning(items, &prefix, &columns, &types, &[])?;
+            upsert::returning(items, &prefix, columns, types, &[])?;
         }
 
-        let hits = self.rewrite_rows(&table, &prefix, delete.selection.as_ref(), |_, _| false)?;
+        let hits =
+            self.rewrite_rows(next, &table, &prefix, delete.selection.as_ref(), |_, _| {
+                false
+            })?;
         match &delete.returning {
-            Some(items) => upsert::returning(items, &prefix, &columns, &types, &hits),
+            Some(items) => upsert::returning(items, &prefix, columns, types, &hits),
             None => Ok(count_result("deleted", hits.len())),
         }
     }
 
-    fn table_schema(&self, table: &str) -> Result<(Vec<String>, Vec<ColumnType>), MqdbError> {
-        let catalog = self.catalog();
-        let state = catalog.table(table)?;
-        Ok((state.columns.clone(), state.types.clone()))
-    }
-
-    /// Applies `edit` to matching rows (returns whether to keep) and persists.
+    /// Applies `edit` to matching rows (returns whether to keep) and stores `next`,
+    /// which must come from the caller's [`start_change`](Self::start_change).
     /// Predicates and values see the pre-statement table. Returns the matches,
     /// as updated, or as they were if deleted.
     fn rewrite_rows(
         &self,
+        next: Catalog,
         table: &str,
         prefix: &str,
         selection: Option<&Expr>,
         edit: impl Fn(&Row, &mut Vec<Cell>) -> bool,
     ) -> Result<Vec<Vec<Cell>>, MqdbError> {
-        let (_guard, next) = self.start_change()?;
         let state = Arc::clone(next.table(table)?);
         let types = &state.types;
         let old_rows = &state.rows;

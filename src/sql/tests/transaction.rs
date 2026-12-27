@@ -700,3 +700,138 @@ fn rolling_back_to_a_savepoint_puts_documents_back() {
     run("ROLLBACK");
     assert_eq!(run(read).text_rows()[0][0], "one");
 }
+
+#[rstest::rstest]
+#[case("ROLLBACK", &[])]
+#[case("ROLLBACK TO s", &["1"])]
+fn a_rollback_waits_for_a_write_of_the_same_session(#[case] sql: &str, #[case] left: &[&str]) {
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    use std::time::Duration;
+
+    let store = DocumentStore::new();
+    let session = DocumentStore::new_session_id();
+    let writer = SqlEngine::with_session(&store, session).unwrap();
+    for setup in [
+        "CREATE TABLE t (n INT)",
+        "BEGIN",
+        "INSERT INTO t VALUES (1)",
+        "SAVEPOINT s",
+        "INSERT INTO t VALUES (2)",
+    ] {
+        writer.execute(setup).unwrap();
+    }
+
+    std::thread::scope(|scope| {
+        let (guard, next) = writer.start_change().unwrap();
+        let (done, finished) = channel();
+        let store = &store;
+        scope.spawn(move || {
+            let engine = SqlEngine::with_session(store, session).unwrap();
+            done.send(engine.execute(sql).map(|_| ()).map_err(|e| e.to_string()))
+                .unwrap();
+        });
+        let early = finished.recv_timeout(Duration::from_millis(200));
+        let stored = writer.store_change(next);
+        drop(guard);
+
+        assert_eq!(early, Err(RecvTimeoutError::Timeout));
+        stored.unwrap();
+        assert_eq!(finished.recv_timeout(Duration::from_secs(10)), Ok(Ok(())));
+    });
+
+    let reader = SqlEngine::with_session(&store, session).unwrap();
+    assert_eq!(column(&reader, "SELECT n FROM t"), left);
+}
+
+#[rstest::rstest]
+#[case::reordered("UPDATE t SET b = 5", "SELECT b, a FROM t", Some("1,5"))]
+#[case::removed("UPDATE t SET b = 5", "SELECT a FROM t", None)]
+#[case::removed_delete("DELETE FROM t WHERE b = 2", "SELECT a FROM t", None)]
+fn a_change_uses_the_columns_of_the_table_it_rewrites(
+    #[case] sql: &str,
+    #[case] replacement: &str,
+    #[case] expected: Option<&str>,
+) {
+    let store = DocumentStore::new();
+    let other = SqlEngine::new(&store).unwrap();
+    other
+        .execute("CREATE TABLE t AS SELECT 1 AS a, 2 AS b")
+        .unwrap();
+    other
+        .execute(&format!("CREATE TABLE replacement AS {replacement}"))
+        .unwrap();
+
+    let result = std::thread::scope(|scope| {
+        let (guard, mut next) = other.start_change().unwrap();
+        let store = &store;
+        let change = scope.spawn(move || {
+            let engine = SqlEngine::new(store).unwrap();
+            engine.execute(sql).map(|_| ()).map_err(|e| e.to_string())
+        });
+        // Long enough for the change to start and wait for the lock.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let table = std::sync::Arc::clone(next.table("replacement").unwrap());
+        next.tables.insert("t".into(), table);
+        other.store_change(next).unwrap();
+        drop(guard);
+        change.join().expect("the change panicked")
+    });
+
+    let reader = SqlEngine::new(&store).unwrap();
+    match expected {
+        Some(row) => {
+            result.unwrap();
+            assert_eq!(column(&reader, "SELECT a || ',' || b FROM t"), [row]);
+        }
+        None => {
+            assert!(result.unwrap_err().contains("b"));
+            assert_eq!(column(&reader, "SELECT a FROM t"), ["1"]);
+        }
+    }
+}
+
+fn store_with_registered_table() -> DocumentStore {
+    let mut store = DocumentStore::new();
+    store
+        .register_table("t", vec!["e".into()], vec![vec!["[1,0]".into()]])
+        .unwrap();
+    store
+        .execute_sql_mut("CREATE INDEX i ON t USING hnsw (e)")
+        .unwrap();
+    store
+}
+
+#[rstest::rstest]
+#[case(&["BEGIN"], &["ROLLBACK"], true)]
+#[case(&["BEGIN", "SAVEPOINT s"], &["ROLLBACK TO s", "COMMIT"], true)]
+#[case(&["BEGIN"], &["COMMIT"], false)]
+fn table_registrations_belong_to_the_open_transaction(
+    #[case] before: &[&str],
+    #[case] after: &[&str],
+    #[case] undone: bool,
+) {
+    let mut store = store_with_registered_table();
+    for sql in before {
+        store.execute_sql_mut(sql).unwrap();
+    }
+    store.unregister_table("t").unwrap();
+    store
+        .register_table("new", vec!["x".into()], vec![])
+        .unwrap();
+
+    // Its own session sees them, others do not yet.
+    assert!(store.execute_sql_mut("SELECT * FROM t").is_err());
+    store.execute_sql_mut("SELECT * FROM new").unwrap();
+    let other = SqlEngine::new(&store).unwrap();
+    other.execute("SELECT * FROM t").unwrap();
+    assert!(other.execute("SELECT * FROM new").is_err());
+    drop(other);
+
+    for sql in after {
+        store.execute_sql_mut(sql).unwrap();
+    }
+    let catalog = store.committed();
+    assert_eq!(catalog.tables.contains_key("t"), undone);
+    assert_eq!(catalog.vector_indexes.contains_key("i"), undone);
+    assert_eq!(catalog.tables.contains_key("new"), !undone);
+}

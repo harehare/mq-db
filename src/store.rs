@@ -352,13 +352,15 @@ impl DocumentStore {
         Ok(())
     }
 
-    /// Registers or replaces a custom table. Values are all strings.
+    /// Registers or replaces a custom table. Values are all strings. Part of the
+    /// transaction [`execute_sql_mut`](Self::execute_sql_mut) has open, if any;
+    /// [`MqdbError::Busy`] during another session's.
     pub fn register_table(
         &mut self,
         name: impl Into<String>,
         columns: Vec<String>,
         rows: Vec<Vec<String>>,
-    ) {
+    ) -> Result<(), MqdbError> {
         let name = name.into();
         let state = Arc::new(CustomTableState {
             columns,
@@ -373,20 +375,21 @@ impl DocumentStore {
             unique: vec![],
             types: vec![],
         });
-        self.edit_in_memory(|c| {
+        self.edit_as_writer(|c| {
             c.drop_vector_indexes_of(&name);
-            c.tables.insert(name.clone(), Arc::clone(&state));
-        });
+            c.tables.insert(name, state);
+        })
     }
 
-    /// Remove a previously registered custom table. Returns `true` if it existed.
-    pub fn unregister_table(&mut self, name: &str) -> bool {
-        let existed = self.committed().tables.contains_key(name);
-        self.edit_in_memory(|c| {
+    /// Removes a custom table. Returns `true` if it existed. Transactions are
+    /// treated as by [`register_table`](Self::register_table).
+    pub fn unregister_table(&mut self, name: &str) -> Result<bool, MqdbError> {
+        let mut existed = false;
+        self.edit_as_writer(|c| {
             c.drop_vector_indexes_of(name);
-            c.tables.remove(name);
-        });
-        existed
+            existed = c.tables.remove(name).is_some();
+        })?;
+        Ok(existed)
     }
 
     /// A copy to change while this store goes on being read. It shares the documents

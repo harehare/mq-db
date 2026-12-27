@@ -22,7 +22,8 @@ fn patch_version(path: &Path, version: u32) {
 
 fn build(text: &str) -> DocumentStore {
     let mut s = DocumentStore::new();
-    s.register_table("notes", vec!["body".into()], vec![vec![text.to_string()]]);
+    s.register_table("notes", vec!["body".into()], vec![vec![text.to_string()]])
+        .unwrap();
     s
 }
 

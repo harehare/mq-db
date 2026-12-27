@@ -44,6 +44,7 @@ impl DocumentStore {
         content: &str,
         path: Option<std::path::PathBuf>,
     ) -> Result<DocumentId, MqdbError> {
+        self.check_not_busy(self.write_session)?;
         let doc = self.parse_document(content, path)?;
         Ok(self.push_in_memory(doc))
     }
@@ -116,6 +117,7 @@ impl DocumentStore {
         md_path: Option<PathBuf>,
         flush: bool,
     ) -> Result<DocumentId, MqdbError> {
+        self.check_not_busy(self.write_session)?;
         let md =
             Markdown::from_markdown_str(content).map_err(|e| MqdbError::Parse(e.to_string()))?;
         let doc_id = self.next_doc_id;
@@ -195,6 +197,7 @@ impl DocumentStore {
         &mut self,
         items: &[(DocumentId, String, Option<PathBuf>)],
     ) -> Result<(), MqdbError> {
+        self.check_not_busy(self.write_session)?;
         let mut saved = Vec::with_capacity(items.len());
 
         for (id, _, _) in items {
@@ -255,6 +258,7 @@ impl DocumentStore {
         path: Option<PathBuf>,
         flush: bool,
     ) -> Result<(), MqdbError> {
+        self.check_not_busy(self.write_session)?;
         let pos = self
             .documents
             .iter()
@@ -332,6 +336,7 @@ impl DocumentStore {
         path: &Path,
         content: &str,
     ) -> Result<(DocumentId, bool), MqdbError> {
+        self.check_not_busy(self.write_session)?;
         let hash = hash_bytes(content.as_bytes());
         let existing = self
             .documents
@@ -383,6 +388,7 @@ impl DocumentStore {
     /// path the store holds replaces that document; otherwise it adds one.
     /// Blocks are renumbered to the document they land in.
     pub fn apply_changes(&mut self, changes: Vec<DocumentChange>) -> Result<(), MqdbError> {
+        self.check_not_busy(self.write_session)?;
         let saved = (
             self.documents.clone(),
             self.doc_indexes.clone(),
@@ -450,6 +456,7 @@ impl DocumentStore {
     /// Removes the document at `path` and flushes; `false` if absent. A failed
     /// flush leaves the store unchanged.
     pub fn remove_document(&mut self, path: &Path) -> Result<bool, MqdbError> {
+        self.check_not_busy(self.write_session)?;
         let Some(pos) = self
             .documents
             .iter()
@@ -481,6 +488,7 @@ impl DocumentStore {
     /// One flush covers the batch; if it fails the store is as it was. Paths are
     /// matched against stored document paths as given.
     pub fn reindex_changed(&mut self, paths: &[PathBuf]) -> Result<ReindexReport, MqdbError> {
+        self.check_not_busy(self.write_session)?;
         let mut report = ReindexReport::default();
         let mut seen = HashSet::with_capacity(paths.len());
         let paths: Vec<&PathBuf> = paths.iter().filter(|p| seen.insert(*p)).collect();
@@ -619,6 +627,7 @@ impl DocumentStore {
         files: &[PathBuf],
         prune: bool,
     ) -> Result<ReindexReport, MqdbError> {
+        self.check_not_busy(self.write_session)?;
         let mut report = ReindexReport::default();
         let mut seen: HashSet<PathBuf> = HashSet::with_capacity(files.len());
         let contents = read_files_parallel(files);

@@ -1190,7 +1190,7 @@ mod tests {
         let bk = dir.path().join("bk");
         // Without documents, v8 and the current format lay a store out alike.
         let mut s = DocumentStore::new();
-        s.register_table("a", vec!["v".into()], vec![]);
+        s.register_table("a", vec!["v".into()], vec![]).unwrap();
         s.save(&db).unwrap();
         let mut live = DocumentStore::open(&db).unwrap();
         live.enable_wal().unwrap();

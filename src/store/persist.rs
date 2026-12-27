@@ -341,7 +341,7 @@ impl DocumentStore {
         }
 
         // Point each table and vector index at its pages in the new file.
-        self.edit_in_memory(|catalog| {
+        self.edit_committed(|catalog| {
             for (name, first, segments) in &tables {
                 if let Some(state) = catalog.tables.get_mut(name).map(Arc::make_mut) {
                     state.first_row_page = *first;

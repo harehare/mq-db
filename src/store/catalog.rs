@@ -149,18 +149,35 @@ impl DocumentStore {
         self.committed().view_entries()
     }
 
-    /// Changes the committed version, and an open transaction's, in memory only.
-    pub(super) fn edit_in_memory(&self, edit: impl Fn(&mut Catalog)) {
+    /// Changes the committed version in memory only. No transaction may be open:
+    /// it would not see the change, and its `COMMIT` would undo it.
+    pub(super) fn edit_committed(&self, edit: impl FnOnce(&mut Catalog)) {
+        debug_assert!(self.transaction.lock().unwrap().is_none());
         edit(Arc::make_mut(&mut self.catalog.write().unwrap()));
+    }
 
-        if let Some(tx) = self.transaction.lock().unwrap().as_mut() {
-            edit(Arc::make_mut(&mut tx.catalog));
+    /// Changes what the write session sees, in memory only: its open transaction,
+    /// else the committed version.
+    pub(super) fn edit_as_writer(
+        &mut self,
+        edit: impl FnOnce(&mut Catalog),
+    ) -> Result<(), MqdbError> {
+        self.check_not_busy(self.write_session)?;
+
+        match self.transaction.get_mut().unwrap() {
+            Some(tx) => {
+                edit(Arc::make_mut(&mut tx.catalog));
+                tx.flush_pending = true;
+            }
+            None => self.edit_committed(edit),
         }
+
+        Ok(())
     }
 
     /// Appends to a table behind the back of its indexes.
     #[cfg(test)]
     pub(crate) fn push_row_for_test(&self, table: &str, row: Vec<crate::storage::codec::Cell>) {
-        self.edit_in_memory(|c| c.table_mut(table).unwrap().rows.push(row.clone()));
+        self.edit_committed(|c| c.table_mut(table).unwrap().rows.push(row));
     }
 }

@@ -5,11 +5,13 @@ fn a_failed_append_changes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("store.mq-db");
     let mut store = DocumentStore::new();
-    store.register_table(
-        "t",
-        vec!["x".to_string()],
-        vec![vec!["a".to_string()], vec!["b".to_string()]],
-    );
+    store
+        .register_table(
+            "t",
+            vec!["x".to_string()],
+            vec![vec!["a".to_string()], vec!["b".to_string()]],
+        )
+        .unwrap();
     store.save(&db_path).unwrap();
     let store = DocumentStore::open(&db_path).unwrap();
     let engine = crate::SqlEngine::new(&store).unwrap();
