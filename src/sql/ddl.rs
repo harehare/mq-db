@@ -2,13 +2,13 @@
 
 use super::analysis::ident_value;
 use super::column::qualified_columns;
-use super::dml::{check_constraints, surviving_segments};
+use super::dml::unique_failed;
 use super::engine::SqlEngine;
 use super::limits;
 use super::output::ok_result;
 use super::output::{QueryOutput, text_cells};
 use super::rows::{Cell, cell_is_missing, typed_cell};
-use super::upsert::{self, Fate, Merged, OnClash};
+use super::upsert::{self, OnClash};
 use super::value::Value;
 use super::wildcard::Wildcard;
 use crate::MqdbError;
@@ -694,58 +694,35 @@ impl<'a> SqlEngine<'a> {
         }
 
         if !matches!(clash, OnClash::Fail) {
-            let merged = upsert::merge(
-                &table_name,
-                columns,
-                types,
-                unique,
-                &state.rows,
-                new_rows,
-                &clash,
-            )?;
+            let merged = upsert::merge(&table_name, &state, new_rows, &clash)?;
             let output = match &ins.returning {
                 Some(items) => {
                     upsert::returning(items, &table_name, columns, types, &merged.written)?
                 }
                 None => upsert::affected(merged.written.len()),
             };
-            self.store_merged(next, &table_name, merged)?;
+            self.apply(next, &table_name, merged.change)?;
             return Ok(output);
         }
 
-        for group in &state.unique {
-            // NULLs are distinct from each other, so a key holding one never clashes.
-            let key = |row: &[Cell]| -> Option<Vec<Cell>> {
-                let key: Vec<Cell> = group.iter().map(|&i| row[i].clone()).collect();
-                (!key.iter().any(|c| c.is_none())).then_some(key)
-            };
-            let mut seen = std::collections::HashSet::with_capacity(state.rows.len());
-
-            for row in state.rows.iter() {
-                if limits::stop() {
-                    limits::check()?;
-                }
-
-                if let Some(k) = key(row) {
-                    seen.insert(k);
-                }
-            }
+        for (g, group) in state.unique.iter().enumerate() {
+            let mut seen = std::collections::HashSet::with_capacity(new_rows.len());
 
             for row in &new_rows {
                 if limits::stop() {
                     limits::check()?;
                 }
 
-                if let Some(k) = key(row)
-                    && !seen.insert(k)
-                {
-                    let cols: Vec<&str> =
-                        group.iter().map(|&i| state.columns[i].as_str()).collect();
-                    return Err(MqdbError::SqlExec(format!(
-                        "UNIQUE constraint failed: {}.{}",
-                        table_name,
-                        cols.join(", ")
-                    )));
+                let key: Vec<&Cell> = group.iter().map(|&i| &row[i]).collect();
+                // NULLs are distinct from each other, so a key holding one never clashes.
+                if key.iter().any(|c| c.is_none()) {
+                    continue;
+                }
+
+                let held = state.rows.holders(&state.unique, g, row).next().is_some();
+
+                if held || !seen.insert(key) {
+                    return Err(unique_failed(&table_name, columns, group));
                 }
             }
         }
@@ -779,29 +756,6 @@ impl<'a> SqlEngine<'a> {
         self.store
             .extend_vector_indexes(&mut next, table_name, first_new_row);
         self.store_change(next)
-    }
-
-    /// Stores the outcome of a conflict clause.
-    fn store_merged(
-        &self,
-        next: Catalog,
-        table_name: &str,
-        merged: Merged,
-    ) -> Result<(), MqdbError> {
-        let state = Arc::clone(next.table(table_name)?);
-
-        if merged.fates.iter().any(|f| *f != Fate::Same) {
-            let segments = surviving_segments(&state.segments, &merged.fates);
-            return self.replace_rows(next, table_name, merged.rows, segments);
-        }
-
-        check_constraints(table_name, &state, &merged.rows)?;
-        limits::commit_point()?;
-        self.append_rows(
-            next,
-            table_name,
-            merged.rows.iter().skip(state.rows.len()).cloned(),
-        )
     }
 
     pub(super) fn exec_drop_tables(

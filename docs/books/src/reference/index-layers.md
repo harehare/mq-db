@@ -66,6 +66,10 @@ SQL predicate pushdown picks an `IndexHint` based on the shape of the `WHERE` pr
 | `depth = N` | `HashIndex` |
 | anything else | Full scan |
 
+### Custom tables
+
+A `PRIMARY KEY` or `UNIQUE` of a [custom table](sql-ddl.md) is an index too. `SELECT`, `UPDATE` and `DELETE` use it when `WHERE` sets each of its columns with `=` or `IN (...)` to constants, joined by `AND`; other conditions may follow. `INSERT` and `ON CONFLICT` use it to find rows with the same key. It is kept in memory only and built the first time it is needed. `EXPLAIN` shows it as `unique key lookup (id)`. Any other condition reads the whole table.
+
 ### Joins
 
 In a `JOIN` (or comma join), each `WHERE` conjunct that names only one table is applied to that table before joining, using the indexes and zone maps above for `blocks`. The whole `WHERE` and `ON` still run after the join. This applies when:

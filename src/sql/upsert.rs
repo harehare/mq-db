@@ -3,6 +3,7 @@
 use super::aggregate::Projector;
 use super::column::qualified_columns;
 use super::compiled::CompiledExpr;
+use super::dml::{TableChange, unique_failed};
 use super::join::combined_columns;
 use super::limits;
 use super::output::QueryOutput;
@@ -10,11 +11,10 @@ use super::rows::{Cell, row_values, typed_cell};
 use super::value::{Row, Value};
 use crate::MqdbError;
 use crate::storage::catalog::ColumnType;
-use crate::storage::rows::Rows;
+use crate::store::CustomTableState;
 use sqlparser::ast::{
     ConflictTarget, Expr, Insert, OnConflictAction, OnInsert, SelectItem, SqliteOnConflict,
 };
-use std::collections::HashMap;
 use std::sync::Arc;
 
 /// What an `INSERT` does with a row that repeats a unique key.
@@ -108,11 +108,9 @@ impl<'a> OnClash<'a> {
     }
 }
 
-/// The table after an `INSERT` with a conflict clause.
+/// The outcome of an `INSERT` with a conflict clause.
 pub(super) struct Merged {
-    pub(super) rows: Rows,
-    /// Whether each earlier row is unchanged, rewritten or gone.
-    pub(super) fates: Vec<Fate>,
+    pub(super) change: TableChange,
     /// The rows inserted or updated, in statement order.
     pub(super) written: Vec<Vec<Cell>>,
 }
@@ -124,82 +122,58 @@ pub(super) enum Fate {
     Deleted,
 }
 
-fn key(row: &[Cell], group: &[usize]) -> Option<Vec<Cell>> {
-    // NULLs are distinct from each other, so a key holding one never clashes.
-    let key: Vec<Cell> = group.iter().map(|&i| row[i].clone()).collect();
-    (!key.iter().any(Option::is_none)).then_some(key)
+/// The row, not deleted yet, that holds the key of `row` in `group`.
+fn holder(
+    change: &TableChange,
+    unique: &[Vec<usize>],
+    group: usize,
+    row: &[Cell],
+) -> Option<usize> {
+    change
+        .rows
+        .holders(unique, group, row)
+        .find(|&at| !change.is_deleted(at))
 }
 
-struct Keys<'a> {
-    unique: &'a [Vec<usize>],
-    maps: Vec<HashMap<Vec<Cell>, usize>>,
-}
+/// Fails if a row other than the one at `at` holds a key of `row`. A later row
+/// could free that key and hide the clash from the final check.
+fn check(
+    table: &str,
+    state: &CustomTableState,
+    change: &TableChange,
+    row: &[Cell],
+    at: Option<usize>,
+) -> Result<(), MqdbError> {
+    for (g, group) in state.unique.iter().enumerate() {
+        let clashes = change
+            .rows
+            .holders(&state.unique, g, row)
+            .any(|h| Some(h) != at && !change.is_deleted(h));
 
-impl Keys<'_> {
-    fn add(&mut self, row: &[Cell], at: usize) {
-        for (group, map) in self.unique.iter().zip(&mut self.maps) {
-            if let Some(k) = key(row, group) {
-                map.insert(k, at);
-            }
+        if clashes {
+            return Err(unique_failed(table, &state.columns, group));
         }
     }
 
-    fn remove(&mut self, row: &[Cell]) {
-        for (group, map) in self.unique.iter().zip(&mut self.maps) {
-            if let Some(k) = key(row, group) {
-                map.remove(&k);
-            }
-        }
-    }
-
-    /// Fails if a row other than the one at `at` holds a key of `row`. A later
-    /// row could free that key and hide the clash from the final check.
-    fn check(
-        &self,
-        table: &str,
-        columns: &[String],
-        row: &[Cell],
-        at: usize,
-    ) -> Result<(), MqdbError> {
-        for (g, group) in self.unique.iter().enumerate() {
-            if self.holder(row, g).is_some_and(|h| h != at) {
-                let cols: Vec<&str> = group.iter().map(|&i| columns[i].as_str()).collect();
-                return Err(MqdbError::SqlExec(format!(
-                    "UNIQUE constraint failed: {table}.{}",
-                    cols.join(", ")
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    fn holder(&self, row: &[Cell], group: usize) -> Option<usize> {
-        key(row, &self.unique[group]).and_then(|k| self.maps[group].get(&k).copied())
-    }
+    Ok(())
 }
 
 /// Applies `clash` to each of `new_rows` in turn. The caller still checks the
 /// constraints of the result.
 pub(super) fn merge(
     table: &str,
-    columns: &[String],
-    types: &[ColumnType],
-    unique: &[Vec<usize>],
-    old_rows: &Rows,
+    state: &CustomTableState,
     new_rows: Vec<Vec<Cell>>,
     clash: &OnClash,
 ) -> Result<Merged, MqdbError> {
-    let mut slots: Vec<Option<Arc<Vec<Cell>>>> = old_rows.iter().cloned().map(Some).collect();
-    let mut fates = vec![Fate::Same; old_rows.len()];
-    let mut written = Vec::new();
-    let mut keys = Keys {
+    let CustomTableState {
+        columns,
+        types,
         unique,
-        maps: vec![HashMap::new(); unique.len()],
-    };
-
-    for (at, row) in old_rows.iter().enumerate() {
-        keys.add(row, at);
-    }
+        ..
+    } = state;
+    let mut change = TableChange::of(state);
+    let mut written = Vec::new();
 
     let scope = combined_columns(
         &qualified_columns(table, columns),
@@ -237,8 +211,8 @@ pub(super) fn merge(
             OnClash::Fail => {}
             OnClash::Ignore { target } => {
                 let clashes = match target {
-                    Some(group) => keys.holder(&new, *group).is_some(),
-                    None => (0..unique.len()).any(|g| keys.holder(&new, g).is_some()),
+                    Some(group) => holder(&change, unique, *group, &new).is_some(),
+                    None => (0..unique.len()).any(|g| holder(&change, unique, g, &new).is_some()),
                 };
 
                 if clashes {
@@ -247,22 +221,16 @@ pub(super) fn merge(
             }
             OnClash::Replace => {
                 for group in 0..unique.len() {
-                    if let Some(at) = keys.holder(&new, group)
-                        && let Some(old) = slots[at].take()
-                    {
-                        keys.remove(&old);
-
-                        if let Some(fate) = fates.get_mut(at) {
-                            *fate = Fate::Deleted;
-                        }
+                    if let Some(at) = holder(&change, unique, group, &new) {
+                        change.delete(at);
                     }
                 }
             }
             OnClash::Update { target, .. } => {
-                if let Some(at) = keys.holder(&new, *target)
+                if let Some(at) = holder(&change, unique, *target, &new)
                     && let Some((assignments, selection)) = &update
-                    && let Some(existing) = slots[at].clone()
                 {
+                    let existing = Arc::clone(&change.rows[at]);
                     let row = Row {
                         columns: Arc::clone(&scope),
                         values: [&existing, &new]
@@ -282,34 +250,20 @@ pub(super) fn merge(
                         updated[*index] = typed_cell(&expr.eval(&row), ty);
                     }
 
-                    keys.check(table, columns, &updated, at)?;
-                    keys.remove(&existing);
-                    keys.add(&updated, at);
-
-                    if updated != *existing
-                        && let Some(fate) = fates.get_mut(at)
-                    {
-                        *fate = Fate::Changed;
-                    }
-
+                    check(table, state, &change, &updated, Some(at))?;
                     written.push(updated.clone());
-                    slots[at] = Some(Arc::new(updated));
+                    change.set(at, updated);
                     continue;
                 }
             }
         }
 
-        keys.check(table, columns, &new, slots.len())?;
-        keys.add(&new, slots.len());
+        check(table, state, &change, &new, None)?;
         written.push(new.clone());
-        slots.push(Some(Arc::new(new)));
+        change.push(new);
     }
 
-    Ok(Merged {
-        rows: slots.into_iter().flatten().collect(),
-        fates,
-        written,
-    })
+    Ok(Merged { change, written })
 }
 
 /// The `RETURNING` list evaluated over `rows` of `table`.

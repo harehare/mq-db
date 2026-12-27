@@ -48,7 +48,7 @@ pub(super) struct PushedTable {
 }
 
 /// Table name of a plain `name [AS alias]` factor.
-fn plain_table(factor: &TableFactor) -> Option<(String, String)> {
+pub(super) fn plain_table(factor: &TableFactor) -> Option<(String, String)> {
     let TableFactor::Table {
         name,
         alias,

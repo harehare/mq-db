@@ -1,9 +1,11 @@
 //! The rows of a custom table, shared between versions of it.
 
 use std::ops::Index;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use super::codec::Cell;
+use super::key_index::{KeyGroups, KeyIndex};
+use crate::sql::Value;
 
 /// Rows per chunk; also what appending to a shared table copies at most (as
 /// pointers, not cells).
@@ -14,6 +16,8 @@ const CHUNK_ROWS: usize = 1024;
 pub(crate) struct Rows {
     /// All but the last hold [`CHUNK_ROWS`] rows, and none is empty.
     chunks: Vec<Arc<Vec<Arc<Vec<Cell>>>>>,
+    /// Built on first use, then kept up to date by every change.
+    keys: OnceLock<Arc<KeyIndex>>,
 }
 
 impl Rows {
@@ -28,10 +32,82 @@ impl Rows {
     }
 
     pub fn push(&mut self, row: impl Into<Arc<Vec<Cell>>>) {
-        match self.chunks.last_mut() {
-            Some(last) if last.len() < CHUNK_ROWS => Arc::make_mut(last).push(row.into()),
-            _ => self.chunks.push(Arc::new(vec![row.into()])),
+        let row = row.into();
+        let at = self.len();
+
+        if let Some(keys) = self.keys.get_mut() {
+            Arc::make_mut(keys).add(at, &row);
         }
+
+        match self.chunks.last_mut() {
+            Some(last) if last.len() < CHUNK_ROWS => Arc::make_mut(last).push(row),
+            _ => self.chunks.push(Arc::new(vec![row])),
+        }
+    }
+
+    /// Replaces the row at `at`.
+    pub fn set(&mut self, at: usize, row: Vec<Cell>) {
+        if let Some(keys) = self.keys.get_mut() {
+            let old = &self.chunks[at / CHUNK_ROWS][at % CHUNK_ROWS];
+            Arc::make_mut(keys).replace(at, old, &row);
+        }
+
+        Arc::make_mut(&mut self.chunks[at / CHUNK_ROWS])[at % CHUNK_ROWS] = Arc::new(row);
+    }
+
+    /// Removes the rows at `gone`, which is sorted; those after them move up.
+    pub fn remove(&mut self, gone: &[usize]) {
+        let Some(&first) = gone.first() else {
+            return;
+        };
+        let mut left = Self {
+            chunks: self.chunks[..first / CHUNK_ROWS].to_vec(),
+            keys: OnceLock::new(),
+        };
+        let mut gone_rows = gone.iter().peekable();
+
+        for at in left.len()..self.len() {
+            if gone_rows.next_if_eq(&&at).is_none() {
+                left.push(Arc::clone(&self[at]));
+            }
+        }
+
+        if let Some(mut keys) = self.keys.take() {
+            Arc::make_mut(&mut keys).remove(gone);
+            left.keys = OnceLock::from(keys);
+        }
+
+        *self = left;
+    }
+
+    /// `groups` must be the same in every call for the same table.
+    fn keys(&self, groups: &KeyGroups) -> &KeyIndex {
+        self.keys
+            .get_or_init(|| Arc::new(KeyIndex::build(groups, self.iter())))
+    }
+
+    /// Positions of the rows with the same cells as `row` in the key `groups[group]`.
+    /// `NULL`s are distinct from each other, so a key holding one has none.
+    pub fn holders<'a>(
+        &'a self,
+        groups: &'a KeyGroups,
+        group: usize,
+        row: &'a [Cell],
+    ) -> impl Iterator<Item = usize> + 'a {
+        self.keys(groups)
+            .like_row(group, row)
+            .filter(move |&at| groups[group].iter().all(|&c| self[at][c] == row[c]))
+    }
+
+    /// Positions of all rows whose key `groups[group]` equals `values` as SQL `=` has
+    /// it, and maybe of others.
+    pub fn candidates(
+        &self,
+        groups: &KeyGroups,
+        group: usize,
+        values: &[Value],
+    ) -> impl Iterator<Item = usize> + '_ {
+        self.keys(groups).like_values(group, values)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Arc<Vec<Cell>>> {
@@ -97,6 +173,68 @@ mod tests {
         assert_eq!(rows.is_empty(), n == 0);
         assert!(rows.iter().enumerate().all(|(i, r)| **r == row(i)));
         assert!((0..n).all(|i| *rows[i] == row(i)));
+    }
+
+    /// Checks the index kept through changes against one built from scratch.
+    fn assert_indexed(rows: &Rows, groups: &KeyGroups) {
+        let fresh: Rows = rows.iter().cloned().collect();
+
+        for row in rows.iter() {
+            for group in 0..groups.len() {
+                let mut kept: Vec<_> = rows.holders(groups, group, row).collect();
+                let mut built: Vec<_> = fresh.holders(groups, group, row).collect();
+                kept.sort_unstable();
+                built.sort_unstable();
+                assert_eq!(kept, built);
+            }
+        }
+    }
+
+    #[test]
+    fn the_key_index_follows_every_change() {
+        let groups = [vec![0], vec![1, 0]];
+        let cells = |i: usize| {
+            vec![
+                Some(i.to_string()),
+                (!i.is_multiple_of(7)).then(|| (i % 5).to_string()),
+            ]
+        };
+        let old: Rows = (0..3000).map(cells).collect();
+        assert_eq!(
+            old.holders(&groups, 0, &cells(1234)).collect::<Vec<_>>(),
+            [1234]
+        );
+        assert_eq!(old.holders(&groups, 1, &cells(1234)).count(), 1);
+        assert_eq!(old.holders(&groups, 1, &cells(7)).count(), 0);
+
+        let mut new = old.clone();
+        new.extend((3000..6000).map(cells));
+        new.set(10, cells(9999));
+        new.set(11, cells(12));
+        new.remove(&[0, 12, 1500, 5999]);
+        assert_eq!(new.len(), 5996);
+        assert_eq!(
+            new.holders(&groups, 0, &cells(9999)).collect::<Vec<_>>(),
+            [9]
+        );
+        assert_eq!(new.holders(&groups, 0, &cells(10)).count(), 0);
+        assert_eq!(
+            new.holders(&groups, 0, &cells(5998)).collect::<Vec<_>>(),
+            [5995]
+        );
+        assert_indexed(&new, &groups);
+
+        assert_eq!(old.len(), 3000);
+        assert_indexed(&old, &groups);
+    }
+
+    #[test]
+    fn the_key_index_splits_as_it_grows() {
+        let groups = [vec![0]];
+        let mut rows: Rows = (0..10).map(row).collect();
+        assert_eq!(rows.holders(&groups, 0, &row(3)).count(), 1);
+        rows.extend((10..20_000).map(row));
+        assert!((0..20_000).all(|i| rows.holders(&groups, 0, &row(i)).eq([i])));
     }
 
     #[test]

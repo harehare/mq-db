@@ -1626,7 +1626,10 @@ impl<'a> SqlEngine<'a> {
             Some(t) => self.pushed_hint_with(t, false)?,
             None => IndexHint::FullScan,
         };
-        let base_filter = base.and_then(|t| t.filter.as_ref());
+        let base_filter = match base {
+            Some(t) => t.filter.as_ref(),
+            None => select.selection.as_ref().filter(|_| joins.is_empty()),
+        };
         let mut probes = Vec::with_capacity(joins.len());
 
         for (i, (relation, on, outer)) in joins.iter().enumerate() {

@@ -221,6 +221,17 @@ impl Catalog {
         self.vector_indexes.retain(|_, s| s.table != table);
     }
 
+    /// Removes the indexes on `columns` of `table`, given by position.
+    pub(crate) fn drop_vector_indexes_on(&mut self, table: &str, columns: &[usize]) {
+        let Some(state) = self.tables.get(table) else {
+            return;
+        };
+
+        self.vector_indexes.retain(|_, s| {
+            s.table != table || s.column_in(state).is_some_and(|c| !columns.contains(&c))
+        });
+    }
+
     /// `(name, table, column, current)` of every index, sorted by name.
     pub(crate) fn vector_index_list(&self) -> Vec<(String, String, String, bool)> {
         let mut list: Vec<_> = self
