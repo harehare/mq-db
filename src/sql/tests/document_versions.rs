@@ -146,6 +146,33 @@ fn a_read_only_transaction_keeps_the_documents_it_began_with(#[case] lazy: bool)
     assert_eq!(view(&store, reader), view(&store, other));
 }
 
+#[rstest::rstest]
+fn an_engine_reads_current_documents_once_its_transaction_has_ended(
+    #[values("COMMIT", "ROLLBACK")] end: &str,
+    #[values(false, true)] lazy: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = two_files(&dir);
+    let mut store = if lazy {
+        DocumentStore::open_lazy(&path).unwrap()
+    } else {
+        DocumentStore::load(&path).unwrap()
+    };
+    let reader = DocumentStore::new_session_id();
+    rows(&store, reader, "BEGIN READ ONLY");
+    store.execute_sql_mut(CHANGES[0]).unwrap();
+
+    let titles = "SELECT content FROM blocks WHERE block_type = 'heading' ORDER BY document_id";
+    let matching = "SELECT content FROM blocks WHERE match(content, 'title')";
+    let engine = SqlEngine::with_session(&store, reader).unwrap();
+    let read = |sql: &str| engine.execute(sql).unwrap().text_rows();
+    assert_eq!(read(titles), [["Old title"], ["Other"]]);
+
+    read(end);
+    assert_eq!(read(titles), [["New title"], ["Other"]]);
+    assert_eq!(read(matching), [["New title"]]);
+}
+
 #[test]
 fn blocks_loaded_during_a_transaction_reach_every_version() {
     let dir = tempfile::tempdir().unwrap();

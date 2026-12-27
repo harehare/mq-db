@@ -20,7 +20,7 @@ pub(super) struct LinkResolver {
 impl LinkResolver {
     pub(super) fn new(engine: &SqlEngine) -> Self {
         let paths = engine
-            .docs
+            .docs()
             .documents
             .iter()
             .enumerate()
@@ -40,6 +40,7 @@ impl LinkResolver {
         source: usize,
         url: &str,
     ) -> Result<(Value, Value), MqdbError> {
+        let docs = engine.docs();
         let unresolved = (Value::Null, Value::Null);
 
         if url.is_empty() || url.starts_with('/') || has_scheme(url) {
@@ -51,7 +52,7 @@ impl LinkResolver {
         let target = if path.is_empty() {
             Some(source)
         } else {
-            let base = engine.docs.documents[source]
+            let base = docs.documents[source]
                 .path
                 .as_deref()
                 .and_then(Path::parent);
@@ -61,7 +62,7 @@ impl LinkResolver {
         let Some(target) = target else {
             return Ok(unresolved);
         };
-        let id = Value::Int(i64::from(engine.docs.documents[target].id.get()));
+        let id = Value::Int(i64::from(docs.documents[target].id.get()));
 
         if fragment.is_empty() {
             return Ok((id, Value::Null));
@@ -69,7 +70,9 @@ impl LinkResolver {
 
         let fragments = match self.fragments.entry(target) {
             Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(e) => e.insert(heading_fragments(engine.doc_view(target)?.blocks()?)),
+            Entry::Vacant(e) => {
+                e.insert(heading_fragments(engine.doc_view(&docs, target)?.blocks()?))
+            }
         };
         let anchor = fragments
             .get(&percent_decode(fragment).to_lowercase())

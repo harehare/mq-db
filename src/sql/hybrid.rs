@@ -68,9 +68,11 @@ impl SqlEngine<'_> {
         let mut lexical: Vec<(BlockRef, f64)> = Vec::new();
         let mut semantic: Vec<(BlockRef, f64)> = Vec::new();
 
-        for di in 0..self.docs.documents.len() {
+        let docs = self.docs();
+
+        for di in 0..docs.documents.len() {
             limits::check()?;
-            let view = self.doc_view(di)?;
+            let view = self.doc_view(&docs, di)?;
 
             for (bi, block) in view.blocks()?.iter().enumerate() {
                 let score = corpus.score(&block.content, &query);
@@ -145,11 +147,12 @@ impl SqlEngine<'_> {
     fn block_rows(&self, hits: &[(BlockRef, f64)], prefix: &str) -> Result<Vec<Row>, MqdbError> {
         let columns = qualified_columns(prefix, BLOCK_COLUMNS.iter().chain(&["score"]));
         let mut builder = BlockRowBuilder::new(columns);
+        let docs = self.docs();
         // Block ids number the blocks across all documents.
-        let mut first_ids = Vec::with_capacity(self.docs.documents.len());
+        let mut first_ids = Vec::with_capacity(docs.documents.len());
         let mut next_id: u32 = 0;
 
-        for doc in &self.docs.documents {
+        for doc in &docs.documents {
             first_ids.push(next_id);
             next_id += doc.block_count;
         }
@@ -158,7 +161,7 @@ impl SqlEngine<'_> {
         let mut rows = Vec::with_capacity(hits.len());
 
         for &((di, bi), score) in hits {
-            let view = self.doc_view(di)?;
+            let view = self.doc_view(&docs, di)?;
             let blocks = view.blocks()?;
             let anchor = if builder.needs_anchor() {
                 anchors.entry(di).or_insert_with(|| block_anchors(blocks))[bi].as_str()

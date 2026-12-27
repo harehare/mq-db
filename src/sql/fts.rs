@@ -129,10 +129,11 @@ pub(super) struct Bm25Corpus {
 /// Counts one document at a time, keeping one lazy document loaded.
 fn count_corpus(engine: &SqlEngine<'_>) -> Result<CorpusStats, MqdbError> {
     let mut stats = CorpusStats::default();
+    let docs = engine.docs();
 
-    for i in 0..engine.docs.documents.len() {
+    for i in 0..docs.documents.len() {
         limits::check()?;
-        stats.add(&engine.doc_view(i)?.index()?.term);
+        stats.add(&engine.doc_view(&docs, i)?.index()?.term);
     }
 
     Ok(stats)
@@ -141,11 +142,12 @@ fn count_corpus(engine: &SqlEngine<'_>) -> Result<CorpusStats, MqdbError> {
 impl Bm25Corpus {
     /// Shares the counts of the documents the engine reads, made on first use.
     pub(super) fn from_engine(engine: &SqlEngine<'_>) -> Result<Self, MqdbError> {
-        let stats = match engine.docs.corpus.get() {
+        let docs = engine.docs();
+        let stats = match docs.corpus.get() {
             Some(stats) => Arc::clone(stats),
             None => {
                 let stats = Arc::new(count_corpus(engine)?);
-                Arc::clone(engine.docs.corpus.get_or_init(|| stats))
+                Arc::clone(docs.corpus.get_or_init(|| stats))
             }
         };
 
