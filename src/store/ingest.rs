@@ -11,16 +11,22 @@ pub(super) fn check_document_encodable(doc: &Document) -> Result<(), MqdbError> 
 enum Undo {
     Replaced(
         DocumentId,
-        Box<Document>,
-        Option<DocumentIndex>,
+        Arc<Document>,
+        Option<Arc<DocumentIndex>>,
         Option<u64>,
     ),
     Added(DocumentId),
-    Removed(usize, Box<Document>, Option<DocumentIndex>, Option<u64>),
+    Removed(
+        usize,
+        Arc<Document>,
+        Option<Arc<DocumentIndex>>,
+        Option<u64>,
+    ),
 }
 
 impl DocumentStore {
-    /// Parses and adds a Markdown file.
+    /// Parses and adds a Markdown file, in memory only like
+    /// [`add_str`](Self::add_str).
     pub fn add_file(&mut self, path: impl AsRef<Path>) -> Result<DocumentId, MqdbError> {
         let path = path.as_ref();
         let content = std::fs::read_to_string(path)?;
@@ -28,17 +34,20 @@ impl DocumentStore {
         self.add_str_with_path(&content, Some(path.to_path_buf()))
     }
 
-    /// Parses and adds a Markdown string.
+    /// Parses and adds a Markdown string, in memory only: of a store opened from a
+    /// file, just `save` and `vacuum` write it. See [`append_str`](Self::append_str).
     pub fn add_str(&mut self, content: &str) -> Result<DocumentId, MqdbError> {
         self.add_str_with_path(content, None)
     }
 
-    /// Adds already-read content attributed to `path`.
+    /// Adds already-read content attributed to `path`, in memory only like
+    /// [`add_str`](Self::add_str).
     pub fn add_str_with_path(
         &mut self,
         content: &str,
         path: Option<std::path::PathBuf>,
     ) -> Result<DocumentId, MqdbError> {
+        self.check_not_busy(self.write_session)?;
         let doc = self.parse_document(content, path)?;
         Ok(self.push_in_memory(doc))
     }
@@ -68,7 +77,7 @@ impl DocumentStore {
 
     fn push_in_memory(&mut self, doc: Document) -> DocumentId {
         let doc_id = doc.id;
-        self.documents.push(doc);
+        self.documents.push(Arc::new(doc));
         self.doc_indexes.push(None);
         doc_id
     }
@@ -111,6 +120,7 @@ impl DocumentStore {
         md_path: Option<PathBuf>,
         flush: bool,
     ) -> Result<DocumentId, MqdbError> {
+        self.check_not_busy(self.write_session)?;
         let md =
             Markdown::from_markdown_str(content).map_err(|e| MqdbError::Parse(e.to_string()))?;
         let doc_id = self.next_doc_id;
@@ -155,13 +165,13 @@ impl DocumentStore {
                 let index_at = storage.write_document_index(&idx.to_bytes())?;
 
                 doc.index_at = Some(index_at);
-                Some(idx)
+                Some(Arc::new(idx))
             } else {
                 None
             }
         };
         self.doc_indexes.push(idx_opt);
-        self.documents.push(doc);
+        self.documents.push(Arc::new(doc));
 
         if flush && let Err(err) = self.flush_catalog_to_storage() {
             self.documents.pop();
@@ -190,6 +200,7 @@ impl DocumentStore {
         &mut self,
         items: &[(DocumentId, String, Option<PathBuf>)],
     ) -> Result<(), MqdbError> {
+        self.check_not_busy(self.write_session)?;
         let mut saved = Vec::with_capacity(items.len());
 
         for (id, _, _) in items {
@@ -250,6 +261,7 @@ impl DocumentStore {
         path: Option<PathBuf>,
         flush: bool,
     ) -> Result<(), MqdbError> {
+        self.check_not_busy(self.write_session)?;
         let pos = self
             .documents
             .iter()
@@ -302,13 +314,13 @@ impl DocumentStore {
                 let index_at = storage.write_document_index(&idx.to_bytes())?;
 
                 doc.index_at = Some(index_at);
-                Some(idx)
+                Some(Arc::new(idx))
             } else {
                 None
             }
         };
 
-        let previous_doc = std::mem::replace(&mut self.documents[pos], doc);
+        let previous_doc = std::mem::replace(&mut self.documents[pos], Arc::new(doc));
         let previous_idx = std::mem::replace(&mut self.doc_indexes[pos], idx_opt);
 
         if flush && let Err(err) = self.flush_catalog_to_storage() {
@@ -327,6 +339,7 @@ impl DocumentStore {
         path: &Path,
         content: &str,
     ) -> Result<(DocumentId, bool), MqdbError> {
+        self.check_not_busy(self.write_session)?;
         let hash = hash_bytes(content.as_bytes());
         let existing = self
             .documents
@@ -378,6 +391,7 @@ impl DocumentStore {
     /// path the store holds replaces that document; otherwise it adds one.
     /// Blocks are renumbered to the document they land in.
     pub fn apply_changes(&mut self, changes: Vec<DocumentChange>) -> Result<(), MqdbError> {
+        self.check_not_busy(self.write_session)?;
         let saved = (
             self.documents.clone(),
             self.doc_indexes.clone(),
@@ -445,6 +459,7 @@ impl DocumentStore {
     /// Removes the document at `path` and flushes; `false` if absent. A failed
     /// flush leaves the store unchanged.
     pub fn remove_document(&mut self, path: &Path) -> Result<bool, MqdbError> {
+        self.check_not_busy(self.write_session)?;
         let Some(pos) = self
             .documents
             .iter()
@@ -476,6 +491,7 @@ impl DocumentStore {
     /// One flush covers the batch; if it fails the store is as it was. Paths are
     /// matched against stored document paths as given.
     pub fn reindex_changed(&mut self, paths: &[PathBuf]) -> Result<ReindexReport, MqdbError> {
+        self.check_not_busy(self.write_session)?;
         let mut report = ReindexReport::default();
         let mut seen = HashSet::with_capacity(paths.len());
         let paths: Vec<&PathBuf> = paths.iter().filter(|p| seen.insert(*p)).collect();
@@ -525,7 +541,7 @@ impl DocumentStore {
                     let idx = self.doc_indexes.remove(pos);
                     let hash = self.content_hashes.remove(&doc.id);
                     report.removed.push(path.clone());
-                    undo.push(Undo::Removed(pos, Box::new(doc), idx, hash));
+                    undo.push(Undo::Removed(pos, doc, idx, hash));
                 }
 
                 continue;
@@ -547,7 +563,7 @@ impl DocumentStore {
                         let old_hash = self.content_hashes.get(&id).copied();
                         self.do_replace_at(pos, id, &content, Some(path.clone()), false)?;
                         self.content_hashes.insert(id, hash);
-                        undo.push(Undo::Replaced(id, Box::new(old_doc), old_idx, old_hash));
+                        undo.push(Undo::Replaced(id, old_doc, old_idx, old_hash));
                         report.updated.push(path.clone());
                     }
                     None => {
@@ -578,7 +594,7 @@ impl DocumentStore {
                 match step {
                     Undo::Replaced(id, doc, idx, hash) => {
                         if let Some(pos) = self.documents.iter().position(|d| d.id == id) {
-                            self.documents[pos] = *doc;
+                            self.documents[pos] = doc;
                             self.doc_indexes[pos] = idx;
                         }
 
@@ -594,7 +610,7 @@ impl DocumentStore {
                     }
                     Undo::Removed(pos, doc, idx, hash) => {
                         restore_hash(&mut self.content_hashes, doc.id, hash);
-                        self.documents.insert(pos, *doc);
+                        self.documents.insert(pos, doc);
                         self.doc_indexes.insert(pos, idx);
                     }
                 }
@@ -614,6 +630,7 @@ impl DocumentStore {
         files: &[PathBuf],
         prune: bool,
     ) -> Result<ReindexReport, MqdbError> {
+        self.check_not_busy(self.write_session)?;
         let mut report = ReindexReport::default();
         let mut seen: HashSet<PathBuf> = HashSet::with_capacity(files.len());
         let contents = read_files_parallel(files);
@@ -679,7 +696,7 @@ impl DocumentStore {
                 self.doc_indexes.remove(i);
                 self.content_hashes.remove(&doc_id);
 
-                if let Some(p) = removed_doc.path {
+                if let Some(p) = removed_doc.path.clone() {
                     report.removed.push(p);
                 }
             }

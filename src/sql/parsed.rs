@@ -236,7 +236,9 @@ impl ParsedStatement {
         }
     }
 
-    pub(super) fn can_roll_back(&self) -> bool {
+    /// Whether this may run in a transaction: it changes nothing but tables,
+    /// views and vector indexes.
+    pub fn can_roll_back(&self) -> bool {
         if self.is_transaction_control() || self.needs_write_back() {
             return false;
         }

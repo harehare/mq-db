@@ -27,6 +27,16 @@ impl std::fmt::Display for TransactionError {
     }
 }
 
+impl From<MqdbError> for TransactionError {
+    /// A failure of no statement in particular.
+    fn from(error: MqdbError) -> Self {
+        Self {
+            statement: None,
+            error,
+        }
+    }
+}
+
 impl std::error::Error for TransactionError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.error)
@@ -53,18 +63,13 @@ impl DocumentStore {
     ) -> Result<Vec<QueryOutput>, TransactionError> {
         let at = |statement, error| TransactionError { statement, error };
 
-        if let Some(i) = statements.iter().position(|s| !s.can_roll_back()) {
-            let error = MqdbError::SqlExec("not allowed in a transaction".into());
-            return Err(at(Some(i), error));
-        }
-
         let mut engine = SqlEngine::new(self).map_err(|e| at(None, e))?;
 
         if deny_files {
             engine = engine.deny_files();
         }
 
-        let out = engine.apply_together(statements)?;
+        let out = engine.execute_transaction(statements)?;
         // Already committed; a failed compaction isn't an error.
         if let Err(e) = self.auto_vacuum() {
             eprintln!("mq-db: auto-vacuum failed: {e}");
@@ -89,13 +94,26 @@ impl DocumentStore {
 }
 
 impl SqlEngine<'_> {
-    fn apply_together(
+    /// [`DocumentStore::execute_transaction`] under this engine's limits, without
+    /// the auto-vacuum, so other sessions can read meanwhile.
+    pub fn execute_transaction(
         &self,
         statements: &[ParsedStatement],
     ) -> Result<Vec<QueryOutput>, TransactionError> {
         let at = |statement, error| TransactionError { statement, error };
+
+        if let Some(i) = statements.iter().position(|s| !s.can_roll_back()) {
+            let error = MqdbError::SqlExec("not allowed in a transaction".into());
+            return Err(at(Some(i), error));
+        }
+
+        let _limit_scope = self.limits.map(LimitScope::enter);
+        let _cancel_scope = self
+            .cancel
+            .as_ref()
+            .map(|f| CancelScope::enter(Arc::clone(f)));
         self.store
-            .begin_table_transaction(self.session_id)
+            .begin_table_transaction(self.session_id, self.alive.as_ref())
             .map_err(|e| at(None, e))?;
         let applied = statements
             .iter()
@@ -104,14 +122,14 @@ impl SqlEngine<'_> {
             .collect::<Result<Vec<_>, _>>()
             .and_then(|out| {
                 limits::check()
-                    .and_then(|()| self.store.commit_transaction())
+                    .and_then(|()| self.store.commit_transaction(self.session_id))
                     .map_err(|e| at(None, e))?;
                 Ok(out)
             });
         applied.map_err(|mut failed| {
             // An uncertain commit has already closed the transaction.
             if !matches!(failed.error, MqdbError::CommitUncertain(_))
-                && let Err(e) = self.store.rollback_transaction_tables_only()
+                && let Err(e) = self.store.rollback_transaction_tables_only(self.session_id)
             {
                 failed.error =
                     MqdbError::SqlExec(format!("{}; rollback failed: {e}", failed.error));

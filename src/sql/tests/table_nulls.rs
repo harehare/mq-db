@@ -282,12 +282,8 @@ fn a_table_written_before_the_marker_still_reads_as_text() {
     // Older files stored NULL as the text `NULL`; it stays what it was.
     let store = DocumentStore::new();
     engine_with(&store, &["CREATE TABLE t (id INTEGER, v TEXT)"]);
-    {
-        let mut guard = store.custom_tables.write().unwrap();
-        let state = guard.get_mut("t").unwrap();
-        state.rows.push(vec![Some("1".into()), Some("NULL".into())]);
-        state.rows.push(vec![Some("2".into()), Some("a".into())]);
-    }
+    store.push_row_for_test("t", vec![Some("1".into()), Some("NULL".into())]);
+    store.push_row_for_test("t", vec![Some("2".into()), Some("a".into())]);
     assert_eq!(
         texts(&store, "SELECT id, typeof(v) FROM t ORDER BY id"),
         ["1|text", "2|text"]

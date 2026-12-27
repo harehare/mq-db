@@ -129,8 +129,8 @@ pub struct VectorIndexEntry {
     pub column: String,
     /// First page of the index blob.
     pub first_page: PageId,
-    /// Rows the table had when the index was built. A different count later
-    /// means the table changed and the index is stale.
+    /// How many rows the index covers. The table may have more, appended later; before
+    /// format 10 any other count meant a stale index.
     pub table_rows: u32,
 }
 

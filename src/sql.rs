@@ -32,7 +32,7 @@
 //! | `date_trunc`/`date_diff`/`date_add`/`date_sub`/`strftime`/`EXTRACT(field FROM ...)` | Date/time functions |
 //!
 //! `SELECT ... LIMIT n OFFSET m` pages through results; `UNION`/`UNION ALL`/`INTERSECT`/`EXCEPT`
-//! combine two `SELECT`s; `BEGIN`/`COMMIT`/`ROLLBACK` wrap a run of statements (custom tables and
+//! combine two `SELECT`s; `BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT` wrap a run of statements (custom tables and
 //! views always roll back; `--write-back` block edits already committed to the source Markdown
 //! file cannot be undone and are called out in the `ROLLBACK` result). `CREATE TABLE` accepts
 //! `NOT NULL`/`UNIQUE`/`PRIMARY KEY` column and table constraints, enforced on `INSERT` and `UPDATE` and

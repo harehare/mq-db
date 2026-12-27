@@ -106,7 +106,8 @@ fn collect_matched_edits(
         )));
     }
 
-    let engine = SqlEngine::new(store)?;
+    // Subqueries see what the transaction changed.
+    let engine = SqlEngine::with_session(store, store.write_session)?;
     let columns = engine.schema(&target.relation);
 
     for expr in selection.into_iter().chain(set_value) {
@@ -517,6 +518,7 @@ fn commit_patches(store: &mut DocumentStore, patches: &[Patch]) -> Result<(), Mq
         }
     }
 
+    store.check_not_busy(store.write_session)?;
     // The last chance to abort: files are written from here on.
     limits::commit_point()?;
     let restore = |patches: &[Patch]| -> Vec<String> {
@@ -1137,8 +1139,11 @@ impl DocumentStore {
                     SqlEngine::with_session(self, self.write_session)?.execute_parsed(parsed)
                 }
             }
-            Statement::Rollback { .. } => {
-                let unrevertable = self.rollback_transaction()?;
+            Statement::Rollback { savepoint, .. } => {
+                let unrevertable = match savepoint {
+                    Some(name) => self.roll_back_to(self.write_session, &name.value)?,
+                    None => self.rollback_transaction(self.write_session)?,
+                };
 
                 if unrevertable.is_empty() {
                     Ok(ok_result())

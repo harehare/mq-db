@@ -10,6 +10,7 @@ use super::rows::{Cell, row_values, typed_cell};
 use super::value::{Row, Value};
 use crate::MqdbError;
 use crate::storage::catalog::ColumnType;
+use crate::storage::rows::Rows;
 use sqlparser::ast::{
     ConflictTarget, Expr, Insert, OnConflictAction, OnInsert, SelectItem, SqliteOnConflict,
 };
@@ -109,7 +110,7 @@ impl<'a> OnClash<'a> {
 
 /// The table after an `INSERT` with a conflict clause.
 pub(super) struct Merged {
-    pub(super) rows: Vec<Vec<Cell>>,
+    pub(super) rows: Rows,
     /// Whether each earlier row is unchanged, rewritten or gone.
     pub(super) fates: Vec<Fate>,
     /// The rows inserted or updated, in statement order.
@@ -184,11 +185,11 @@ pub(super) fn merge(
     columns: &[String],
     types: &[ColumnType],
     unique: &[Vec<usize>],
-    old_rows: &[Vec<Cell>],
+    old_rows: &Rows,
     new_rows: Vec<Vec<Cell>>,
     clash: &OnClash,
 ) -> Result<Merged, MqdbError> {
-    let mut slots: Vec<Option<Vec<Cell>>> = old_rows.iter().cloned().map(Some).collect();
+    let mut slots: Vec<Option<Arc<Vec<Cell>>>> = old_rows.iter().cloned().map(Some).collect();
     let mut fates = vec![Fate::Same; old_rows.len()];
     let mut written = Vec::new();
     let mut keys = Keys {
@@ -266,7 +267,7 @@ pub(super) fn merge(
                         columns: Arc::clone(&scope),
                         values: [&existing, &new]
                             .into_iter()
-                            .flat_map(|cells| row_values(cells, types))
+                            .flat_map(|cells: &Vec<Cell>| row_values(cells, types))
                             .collect(),
                     };
 
@@ -274,7 +275,7 @@ pub(super) fn merge(
                         continue;
                     }
 
-                    let mut updated = existing.clone();
+                    let mut updated = Vec::clone(&existing);
 
                     for (index, expr) in assignments {
                         let ty = types.get(*index).copied().unwrap_or_default();
@@ -285,14 +286,14 @@ pub(super) fn merge(
                     keys.remove(&existing);
                     keys.add(&updated, at);
 
-                    if updated != existing
+                    if updated != *existing
                         && let Some(fate) = fates.get_mut(at)
                     {
                         *fate = Fate::Changed;
                     }
 
                     written.push(updated.clone());
-                    slots[at] = Some(updated);
+                    slots[at] = Some(Arc::new(updated));
                     continue;
                 }
             }
@@ -301,7 +302,7 @@ pub(super) fn merge(
         keys.check(table, columns, &new, slots.len())?;
         keys.add(&new, slots.len());
         written.push(new.clone());
-        slots.push(Some(new));
+        slots.push(Some(Arc::new(new)));
     }
 
     Ok(Merged {

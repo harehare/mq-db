@@ -283,7 +283,8 @@ fn migrating_refuses_a_log_that_only_matches_by_catalog_shape(#[case] version: u
     cleanup(&path);
     let build = |text: &str| {
         let mut s = DocumentStore::new();
-        s.register_table("notes", vec!["body".into()], vec![vec![text.to_string()]]);
+        s.register_table("notes", vec!["body".into()], vec![vec![text.to_string()]])
+            .unwrap();
         s
     };
     build("red").save(&path).unwrap();
@@ -321,7 +322,8 @@ fn migrating_needs_opt_in_for_a_pending_first_logged_commit(#[case] version: u32
     let path = test_file_path(&format!("v{version}-first-commit-wal"));
     cleanup(&path);
     let mut s = DocumentStore::new();
-    s.register_table("notes", vec!["body".into()], vec![vec!["red".to_string()]]);
+    s.register_table("notes", vec!["body".into()], vec![vec!["red".to_string()]])
+        .unwrap();
     s.save(&path).unwrap();
     let live = DocumentStore::open(&path).unwrap();
     live.enable_wal().unwrap();

@@ -419,11 +419,11 @@ const CELL_PREFIX_LEN: usize = 4;
 /// Rows back to back, each cell `len u32 | utf-8`, or `len = 0xFFFF_FFFF` for NULL
 /// ([`NULL_CELL_LEN`]) with no bytes after it. No row or column counts are stored;
 /// decoding needs them from the catalog.
-pub fn encode_table_rows(rows: &[Vec<Cell>]) -> Vec<u8> {
+pub fn encode_table_rows(rows: impl IntoIterator<Item = impl AsRef<[Cell]>>) -> Vec<u8> {
     let mut out = Vec::new();
 
     for row in rows {
-        for cell in row {
+        for cell in row.as_ref() {
             match cell {
                 Some(text) => out.put_str_u32(text, "cell length"),
                 None => out.put_u32(NULL_CELL_LEN),

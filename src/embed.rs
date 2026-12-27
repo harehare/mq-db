@@ -1105,20 +1105,18 @@ mod tests {
         let idle = sync_embeddings(&store, &c, "emb", |_, _| {}).unwrap();
         assert!(!idle.index_built);
 
-        // New content only appends rows, so the index is extended in place
-        // rather than rebuilt.
+        // New content only appends rows, so the index stays rather than being rebuilt.
         store.add_str("# U\n\nmore text\n").unwrap();
         let more = sync_embeddings(&store, &c, "emb", |_, _| {}).unwrap();
         assert!(more.embedded > 0 && !more.index_built);
-        let name = store.find_vector_index("emb", "embedding").unwrap();
-        let total: usize = SqlEngine::new(&store)
-            .unwrap()
-            .execute("SELECT count(*) FROM emb")
-            .unwrap()
-            .text_rows()[0][0]
-            .parse()
-            .unwrap();
-        assert_eq!(store.get_vector_index(&name).unwrap().unwrap().len(), total);
+        let count = |sql: &str| {
+            let out = SqlEngine::new(&store).unwrap().execute(sql).unwrap();
+            out.text_rows()[0][0].clone()
+        };
+        assert_eq!(
+            count("SELECT count(*) FROM vector_search('emb', 'embedding', '[1,0,0]', 100)"),
+            count("SELECT count(*) FROM emb")
+        );
 
         // Removing a row cannot be done in place, so the index is rebuilt.
         SqlEngine::new(&store)

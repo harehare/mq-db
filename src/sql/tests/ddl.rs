@@ -4,14 +4,16 @@ use super::*;
 #[test]
 fn test_custom_table_query() {
     let mut store = DocumentStore::new();
-    store.register_table(
-        "kv",
-        vec!["key".to_string(), "value".to_string()],
-        vec![
-            vec!["foo".to_string(), "bar".to_string()],
-            vec!["hello".to_string(), "world".to_string()],
-        ],
-    );
+    store
+        .register_table(
+            "kv",
+            vec!["key".to_string(), "value".to_string()],
+            vec![
+                vec!["foo".to_string(), "bar".to_string()],
+                vec!["hello".to_string(), "world".to_string()],
+            ],
+        )
+        .unwrap();
     let engine = SqlEngine::new(&store).unwrap();
     let out = engine
         .execute("SELECT key, value FROM kv WHERE key = 'hello'")
@@ -568,13 +570,15 @@ fn a_failed_write_keeps_the_vector_index(#[case] sql: &str, #[case] block_flush:
     }
 
     if block_flush {
-        store.register_table("bad", vec!["n".repeat(70_000)], vec![]);
+        store
+            .register_table("bad", vec!["n".repeat(70_000)], vec![])
+            .unwrap();
     }
 
     assert!(store.execute_sql_mut(sql).is_err());
     assert_eq!(store.find_vector_index("e", "emb").as_deref(), Some("i"));
 
-    store.unregister_table("bad");
+    store.unregister_table("bad").unwrap();
     store
         .execute_sql_mut("CREATE TABLE other (a TEXT)")
         .unwrap();

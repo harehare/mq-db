@@ -494,9 +494,9 @@ impl<'a> SqlEngine<'a> {
             let single_use = if with.recursive {
                 Vec::new()
             } else {
-                single_use_ctes(query, &self.store.views.read().unwrap())
+                single_use_ctes(query, &self.catalog().views)
             };
-            let capped = capped_ctes(query, &self.store.views.read().unwrap());
+            let capped = capped_ctes(query, &self.catalog().views);
 
             for (i, cte) in with.cte_tables.iter().enumerate() {
                 let name = cte.alias.name.value.to_lowercase();
@@ -1035,7 +1035,7 @@ impl<'a> SqlEngine<'a> {
                 .iter()
                 .any(|scope| scope.contains_key(&table));
 
-            is_cte || !self.store.views.read().unwrap().contains_key(&table)
+            is_cte || !self.catalog().views.contains_key(&table)
         };
 
         from.iter().any(|twj| {
@@ -1320,7 +1320,7 @@ impl<'a> SqlEngine<'a> {
                     "links" => owned(&LINK_COLUMNS),
                     "documents" => owned(&DOCUMENT_COLUMNS),
                     _ => {
-                        if let Some(sql) = self.store.views.read().unwrap().get(&table) {
+                        if let Some(sql) = self.catalog().views.get(&table) {
                             let statements = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
 
                             return match statements.first()? {
@@ -1329,10 +1329,8 @@ impl<'a> SqlEngine<'a> {
                             };
                         }
 
-                        self.store
-                            .custom_tables
-                            .read()
-                            .unwrap()
+                        self.catalog()
+                            .tables
                             .get(&table)
                             .map(|state| state.columns.clone())
                     }
@@ -1843,13 +1841,8 @@ impl<'a> SqlEngine<'a> {
                         .borrow()
                         .iter()
                         .any(|s| s.contains_key(&table))
-                    || self.store.views.read().unwrap().contains_key(&table)
-                    || self
-                        .store
-                        .custom_tables
-                        .read()
-                        .unwrap()
-                        .contains_key(&table);
+                    || self.catalog().views.contains_key(&table)
+                    || self.catalog().tables.contains_key(&table);
                 if !known {
                     return Err(MqdbError::SqlExec(format!("unknown table: {table}")));
                 }

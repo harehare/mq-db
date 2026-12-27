@@ -513,7 +513,7 @@ impl<'a> SqlEngine<'a> {
             return Ok(rows);
         }
 
-        if let Some(sql_text) = self.store.views.read().unwrap().get(table_name).cloned() {
+        if let Some(sql_text) = self.catalog().views.get(table_name).cloned() {
             let prefix = alias.unwrap_or(table_name).to_string();
             return self.resolve_view(table_name, &sql_text, &prefix);
         }
@@ -625,17 +625,17 @@ impl<'a> SqlEngine<'a> {
             }
             other => {
                 // A view of the same name wins over a custom table.
-                if self.store.views.read().unwrap().contains_key(other) {
+                if self.catalog().views.contains_key(other) {
                     return Ok(false);
                 }
 
-                let guard = self.store.custom_tables.read().unwrap();
-                let Some(state) = guard.get(other) else {
+                let catalog = self.catalog();
+                let Some(state) = catalog.tables.get(other) else {
                     return Ok(false);
                 };
                 let columns = qualified_columns(prefix, &state.columns);
 
-                for row_vals in &state.rows {
+                for row_vals in state.rows.iter() {
                     let row = Row {
                         columns: Arc::clone(&columns),
                         values: row_values(row_vals, &state.types),

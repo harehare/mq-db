@@ -62,14 +62,18 @@ fn table_segments_rewrite_only_what_changed() {
     let path = test_file_path("table-segments");
     let mut storage = Storage::create(&path).unwrap();
     let mut rows = sample_rows(5000);
-    let (_, segs) = storage.write_table_segments(&rows, &[]).unwrap();
+    let (_, segs) = storage
+        .write_table_segments(&rows.clone().into(), &[])
+        .unwrap();
     assert!(segs.len() > 10);
     let full = storage.num_pages();
 
     // Append one row: only the tail segment and the directory are written.
     rows.push(vec![Some("new".into()), Some("row".into())]);
     let before = storage.num_pages();
-    let (dir2, segs2) = storage.write_table_segments(&rows, &segs).unwrap();
+    let (dir2, segs2) = storage
+        .write_table_segments(&rows.clone().into(), &segs)
+        .unwrap();
     assert!(storage.num_pages() - before < 10, "append wrote too much");
     assert_eq!(&segs2[..segs.len() - 1], &segs[..segs.len() - 1]);
     let (read, read_segs) = storage.read_table(dir2, rows.len() as u32, 2).unwrap();
@@ -89,7 +93,9 @@ fn table_segments_rewrite_only_what_changed() {
         .unwrap();
     dirty[hit].first_page = None;
     let before = storage.num_pages();
-    let (dir3, segs3) = storage.write_table_segments(&rows, &dirty).unwrap();
+    let (dir3, segs3) = storage
+        .write_table_segments(&rows.clone().into(), &dirty)
+        .unwrap();
     assert!(storage.num_pages() - before < full / 4);
     assert_eq!(segs3.len(), segs2.len());
 
@@ -105,7 +111,9 @@ fn table_segments_rewrite_only_what_changed() {
         first_page: Some(PageId::new(7)),
         len: 999_999,
     }];
-    let (dir4, _) = storage.write_table_segments(&rows, &bogus).unwrap();
+    let (dir4, _) = storage
+        .write_table_segments(&rows.clone().into(), &bogus)
+        .unwrap();
     assert_eq!(
         storage.read_table(dir4, rows.len() as u32, 2).unwrap().0,
         rows
@@ -121,40 +129,6 @@ fn table_segments_rewrite_only_what_changed() {
 
     drop(storage);
     cleanup(&path);
-}
-
-#[test]
-fn segment_truncate_marks_cut_segment_dirty() {
-    let mut segs = vec![
-        RowSegment {
-            first_page: Some(PageId::new(3)),
-            len: 4,
-        },
-        RowSegment {
-            first_page: Some(PageId::new(9)),
-            len: 4,
-        },
-        RowSegment {
-            first_page: Some(PageId::new(12)),
-            len: 4,
-        },
-    ];
-    RowSegment::truncate(&mut segs, 6);
-    assert_eq!(
-        segs,
-        vec![
-            RowSegment {
-                first_page: Some(PageId::new(3)),
-                len: 4
-            },
-            RowSegment {
-                first_page: None,
-                len: 2
-            },
-        ]
-    );
-    RowSegment::truncate(&mut segs, 0);
-    assert!(segs.is_empty());
 }
 
 #[test]

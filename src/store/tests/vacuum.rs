@@ -197,7 +197,7 @@ fn save_rejects_targeting_its_own_open_backing_file() {
     // The original handle must still be able to commit.
     opened.execute_sql_mut("CREATE TABLE t (x TEXT)").unwrap();
     let reloaded = DocumentStore::load(&db_path).unwrap();
-    assert!(reloaded.custom_tables.read().unwrap().contains_key("t"));
+    assert!(reloaded.committed().tables.contains_key("t"));
 }
 
 #[test]
@@ -293,7 +293,9 @@ fn a_document_with_deeply_nested_properties_stays_usable() {
             let mut store = DocumentStore::new();
             store.add_str("text").unwrap();
             let deep = (0..1024).fold(PropertyValue::Null, |v, _| PropertyValue::Array(vec![v]));
-            store.documents[0].blocks[0].properties.set("deep", deep);
+            Arc::make_mut(&mut store.documents[0]).blocks[0]
+                .properties
+                .set("deep", deep);
             store.save(&db).unwrap();
 
             let mut store = DocumentStore::open(&db).unwrap();
