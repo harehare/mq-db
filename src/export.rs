@@ -1,5 +1,5 @@
-//! Rebuilding Markdown text from a document's blocks (best effort: inline
-//! markup such as emphasis and links is not stored, so it is not restored).
+//! Rebuilding Markdown text from a document's blocks. Inline markup is kept,
+//! but the source's exact spelling is not.
 
 use crate::{
     block::{Block, BlockType},
@@ -52,7 +52,7 @@ pub(crate) fn blocks_to_markdown(blocks: &[Block]) -> String {
                             rows.push(Vec::new());
                         }
 
-                        rows[row].push(t.content.replace('|', "\\|").replace('\n', " "));
+                        rows[row].push(escape_pipes(markdown(t)).replace('\n', " "));
                     }
 
                     i += 1;
@@ -76,6 +76,30 @@ pub(crate) fn starts_table(b: &Block) -> bool {
     b.block_type == BlockType::TableCell && prop_int(b, "row") == 0 && prop_int(b, "column") == 0
 }
 
+/// The block's text with its inline markup.
+fn markdown(b: &Block) -> &str {
+    b.properties
+        .get("markdown")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&b.content)
+}
+
+fn escape_pipes(cell: &str) -> String {
+    let mut out = String::with_capacity(cell.len());
+    let mut escaped = false;
+
+    for c in cell.chars() {
+        if c == '|' && !escaped {
+            out.push('\\');
+        }
+
+        escaped = c == '\\' && !escaped;
+        out.push(c);
+    }
+
+    out
+}
+
 fn prop_int(b: &Block, key: &str) -> i64 {
     b.properties.get(key).and_then(|v| v.as_int()).unwrap_or(0)
 }
@@ -97,7 +121,11 @@ fn list_line(b: &Block, n: usize) -> String {
         Some(false) => "[ ] ",
         None => "",
     };
-    format!("{}{} {}{}", "  ".repeat(level), marker, check, b.content)
+    let head = format!("{}{} ", "  ".repeat(level), marker);
+    // Later lines stay inside the item.
+    let indent = format!("\n{}", " ".repeat(head.len()));
+
+    format!("{head}{check}{}", markdown(b).replace('\n', &indent))
 }
 
 fn table(rows: &[Vec<String>]) -> String {
@@ -141,7 +169,7 @@ fn block_text(b: &Block) -> String {
     match b.block_type {
         BlockType::Heading => {
             let d = prop_int(b, "depth").clamp(1, 6) as usize;
-            format!("{} {}", "#".repeat(d), b.content)
+            format!("{} {}", "#".repeat(d), markdown(b))
         }
         BlockType::Code => {
             let lang = b.code_lang().unwrap_or("");
@@ -154,8 +182,7 @@ fn block_text(b: &Block) -> String {
             let fence = "`".repeat(fence_len(&b.content, '`', 3));
             format!("{fence}{lang}{meta}\n{}\n{fence}", b.content)
         }
-        BlockType::Blockquote => b
-            .content
+        BlockType::Blockquote => markdown(b)
             .lines()
             .map(|l| format!("> {l}"))
             .collect::<Vec<_>>()
@@ -181,9 +208,9 @@ fn block_text(b: &Block) -> String {
                 .get("ident")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            format!("[^{id}]: {}", b.content)
+            format!("[^{id}]: {}", markdown(b))
         }
-        _ => b.content.to_string(),
+        _ => markdown(b).to_string(),
     }
 }
 
@@ -209,6 +236,28 @@ mod tests {
         let id = s.add_str(src).unwrap();
         let md = document_to_markdown(s.get_document(id).unwrap());
         assert_eq!(md, src);
+    }
+
+    #[test]
+    fn inline_markup_survives_the_round_trip() {
+        let src = "# The **bold** `code`\n\n*a* [d](u \"t\") ![e](i.png) ~~f~~ <br> g[^1]\n\n\
+            - [x] **done** [l](x.md)\n\n| *h* |\n| --- |\n| [k](y) |\n\n> *q*\n> [r][ref]\n\n\
+            \\*not emphasis\\*\n\n| a\\|b |\n| --- |\n| `c\\|d` |\n\n[^1]: **n**\n\n[ref]: z\n";
+        let mut s = DocumentStore::new();
+        let id = s.add_str(src).unwrap();
+        let md = document_to_markdown(s.get_document(id).unwrap());
+        assert_eq!(md, src);
+    }
+
+    #[test]
+    fn a_code_block_stays_in_its_list_item() {
+        let src = "1. run:\n\n   ```sh\n   ls\n   ```\n";
+        let mut s = DocumentStore::new();
+        let id = s.add_str(src).unwrap();
+        let md = document_to_markdown(s.get_document(id).unwrap());
+        let id2 = s.add_str(&md).unwrap();
+        let content = |id| s.get_document(id).unwrap().blocks[0].content.clone();
+        assert_eq!(content(id), content(id2), "{md}");
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use mq_markdown::Node;
+use mq_markdown::{Markdown, Node};
 use rustc_hash::FxHashMap;
 use saphyr::{LoadableYamlNode, ScalarOwned, YamlOwned};
 use saphyr_parser::{Event, Parser};
@@ -65,6 +65,34 @@ fn is_paragraph_inline(node: &Node) -> bool {
     )
 }
 
+// Inline HTML joins only on the same line; HTML starting a unit is a block of its own.
+fn continues_paragraph(first: &Node, prev: &Node, cur: &Node) -> bool {
+    let html = |n: &Node| matches!(n, Node::Html(_));
+    let inline = |n: &Node| is_paragraph_inline(n) || html(n);
+    let (Some(p), Some(c)) = (prev.position(), cur.position()) else {
+        return false;
+    };
+    let gap = if html(prev) || html(cur) { 0 } else { 1 };
+
+    !html(first) && inline(prev) && inline(cur) && c.start.line <= p.end.line + gap
+}
+
+// The block's inline Markdown, without its heading, list or quote marker.
+fn inline_markdown(nodes: &[Node]) -> Option<String> {
+    let inner = match nodes {
+        [Node::Heading(h)] => &h.values,
+        [Node::List(l)] => &l.values,
+        [Node::TableCell(c)] => &c.values,
+        [Node::Blockquote(b)] => &b.values,
+        [Node::Footnote(f)] => &f.values,
+        [first, ..] if is_paragraph_inline(first) => nodes,
+        _ => return None,
+    };
+    let text = Markdown::new(inner.to_vec()).to_string();
+
+    Some(text.trim_end_matches('\n').to_string())
+}
+
 // Consecutive inline nodes with no blank line form one paragraph.
 fn block_units(nodes: &[Node]) -> Vec<std::ops::Range<usize>> {
     let mut units: Vec<std::ops::Range<usize>> = Vec::with_capacity(nodes.len());
@@ -72,10 +100,7 @@ fn block_units(nodes: &[Node]) -> Vec<std::ops::Range<usize>> {
     for (i, node) in nodes.iter().enumerate() {
         if let Some(last) = units.last_mut()
             && last.end == i
-            && is_paragraph_inline(node)
-            && is_paragraph_inline(&nodes[i - 1])
-            && let (Some(prev), Some(cur)) = (nodes[i - 1].position(), node.position())
-            && cur.start.line <= prev.end.line + 1
+            && continues_paragraph(&nodes[last.start], &nodes[i - 1], node)
         {
             last.end = i + 1;
             continue;
@@ -443,6 +468,13 @@ pub fn build_blocks(doc_id: DocumentId, nodes: &[Node]) -> Vec<Block> {
 
             for node in unit_nodes {
                 collect_links(node, &mut links);
+            }
+
+            // Kept only where `content` alone would lose something.
+            if let Some(markdown) = inline_markdown(unit_nodes)
+                && markdown != content
+            {
+                properties.set("markdown", PropertyValue::String(markdown));
             }
 
             if !links.is_empty() {
