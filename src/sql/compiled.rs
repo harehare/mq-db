@@ -4,14 +4,15 @@
 use super::aggregate::is_aggregate_name;
 use super::analysis::expr_has_subquery;
 use super::column::{Column, ColumnRef, Columns};
+use super::context::{self, ContextScope};
 use super::datetime::IntervalSpan;
 use super::datetime::{cast_datetime, eval_date, extract_value};
-use super::fts::{Bm25CorpusScope, QUERY_TABLE_BM25, QUERY_TABLE_TOKENIZERS, TokenizerScope};
 use super::function::{function_arg_exprs, function_name};
 use super::limits;
 use super::limits::join_within_limit;
 use super::pattern::{LikePattern, compile_regex, similar_to_regex};
 use super::scalar::{ScalarFn, json_arrow, round_to_scale, scalar_function};
+use super::user_function::Body;
 use super::value::{JoinKey, Row, Value, numeric, value_join_key};
 use super::value::{cast_decimal, eval_sql_value, float_to_i64};
 use super::window::visit_own_expressions;
@@ -23,11 +24,13 @@ use sqlparser::ast::{
 };
 use std::borrow::Cow;
 use std::ops::ControlFlow;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// An [`Expr`] bound to one schema; rows of another schema are compiled on the fly.
 pub(super) struct CompiledExpr<'e> {
     columns: Columns,
+    /// Another allocation of the same schema, held so that its address stays its own.
+    same: OnceLock<Columns>,
     root: Node<'e>,
     ast: &'e Expr,
 }
@@ -36,21 +39,87 @@ impl<'e> CompiledExpr<'e> {
     pub(super) fn new(ast: &'e Expr, columns: &Columns) -> Self {
         Self {
             columns: Arc::clone(columns),
+            same: OnceLock::new(),
             root: compile(ast, columns),
             ast,
         }
     }
 
     pub(super) fn eval(&self, row: &Row) -> Value {
-        if Arc::ptr_eq(&row.columns, &self.columns) || *row.columns == *self.columns {
+        if self.fits(&row.columns) {
             self.root.eval(row)
         } else {
             compile(self.ast, &row.columns).eval(row)
         }
     }
 
+    fn fits(&self, columns: &Columns) -> bool {
+        if Arc::ptr_eq(columns, &self.columns)
+            || self.same.get().is_some_and(|s| Arc::ptr_eq(columns, s))
+        {
+            return true;
+        }
+
+        let equal = **columns == *self.columns;
+
+        if equal {
+            // Comparing the names again for every row costs more than the expression.
+            let _ = self.same.set(Arc::clone(columns));
+        }
+
+        equal
+    }
+
     pub(super) fn is_truthy(&self, row: &Row) -> bool {
         self.eval(row).is_truthy()
+    }
+
+    /// Whether it does enough per row for threads to pay off. A simple comparison
+    /// or regex costs less than building the row, which threads do not speed up.
+    pub(super) fn is_costly(&self) -> bool {
+        const COSTLY: [&str; 10] = [
+            "match",
+            "score",
+            "word_count",
+            "levenshtein",
+            "json_extract",
+            "sha256",
+            "md5",
+            "cosine_similarity",
+            "dot_product",
+            "l2_distance",
+        ];
+
+        visit_expressions(self.ast, |e| match e {
+            Expr::Like { .. } | Expr::ILike { .. } => ControlFlow::Break(()),
+            Expr::Function(f)
+                if COSTLY
+                    .iter()
+                    .any(|n| function_name(f).eq_ignore_ascii_case(n)) =>
+            {
+                ControlFlow::Break(())
+            }
+            _ => ControlFlow::Continue(()),
+        })
+        .is_break()
+    }
+
+    /// Whether other threads may evaluate it: `bm25()` and `mq()` keep state on the
+    /// thread of the statement, and a subquery needs the engine.
+    pub(super) fn is_parallel_safe(&self) -> bool {
+        let subquery = expr_has_subquery(self.ast);
+        let stateful = visit_expressions(self.ast, |e| match e {
+            Expr::Function(f)
+                if ["bm25", "mq"]
+                    .iter()
+                    .any(|n| function_name(f).eq_ignore_ascii_case(n)) =>
+            {
+                ControlFlow::Break(())
+            }
+            _ => ControlFlow::Continue(()),
+        });
+
+        !subquery && stateful.is_continue()
     }
 }
 
@@ -130,6 +199,7 @@ enum Node<'e> {
         Option<Box<Node<'e>>>,
     ),
     Func(ScalarFn, FuncScope, Vec<Node<'e>>),
+    UserFunc(Body, Vec<Node<'e>>),
     Shift(Box<Node<'e>>, IntervalSpan),
     Cast(Box<Node<'e>>, &'e DataType),
     Case(
@@ -416,9 +486,14 @@ fn compile<'e>(expr: &'e Expr, columns: &[Column]) -> Node<'e> {
                 return Node::Lit(Value::Int(1));
             }
 
-            // Only a view saved by an older version can name an unknown function.
             let Some(function) = scalar_function(&name) else {
-                return Node::Lit(Value::Null);
+                // Else only a view saved by an older version names an unknown one.
+                let user = context::with(|c| c.functions.get(&name).map(|f| f.body.clone()));
+
+                return user.map_or(Node::Lit(Value::Null), |body| {
+                    let args = function_arg_exprs(f).map(|e| compile(e, columns)).collect();
+                    Node::UserFunc(body, args)
+                });
             };
             let scope = match name.as_str() {
                 "match" | "score" | "highlight" | "snippet" => {
@@ -538,6 +613,10 @@ impl Node<'_> {
             Node::Func(function, scope, args) => {
                 let args: Vec<Value> = args.iter().map(|a| a.eval(row)).collect();
                 call_scoped(*function, scope, &args)
+            }
+            Node::UserFunc(body, args) => {
+                let args: Vec<Value> = args.iter().map(|a| a.eval(row)).collect();
+                body(&args)
             }
             Node::Shift(date, span) => span.shift(&date.eval(row)),
             Node::Cast(e, ty) => eval_cast(e.eval(row), ty),
@@ -1015,15 +1094,13 @@ fn call_scoped(function: ScalarFn, scope: &FuncScope, args: &[Value]) -> Value {
     match scope {
         FuncScope::None => function(args),
         FuncScope::Tokenizer(alias) => {
-            let _scope = QUERY_TABLE_TOKENIZERS
-                .with(|m| m.borrow().get(alias).copied())
-                .map(TokenizerScope::set);
+            let _scope = context::with(|c| c.table_tokenizers.get(alias).copied())
+                .map(|kind| ContextScope::enter(|c| c.tokenizer = kind));
             function(args)
         }
         FuncScope::Bm25(alias) => {
-            let _scope = QUERY_TABLE_BM25
-                .with(|m| m.borrow().get(alias).cloned())
-                .map(|corpus| Bm25CorpusScope::set(Some(corpus)));
+            let _scope = context::with(|c| c.table_bm25.get(alias).cloned())
+                .map(|corpus| ContextScope::enter(|c| c.bm25 = Some(corpus)));
             function(args)
         }
     }

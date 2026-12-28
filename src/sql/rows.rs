@@ -1,6 +1,7 @@
 //! Conversion of documents and blocks to rows, plus shared row/AST helpers.
 
-use super::column::Columns;
+use super::column::{Column, Columns, qualified_columns};
+use super::context;
 use super::output::json_string;
 use super::value::{Row, Value, canonical_float, canonical_int};
 use crate::block::{Block, BlockType, DocumentId, Properties, PropertyValue};
@@ -47,6 +48,7 @@ pub(super) struct ColumnNeeds {
     pub(super) content_hash: bool,
     pub(super) properties: bool,
     pub(super) anchor: bool,
+    pub(super) section_path: bool,
     pub(super) depth: bool,
     pub(super) lang: bool,
 }
@@ -57,6 +59,7 @@ impl ColumnNeeds {
         content_hash: false,
         properties: false,
         anchor: false,
+        section_path: false,
         depth: false,
         lang: false,
     };
@@ -65,6 +68,7 @@ impl ColumnNeeds {
         content_hash: true,
         properties: true,
         anchor: true,
+        section_path: true,
         depth: true,
         lang: true,
     };
@@ -75,28 +79,15 @@ impl ColumnNeeds {
             content_hash: self.content_hash || other.content_hash,
             properties: self.properties || other.properties,
             anchor: self.anchor || other.anchor,
+            section_path: self.section_path || other.section_path,
             depth: self.depth || other.depth,
             lang: self.lang || other.lang,
         }
     }
 }
 
-thread_local! {
-    /// Defaults to everything so a query run outside `SqlEngine::execute`
-    /// is never given a placeholder.
-    pub(super) static QUERY_NEEDS: std::cell::Cell<ColumnNeeds> =
-        const { std::cell::Cell::new(ColumnNeeds::ALL) };
-}
-
 /// Short lowercase names of every column a `SELECT` statement mentions.
 pub(super) type ReferencedColumns = Arc<rustc_hash::FxHashSet<Box<str>>>;
-
-thread_local! {
-    /// `None` unless the statement is a `SELECT` whose columns are all named,
-    /// so the rows joined may be cut down to them.
-    pub(super) static QUERY_COLUMNS: std::cell::RefCell<Option<ReferencedColumns>> =
-        const { std::cell::RefCell::new(None) };
-}
 
 #[cfg(test)]
 thread_local! {
@@ -187,8 +178,63 @@ pub(super) const BLOCK_COLUMNS: [&str; 11] = [
     "anchor",
 ];
 
+/// Left out of `*`: a JSON array of the headings a block is under, itself
+/// included if it is one.
+const SECTION_PATH: &str = "section_path";
+
+/// The columns of `blocks` read as `qualifier`.
+pub(super) fn block_columns(qualifier: &str) -> Columns {
+    let visible = qualified_columns(qualifier, BLOCK_COLUMNS);
+    let hidden = qualified_columns(qualifier, [SECTION_PATH]);
+
+    visible
+        .iter()
+        .cloned()
+        .chain(hidden.iter().cloned().map(Column::unlist))
+        .collect()
+}
+
+/// What the rows of one document's blocks take from its other blocks.
+#[derive(Default)]
+pub(super) struct BlockPaths {
+    anchors: Vec<String>,
+    sections: Vec<Arc<str>>,
+}
+
+/// The [`SECTION_PATH`] of each block.
+pub(super) fn section_paths(blocks: &[Block]) -> Vec<Arc<str>> {
+    // The `post` and quoted text of each heading the next block may be under.
+    let mut open: Vec<(u32, String)> = Vec::new();
+    let mut current: Arc<str> = Arc::from("[]");
+
+    blocks
+        .iter()
+        .map(|block| {
+            let mut changed = false;
+
+            while open.last().is_some_and(|(post, _)| *post < block.post) {
+                open.pop();
+                changed = true;
+            }
+
+            if block.heading_depth().is_some() {
+                open.push((block.post, json_string(&block.content)));
+                changed = true;
+            }
+
+            if changed {
+                let names: Vec<&str> = open.iter().map(|(_, name)| name.as_str()).collect();
+                current = format!("[{}]", names.join(",")).into();
+            }
+
+            Arc::clone(&current)
+        })
+        .collect()
+}
+
 /// Builds `blocks` rows for one scan, sharing the column names and the
 /// repeated short strings (`block_type`, `lang`) across every row.
+#[derive(Clone)]
 pub(super) struct BlockRowBuilder {
     columns: Columns,
     needs: ColumnNeeds,
@@ -201,21 +247,33 @@ impl BlockRowBuilder {
     pub(super) fn new(columns: Columns) -> Self {
         Self {
             columns,
-            needs: QUERY_NEEDS.with(std::cell::Cell::get),
+            needs: context::with(|c| c.needs),
             types: Default::default(),
             last_lang: Arc::from(""),
         }
     }
 
-    pub(super) fn needs_anchor(&self) -> bool {
-        self.needs.anchor
+    /// The [`BlockPaths`] of a document with `blocks`, as far as they are read.
+    pub(super) fn paths(&self, blocks: &[Block]) -> BlockPaths {
+        BlockPaths {
+            anchors: if self.needs.anchor {
+                block_anchors(blocks)
+            } else {
+                Vec::new()
+            },
+            sections: if self.needs.section_path {
+                section_paths(blocks)
+            } else {
+                Vec::new()
+            },
+        }
     }
 
     /// An empty row with this scan's columns, for [`fill`](Self::fill) to reuse.
     pub(super) fn scratch(&self) -> Row {
         Row {
             columns: Arc::clone(&self.columns),
-            values: Vec::with_capacity(BLOCK_COLUMNS.len()),
+            values: Vec::with_capacity(self.columns.len()),
         }
     }
 
@@ -226,7 +284,8 @@ impl BlockRowBuilder {
         doc_id: DocumentId,
         block: &Block,
         block_idx: u32,
-        anchor: &str,
+        paths: &BlockPaths,
+        local: usize,
     ) {
         let needs = self.needs;
         let block_type = self.types[block.block_type.clone() as usize]
@@ -248,28 +307,38 @@ impl BlockRowBuilder {
             if need { Value::str(f()) } else { Value::Null }
         };
         let values = &mut row.values;
+        // Pushed one by one: an array would be built first and then moved.
         values.clear();
-        values.extend([
-            Value::Int(block_idx as i64),
-            Value::Int(i64::from(doc_id.get())),
-            Value::Str(block_type),
-            if needs.content {
-                Value::str(block.content.as_str())
-            } else {
-                Value::Null
-            },
-            Value::Int(block.pre as i64),
-            Value::Int(block.post as i64),
-            if needs.depth {
-                Value::Int(block.heading_depth().unwrap_or(0) as i64)
-            } else {
-                Value::Null
-            },
-            lang,
-            opt(needs.properties, &|| properties_to_json(&block.properties)),
-            opt(needs.content_hash, &|| content_hash(block)),
-            opt(needs.anchor, &|| anchor.to_string()),
-        ]);
+        values.reserve(BLOCK_COLUMNS.len() + 1);
+        values.push(Value::Int(block_idx as i64));
+        values.push(Value::Int(i64::from(doc_id.get())));
+        values.push(Value::Str(block_type));
+        values.push(if needs.content {
+            Value::Str(Arc::clone(&block.content))
+        } else {
+            Value::Null
+        });
+        values.push(Value::Int(block.pre as i64));
+        values.push(Value::Int(block.post as i64));
+        values.push(if needs.depth {
+            Value::Int(block.heading_depth().unwrap_or(0) as i64)
+        } else {
+            Value::Null
+        });
+        values.push(lang);
+        values.push(opt(needs.properties, &|| {
+            properties_to_json(&block.properties)
+        }));
+        values.push(opt(needs.content_hash, &|| content_hash(block)));
+        values.push(opt(needs.anchor, &|| {
+            paths.anchors.get(local).cloned().unwrap_or_default()
+        }));
+        values.push(
+            paths
+                .sections
+                .get(local)
+                .map_or(Value::Null, |path| Value::Str(Arc::clone(path))),
+        );
     }
 }
 
@@ -363,14 +432,15 @@ pub(super) fn document_value(doc: &Document, at: usize) -> Value {
 pub(super) fn cell_text(value: &Value) -> Cell {
     match value {
         Value::Null => None,
-        other => Some(other.display()),
+        Value::Str(s) => Some(Arc::clone(s)),
+        other => Some(other.display().into()),
     }
 }
 
 /// Whether a `NOT NULL` column rejects `cell`: NULL, or the empty / `NULL` text older files used for it.
 pub(super) fn cell_is_missing(cell: Option<&Cell>) -> bool {
     match cell {
-        Some(Some(text)) => text.is_empty() || text == "NULL",
+        Some(Some(text)) => text.is_empty() || &**text == "NULL",
         _ => true,
     }
 }
@@ -389,7 +459,7 @@ pub(super) fn typed_value(cell: &Cell, ty: ColumnType) -> Value {
         ColumnType::Real => canonical_float(text).map(Value::Float),
     };
 
-    number.unwrap_or_else(|| Value::str(text.as_str()))
+    number.unwrap_or_else(|| Value::Str(Arc::clone(text)))
 }
 
 /// The values of a stored row of a table with these column types.
@@ -401,6 +471,18 @@ pub(super) fn row_values(cells: &[Cell], types: &[ColumnType]) -> Vec<Value> {
         .collect()
 }
 
+/// [`row_values`] with `NULL` for the cells `keep` leaves out, which are not read.
+pub(super) fn row_values_where(cells: &[Cell], types: &[ColumnType], keep: &[bool]) -> Vec<Value> {
+    cells
+        .iter()
+        .enumerate()
+        .map(|(i, cell)| match keep.get(i) {
+            Some(false) => Value::Null,
+            _ => typed_value(cell, types.get(i).copied().unwrap_or_default()),
+        })
+        .collect()
+}
+
 /// The cell a column of type `ty` stores for `value`. A numeric column rewrites
 /// a number to one spelling (`01` to `1`), so that `UNIQUE` sees equal numbers.
 pub(super) fn typed_cell(value: &Value, ty: ColumnType) -> Cell {
@@ -408,7 +490,7 @@ pub(super) fn typed_cell(value: &Value, ty: ColumnType) -> Cell {
 
     Some(match ty {
         ColumnType::Text => text,
-        ColumnType::Integer | ColumnType::Real => normalize_number(&text).unwrap_or(text),
+        ColumnType::Integer | ColumnType::Real => normalize_number(&text).map_or(text, Arc::from),
     })
 }
 

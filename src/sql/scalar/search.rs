@@ -2,7 +2,7 @@
 
 use crate::indexes::{TokenizerKind, for_each_token, match_ranges, tokenize};
 use crate::search::window_around;
-use crate::sql::fts::{BM25_CORPUS, query_tokenizer};
+use crate::sql::context;
 use crate::sql::limits::MAX_BUILT_LEN;
 use crate::sql::value::Value;
 
@@ -27,7 +27,7 @@ thread_local! {
 }
 
 fn cached_query_terms(query: &str) -> std::rc::Rc<[String]> {
-    let kind = query_tokenizer();
+    let kind = context::tokenizer();
 
     RECENT_TERMS.with(|c| {
         let mut recent = c.borrow_mut();
@@ -59,7 +59,7 @@ pub(super) fn matches(args: &[Value]) -> Value {
     }
 
     let mut found = vec![false; query_terms.len()];
-    for_each_token(&content, query_tokenizer(), |tok| {
+    for_each_token(&content, context::tokenizer(), |tok| {
         for (hit, q) in found.iter_mut().zip(query_terms.iter()) {
             if q == tok {
                 *hit = true;
@@ -85,7 +85,7 @@ pub(super) fn score(args: &[Value]) -> Value {
     // Term frequency over content length, not BM25: one row has no corpus stats.
     let mut counts = vec![0u32; query_terms.len()];
     let mut total = 0u32;
-    for_each_token(&content, query_tokenizer(), |tok| {
+    for_each_token(&content, context::tokenizer(), |tok| {
         total += 1;
 
         for (count, q) in counts.iter_mut().zip(query_terms.iter()) {
@@ -109,11 +109,7 @@ pub(super) fn bm25(args: &[Value]) -> Value {
     ) else {
         return Value::Float(0.0);
     };
-    let score = BM25_CORPUS.with(|c| {
-        c.borrow()
-            .as_ref()
-            .map(|corpus| corpus.score(&content, &query))
-    });
+    let score = context::with(|c| c.bm25.as_ref().map(|corpus| corpus.score(&content, &query)));
     Value::Float(score.unwrap_or(0.0))
 }
 
@@ -186,8 +182,8 @@ fn mark_matches(args: &[Value], markers: usize, window: Option<usize>) -> Value 
     let close = args
         .get(markers + 1)
         .map_or_else(|| open.clone(), Value::display);
-    let terms = tokenize(&query, query_tokenizer());
-    let ranges = match_ranges(&content, &terms, query_tokenizer());
+    let terms = tokenize(&query, context::tokenizer());
+    let ranges = match_ranges(&content, &terms, context::tokenizer());
     let chars: Vec<char> = content.chars().collect();
     let (text, ranges) = match window {
         Some(window) => window_around(&chars, ranges, window),

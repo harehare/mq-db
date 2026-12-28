@@ -45,6 +45,7 @@ FROM blocks WHERE block_type = 'code' AND lang = 'markdown';
 | `json_keys(json)` | The keys of an object as a JSON array; `NULL` for anything else |
 | `json_set(json, path, value, …)` | A copy with `value` at `path` (`$.a.b[0]`), creating missing members. A path that does not fit, or an index past the end of an array, changes nothing |
 | `json_remove(json, path, …)` | A copy without the members at the paths; a missing path changes nothing |
+| `json_patch(json, patch)` | A JSON merge patch ([RFC 7386](https://www.rfc-editor.org/rfc/rfc7386)): members of `patch` replace those of `json`, and a `null` removes one |
 | `array_contains(json, value)` | Whether an element of a JSON array equals `value`, such as a front matter tag: `array_contains(properties->'tags', 'rust')` |
 | `array_overlaps(a, b)` | Whether two JSON arrays share an element other than `null`: `array_overlaps(tags, '["api", "ops"]')` |
 | `array_distinct(json)` | A JSON array without repeated elements, keeping the first of each |
@@ -83,6 +84,7 @@ FROM blocks WHERE block_type = 'code' AND lang = 'markdown';
 | `starts_with` / `ends_with` / `contains` | Whether a string begins / ends with / contains another; case-sensitive, unlike `LIKE` |
 | `levenshtein(a, b)` | Edit distance, for finding near-duplicates and typos; `NULL` above 10,000 characters |
 | `sha256(s)` / `md5(s)` | SHA-256 or MD5 in hexadecimal; MD5 is for comparing, not for security |
+| `hex(s)` / `unhex(h)` | The bytes of the text in uppercase hexadecimal, and back; `unhex` is `NULL` unless the digits spell UTF-8 text |
 | `octet_length` | Length in bytes |
 | `overlay(s PLACING new FROM n [FOR len])` | Replace `len` characters from the `n`th; as many as `new` has by default |
 | `regexp_replace(s, pattern, new[, flags])` | Replace every match; `$1` is a capture group and the flag `i` ignores case |
@@ -162,6 +164,7 @@ Integer `+`, `-`, `*` and `/` give a float when the result does not fit in an in
 | `make_date(year, month, day)` | A date; `NULL` if there is no such day |
 | `from_unixtime(n)` / `to_timestamp(n)` | The UTC date and time `n` seconds after 1970-01-01 |
 | `unixepoch()` / `unixepoch(s)` | Seconds since 1970-01-01; the string is read as UTC, ignoring any offset |
+| `julianday()` / `julianday(s)` | The Julian day number, with the time of day as its fraction. Unlike `unixepoch`, it counts fractions of a second and converts an offset such as `+09:00` to UTC |
 
 ### `INTERVAL`
 

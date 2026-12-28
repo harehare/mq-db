@@ -1,6 +1,7 @@
 //! Query output and its text/JSON/CSV/HTML renderers.
 
 use super::value::Value;
+use crate::MqdbError;
 
 /// Single-row `("ok")` result for statements with no natural row output
 /// (`ATTACH`/`DETACH`).
@@ -89,7 +90,93 @@ pub struct QueryOutput {
     pub rows: Vec<Vec<Value>>,
 }
 
+/// A type that [`QueryOutput::get`] reads a cell as. No type converts from
+/// another, except an integer read as `f64`; only `Option` reads `NULL`.
+pub trait FromValue<'a>: Sized {
+    fn from_value(value: &'a Value) -> Option<Self>;
+}
+
+impl<'a> FromValue<'a> for &'a Value {
+    fn from_value(value: &'a Value) -> Option<Self> {
+        Some(value)
+    }
+}
+
+impl<'a> FromValue<'a> for i64 {
+    fn from_value(value: &'a Value) -> Option<Self> {
+        match value {
+            Value::Int(n) => Some(*n),
+            _ => None,
+        }
+    }
+}
+
+impl<'a> FromValue<'a> for f64 {
+    fn from_value(value: &'a Value) -> Option<Self> {
+        value.as_f64()
+    }
+}
+
+impl<'a> FromValue<'a> for bool {
+    fn from_value(value: &'a Value) -> Option<Self> {
+        match value {
+            Value::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+}
+
+impl<'a> FromValue<'a> for &'a str {
+    fn from_value(value: &'a Value) -> Option<Self> {
+        value.as_str()
+    }
+}
+
+impl<'a> FromValue<'a> for String {
+    fn from_value(value: &'a Value) -> Option<Self> {
+        value.as_str().map(str::to_string)
+    }
+}
+
+impl<'a, T: FromValue<'a>> FromValue<'a> for Option<T> {
+    fn from_value(value: &'a Value) -> Option<Self> {
+        match value {
+            Value::Null => Some(None),
+            value => T::from_value(value).map(Some),
+        }
+    }
+}
+
 impl QueryOutput {
+    /// The cell of row `row` in the column named `column`, in any case.
+    ///
+    /// ```
+    /// # use mq_db::{DocumentStore, SqlEngine};
+    /// # let store = DocumentStore::new();
+    /// let out = SqlEngine::new(&store)?.execute("SELECT 2 AS n, NULL AS s")?;
+    /// assert_eq!(out.get::<i64>(0, "n")?, 2);
+    /// assert_eq!(out.get::<Option<&str>>(0, "s")?, None);
+    /// # Ok::<(), mq_db::MqdbError>(())
+    /// ```
+    pub fn get<'a, T: FromValue<'a>>(&'a self, row: usize, column: &str) -> Result<T, MqdbError> {
+        let at = self
+            .columns
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case(column))
+            .ok_or_else(|| MqdbError::SqlExec(format!("no column '{column}' in the result")))?;
+        let value = self
+            .rows
+            .get(row)
+            .and_then(|r| r.get(at))
+            .ok_or_else(|| MqdbError::SqlExec(format!("no row {row} in the result")))?;
+
+        T::from_value(value).ok_or_else(|| {
+            MqdbError::SqlExec(format!(
+                "column '{column}' of row {row} is {value:?}, not the type asked for"
+            ))
+        })
+    }
+
     /// Every cell as its display text (`NULL` for a null), as the table renderers show it.
     pub fn text_rows(&self) -> Vec<Vec<String>> {
         self.rows

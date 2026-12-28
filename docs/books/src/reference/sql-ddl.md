@@ -23,7 +23,16 @@
 | `ATTACH DATABASE 'path' AS alias` | Mount another `.mq-db` store as `alias.<table>` |
 | `DETACH alias` | Unmount a previously attached store |
 
-`UPDATE` and `DELETE` accept an alias and subqueries in `WHERE`, enforce `NOT NULL` and `UNIQUE`, and take effect atomically: a failing statement leaves the table unchanged. They roll back with `ROLLBACK`. `UPDATE ... FROM`, `JOIN`, `RETURNING`, `ORDER BY` and `LIMIT` are not supported. The same statements on `blocks` are [write-back](write-back.md) and need `--write-back`.
+`UPDATE` and `DELETE` accept an alias and subqueries in `WHERE`, enforce `NOT NULL` and `UNIQUE`, and take effect atomically: a failing statement leaves the table unchanged. They roll back with `ROLLBACK`. `JOIN` on the target, `ORDER BY` and `LIMIT` are not supported. The same statements on `blocks` are [write-back](write-back.md) and need `--write-back`.
+
+`UPDATE ... FROM` and `DELETE ... USING` match the rows of the target against other tables, views or subqueries:
+
+```sql
+UPDATE tasks SET owner = p.name FROM people AS p WHERE p.id = tasks.owner_id
+DELETE FROM tasks USING archived AS a WHERE a.id = tasks.id
+```
+
+A row changes at most once: where several source rows match, the first is used. A `column = column` condition between the two sides is looked up by hash; without one every pair is tried. The source cannot have the name of the target, and the `WHERE` cannot hold a correlated subquery. Neither form writes to Markdown.
 
 ### Column types
 
@@ -53,7 +62,9 @@ CREATE TABLE tasks (id INTEGER PRIMARY KEY, state TEXT NOT NULL DEFAULT 'open', 
 ALTER TABLE tasks ADD COLUMN priority INTEGER NOT NULL DEFAULT 0, ADD COLUMN note TEXT
 ```
 
-The columns go last, and earlier rows get the default, or `NULL` without one. `NOT NULL` needs a default if the table has rows. `ADD COLUMN IF NOT EXISTS` skips a column that is there. All rows are written again, so it takes longer on a large table; vector indexes are kept. A view shows the new columns where it says `SELECT *`, unless it was created with column names (`CREATE VIEW v (a, b) AS …`): it keeps the columns it had, and where that is not possible, such as when it reads another view that grows, the `ALTER TABLE` is refused. `UNIQUE` and `PRIMARY KEY` cannot be added, and no other form of `ALTER TABLE` is supported.
+The columns go last, and earlier rows get the default, or `NULL` without one. `NOT NULL` needs a default if the table has rows. `ADD COLUMN IF NOT EXISTS` skips a column that is there. All rows are written again, so it takes longer on a large table; vector indexes are kept. A view shows the new columns where it says `SELECT *`, unless it was created with column names (`CREATE VIEW v (a, b) AS …`): it keeps the columns it had, and where that is not possible, such as when it reads another view that grows, the `ALTER TABLE` is refused. `UNIQUE` and `PRIMARY KEY` cannot be added.
+
+`ALTER TABLE t DROP COLUMN [IF EXISTS] col` and `ALTER TABLE t RENAME COLUMN col TO name` each take one change per statement. A change is refused if a view would stop working, if the column to drop is part of a key or an index or is the only one, and while the table has a vector index that the change would affect. No other form of `ALTER TABLE` is supported.
 
 ### Indexes
 
@@ -61,9 +72,11 @@ The columns go last, and earlier rows get the default, or `NULL` without one. `N
 CREATE INDEX tasks_state ON tasks (state)
 ```
 
-`SELECT`, `UPDATE` and `DELETE` then find the rows for `state = 'open'` or `state IN ('open', 'late')` without reading the whole table. An index on several columns is used when `WHERE` sets all of them. It does not help with `<`, `BETWEEN`, `LIKE` or `ORDER BY`, and is left aside when more than half of the rows match. `EXPLAIN` shows whether it is used, as `index lookup tasks_state (state)`.
+The first column of an index, or of a `UNIQUE` key, also serves `<`, `<=`, `>`, `>=` and `BETWEEN` against constants. The order it needs is kept in memory, built on the second such lookup after a change, so a table that is written between every read is scanned as before.
 
-Without a name it is called `<table>_<columns>_idx`; vector indexes share the names. `CREATE UNIQUE INDEX` is not supported: declare `UNIQUE` in `CREATE TABLE`, which is an index as well. Only the definition is stored. The index is built in memory the first time it is needed after a start, takes 16 bytes or more per row, and is kept up to date by every change. Writing to a store with an earlier version drops it.
+`SELECT`, `UPDATE` and `DELETE` then find the rows for `state = 'open'` or `state IN ('open', 'late')` without reading the whole table. An index on several columns is used when `WHERE` sets all of them. It does not help with `LIKE` or `ORDER BY`, and is left aside when more than half of the rows match. `EXPLAIN` shows whether it is used, as `index lookup tasks_state (state)`.
+
+Without a name it is called `<table>_<columns>_idx`; vector indexes share the names. `CREATE UNIQUE INDEX` also refuses rows that repeat the values, as `UNIQUE` in `CREATE TABLE` does, and fails if the table already has such rows; `DROP INDEX` lifts it. `ON CONFLICT` and `INSERT OR REPLACE` treat it like any other `UNIQUE` key. After an earlier version of mq-db has written to the file, the values still have to be unique but `DROP INDEX` no longer lifts that. Only the definition is stored. The index is built in memory the first time it is needed after a start, takes 16 bytes or more per row, and is kept up to date by every change. Writing to a store with a version that predates indexes drops it.
 
 ## Conflicts and `RETURNING`
 

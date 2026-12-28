@@ -1,7 +1,7 @@
 //! `CREATE INDEX` on the columns of a custom table, to find rows by their values.
 
 use super::ddl::require_unqualified;
-use super::dml::BUILT_IN;
+use super::dml::{BUILT_IN, unique_failed};
 use super::engine::SqlEngine;
 use super::limits;
 use super::output::{QueryOutput, ok_result};
@@ -21,12 +21,6 @@ fn check_supported(ci: &CreateIndex) -> Result<(), MqdbError> {
     if !matches!(ci.using, None | Some(IndexType::Hash)) {
         return Err(err(
             "an index is `CREATE INDEX ... ON table (column, ...)`, or `USING hnsw (column)` for vectors",
-        ));
-    }
-
-    if ci.unique {
-        return Err(err(
-            "CREATE UNIQUE INDEX is not supported; declare UNIQUE in CREATE TABLE",
         ));
     }
 
@@ -117,7 +111,15 @@ impl Catalog {
         for state in self.tables.values_mut() {
             if let Some(at) = state.indexes.iter().position(|i| i.name == name) {
                 let state = Arc::make_mut(state);
-                state.indexes.remove(at);
+                let index = state.indexes.remove(at);
+
+                // The last such group: a constraint of the table comes first.
+                if index.unique
+                    && let Some(group) = state.unique.iter().rposition(|g| *g == index.columns)
+                {
+                    state.unique.remove(group);
+                }
+
                 state.rows.forget_indexes();
                 return true;
             }
@@ -134,7 +136,7 @@ impl Catalog {
                     index.name.clone(),
                     table.clone(),
                     state.column_names(&index.columns),
-                    "hash".into(),
+                    if index.unique { "unique" } else { "hash" }.into(),
                     "ready".into(),
                 ]
             })
@@ -177,10 +179,34 @@ impl SqlEngine<'_> {
             return Err(err(format!("index '{name}' already exists")));
         }
 
-        limits::commit_point()?;
         let state = next.table_mut(&table)?;
-        state.indexes.push(TableIndex { name, columns });
         state.rows.forget_indexes();
+
+        if ci.unique {
+            state.unique.push(columns.clone());
+            let group = state.unique.len() - 1;
+
+            for (at, row) in state.rows.iter().enumerate() {
+                if limits::stop() {
+                    limits::check()?;
+                }
+
+                if state
+                    .rows
+                    .holders(&state.unique, group, row)
+                    .any(|other| other != at)
+                {
+                    return Err(unique_failed(&table, &state.columns, &columns));
+                }
+            }
+        }
+
+        state.indexes.push(TableIndex {
+            name,
+            columns,
+            unique: ci.unique,
+        });
+        limits::commit_point()?;
         self.store_change(next)?;
 
         Ok(ok_result())

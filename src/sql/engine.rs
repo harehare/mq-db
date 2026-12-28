@@ -2,14 +2,16 @@
 
 use super::aggregate::PERCENTILE_FRACTION;
 use super::cancel::{CancelScope, CommitScope, cancelled};
-use super::fts::{BM25_CACHE, QUERY_HAS_BM25, QUERY_TOKENIZER};
+use super::context::ContextScope;
+use super::fts::BM25_CACHE;
 use super::limits::{LimitScope, QueryLimits};
 use super::memo::SubqueryMemo;
 use super::output::QueryOutput;
 use super::output::ok_result;
 use super::parsed::{Kind, ParsedStatement, StatementClass};
 use super::plan::expr_str_val;
-use super::rows::{ColumnNeeds, QUERY_COLUMNS, QUERY_NEEDS, ReferencedColumns};
+use super::user_function::{self, Functions, UserFunction};
+use super::value::Value;
 use crate::indexes::{DocumentIndex, TokenizerKind};
 use crate::stats;
 use crate::store::lazy::DocView;
@@ -21,41 +23,12 @@ use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Restores the query tokenizer on drop, so a nested engine (e.g.
-/// `read_markdown()`'s scratch store) doesn't leak its own to the outer query.
-struct TokenizerRestore(TokenizerKind);
+/// Clears the BM25 corpora of the statement on drop.
+struct Bm25CacheScope;
 
-impl Drop for TokenizerRestore {
+impl Drop for Bm25CacheScope {
     fn drop(&mut self) {
-        QUERY_TOKENIZER.with(|c| c.set(self.0));
-    }
-}
-
-/// Restores the BM25 flag on drop and clears the BM25 cache.
-struct Bm25QueryScope(bool);
-
-impl Drop for Bm25QueryScope {
-    fn drop(&mut self) {
-        QUERY_HAS_BM25.with(|c| c.set(self.0));
         BM25_CACHE.with(|c| c.borrow_mut().clear());
-    }
-}
-
-/// Restores the column needs on drop.
-struct ColumnNeedsScope(ColumnNeeds);
-
-impl Drop for ColumnNeedsScope {
-    fn drop(&mut self) {
-        QUERY_NEEDS.with(|c| c.set(self.0));
-    }
-}
-
-/// Restores the referenced columns on drop.
-struct QueryColumnsScope(Option<ReferencedColumns>);
-
-impl Drop for QueryColumnsScope {
-    fn drop(&mut self) {
-        QUERY_COLUMNS.with(|c| *c.borrow_mut() = self.0.take());
     }
 }
 
@@ -126,6 +99,10 @@ pub struct SqlEngine<'a> {
     /// The version the running statement reads throughout.
     pub(super) pinned: std::cell::RefCell<Option<Arc<Catalog>>>,
     deny_files: bool,
+    /// Most threads a scan may use; `None` for one per core.
+    pub(super) threads: Option<usize>,
+    pub(super) parallel_min_blocks: usize,
+    functions: Functions,
     pub(super) limits: Option<QueryLimits>,
     pub(super) cancel: Option<Arc<AtomicBool>>,
 }
@@ -158,6 +135,9 @@ impl<'a> SqlEngine<'a> {
             alive: None,
             pinned: Default::default(),
             deny_files: false,
+            threads: None,
+            parallel_min_blocks: super::parallel_scan::MIN_PARALLEL_BLOCKS,
+            functions: Functions::default(),
             limits: None,
             cancel: None,
         })
@@ -266,9 +246,74 @@ impl<'a> SqlEngine<'a> {
         self.store.store_catalog(self.session_id, next)
     }
 
+    /// Most threads one statement may filter blocks with; `1` keeps it on the
+    /// calling thread. The default is one per core.
+    pub fn with_threads(mut self, threads: usize) -> Self {
+        self.threads = Some(threads.max(1));
+        self
+    }
+
+    /// Scans in parallel however small the store is.
+    #[cfg(test)]
+    pub(super) fn parallel_always(mut self) -> Self {
+        self.parallel_min_blocks = 1;
+        self
+    }
+
+    /// Adds the scalar function `name` of `args` arguments for the statements of
+    /// this engine. It should depend on its arguments only, and may run on several
+    /// threads. Views and column defaults cannot call it.
+    ///
+    /// ```
+    /// # use mq_db::{DocumentStore, SqlEngine, Value};
+    /// # let store = DocumentStore::new();
+    /// let engine = SqlEngine::new(&store)?.with_function("twice", 1, |args| {
+    ///     args[0].as_i64().map_or(Value::Null, |n| Value::Int(n.saturating_mul(2)))
+    /// })?;
+    /// assert_eq!(engine.execute("SELECT twice(21)")?.rows[0][0], Value::Int(42));
+    /// # Ok::<(), mq_db::MqdbError>(())
+    /// ```
+    pub fn with_function(
+        mut self,
+        name: &str,
+        args: usize,
+        body: impl Fn(&[Value]) -> Value + Send + Sync + 'static,
+    ) -> Result<Self, MqdbError> {
+        let name = user_function::checked_name(name)?;
+        let body = Arc::new(body);
+        Arc::make_mut(&mut self.functions).insert(name, UserFunction { args, body });
+        Ok(self)
+    }
+
+    /// [`ParsedStatement::parse`] that also knows the registered functions.
+    pub fn prepare(&self, sql: &str) -> Result<ParsedStatement, MqdbError> {
+        ParsedStatement::parse_with(sql, &self.functions)
+    }
+
     /// Execute a SQL statement against the store.
     pub fn execute(&self, sql: &str) -> Result<QueryOutput, MqdbError> {
-        self.execute_parsed(&ParsedStatement::parse(sql)?)
+        self.execute_parsed(&self.prepare(sql)?)
+    }
+
+    /// Runs a prepared statement, replacing `$1`, `$2`, ... with `params`. Prepare
+    /// once with [`ParsedStatement::parse`] to skip parsing on every call.
+    ///
+    /// ```
+    /// # use mq_db::{DocumentStore, ParsedStatement, SqlEngine, Value};
+    /// # let store = DocumentStore::new();
+    /// let engine = SqlEngine::new(&store)?;
+    /// let stmt = ParsedStatement::parse("SELECT $1 + 1")?;
+    /// let out = engine.execute_with(&stmt, &[Value::Int(2)])?;
+    /// assert_eq!(out.rows[0][0], Value::Int(3));
+    /// # Ok::<(), mq_db::MqdbError>(())
+    /// ```
+    pub fn execute_with(
+        &self,
+        stmt: &ParsedStatement,
+        params: &[Value],
+    ) -> Result<QueryOutput, MqdbError> {
+        // With nothing to bind, a placeholder left in the statement is still refused.
+        self.execute_parsed(&stmt.bind_values(params)?)
     }
 
     /// [`execute`](Self::execute) for an already parsed statement.
@@ -302,8 +347,15 @@ impl<'a> SqlEngine<'a> {
         self.store.check_commit_certain()?;
         let _limit_scope = self.limits.map(LimitScope::enter);
         let _file_scope = super::external::MarkdownQueryScope::enter();
-        let _tokenizer_guard = TokenizerRestore(QUERY_TOKENIZER.with(std::cell::Cell::get));
-        QUERY_TOKENIZER.with(|c| c.set(self.store.tokenizer()));
+
+        for call in &parsed.user_functions {
+            call.check(&self.functions)?;
+        }
+
+        let _tokenizer_scope = ContextScope::enter(|c| {
+            c.tokenizer = self.store.tokenizer();
+            c.functions = Arc::clone(&self.functions);
+        });
         let (stmt, facts) = match &parsed.kind {
             Kind::Meta(text) => return self.exec_meta(text),
             Kind::Sql(stmt, facts) => (stmt.as_ref(), facts),
@@ -314,16 +366,12 @@ impl<'a> SqlEngine<'a> {
             return Err(MqdbError::SqlExec(PERCENTILE_FRACTION.into()));
         }
 
-        let prev_has_bm25 = QUERY_HAS_BM25.with(std::cell::Cell::get);
-        QUERY_HAS_BM25.with(|c| c.set(facts.uses_bm25));
-        let _bm25_guard = Bm25QueryScope(prev_has_bm25);
-
-        let prev_needs = QUERY_NEEDS.with(std::cell::Cell::get);
-        QUERY_NEEDS.with(|c| c.set(facts.needs));
-        let _needs_guard = ColumnNeedsScope(prev_needs);
-
-        let _columns_guard =
-            QueryColumnsScope(QUERY_COLUMNS.with(|c| c.replace(facts.referenced.clone())));
+        let _bm25_cache = Bm25CacheScope;
+        let _facts_scope = ContextScope::enter(|c| {
+            c.has_bm25 = facts.uses_bm25;
+            c.needs = facts.needs;
+            c.columns.clone_from(&facts.referenced);
+        });
 
         match stmt {
             Statement::Query(q) => self.exec_query(q),

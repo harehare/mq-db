@@ -40,6 +40,16 @@ fn sorted(out: &QueryOutput) -> Vec<String> {
 }
 
 #[rstest]
+// One table
+#[case("SELECT v FROM l WHERE n > 10")]
+#[case("SELECT count(*) FROM l")]
+#[case("SELECT DISTINCT k FROM l ORDER BY k")]
+#[case("SELECT v FROM l ORDER BY n DESC LIMIT 2")]
+#[case("SELECT v, sum(n) OVER (ORDER BY id) FROM l")]
+#[case("SELECT v FROM l WHERE EXISTS (SELECT 1 FROM r WHERE r.k = l.k)")]
+#[case("SELECT v FROM l WHERE n > (SELECT avg(n) FROM l)")]
+#[case("SELECT k, max(v) FROM l WHERE id > 0 GROUP BY k")]
+#[case("SELECT v FROM l WHERE id = 2")]
 // Columns named in different clauses
 #[case("SELECT a.v FROM l a JOIN r b ON a.k = b.k")]
 #[case("SELECT b.w FROM l a JOIN r b ON a.k = b.k WHERE a.n > 10")]
@@ -251,7 +261,6 @@ fn column_names(row: &crate::sql::value::Row) -> Vec<&str> {
 }
 
 fn with_referenced(names: Option<&[&str]>, f: impl FnOnce()) {
-    use crate::sql::rows::QUERY_COLUMNS;
     let set = names.map(|n| {
         std::sync::Arc::new(
             n.iter()
@@ -259,9 +268,8 @@ fn with_referenced(names: Option<&[&str]>, f: impl FnOnce()) {
                 .collect::<rustc_hash::FxHashSet<_>>(),
         )
     });
-    let prev = QUERY_COLUMNS.with(|c| c.replace(set));
+    let _scope = crate::sql::context::ContextScope::enter(|c| c.columns = set);
     f();
-    QUERY_COLUMNS.with(|c| *c.borrow_mut() = prev);
 }
 
 #[test]

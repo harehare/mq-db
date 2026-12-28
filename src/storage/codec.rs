@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use crate::{
     block::{Block, BlockId, BlockType, DocumentId, Properties, PropertyValue, Span},
@@ -129,8 +130,8 @@ fn read_cell(decoder: &mut Decoder<'_>) -> Result<Cell, MqdbError> {
     }
 
     let bytes = decoder.read_bytes(usize_from_u32(len, "string length")?)?;
-    String::from_utf8(bytes.to_vec())
-        .map(Some)
+    std::str::from_utf8(bytes)
+        .map(|text| Some(text.into()))
         .map_err(|e| invalid_data(format!("invalid UTF-8 string: {e}")))
 }
 
@@ -359,7 +360,7 @@ pub fn decode_block(data: &[u8]) -> Result<(Block, usize), MqdbError> {
         value => return Err(invalid_data(format!("invalid span presence tag: {value}"))),
     };
 
-    let content = decoder.read_str_u32()?;
+    let content = decoder.read_text_u32()?.into();
 
     let prop_count = usize::from(decoder.read_u16()?);
     let mut properties = Properties::new();
@@ -409,7 +410,7 @@ pub fn decode_blocks(data: &[u8], count: u32) -> Result<Vec<Block>, MqdbError> {
 }
 
 /// A stored table cell; `None` is SQL NULL.
-pub type Cell = Option<String>;
+pub type Cell = Option<Arc<str>>;
 
 /// Length prefix that marks a NULL cell; no text cell can be that long.
 const NULL_CELL_LEN: u32 = u32::MAX;
@@ -663,7 +664,7 @@ mod prop_tests {
                         id: BlockId::new(id),
                         document_id: DocumentId::new(document_id),
                         block_type,
-                        content,
+                        content: content.into(),
                         span,
                         pre,
                         post,
@@ -700,7 +701,7 @@ mod prop_tests {
         fn table_rows_round_trip(
             (cols, rows) in (1usize..5).prop_flat_map(|cols| (
                 Just(cols),
-                prop::collection::vec(prop::collection::vec(prop::option::of(any::<String>()), cols), 0..6),
+                prop::collection::vec(prop::collection::vec(prop::option::of(any::<String>().prop_map(std::sync::Arc::<str>::from)), cols), 0..6),
             ))
         ) {
             let bytes = encode_table_rows(&rows);
@@ -712,7 +713,7 @@ mod prop_tests {
             // Without the NULL length, every cell, even marker bytes, is text.
             let mut bytes = (text.len() as u32).to_le_bytes().to_vec();
             bytes.extend_from_slice(text.as_bytes());
-            prop_assert_eq!(decode_table_rows(&bytes, 1, 1).unwrap(), vec![vec![Some(text)]]);
+            prop_assert_eq!(decode_table_rows(&bytes, 1, 1).unwrap(), vec![vec![Some(text.into())]]);
         }
 
         #[test]
@@ -749,7 +750,7 @@ mod encodable_tests {
             id: BlockId::new(1),
             document_id: DocumentId::new(1),
             block_type: BlockType::Paragraph,
-            content: String::new(),
+            content: Default::default(),
             span: None,
             pre: 0,
             post: 0,
@@ -878,13 +879,13 @@ mod null_cell_tests {
         bytes.extend_from_slice(text.as_bytes());
         assert_eq!(
             decode_table_rows(&bytes, 1, 1).unwrap(),
-            vec![vec![Some(text.to_string())]]
+            vec![vec![Some(text.into())]]
         );
     }
 
     #[test]
     fn null_and_text_cells_round_trip_apart() {
-        let rows = vec![vec![None, Some("NULL".to_string()), Some(String::new())]];
+        let rows = vec![vec![None, Some("NULL".into()), Some("".into())]];
         assert_eq!(
             decode_table_rows(&encode_table_rows(&rows), 1, 3).unwrap(),
             rows

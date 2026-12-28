@@ -2,16 +2,19 @@
 
 use super::aggregate::{agg_kind, percentile_fraction};
 use super::aggregate_kind::AggKind;
+use super::analysis::ident_value;
 use super::copy::writes_files;
 use super::desugar::desugar;
 use super::output::QueryOutput;
 use super::rows::{ColumnNeeds, ReferencedColumns};
 use super::table_function::TableFunction;
+use super::user_function::{CalledFunction, Functions};
+use super::value::Value as Param;
 use super::write_back::statement_writes_markdown;
 use crate::MqdbError;
 use sqlparser::ast::{
-    Expr, JoinConstraint, JoinOperator, Query, SelectItem, SetExpr, Statement, TableFactor, Value,
-    Visit, VisitMut, Visitor, VisitorMut,
+    Expr, JoinConstraint, JoinOperator, Query, SelectItem, SetExpr, Statement, TableFactor,
+    TableWithJoins, UpdateTableFromKind, Value, Visit, VisitMut, Visitor, VisitorMut,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
@@ -24,6 +27,8 @@ use std::sync::Arc;
 #[derive(Debug, Clone)]
 pub struct ParsedStatement {
     pub(super) kind: Kind,
+    /// Registered functions it calls, which whatever runs it must have.
+    pub(super) user_functions: Vec<CalledFunction>,
     /// Rows it must change or return when run in a transaction.
     expected_rows: Option<usize>,
 }
@@ -97,8 +102,13 @@ impl ParsedStatement {
         Self::parse(sql)
     }
 
-    /// Parses the first statement of `sql`.
+    /// Parses the first statement of `sql`. To call registered functions, use
+    /// [`SqlEngine::prepare`](super::SqlEngine::prepare).
     pub fn parse(sql: &str) -> Result<Self, MqdbError> {
+        Self::parse_with(sql, &Functions::default())
+    }
+
+    pub(super) fn parse_with(sql: &str, functions: &Functions) -> Result<Self, MqdbError> {
         let trimmed = sql.trim().trim_end_matches(';').trim();
         let upper = trimmed.to_ascii_uppercase();
         if upper.starts_with("DESC ")
@@ -118,6 +128,7 @@ impl ParsedStatement {
             return Ok(Self {
                 kind: Kind::Meta(trimmed.to_string()),
                 expected_rows: None,
+                user_functions: Vec::new(),
             });
         }
         super::nesting::check(sql)?;
@@ -127,11 +138,12 @@ impl ParsedStatement {
             .next()
             .ok_or_else(|| MqdbError::SqlParse("empty query".into()))?;
         desugar(&mut stmt)?;
-        super::supported::check(&stmt)?;
+        let user_functions = super::supported::check(&stmt, functions)?;
         let facts = StatementFacts::of(&stmt);
         Ok(Self {
             kind: Kind::Sql(Box::new(stmt), facts),
             expected_rows: None,
+            user_functions,
         })
     }
 
@@ -180,7 +192,21 @@ impl ParsedStatement {
 
     /// Replaces each `$1`, `$2`, ... with the matching entry of `params`, as a
     /// typed value in the AST, never as SQL text. The count must match exactly.
-    pub fn bind(mut self, params: &[serde_json::Value]) -> Result<Self, MqdbError> {
+    pub fn bind(self, params: &[serde_json::Value]) -> Result<Self, MqdbError> {
+        let params = params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| json_param(i + 1, p))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.bind_owned(&params)
+    }
+
+    /// [`bind`](Self::bind) on a copy, so one parsed statement runs many times.
+    pub fn bind_values(&self, params: &[Param]) -> Result<Self, MqdbError> {
+        self.clone().bind_owned(params)
+    }
+
+    fn bind_owned(mut self, params: &[Param]) -> Result<Self, MqdbError> {
         let Kind::Sql(stmt, facts) = &mut self.kind else {
             return if params.is_empty() {
                 Ok(self)
@@ -320,7 +346,9 @@ impl ParsedStatement {
                         .as_ref()
                         .is_some_and(|q| matches!(*q.body, SetExpr::Values(_)))
             }
-            Statement::Update(_) | Statement::Delete(_) => facts.queries == 0,
+            // Joining other tables may take long.
+            Statement::Update(u) => facts.queries == 0 && u.from.is_none(),
+            Statement::Delete(d) => facts.queries == 0 && d.using.is_none(),
             _ => false,
         };
 
@@ -386,7 +414,11 @@ impl StatementFacts {
         let named = is_query && !v.all_columns && !v.uses_bm25;
         Self {
             needs: if v.all_columns {
-                ColumnNeeds::ALL
+                // `*` leaves the hidden `section_path` out.
+                ColumnNeeds {
+                    section_path: v.needs.section_path,
+                    ..ColumnNeeds::ALL
+                }
             } else {
                 v.needs
             },
@@ -405,9 +437,28 @@ impl StatementFacts {
 }
 
 struct Binder<'a> {
-    params: &'a [serde_json::Value],
+    params: &'a [Param],
     used: Vec<bool>,
     error: Option<String>,
+}
+
+fn json_param(index: usize, param: &serde_json::Value) -> Result<Param, MqdbError> {
+    Ok(match param {
+        serde_json::Value::Null => Param::Null,
+        serde_json::Value::Bool(b) => Param::Bool(*b),
+        // An integer past `i64` keeps the value a literal of its digits would have.
+        serde_json::Value::Number(n) => match (n.as_i64(), n.as_f64()) {
+            (Some(i), _) => Param::Int(i),
+            (None, Some(f)) => Param::Float(f),
+            (None, None) => Param::Null,
+        },
+        serde_json::Value::String(s) => Param::str(s.as_str()),
+        _ => {
+            return Err(MqdbError::SqlParse(format!(
+                "${index} must be a string, number, boolean or null"
+            )));
+        }
+    })
 }
 
 impl Binder<'_> {
@@ -426,13 +477,13 @@ impl Binder<'_> {
         self.used[index - 1] = true;
 
         match param {
-            serde_json::Value::Null => Ok(Value::Null),
-            serde_json::Value::Bool(b) => Ok(Value::Boolean(*b)),
-            serde_json::Value::Number(n) => Ok(Value::Number(n.to_string(), false)),
-            serde_json::Value::String(s) => Ok(Value::SingleQuotedString(s.clone())),
-            _ => Err(format!(
-                "${index} must be a string, number, boolean or null"
-            )),
+            Param::Null => Ok(Value::Null),
+            Param::Bool(b) => Ok(Value::Boolean(*b)),
+            Param::Int(n) => Ok(Value::Number(n.to_string(), false)),
+            // `Debug` keeps the point of `1.0`, so it stays a float.
+            Param::Float(f) if f.is_finite() => Ok(Value::Number(format!("{f:?}"), false)),
+            Param::Float(_) => Err(format!("${index} must be a finite number")),
+            Param::Str(s) => Ok(Value::SingleQuotedString(s.to_string())),
         }
     }
 }
@@ -519,6 +570,7 @@ impl FactsVisitor {
             "content_hash" => self.needs.content_hash = true,
             "properties" => self.needs.properties = true,
             "anchor" => self.needs.anchor = true,
+            "section_path" => self.needs.section_path = true,
             "depth" => self.needs.depth = true,
             "lang" => self.needs.lang = true,
             _ => {}
@@ -527,7 +579,36 @@ impl FactsVisitor {
         self.columns.insert(name.into());
     }
 
-    // A wildcard, `USING` or `NATURAL` join reads columns no expression names.
+    /// A `USING` or `NATURAL` join reads columns no expression names.
+    fn note_joins(&mut self, from: &[TableWithJoins]) {
+        for join in from.iter().flat_map(|t| &t.joins) {
+            let (JoinOperator::Join(constraint)
+            | JoinOperator::Inner(constraint)
+            | JoinOperator::Left(constraint)
+            | JoinOperator::LeftOuter(constraint)
+            | JoinOperator::Right(constraint)
+            | JoinOperator::RightOuter(constraint)
+            | JoinOperator::FullOuter(constraint)
+            | JoinOperator::CrossJoin(constraint)) = &join.join_operator
+            else {
+                continue;
+            };
+
+            match constraint {
+                JoinConstraint::Using(names) => {
+                    self.all_columns = true;
+
+                    for name in names.iter().filter_map(|n| n.0.last()) {
+                        self.note_column(ident_value(name));
+                    }
+                }
+                JoinConstraint::Natural => self.all_columns = true,
+                _ => {}
+            }
+        }
+    }
+
+    // So does a wildcard.
     fn note_set_expr(&mut self, body: &SetExpr) {
         match body {
             SetExpr::Select(select) => {
@@ -539,22 +620,8 @@ impl FactsVisitor {
                 }) {
                     self.all_columns = true;
                 }
-                let implicit_join = select.from.iter().flat_map(|t| &t.joins).any(|j| {
-                    matches!(
-                        &j.join_operator,
-                        JoinOperator::Join(c)
-                            | JoinOperator::Inner(c)
-                            | JoinOperator::Left(c)
-                            | JoinOperator::LeftOuter(c)
-                            | JoinOperator::Right(c)
-                            | JoinOperator::RightOuter(c)
-                            | JoinOperator::FullOuter(c)
-                            if matches!(c, JoinConstraint::Using(_) | JoinConstraint::Natural)
-                    )
-                });
-                if implicit_join {
-                    self.all_columns = true;
-                }
+
+                self.note_joins(&select.from);
             }
             SetExpr::SetOperation { left, right, .. } => {
                 self.note_set_expr(left);
@@ -567,6 +634,27 @@ impl FactsVisitor {
 
 impl Visitor for FactsVisitor {
     type Break = ();
+
+    fn pre_visit_statement(&mut self, stmt: &Statement) -> ControlFlow<()> {
+        match stmt {
+            Statement::Update(update) => {
+                if let Some(
+                    UpdateTableFromKind::BeforeSet(from) | UpdateTableFromKind::AfterSet(from),
+                ) = &update.from
+                {
+                    self.note_joins(from);
+                }
+            }
+            Statement::Delete(delete) => {
+                if let Some(using) = &delete.using {
+                    self.note_joins(using);
+                }
+            }
+            _ => {}
+        }
+
+        ControlFlow::Continue(())
+    }
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
         self.queries += 1;
@@ -659,7 +747,11 @@ mod tests {
     #[case("SELECT id FROM (SELECT * FROM blocks) s")]
     #[case("SELECT a.id FROM blocks a JOIN blocks b USING (content)")]
     fn wildcards_and_using_joins_need_every_column(#[case] sql: &str) {
-        assert_eq!(facts(sql).needs, ColumnNeeds::ALL);
+        let all = ColumnNeeds {
+            section_path: false,
+            ..ColumnNeeds::ALL
+        };
+        assert_eq!(facts(sql).needs, all);
     }
 
     #[rstest]

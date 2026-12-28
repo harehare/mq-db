@@ -6,6 +6,7 @@ use std::sync::{Arc, OnceLock};
 use super::catalog::TableIndex;
 use super::codec::Cell;
 use super::key_index::{KeyGroups, KeyIndex};
+use super::ordered_index::{Bound, OrderedIndexes};
 use crate::sql::Value;
 
 /// Rows per chunk; also what appending to a shared table copies at most (as
@@ -22,6 +23,8 @@ pub(crate) struct Rows {
     keys: OnceLock<Arc<KeyIndex>>,
     /// The same for the indexes of the table.
     indexes: OnceLock<Arc<KeyIndex>>,
+    /// Built on demand and dropped by every change, unlike the two above.
+    ordered: OnceLock<Arc<OrderedIndexes>>,
 }
 
 impl Rows {
@@ -44,6 +47,7 @@ impl Rows {
     }
 
     pub fn push(&mut self, row: impl Into<Arc<Vec<Cell>>>) {
+        self.ordered = OnceLock::new();
         let row = row.into();
         let at = self.len();
 
@@ -59,6 +63,7 @@ impl Rows {
 
     /// Replaces the row at `at`.
     pub fn set(&mut self, at: usize, row: Vec<Cell>) {
+        self.ordered = OnceLock::new();
         let old = Arc::clone(&self[at]);
 
         for index in self.built() {
@@ -112,8 +117,9 @@ impl Rows {
         })
     }
 
-    /// To be called when the table gets or loses an index.
+    /// To be called when the table gets or loses an index or a key.
     pub fn forget_indexes(&mut self) {
+        self.keys = OnceLock::new();
         self.indexes = OnceLock::new();
     }
 
@@ -130,6 +136,23 @@ impl Rows {
     /// How many rows [`indexed`](Self::indexed) gives.
     pub fn count_indexed(&self, indexes: &[TableIndex], at: usize, values: &[Value]) -> usize {
         self.indexes(indexes).count(at, values)
+    }
+
+    /// Positions of the rows whose `column` can be within `bounds`; see
+    /// [`OrderedIndexes::lookup`]. `value` reads that column of a row.
+    pub fn in_range(
+        &self,
+        column: usize,
+        bounds: &[Bound],
+        most: usize,
+        value: impl Fn(&[Cell]) -> Value,
+    ) -> Option<Vec<usize>> {
+        self.ordered.get_or_init(Arc::default).lookup(
+            column,
+            bounds,
+            most,
+            self.iter().map(|row| value(row)),
+        )
     }
 
     /// Positions of the rows with the same cells as `row` in the key `groups[group]`.
@@ -209,7 +232,7 @@ mod tests {
     use super::*;
 
     fn row(i: usize) -> Vec<Cell> {
-        vec![Some(i.to_string())]
+        vec![Some(i.to_string().into())]
     }
 
     #[rstest::rstest]
@@ -241,8 +264,8 @@ mod tests {
         let groups = [vec![0], vec![1, 0]];
         let cells = |i: usize| {
             vec![
-                Some(i.to_string()),
-                (!i.is_multiple_of(7)).then(|| (i % 5).to_string()),
+                Some(i.to_string().into()),
+                (!i.is_multiple_of(7)).then(|| (i % 5).to_string().into()),
             ]
         };
         let old: Rows = (0..3000).map(cells).collect();
@@ -287,10 +310,11 @@ mod tests {
     #[test]
     fn an_index_follows_changes_to_repeated_keys() {
         let indexes = [TableIndex {
+            unique: false,
             name: "i".into(),
             columns: vec![0],
         }];
-        let cells = |key: usize| vec![(key != 9).then(|| key.to_string())];
+        let cells = |key: usize| vec![(key != 9).then(|| key.to_string().into())];
         let find = |rows: &Rows, key: usize| -> Vec<usize> {
             let value = [Value::str(key.to_string())];
             let found: Vec<_> = rows.indexed(&indexes, 0, &value).collect();

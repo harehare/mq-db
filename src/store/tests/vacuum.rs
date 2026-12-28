@@ -103,7 +103,7 @@ fn vacuum_reclaims_space_after_document_replace() {
         reloaded.documents()[0]
             .blocks
             .iter()
-            .any(|b| b.content == "Hello 4")
+            .any(|b| &*b.content == "Hello 4")
     );
 }
 
@@ -269,7 +269,7 @@ fn rewriting_a_store_whose_blocks_are_not_loaded_keeps_them() {
         s.documents()[0]
             .blocks
             .iter()
-            .map(|b| b.content.clone())
+            .map(|b| b.content.to_string())
             .collect()
     };
 

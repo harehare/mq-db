@@ -385,7 +385,7 @@ fn plan_edit(
                 .join("\n");
             // `content` is the paragraph without its link/emphasis markup;
             // edit only the changed text so that markup survives.
-            let text = if source == block.content {
+            let text = if *source == *block.content {
                 render_replacement(block, new_content)?
             } else {
                 inline_edit::splice_paragraph(original, span, &block.content, new_content)
@@ -1000,6 +1000,12 @@ impl DocumentStore {
         let _commit_scope = CommitScope::enter();
         // Before write-back touches any Markdown file.
         self.check_commit_certain()?;
+        if !parsed.user_functions.is_empty() {
+            return Err(MqdbError::SqlExec(
+                "a statement that changes the store cannot call registered functions".into(),
+            ));
+        }
+
         // Mutations read and replace `documents` in place.
         self.make_resident()?;
         let out = self.execute_parsed_mut_inner(parsed)?;
@@ -1093,6 +1099,12 @@ impl DocumentStore {
                         tables
                     }
                 };
+                if delete.using.is_some() {
+                    return Err(MqdbError::SqlExec(
+                        "DELETE ... USING is not supported for write-back".into(),
+                    ));
+                }
+
                 if tables.len() != 1 {
                     return Err(MqdbError::SqlExec(
                         "write-back DELETE supports exactly one target table".into(),

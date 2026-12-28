@@ -54,6 +54,7 @@ pub mod sql;
 mod stats;
 pub mod storage;
 pub mod store;
+#[cfg(feature = "tui")]
 pub mod tui;
 mod undo_journal;
 pub mod vector;
@@ -64,7 +65,7 @@ pub mod watch;
 pub use block::DocumentId;
 pub use document::Document;
 pub use error::MqdbError;
-pub use sql::{QueryLimits, QueryOutput, SqlEngine};
+pub use sql::{FromValue, ParsedStatement, QueryLimits, QueryOutput, SqlEngine, Value};
 pub use storage::Storage;
 pub use storage::catalog::CatalogEntry;
 pub use store::{

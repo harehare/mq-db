@@ -3,6 +3,7 @@
 use super::value::Value;
 use sqlparser::ast::DateTimeField;
 use sqlparser::ast::{Expr, Interval, Value as SqlValue};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A unit of the date functions, `INTERVAL` and `generate_series`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,8 +41,8 @@ impl DateUnit {
 
 /// Current UTC time for `now()`, `current_date` etc.
 pub(super) fn current_datetime_utc(with_date: bool, with_time: bool) -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let days = (secs / 86400) as i64;
@@ -276,18 +277,58 @@ pub(super) fn eval_datetime(s: &str) -> Value {
     })
 }
 
+/// What follows the date in `s`.
+fn time_text(s: &str) -> &str {
+    s.trim().split_once(['T', ' ']).map_or("", |(_, time)| time)
+}
+
+/// The digits after the point of the seconds in `time`.
+fn fraction_digits(time: &str) -> &str {
+    let after = time.split_once('.').map_or("", |(_, after)| after);
+    let end = after.find(|c: char| !c.is_ascii_digit());
+    &after[..end.unwrap_or(after.len())]
+}
+
+/// Seconds east of UTC that `time` ends with, as in `+09:00`, `+0900` or `+09`;
+/// `None` if malformed.
+fn offset_secs(time: &str) -> Option<i64> {
+    let Some(at) = time.find(['+', '-']) else {
+        return Some(0);
+    };
+    let digits = match &time.as_bytes()[at + 1..] {
+        [h1, h2] => [*h1, *h2, b'0', b'0'],
+        [h1, h2, b':', m1, m2] | [h1, h2, m1, m2] => [*h1, *h2, *m1, *m2],
+        _ => return None,
+    };
+
+    if !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+
+    let [h1, h2, m1, m2] = digits.map(|d| i64::from(d - b'0'));
+    let (hours, minutes) = (h1 * 10 + h2, m1 * 10 + m2);
+
+    if hours > 14 || minutes > 59 {
+        return None;
+    }
+
+    let secs = hours * 3600 + minutes * 60;
+    Some(if time[at..].starts_with('-') {
+        -secs
+    } else {
+        secs
+    })
+}
+
 /// `s` as a timestamp keeping up to `precision` fraction digits, all if `None`.
 pub(super) fn cast_datetime(s: &str, precision: Option<u64>) -> Value {
     let Value::Str(whole) = eval_datetime(s) else {
         return Value::Null;
     };
-    let time = s.trim().split_once(['T', ' ']).map_or("", |(_, t)| t);
-    let fraction: String = time.split_once('.').map_or_else(String::new, |(_, f)| {
-        f.chars()
-            .take_while(char::is_ascii_digit)
-            .take(precision.map_or(usize::MAX, |p| p.min(64) as usize))
-            .collect()
-    });
+    let fraction: String = fraction_digits(time_text(s))
+        .chars()
+        .take(precision.map_or(usize::MAX, |p| p.min(64) as usize))
+        .collect();
 
     match fraction.trim_end_matches('0') {
         "" => Value::Str(whole),
@@ -309,6 +350,34 @@ pub(super) fn eval_from_unixtime(secs: i64) -> Value {
 
 pub(super) fn eval_unixepoch(s: &str) -> Value {
     parse_or_now(s).map_or(Value::Null, |(days, secs)| Value::Int(days * 86_400 + secs))
+}
+
+/// Days since noon UTC on 24 November 4714 BC, as SQLite counts them. `clock`
+/// is read once, and only for `'now'`.
+pub(super) fn eval_julianday(s: &str, clock: impl FnOnce() -> SystemTime) -> Value {
+    if s.eq_ignore_ascii_case("now") {
+        let now = clock().duration_since(UNIX_EPOCH).unwrap_or_default();
+
+        return julian_day(now.as_secs() as i64, f64::from(now.subsec_nanos()) / 1e9);
+    }
+
+    let time = time_text(s);
+    let (Some((days, secs)), Some(offset)) = (parse_datetime(s), offset_secs(time)) else {
+        return Value::Null;
+    };
+    let fraction = format!("0.{}", fraction_digits(time))
+        .parse()
+        .unwrap_or(0.0);
+
+    julian_day(days * 86_400 + secs - offset, fraction)
+}
+
+/// The Julian day `secs` and `fraction` of a second after 1970-01-01.
+fn julian_day(secs: i64, fraction: f64) -> Value {
+    /// Seconds from the first Julian day to 1970.
+    const TO_UNIX_EPOCH: i64 = 210_866_760_000;
+
+    Value::Float(((secs + TO_UNIX_EPOCH) as f64 + fraction) / 86_400.0)
 }
 
 /// The amount of an `INTERVAL`. Months are kept apart: their length varies.

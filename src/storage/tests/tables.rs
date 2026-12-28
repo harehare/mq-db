@@ -15,13 +15,13 @@ fn table_row_chain_round_trip_across_multiple_appends() {
     storage.flush_catalog(&CatalogRef::default()).unwrap();
 
     let batch1 = vec![
-        vec![Some("1".to_string()), Some("a".to_string())],
-        vec![Some("2".to_string()), Some("b".to_string())],
+        vec![Some("1".into()), Some("a".into())],
+        vec![Some("2".into()), Some("b".into())],
     ];
-    let batch2 = vec![vec![Some("3".to_string()), Some("c".to_string())]];
+    let batch2 = vec![vec![Some("3".into()), Some("c".into())]];
     let batch3 = vec![
-        vec![Some("4".to_string()), Some("d".to_string())],
-        vec![Some("5".to_string()), Some("e".to_string())],
+        vec![Some("4".into()), Some("d".into())],
+        vec![Some("5".into()), Some("e".into())],
     ];
 
     let (first_page, last_page) = storage.write_table_rows(&batch1).unwrap().unwrap();
@@ -35,7 +35,12 @@ fn table_row_chain_round_trip_across_multiple_appends() {
     // A batch large enough to span multiple pages, appended after the
     // small single-page batches above, must not corrupt either side.
     let big_batch: Vec<Vec<Cell>> = (0..10)
-        .map(|i| vec![Some(i.to_string()), Some("x".repeat(PAGE_BODY_SIZE))])
+        .map(|i| {
+            vec![
+                Some(i.to_string().into()),
+                Some("x".repeat(PAGE_BODY_SIZE).into()),
+            ]
+        })
         .collect();
     storage.append_table_rows(last_page, &big_batch).unwrap();
 
@@ -50,8 +55,8 @@ fn sample_rows(n: usize) -> Vec<Vec<Cell>> {
     (0..n)
         .map(|i| {
             vec![
-                Some(i.to_string()),
-                Some(format!("body-{i}-{}", "x".repeat(40))),
+                Some(i.to_string().into()),
+                Some(format!("body-{i}-{}", "x".repeat(40)).into()),
             ]
         })
         .collect()

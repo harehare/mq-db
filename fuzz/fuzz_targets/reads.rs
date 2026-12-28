@@ -132,7 +132,7 @@ fuzz_target!(|input: (Vec<Vec<Part>>, Condition)| {
     let contents: Vec<String> = memory
         .documents()
         .iter()
-        .flat_map(|doc| doc.blocks.iter().map(|block| block.content.clone()))
+        .flat_map(|doc| doc.blocks.iter().map(|block| block.content.to_string()))
         .collect();
     let condition = condition.sql(&contents);
     // In the SELECT list, a condition uses no index and skips no document.

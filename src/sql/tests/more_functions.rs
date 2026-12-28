@@ -130,3 +130,42 @@ fn bad_calls_are_errors(#[case] sql: &str, #[case] message: &str) {
 fn instr_handles_a_needle_longer_than_the_text(#[case] expr: &str, #[case] expected: &str) {
     assert_eq!(run(&format!("SELECT {expr}")), [expected], "{expr}");
 }
+
+#[rstest::rstest]
+#[case("hex('a€')", "61E282AC")]
+#[case("unhex('61e282ac')", "a€")]
+#[case("unhex('6')", "NULL")]
+#[case("unhex('zz')", "NULL")]
+#[case("unhex('ff')", "NULL")]
+#[case("julianday('1970-01-01')", "2440587.5")]
+#[case("julianday('2000-01-01 12:00:00')", "2451545")]
+#[case("julianday('nonsense')", "NULL")]
+#[case("julianday('2000-01-01T18:00:00.000Z')", "2451545.25")]
+#[case("julianday('2000-01-01T12:00:00+06:00')", "2451544.75")]
+#[case("julianday('2000-01-01T12:00:00-0600')", "2451545.25")]
+#[case("julianday('2000-01-01T12:00:00+99:00')", "NULL")]
+#[case("unixepoch('2000-01-01T12:00:00.5+06:00')", "946728000")]
+#[case(
+    "json_patch('{\"a\":1,\"b\":{\"c\":2,\"d\":3}}', '{\"a\":null,\"b\":{\"c\":4}}')",
+    r#"{"b":{"c":4,"d":3}}"#
+)]
+#[case("json_patch('[1]', '{\"a\":1}')", r#"{"a":1}"#)]
+#[case("json_patch('{', '{}')", "NULL")]
+fn functions_known_from_sqlite(#[case] expr: &str, #[case] expected: &str) {
+    let store = crate::DocumentStore::new();
+    let engine = crate::SqlEngine::new(&store).unwrap();
+
+    let out = engine.execute(&format!("SELECT {expr}")).unwrap();
+
+    assert_eq!(out.rows[0][0].display(), expected);
+}
+
+#[rstest::rstest]
+#[case("2000-01-01T12:00:00.500Z")]
+#[case("2000-01-01 12:00:00.25+01:00")]
+#[case("2000-01-01 00:30:00-05:30")]
+fn julianday_keeps_fractions_and_offsets(#[case] time: &str) {
+    super::assert_same_as_sqlite(&format!(
+        "SELECT (julianday('{time}') - julianday('2000-01-01 12:00:00')) * 86400"
+    ));
+}

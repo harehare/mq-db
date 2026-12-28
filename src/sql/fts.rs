@@ -15,107 +15,10 @@ const BM25_K1: f64 = 1.2;
 const BM25_B: f64 = 0.75;
 
 // `bm25()` corpus of FROM's first table.
-thread_local! {
-    pub(super) static BM25_CORPUS: std::cell::RefCell<Option<std::rc::Rc<Bm25Corpus>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-// Per-alias overrides for joined tables.
-thread_local! {
-    pub(super) static QUERY_TABLE_BM25: std::cell::RefCell<FxHashMap<String, std::rc::Rc<Bm25Corpus>>> =
-        std::cell::RefCell::new(FxHashMap::default());
-}
-
 // Keyed by `DocumentStore` address: a name would collide across nested engines.
 thread_local! {
     pub(super) static BM25_CACHE: std::cell::RefCell<FxHashMap<usize, std::rc::Rc<Bm25Corpus>>> =
         std::cell::RefCell::new(FxHashMap::default());
-}
-
-// Whether the statement uses `bm25()`.
-thread_local! {
-    pub(super) static QUERY_HAS_BM25: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-// Tokenizer for `match`/`score`/`bm25`: FROM's first table by default, with
-// per-alias overrides for joined tables.
-thread_local! {
-    pub(super) static QUERY_TOKENIZER: std::cell::Cell<TokenizerKind> =
-        const { std::cell::Cell::new(TokenizerKind::Word) };
-}
-
-thread_local! {
-    pub(super) static QUERY_TABLE_TOKENIZERS: std::cell::RefCell<FxHashMap<String, TokenizerKind>> =
-        std::cell::RefCell::new(FxHashMap::default());
-}
-
-pub(super) fn query_tokenizer() -> TokenizerKind {
-    QUERY_TOKENIZER.with(std::cell::Cell::get)
-}
-
-/// Restores `QUERY_TOKENIZER` on drop.
-pub(super) struct TokenizerScope(TokenizerKind);
-
-impl TokenizerScope {
-    pub(super) fn set(new: TokenizerKind) -> Self {
-        let prev = query_tokenizer();
-        QUERY_TOKENIZER.with(|c| c.set(new));
-        Self(prev)
-    }
-}
-
-impl Drop for TokenizerScope {
-    fn drop(&mut self) {
-        QUERY_TOKENIZER.with(|c| c.set(self.0));
-    }
-}
-
-/// RAII override of `QUERY_TABLE_TOKENIZERS`, restored on drop.
-pub(super) struct TableTokenizersScope(FxHashMap<String, TokenizerKind>);
-
-impl TableTokenizersScope {
-    pub(super) fn set(new: FxHashMap<String, TokenizerKind>) -> Self {
-        let prev = QUERY_TABLE_TOKENIZERS.with(|c| c.replace(new));
-        Self(prev)
-    }
-}
-
-impl Drop for TableTokenizersScope {
-    fn drop(&mut self) {
-        QUERY_TABLE_TOKENIZERS.with(|c| *c.borrow_mut() = std::mem::take(&mut self.0));
-    }
-}
-
-/// RAII override of `BM25_CORPUS`, restored on drop.
-pub(super) struct Bm25CorpusScope(Option<std::rc::Rc<Bm25Corpus>>);
-
-impl Bm25CorpusScope {
-    pub(super) fn set(new: Option<std::rc::Rc<Bm25Corpus>>) -> Self {
-        let prev = BM25_CORPUS.with(|c| c.replace(new));
-        Self(prev)
-    }
-}
-
-impl Drop for Bm25CorpusScope {
-    fn drop(&mut self) {
-        BM25_CORPUS.with(|c| *c.borrow_mut() = self.0.take());
-    }
-}
-
-/// RAII override of `QUERY_TABLE_BM25`, restored on drop.
-pub(super) struct TableBm25Scope(FxHashMap<String, std::rc::Rc<Bm25Corpus>>);
-
-impl TableBm25Scope {
-    pub(super) fn set(new: FxHashMap<String, std::rc::Rc<Bm25Corpus>>) -> Self {
-        let prev = QUERY_TABLE_BM25.with(|c| c.replace(new));
-        Self(prev)
-    }
-}
-
-impl Drop for TableBm25Scope {
-    fn drop(&mut self) {
-        QUERY_TABLE_BM25.with(|c| *c.borrow_mut() = std::mem::take(&mut self.0));
-    }
 }
 
 pub(super) struct Bm25Corpus {

@@ -1,27 +1,48 @@
 //! `UPDATE` and `DELETE` on custom tables.
 
-use super::analysis::{ident_value, validate_expr_columns};
-use super::column::qualified_columns;
+use super::analysis::{from_aliases, ident_value, validate_expr_columns};
+use super::column::{Columns, qualified_columns};
 use super::compiled::{CompiledExpr, eval_once};
 use super::ddl::require_unqualified;
 use super::engine::SqlEngine;
+use super::join::{EMPTY_SCHEMA, HashProbe, combined_columns};
 use super::key_lookup::KeyLookup;
 use super::limits;
 use super::output::QueryOutput;
+use super::plan::equi_join_keys;
 use super::rows::{Cell, cell_is_missing, row_values, typed_cell};
 use super::upsert::{self, Fate};
 use super::value::{Row, Value};
 use crate::MqdbError;
+use crate::indexes::IndexHint;
 use crate::storage::RowSegment;
 use crate::storage::rows::Rows;
 use crate::store::{Catalog, CustomTableState};
 use sqlparser::ast::{
     Assignment, AssignmentTarget, Delete, Expr, FromTable, TableFactor, TableWithJoins, Update,
+    UpdateTableFromKind,
 };
 use std::collections::BTreeSet;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 pub(super) const BUILT_IN: [&str; 3] = ["blocks", "documents", "links"];
+
+/// The rows of `UPDATE ... FROM` or `DELETE ... USING`.
+struct Source {
+    rows: Vec<Row>,
+    columns: Columns,
+}
+
+impl Source {
+    /// The columns a condition on a pair of rows may name.
+    fn beside(source: Option<&Self>, target: &Columns) -> Columns {
+        source.map_or_else(
+            || Arc::clone(target),
+            |s| combined_columns(target, &s.columns),
+        )
+    }
+}
 
 /// Target table name and the column prefix (alias if any).
 fn target(twj: &TableWithJoins) -> Result<(String, String), MqdbError> {
@@ -53,9 +74,9 @@ fn target(twj: &TableWithJoins) -> Result<(String, String), MqdbError> {
 
 impl SqlEngine<'_> {
     pub(super) fn exec_update(&self, update: &Update) -> Result<QueryOutput, MqdbError> {
-        if update.from.is_some() || !update.order_by.is_empty() || update.limit.is_some() {
+        if !update.order_by.is_empty() || update.limit.is_some() {
             return Err(MqdbError::SqlExec(
-                "UPDATE supports only SET and WHERE".into(),
+                "UPDATE supports only SET, FROM and WHERE".into(),
             ));
         }
         let (table, prefix) = target(&update.table)?;
@@ -63,7 +84,11 @@ impl SqlEngine<'_> {
         let state = Arc::clone(next.table(&table)?);
         let (columns, types) = (&state.columns, &state.types);
         let assignments = resolve_assignments(&table, columns, &update.assignments)?;
-        let row_columns = qualified_columns(&prefix, columns);
+        let from = update.from.as_ref().map(|from| match from {
+            UpdateTableFromKind::BeforeSet(t) | UpdateTableFromKind::AfterSet(t) => t.as_slice(),
+        });
+        let source = from.map(|f| self.source(f, &prefix)).transpose()?;
+        let row_columns = Source::beside(source.as_ref(), &qualified_columns(&prefix, columns));
 
         for expr in assignments.iter().map(|(_, e)| e).chain(&update.selection) {
             validate_expr_columns(expr, &row_columns)?;
@@ -82,6 +107,7 @@ impl SqlEngine<'_> {
             &table,
             &prefix,
             update.selection.as_ref(),
+            source,
             |row, cells| {
                 for (idx, expr) in &assignments {
                     let ty = types.get(*idx).copied().unwrap_or_default();
@@ -98,13 +124,9 @@ impl SqlEngine<'_> {
     }
 
     pub(super) fn exec_delete(&self, delete: &Delete) -> Result<QueryOutput, MqdbError> {
-        if !delete.tables.is_empty()
-            || delete.using.is_some()
-            || !delete.order_by.is_empty()
-            || delete.limit.is_some()
-        {
+        if !delete.tables.is_empty() || !delete.order_by.is_empty() || delete.limit.is_some() {
             return Err(MqdbError::SqlExec(
-                "DELETE supports only FROM and WHERE".into(),
+                "DELETE supports only FROM, USING and WHERE".into(),
             ));
         }
         let (FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables)) = &delete.from;
@@ -118,34 +140,62 @@ impl SqlEngine<'_> {
         let state = Arc::clone(next.table(&table)?);
         let (columns, types) = (&state.columns, &state.types);
 
+        let source = delete
+            .using
+            .as_ref()
+            .map(|using| self.source(using, &prefix))
+            .transpose()?;
+
         if let Some(expr) = &delete.selection {
-            validate_expr_columns(expr, &qualified_columns(&prefix, columns))?;
+            let row_columns = Source::beside(source.as_ref(), &qualified_columns(&prefix, columns));
+            validate_expr_columns(expr, &row_columns)?;
         }
 
         if let Some(items) = &delete.returning {
             upsert::returning(items, &prefix, columns, types, &[])?;
         }
 
-        let hits =
-            self.rewrite_rows(next, &table, &prefix, delete.selection.as_ref(), |_, _| {
-                false
-            })?;
+        let selection = delete.selection.as_ref();
+        let hits = self.rewrite_rows(next, &table, &prefix, selection, source, |_, _| false)?;
         match &delete.returning {
             Some(items) => upsert::returning(items, &prefix, columns, types, &hits),
             None => Ok(count_result("deleted", hits.len())),
         }
     }
 
+    /// Reads the other tables of a statement that changes the table read as `target`.
+    fn source(&self, from: &[TableWithJoins], target: &str) -> Result<Source, MqdbError> {
+        if from_aliases(from).contains(&target.to_lowercase()) {
+            return Err(MqdbError::SqlExec(format!(
+                "'{target}' names both the target and a source; give the source an alias"
+            )));
+        }
+
+        EMPTY_SCHEMA.with(|s| s.borrow_mut().take());
+        let rows = self.materialise_from_with_hint(from, &IndexHint::FullScan, None, None)?;
+        limits::check()?;
+        let columns = match rows.first() {
+            Some(row) => Arc::clone(&row.columns),
+            None => EMPTY_SCHEMA
+                .with(|s| s.borrow_mut().take())
+                .unwrap_or_else(|| Vec::new().into()),
+        };
+
+        Ok(Source { rows, columns })
+    }
+
     /// Applies `edit` to matching rows (returns whether to keep) and stores `next`,
     /// which must come from the caller's [`start_change`](Self::start_change).
-    /// Predicates and values see the pre-statement table. Returns the matches,
-    /// as updated, or as they were if deleted.
+    /// Predicates and values see the pre-statement table. With a `source`, a row
+    /// matches once, with the first source row that satisfies `selection`, and
+    /// `edit` sees both. Returns the matches, as updated, or as they were if deleted.
     fn rewrite_rows(
         &self,
         next: Catalog,
         table: &str,
         prefix: &str,
         selection: Option<&Expr>,
+        source: Option<Source>,
         edit: impl Fn(&Row, &mut Vec<Cell>) -> bool,
     ) -> Result<Vec<Vec<Cell>>, MqdbError> {
         let state = Arc::clone(next.table(table)?);
@@ -158,13 +208,32 @@ impl SqlEngine<'_> {
         let columns = qualified_columns(prefix, &state.columns);
         // Only a correlated subquery has to run again for each row.
         let (resolved, correlated) = match selection {
-            Some(expr) if self.is_correlated_with(expr, prefix) => (None, Some(expr)),
+            Some(expr) if self.is_correlated_with(expr, prefix) => {
+                if source.is_some() {
+                    return Err(MqdbError::SqlExec(
+                        "unsupported: a correlated subquery with FROM or USING".into(),
+                    ));
+                }
+
+                (None, Some(expr))
+            }
             Some(expr) => (Some(self.resolve_subqueries(expr, None)?), None),
             None => (None, None),
         };
-        let predicate = resolved.as_ref().map(|e| CompiledExpr::new(e, &columns));
+        let always = Expr::value(sqlparser::ast::Value::Boolean(true));
+        let mut probe = source.map(|source| {
+            let on = resolved.as_ref().unwrap_or(&always);
+            let keys = equi_join_keys(on, &columns, &source.columns);
+            HashProbe::new(&columns, source.rows, &source.columns, &keys, on, false)
+        });
+        // The probe tests the condition itself.
+        let predicate = resolved
+            .as_ref()
+            .filter(|_| probe.is_none())
+            .map(|e| CompiledExpr::new(e, &columns));
         let _memo = self.memoize_subqueries(correlated);
-        let filter = resolved.as_ref().or(correlated);
+        // Key lookup reads the condition as one on the target alone.
+        let filter = resolved.as_ref().or(correlated).filter(|_| probe.is_none());
         let found = KeyLookup::plan(&state, &columns, filter).map(|l| l.positions(&state));
         let positions: Box<dyn Iterator<Item = usize>> = match found {
             Some(found) => Box::new(found.into_iter()),
@@ -181,17 +250,30 @@ impl SqlEngine<'_> {
                 columns: Arc::clone(&columns),
                 values: row_values(cells, types),
             };
-            let hit = match (&predicate, correlated) {
-                (Some(predicate), _) => predicate.is_truthy(&row),
-                (None, Some(expr)) => {
-                    let resolved = self.resolve_subqueries(expr, Some(&row))?;
-                    eval_once(&resolved, &row).is_truthy()
+            let matched = match &mut probe {
+                Some(probe) => {
+                    let mut first = None;
+                    let _ = probe.probe(&row, &mut |pair| {
+                        first = Some(pair.clone());
+                        ControlFlow::Break(())
+                    });
+                    first
                 }
-                (None, None) => true,
+                None => {
+                    let hit = match (&predicate, correlated) {
+                        (Some(predicate), _) => predicate.is_truthy(&row),
+                        (None, Some(expr)) => {
+                            let resolved = self.resolve_subqueries(expr, Some(&row))?;
+                            eval_once(&resolved, &row).is_truthy()
+                        }
+                        (None, None) => true,
+                    };
+                    hit.then_some(row)
+                }
             };
-            if !hit {
+            let Some(row) = matched else {
                 continue;
-            }
+            };
 
             let mut updated = Vec::clone(cells);
 

@@ -2,7 +2,7 @@
 //! Run with `cargo bench`; `cargo bench --no-run` just checks they build.
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use mq_db::{DocumentStore, SqlEngine};
+use mq_db::{DocumentStore, ParsedStatement, SqlEngine, Value};
 use std::hint::black_box;
 
 #[path = "common/corpus.rs"]
@@ -70,6 +70,18 @@ fn bench(c: &mut Criterion) {
             "SELECT content FROM blocks WHERE block_type = 'paragraph'",
         ),
         (
+            "sql_scan_like_count",
+            "SELECT count(*) FROM blocks WHERE content LIKE '%parser%index%'",
+        ),
+        (
+            "sql_scan_regex_count",
+            "SELECT count(*) FROM blocks WHERE content ~ 'tokio (lock|page)'",
+        ),
+        (
+            "sql_scan_cheap_count",
+            "SELECT count(*) FROM blocks WHERE post - pre > 3",
+        ),
+        (
             "sql_order_limit",
             "SELECT content FROM blocks WHERE block_type = 'paragraph' ORDER BY pre DESC LIMIT 10",
         ),
@@ -96,6 +108,15 @@ fn bench(c: &mut Criterion) {
             "SELECT id, count(*) FROM blocks GROUP BY id",
         ),
         (
+            "sql_join_count",
+            "SELECT count(*) FROM blocks b JOIN documents d ON d.id = b.document_id",
+        ),
+        (
+            "sql_join_top",
+            "SELECT d.path, b.content FROM blocks b JOIN documents d ON d.id = b.document_id \
+             ORDER BY b.content LIMIT 10",
+        ),
+        (
             "sql_join_documents",
             "SELECT d.path, count(*) FROM blocks b JOIN documents d ON d.id = b.document_id \
              GROUP BY d.path LIMIT 3",
@@ -119,6 +140,33 @@ fn bench(c: &mut Criterion) {
     for (name, sql) in queries {
         c.bench_function(name, |b| b.iter(|| black_box(engine.execute(sql).unwrap())));
     }
+}
+
+/// One row by key, parsed every time or prepared once.
+fn bench_point_lookup(c: &mut Criterion) {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, name TEXT)",
+        "INSERT INTO t SELECT value, 'n' || value FROM generate_series(1, 10000)",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+
+    let stmt = ParsedStatement::parse("SELECT name FROM t WHERE id = $1").unwrap();
+    c.bench_function("point_lookup_parsed", |b| {
+        b.iter(|| {
+            black_box(
+                engine
+                    .execute("SELECT name FROM t WHERE id = 5000")
+                    .unwrap(),
+            )
+        })
+    });
+    c.bench_function("point_lookup_prepared", |b| {
+        b.iter(|| black_box(engine.execute_with(&stmt, &[Value::Int(5000)]).unwrap()))
+    });
 }
 
 /// 10k clustered 128-d vectors (like real text embeddings, unlike uniform
@@ -295,6 +343,14 @@ fn bench_tables(c: &mut Criterion) {
             "SELECT amount FROM orders WHERE customer = 1234",
         ),
         (
+            "table_range_index",
+            "SELECT amount FROM orders WHERE customer BETWEEN 1000 AND 1005",
+        ),
+        (
+            "table_range_scan",
+            "SELECT amount FROM orders WHERE customer + 0 BETWEEN 1000 AND 1005",
+        ),
+        (
             "table_filter",
             "SELECT count(*) FROM orders WHERE amount > 500 AND state = 'state 3'",
         ),
@@ -315,6 +371,6 @@ fn bench_tables(c: &mut Criterion) {
 criterion_group! {
     name = benches;
     config = Criterion::default().sample_size(20);
-    targets = bench, bench_vectors, bench_ranking, bench_tables
+    targets = bench, bench_vectors, bench_ranking, bench_tables, bench_point_lookup
 }
 criterion_main!(benches);

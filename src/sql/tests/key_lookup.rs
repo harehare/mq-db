@@ -390,7 +390,6 @@ fn an_index_is_kept_and_dropped() {
 #[case("CREATE INDEX i ON t (lower(a))", "plain column")]
 #[case("CREATE INDEX i ON t USING btree (a)", "USING hnsw")]
 #[case("CREATE INDEX i ON t (a) WHERE a = 1", "takes only")]
-#[case("CREATE UNIQUE INDEX i ON t (a)", "UNIQUE")]
 #[case("CREATE INDEX i ON missing (a)", "missing")]
 #[case("CREATE INDEX i ON blocks (content)", "built-in")]
 fn a_wrong_index_is_refused(#[case] sql: &str, #[case] reason: &str) {

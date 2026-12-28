@@ -1,5 +1,6 @@
 //! `SELECT` execution: CTEs, set expressions and subqueries.
 
+use super::aggregate::Aggregator;
 use super::aggregate::{
     AggPlan, Projector, group_by_of, group_keys, has_aggregate, projection_columns,
     resolve_order_expr_alias,
@@ -11,15 +12,17 @@ use super::analysis::{
     value_to_expr,
 };
 use super::cancel::cancelled;
-use super::column::{Column, ColumnRef, Columns, qualified_columns};
+use super::column::{Column, ColumnRef, Columns};
 use super::compiled::{CompiledExpr, eval_const, eval_once};
 use super::compiled::{in_values, retain_matching};
+use super::context::{self, ContextScope};
 use super::engine::SqlEngine;
 use super::expand::{expanded_columns, is_expansion};
 use super::external::{csv_columns, table_factor_ident};
-use super::fts::{
-    Bm25CorpusScope, QUERY_HAS_BM25, TableBm25Scope, TableTokenizersScope, TokenizerScope,
-};
+use super::plan::flatten_and_conjuncts;
+use super::scan::prune_to_referenced;
+use sqlparser::ast::BinaryOperator;
+
 use super::join::{EMPTY_SCHEMA, HashProbe};
 use super::limits;
 use super::output::QueryOutput;
@@ -31,7 +34,7 @@ use super::result_ops::{
     offset_expr_of, reorder, sorted_order, unwrap_nested, validate_limit_offset,
 };
 use super::rewrite::{fold_constants, substitute_outer_refs_query};
-use super::rows::{BLOCK_COLUMNS, DOCUMENT_COLUMNS, LINK_COLUMNS};
+use super::rows::{BLOCK_COLUMNS, DOCUMENT_COLUMNS, LINK_COLUMNS, block_columns};
 use super::table_function::TableFunction;
 use super::value::{Row, Value, ValueKey, row_key};
 use super::window;
@@ -119,16 +122,34 @@ fn single_use_ctes(query: &Query, views: &FxHashMap<String, String>) -> Vec<Stri
         .collect()
 }
 
-/// Feeds `row` through each join in turn, ending at `emit`.
+/// One join of a streamed chain.
+struct Stage<'e> {
+    probe: HashProbe<'e>,
+    /// Rows it has made.
+    produced: usize,
+}
+
+/// Feeds `row` through each join in turn, ending at `emit`. If `limited`, stops
+/// once a join has made more rows than allowed, which its `produced` then tells.
 fn probe_chain(
-    probes: &mut [HashProbe],
+    stages: &mut [Stage],
     row: &Row,
+    limited: bool,
     emit: &mut dyn FnMut(&Row) -> ControlFlow<()>,
 ) -> ControlFlow<()> {
-    match probes.split_first_mut() {
-        Some((first, rest)) => first.probe(row, &mut |joined| probe_chain(rest, joined, emit)),
-        None => emit(row),
-    }
+    let Some((Stage { probe, produced }, rest)) = stages.split_first_mut() else {
+        return emit(row);
+    };
+
+    probe.probe(row, &mut |joined| {
+        *produced += 1;
+
+        if limited && limits::check_rows(*produced).is_err() {
+            return ControlFlow::Break(());
+        }
+
+        probe_chain(rest, joined, limited, emit)
+    })
 }
 
 /// How often each table name is referenced anywhere in `query`.
@@ -486,6 +507,17 @@ fn capped_derived_from(
     Some(twj)
 }
 
+/// Where the rows of a streamed join go.
+enum Sink<'p> {
+    Groups(Aggregator<'p>),
+    Best(TopK<'p>),
+    Rows {
+        seen: Option<rustc_hash::FxHashSet<Vec<ValueKey>>>,
+        out: Vec<Vec<Value>>,
+        passed: usize,
+    },
+}
+
 fn projected_expr(item: &SelectItem) -> Option<&Expr> {
     match item {
         SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e),
@@ -796,12 +828,15 @@ impl<'a> SqlEngine<'a> {
         }
 
         // FROM's tokenizer is the default; aliases of other tables override it.
-        let _tokenizer_scope = TokenizerScope::set(self.tokenizer_for_from(&select.from));
-        let _table_tokenizers_scope =
-            TableTokenizersScope::set(self.tokenizer_map_for_from(&select.from));
+        let tokenizer = self.tokenizer_for_from(&select.from);
+        let table_tokenizers = Arc::new(self.tokenizer_map_for_from(&select.from));
+        let _tokenizer_scope = ContextScope::enter(|c| {
+            c.tokenizer = tokenizer;
+            c.table_tokenizers = table_tokenizers;
+        });
 
         // Likewise for the `bm25()` corpus, built only if the statement uses it.
-        let (default_bm25, table_bm25) = if QUERY_HAS_BM25.with(std::cell::Cell::get) {
+        let (bm25, table_bm25) = if context::with(|c| c.has_bm25) {
             (
                 Some(self.bm25_corpus_for_from(&select.from)?),
                 self.bm25_corpus_map_for_from(&select.from)?,
@@ -809,8 +844,10 @@ impl<'a> SqlEngine<'a> {
         } else {
             (None, FxHashMap::default())
         };
-        let _bm25_scope = Bm25CorpusScope::set(default_bm25);
-        let _table_bm25_scope = TableBm25Scope::set(table_bm25);
+        let _bm25_scope = ContextScope::enter(|c| {
+            c.bm25 = bm25;
+            c.table_bm25 = std::rc::Rc::new(table_bm25);
+        });
 
         // 1. Materialise FROM, with cost-based index pushdown
         let where_expr = select.selection.as_ref();
@@ -856,7 +893,7 @@ impl<'a> SqlEngine<'a> {
         }
         if streaming
             && let Some(out) =
-                self.select_limited_streaming(select, pushdown.as_ref(), order_by, limit, offset)?
+                self.select_streaming(select, pushdown.as_ref(), order_by, limit, offset)?
         {
             return Ok(out);
         }
@@ -1331,7 +1368,11 @@ impl<'a> SqlEngine<'a> {
                 }
 
                 match table.as_str() {
-                    "blocks" => owned(&BLOCK_COLUMNS),
+                    "blocks" => owned(&BLOCK_COLUMNS).map(|mut names: Vec<String>| {
+                        // Hidden from `*`, but still a column of the table.
+                        names.push("section_path".to_string());
+                        names
+                    }),
                     "links" => owned(&LINK_COLUMNS),
                     "documents" => owned(&DOCUMENT_COLUMNS),
                     _ => {
@@ -1403,7 +1444,7 @@ impl<'a> SqlEngine<'a> {
         limit: Option<&Expr>,
         offset: Option<&Expr>,
     ) -> Result<Option<QueryOutput>, MqdbError> {
-        let columns = qualified_columns(prefix, BLOCK_COLUMNS);
+        let columns = block_columns(prefix);
         let where_expr = select.selection.as_ref();
         if let Some(we) = where_expr
             && expr_has_subquery(we)
@@ -1432,7 +1473,6 @@ impl<'a> SqlEngine<'a> {
             _ => None,
         };
         let filter = resolved.as_ref().map(|e| CompiledExpr::new(e, &columns));
-        let passes = |row: &Row| filter.as_ref().is_none_or(|f| f.is_truthy(row));
         // With its subqueries resolved, it may rule out more documents.
         let zone_filter = zone_filter.map(|we| resolved.as_ref().unwrap_or(we));
 
@@ -1458,10 +1498,8 @@ impl<'a> SqlEngine<'a> {
                 }
             }
 
-            self.scan_blocks(&columns, hint, zone_filter, &mut |row| {
-                if passes(row) {
-                    agg.push(row);
-                }
+            self.scan_blocks_filtered(&columns, hint, zone_filter, filter.as_ref(), &mut |row| {
+                agg.push(row);
 
                 ControlFlow::Continue(())
             })?;
@@ -1473,20 +1511,21 @@ impl<'a> SqlEngine<'a> {
         // scratch row and stop once enough (distinct) rows are out.
         if order_by.is_none() {
             let stop_at = take.map(|t| t.saturating_add(skip));
+            let columns_out = projection_columns(&select.projection, known_columns);
+
+            if take == Some(0) {
+                return Ok(Some(QueryOutput {
+                    columns: columns_out,
+                    rows: Vec::new(),
+                }));
+            }
+
             let distinct = select.distinct.is_some();
             let projector = Projector::new(&select.projection, &columns);
             let mut seen = rustc_hash::FxHashSet::default();
             let mut out = Vec::new();
             let mut passed = 0usize;
-            self.scan_blocks(&columns, hint, zone_filter, &mut |row| {
-                if stop_at.is_some_and(|n| passed >= n) {
-                    return ControlFlow::Break(());
-                }
-
-                if !passes(row) {
-                    return ControlFlow::Continue(());
-                }
-
+            self.scan_blocks_filtered(&columns, hint, zone_filter, filter.as_ref(), &mut |row| {
                 if distinct {
                     let cells = projector.project(row);
 
@@ -1504,10 +1543,15 @@ impl<'a> SqlEngine<'a> {
                         out.push(projector.project(row));
                     }
                 }
+
+                if stop_at.is_some_and(|n| passed >= n) {
+                    return ControlFlow::Break(());
+                }
+
                 ControlFlow::Continue(())
             })?;
             return Ok(Some(QueryOutput {
-                columns: projection_columns(&select.projection, known_columns),
+                columns: columns_out,
                 rows: out,
             }));
         }
@@ -1532,10 +1576,8 @@ impl<'a> SqlEngine<'a> {
             }
 
             let mut top = TopK::new(&resolved, &columns, keep);
-            self.scan_blocks(&columns, hint, zone_filter, &mut |row| {
-                if passes(row) {
-                    top.offer(row);
-                }
+            self.scan_blocks_filtered(&columns, hint, zone_filter, filter.as_ref(), &mut |row| {
+                top.offer(row);
 
                 ControlFlow::Continue(())
             })?;
@@ -1544,10 +1586,8 @@ impl<'a> SqlEngine<'a> {
                 .map(Some);
         }
         let mut rows = Vec::new();
-        self.scan_blocks(&columns, hint, zone_filter, &mut |row| {
-            if passes(row) {
-                rows.push(row.clone());
-            }
+        self.scan_blocks_filtered(&columns, hint, zone_filter, filter.as_ref(), &mut |row| {
+            rows.push(row.clone());
 
             ControlFlow::Continue(())
         })?;
@@ -1555,9 +1595,10 @@ impl<'a> SqlEngine<'a> {
             .map(Some)
     }
 
-    /// Streams `LIMIT` queries without `ORDER BY`/aggregation, including
-    /// equi-joins. `None` falls back to materialising.
-    fn select_limited_streaming(
+    /// Runs equi-joins without holding the joined rows: each goes on to the
+    /// aggregate, the best rows or the output as it is made. Also runs a `LIMIT`
+    /// of one table. `None` falls back to materialising.
+    fn select_streaming(
         &self,
         select: &Select,
         pushdown: Option<&Pushdown>,
@@ -1566,9 +1607,10 @@ impl<'a> SqlEngine<'a> {
         offset: Option<&Expr>,
     ) -> Result<Option<QueryOutput>, MqdbError> {
         let (skip, take) = limit_offset_counts(limit, offset);
-        let Some(stop_at) = take.map(|t| t.saturating_add(skip)).filter(|&n| n > 0) else {
+        let keep = take.map(|t| t.saturating_add(skip));
+        if keep == Some(0) {
             return Ok(None);
-        };
+        }
         let [twj] = select.from.as_slice() else {
             return Ok(None);
         };
@@ -1585,15 +1627,21 @@ impl<'a> SqlEngine<'a> {
             return Ok(None);
         };
         let table = ident_value(ident).to_lowercase();
+        let grouped = !group_by_of(select).is_empty() || has_aggregate(&select.projection);
+        // Sorting every joined row needs them all, and one table has its own paths.
+        let sorts_all = order_by.is_some() && !grouped;
+        let best_only = sorts_all && keep.is_some() && select.distinct.is_none();
+        if twj.joins.is_empty() && (order_by.is_some() || grouped || keep.is_none()) {
+            return Ok(None);
+        }
         let shadowed = self
             .cte_scopes
             .borrow()
             .iter()
             .any(|scope| scope.contains_key(&table));
         if shadowed
-            || order_by.is_some()
-            || !group_by_of(select).is_empty()
-            || has_aggregate(&select.projection)
+            || (sorts_all && !best_only)
+            || (!grouped && select.having.is_some())
             || select.selection.as_ref().is_some_and(expr_has_subquery)
         {
             return Ok(None);
@@ -1615,6 +1663,19 @@ impl<'a> SqlEngine<'a> {
             }
 
             let on = self.resolve_on(on, &select.from)?;
+            let equates = flatten_and_conjuncts(&on).iter().any(|c| {
+                matches!(
+                    c,
+                    Expr::BinaryOp {
+                        op: BinaryOperator::Eq,
+                        ..
+                    }
+                )
+            });
+            if !equates {
+                return Ok(None);
+            }
+
             joins.push((&join.relation, on, outer));
         }
 
@@ -1645,7 +1706,7 @@ impl<'a> SqlEngine<'a> {
             Some(t) => t.filter.as_ref(),
             None => select.selection.as_ref().filter(|_| joins.is_empty()),
         };
-        let mut probes = Vec::with_capacity(joins.len());
+        let mut stages = Vec::with_capacity(joins.len());
 
         for (i, (relation, on, outer)) in joins.iter().enumerate() {
             // A CTE's rows can only be taken once, so leave them to the fallback.
@@ -1658,7 +1719,7 @@ impl<'a> SqlEngine<'a> {
                 return Ok(None);
             }
             let pushed = pushdown.and_then(|p| p.tables.get(i + 1));
-            let right = match pushed.and_then(|t| Some((t, t.filter.as_ref()?))) {
+            let mut right = match pushed.and_then(|t| Some((t, t.filter.as_ref()?))) {
                 Some((table, filter)) => self.pushed_rows(table, filter)?,
                 None => self.materialise_from_with_hint(
                     &[TableWithJoins {
@@ -1678,6 +1739,8 @@ impl<'a> SqlEngine<'a> {
             else {
                 return Ok(None);
             };
+            prune_to_referenced(&mut right);
+            let right_cols = right.first().map_or(right_cols, |r| Arc::clone(&r.columns));
             let keys = equi_join_keys(on, &columns, &right_cols);
 
             if keys.is_empty() {
@@ -1687,7 +1750,7 @@ impl<'a> SqlEngine<'a> {
             let probe = HashProbe::new(&columns, right, &right_cols, &keys, on, *outer);
             columns = Arc::clone(probe.columns());
             validate_expr_columns(on, &columns)?;
-            probes.push(probe);
+            stages.push(Stage { probe, produced: 0 });
         }
 
         let filter = match &select.selection {
@@ -1695,82 +1758,171 @@ impl<'a> SqlEngine<'a> {
             None => None,
         };
         let predicate = filter.as_ref().map(|e| CompiledExpr::new(e, &columns));
+        let joined = !stages.is_empty();
+        let validate = || {
+            select
+                .selection
+                .as_ref()
+                .map_or(Ok(()), |we| validate_expr_columns(we, &columns))
+                .and_then(|()| validate_projection_columns(&select.projection, &columns))
+        };
+        let group_by_exprs = group_keys(select, &columns);
+        let plan = match grouped {
+            true => {
+                validate()?;
+
+                for e in &group_by_exprs {
+                    validate_expr_columns(e, &columns)?;
+                }
+
+                Some(AggPlan::new(select, &group_by_exprs, order_by, &columns)?)
+            }
+            false => None,
+        };
+        let resolved_order: Vec<OrderByExpr> = match order_by.as_ref().map(|o| &o.kind) {
+            Some(OrderByKind::Expressions(exprs)) if best_only => exprs
+                .iter()
+                .map(|oe| OrderByExpr {
+                    expr: resolve_order_expr_alias(&oe.expr, &select.projection),
+                    ..oe.clone()
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
         let projector = Projector::new(&select.projection, &columns);
-        let distinct = select.distinct.is_some();
-        let mut seen = rustc_hash::FxHashSet::default();
-        let mut out = Vec::new();
-        let mut passed = 0usize;
+        let mut sink = match (&plan, keep) {
+            (Some(plan), _) => Sink::Groups(plan.aggregator()),
+            (None, Some(keep)) if best_only => {
+                for oe in &resolved_order {
+                    validate_expr_columns(&oe.expr, &columns)?;
+                }
+
+                Sink::Best(TopK::new(&resolved_order, &columns, keep))
+            }
+            (None, _) => Sink::Rows {
+                seen: select.distinct.is_some().then(Default::default),
+                out: Vec::new(),
+                passed: 0,
+            },
+        };
         let mut joined_any = false;
         let mut invalid = None;
         let mut capped = Ok(());
-        let joined = !probes.is_empty();
+        let (mut produced, mut matched) = (0usize, 0u64);
+        let filter_timer = profile::Timer::start();
         let mut emit = |row: &Row| {
             if !joined_any {
                 joined_any = true;
-                let checked = select
-                    .selection
-                    .as_ref()
-                    .map_or(Ok(()), |we| validate_expr_columns(we, &columns))
-                    .and_then(|()| validate_projection_columns(&select.projection, &columns));
-                if let Err(e) = checked {
+
+                if let Err(e) = validate() {
                     invalid = Some(e);
                     return ControlFlow::Break(());
                 }
             }
 
+            produced += 1;
+
             if predicate.as_ref().is_some_and(|p| !p.is_truthy(row)) {
                 return ControlFlow::Continue(());
             }
 
-            let cells = if distinct {
-                let cells = projector.project(row);
+            matched += 1;
 
-                if !seen.insert(row_key(&cells)) {
-                    return ControlFlow::Continue(());
-                }
+            match &mut sink {
+                Sink::Groups(agg) => agg.push(row),
+                Sink::Best(top) => top.offer(row),
+                Sink::Rows { seen, out, passed } => {
+                    let cells = match seen {
+                        Some(seen) => {
+                            let cells = projector.project(row);
 
-                Some(cells)
-            } else {
-                None
-            };
-            passed += 1;
+                            if !seen.insert(row_key(&cells)) {
+                                return ControlFlow::Continue(());
+                            }
 
-            if passed > skip {
-                out.push(cells.unwrap_or_else(|| projector.project(row)));
+                            Some(cells)
+                        }
+                        None => None,
+                    };
+                    *passed += 1;
 
-                if joined {
-                    capped = limits::check_rows(out.len());
+                    if *passed > skip {
+                        out.push(cells.unwrap_or_else(|| projector.project(row)));
+
+                        if joined {
+                            capped = limits::check_rows(out.len());
+                        }
+                    }
+
+                    if keep.is_some_and(|n| *passed >= n) || capped.is_err() {
+                        return ControlFlow::Break(());
+                    }
                 }
             }
 
-            if passed >= stop_at || capped.is_err() {
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
-            }
+            ControlFlow::Continue(())
         };
-        self.scan_table(&table, alias, &base_hint, base_filter, &mut |row| {
+        let reads_all = grouped || best_only || keep.is_none();
+        // Joined rows count against the limit, held or not. A `LIMIT` alone holds
+        // only what it returns.
+        let mut drive = |row: &Row| {
             if limits::stop() {
                 return ControlFlow::Break(());
             }
 
-            probe_chain(&mut probes, row, &mut emit)
-        })?;
+            probe_chain(&mut stages, row, reads_all, &mut emit)
+        };
+        // Reading every row anyway, so read only those the pushed filter keeps.
+        match base.and_then(|t| Some((t, t.filter.as_ref()?))) {
+            Some((table, filter)) if reads_all => {
+                let _ = self
+                    .pushed_rows(table, filter)?
+                    .iter()
+                    .try_for_each(&mut drive);
+            }
+            _ => {
+                self.scan_table(&table, alias, &base_hint, base_filter, &mut drive)?;
+            }
+        }
         if let Some(e) = invalid {
             return Err(e);
+        }
+
+        if reads_all {
+            for stage in &stages {
+                limits::check_rows(stage.produced)?;
+            }
         }
 
         capped?;
         limits::check()?;
 
         if !joined_any {
-            return Ok(None);
+            // Under a `LIMIT` alone the fallback names the columns.
+            if !reads_all {
+                return Ok(None);
+            }
+
+            validate()?;
         }
 
-        Ok(Some(QueryOutput {
-            columns: projection_columns(&select.projection, &columns),
-            rows: out,
-        }))
+        if predicate.is_some() {
+            filter_timer.finish("filter", matched, || format!("{produced} in, streamed"));
+        }
+
+        let timer = profile::Timer::start();
+        let out = match sink {
+            Sink::Groups(agg) => agg.finish(limit, offset),
+            Sink::Best(top) => {
+                self.project_and_aggregate(select, top.finish(), order_by, limit, offset, &columns)
+            }
+            Sink::Rows { out, .. } => Ok(QueryOutput {
+                columns: projection_columns(&select.projection, &columns),
+                rows: out,
+            }),
+        }?;
+        timer.finish("project", out.rows.len() as u64, String::new);
+        Ok(Some(out))
     }
 
     /// Whether some subquery references outer columns. Only column names matter,

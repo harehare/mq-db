@@ -43,6 +43,55 @@ store.load_all_indexes()?;
 let store = DocumentStore::load_catalog_only("store.mq-db")?;
 ```
 
+## Features
+
+The default features build the `mq-db` program too. A library needs none of them:
+
+```toml
+mq-db = { version = "0.5", default-features = false }
+```
+
+| Feature | Adds |
+|---|---|
+| `cli` | The `mq-db` binary, with its HTTP server; includes `tui` |
+| `tui` | The `tui` module |
+| `embed` | The `embed` module, to compute embeddings |
+| `watch` | The `watch` module |
+
+## Prepared statements
+
+Parse once and run many times. Parameters are typed values, never SQL text, so they need no escaping.
+
+```rust
+use mq_db::{ParsedStatement, Value};
+
+let stmt = ParsedStatement::parse("SELECT content FROM blocks WHERE depth = $1")?;
+
+for depth in 1..=3 {
+    let out = engine.execute_with(&stmt, &[Value::Int(depth)])?;
+
+    if !out.rows.is_empty() {
+        let first: &str = out.get(0, "content")?;
+        println!("{first}");
+    }
+}
+```
+
+## Your own functions
+
+```rust
+let engine = SqlEngine::new(&store)?.with_function("is_draft", 1, |args| {
+    Value::Bool(args[0].as_str().is_some_and(|s| s.starts_with("DRAFT")))
+})?;
+engine.execute("SELECT content FROM blocks WHERE is_draft(content)")?;
+```
+
+A function belongs to the engine it was added to, so the HTTP server and the CLI have none. Use `engine.prepare(sql)` rather than `ParsedStatement::parse` for a statement that calls one. Views, column defaults and statements that write to Markdown cannot call them, so opening a database someone else made never runs your code.
+
+## Threads
+
+A `WHERE` that does much per row, such as `LIKE` or `match()`, is evaluated on several threads once the store has about 16,000 blocks. `engine.with_threads(1)` keeps queries on the calling thread.
+
 ## Loading strategies
 
 | Function | Loads | Use for |

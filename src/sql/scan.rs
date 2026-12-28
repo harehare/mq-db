@@ -2,10 +2,10 @@
 
 use super::analysis::{ident_value, validate_expr_columns};
 use super::column::{Columns, qualified_columns};
+use super::context::{self, ContextScope};
 use super::engine::SqlEngine;
 use super::expand::{expand_lateral, expansion_columns, is_expansion};
 use super::external::{resolve_file_function, unknown_table_function};
-use super::fts::QUERY_HAS_BM25;
 use super::join::{
     EMPTY_SCHEMA, Keep, combined_columns, cross_join, into_rows, merge_using, natural_keys,
     output_to_rows, predicate_join, using_predicate,
@@ -19,8 +19,8 @@ use super::plan::ZoneFilter;
 use super::profile;
 use super::pushdown::Pushdown;
 use super::rows::{
-    BLOCK_COLUMNS, BlockRowBuilder, Cell, DOCUMENT_COLUMNS, LINK_COLUMNS, QUERY_COLUMNS,
-    QUERY_NEEDS, block_anchors, block_links, document_values, row_values,
+    BlockRowBuilder, Cell, DOCUMENT_COLUMNS, LINK_COLUMNS, block_columns, block_links,
+    document_values, row_values, row_values_where,
 };
 use super::table_function::TableFunction;
 use super::value::{Row, Value};
@@ -305,6 +305,7 @@ impl<'a> SqlEngine<'a> {
                 TableFunction::VectorSearch => self.vector_search_rows(func_args, &prefix),
                 TableFunction::HybridSearch => self.hybrid_search_rows(func_args, &prefix),
                 TableFunction::ExportMarkdown => self.export_markdown_rows(func_args, &prefix),
+                TableFunction::Chunks => self.chunk_rows(func_args, &prefix),
                 TableFunction::ReadCsv | TableFunction::ReadJson | TableFunction::ReadMarkdown => {
                     resolve_file_function(function, &table_name, func_args, &prefix)
                 }
@@ -460,12 +461,7 @@ impl<'a> SqlEngine<'a> {
             }
 
             let (doc, blocks) = (view.doc(), view.blocks()?);
-            let anchors = if builder.needs_anchor() {
-                block_anchors(blocks)
-            } else {
-                Vec::new()
-            };
-            let anchor_at = |i: usize| anchors.get(i).map_or("", String::as_str);
+            let paths = builder.paths(blocks);
             let mut emit = |local_i: u32| {
                 let Some(block) = blocks.get(local_i as usize) else {
                     return ControlFlow::Continue(());
@@ -479,7 +475,8 @@ impl<'a> SqlEngine<'a> {
                     doc.id,
                     block,
                     global_idx + local_i,
-                    anchor_at(local_i as usize),
+                    &paths,
+                    local_i as usize,
                 );
                 *emitted += 1;
                 sink(&row)
@@ -551,7 +548,7 @@ impl<'a> SqlEngine<'a> {
 
         match table_name {
             "blocks" => {
-                let columns = qualified_columns(prefix, BLOCK_COLUMNS);
+                let columns = block_columns(prefix);
                 self.scan_blocks_counted(&columns, hint, zone_filter, count, sink)?;
             }
             "links" => {
@@ -637,11 +634,15 @@ impl<'a> SqlEngine<'a> {
                     return Ok(false);
                 };
                 let columns = qualified_columns(prefix, &state.columns);
+                let keep = referenced_mask(&columns);
 
                 let mut emit = |cells: &Arc<Vec<Cell>>| {
                     let row = Row {
                         columns: Arc::clone(&columns),
-                        values: row_values(cells, &state.types),
+                        values: match &keep {
+                            Some(keep) => row_values_where(cells, &state.types, keep),
+                            None => row_values(cells, &state.types),
+                        },
                     };
 
                     if limits::stop() {
@@ -678,10 +679,12 @@ impl<'a> SqlEngine<'a> {
         }
 
         self.view_stack.borrow_mut().push(name.to_string());
-        let outer_needs = QUERY_NEEDS.with(std::cell::Cell::get);
         // The view body names columns the outer statement does not.
-        let outer_columns = QUERY_COLUMNS.with(|c| c.replace(None));
-        let outer_bm25 = QUERY_HAS_BM25.with(std::cell::Cell::get);
+        // Nor may it call the functions of the application, however it was saved.
+        let _columns_scope = ContextScope::enter(|c| {
+            c.columns = None;
+            c.functions = Default::default();
+        });
         let result = (|| {
             let stmt = Parser::parse_sql(&GenericDialect {}, sql_text)
                 .map_err(|e| MqdbError::SqlParse(e.to_string()))?
@@ -692,13 +695,12 @@ impl<'a> SqlEngine<'a> {
                 return Err(MqdbError::SqlExec("view query is not a SELECT".into()));
             };
             let facts = StatementFacts::of(&stmt);
-            QUERY_NEEDS.with(|c| c.set(outer_needs.merge(facts.needs)));
-            QUERY_HAS_BM25.with(|c| c.set(outer_bm25 || facts.uses_bm25));
+            let _facts_scope = ContextScope::enter(|c| {
+                c.needs = c.needs.merge(facts.needs);
+                c.has_bm25 |= facts.uses_bm25;
+            });
             self.exec_query(query)
         })();
-        QUERY_NEEDS.with(|c| c.set(outer_needs));
-        QUERY_HAS_BM25.with(|c| c.set(outer_bm25));
-        QUERY_COLUMNS.with(|c| *c.borrow_mut() = outer_columns);
         self.view_stack.borrow_mut().pop();
         result
     }
@@ -713,24 +715,32 @@ impl<'a> SqlEngine<'a> {
     }
 }
 
-/// Drops the columns the statement never mentions, so a join copies fewer values.
-pub(super) fn prune_to_referenced(rows: &mut [Row]) {
+/// Which of `columns` the statement mentions; `None` if it may read any.
+fn referenced_mask(columns: &Columns) -> Option<Vec<bool>> {
     #[cfg(test)]
     if super::rows::PRUNING_OFF.with(std::cell::Cell::get) {
-        return;
+        return None;
     }
 
-    let Some(referenced) = QUERY_COLUMNS.with(|c| c.borrow().clone()) else {
-        return;
-    };
+    let referenced = context::with(|c| c.columns.clone())?;
+
+    Some(
+        columns
+            .iter()
+            .map(|c| referenced.contains(c.name().to_ascii_lowercase().as_str()))
+            .collect(),
+    )
+}
+
+/// Drops the columns the statement never mentions, so a join copies fewer values.
+pub(super) fn prune_to_referenced(rows: &mut [Row]) {
     let Some(first) = rows.first() else {
         return;
     };
-    let mut keep: Vec<bool> = first
-        .columns
-        .iter()
-        .map(|c| referenced.contains(c.name().to_ascii_lowercase().as_str()))
-        .collect();
+    let Some(mut keep) = referenced_mask(&first.columns) else {
+        return;
+    };
+
     if keep.iter().all(|&k| k) || !rows.iter().all(|r| Arc::ptr_eq(&r.columns, &first.columns)) {
         return;
     }

@@ -274,14 +274,16 @@ pub(super) fn using_predicate(
     Ok((predicate, pairs))
 }
 
-/// The column names both sides have, for `NATURAL JOIN`.
+/// The column names both sides have, for `NATURAL JOIN`. Unlisted ones do not count.
 pub(super) fn natural_keys(left_cols: &[Column], right_cols: &[Column]) -> Vec<String> {
     let mut keys: Vec<String> = Vec::new();
 
-    for column in left_cols {
+    for column in left_cols.iter().filter(|c| !c.is_unlisted()) {
         let name = column.name();
 
-        if right_cols.iter().any(|r| r.is_named(name))
+        if right_cols
+            .iter()
+            .any(|r| !r.is_unlisted() && r.is_named(name))
             && !keys.iter().any(|k| k.eq_ignore_ascii_case(name))
         {
             keys.push(name.to_string());

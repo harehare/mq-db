@@ -17,6 +17,8 @@ pub(super) struct Column {
     name: Arc<str>,
     /// Left out of a bare `*`.
     hidden: bool,
+    /// Left out of `t.*` too.
+    unlisted: bool,
 }
 
 impl Column {
@@ -25,6 +27,7 @@ impl Column {
             qualifier: None,
             name: name.into(),
             hidden: false,
+            unlisted: false,
         }
     }
 
@@ -42,6 +45,18 @@ impl Column {
 
     pub(super) fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Read only by name, as no `*` shows it.
+    pub(super) fn unlist(self) -> Self {
+        Self {
+            unlisted: true,
+            ..self.hide()
+        }
+    }
+
+    pub(super) fn is_unlisted(&self) -> bool {
+        self.unlisted
     }
 
     pub(super) fn is_hidden(&self) -> bool {
@@ -103,6 +118,7 @@ pub(super) fn qualified_columns<S: AsRef<str>>(
             qualifier: Some(Arc::clone(&qualifier)),
             name: name.as_ref().into(),
             hidden: false,
+            unlisted: false,
         })
         .collect()
 }

@@ -465,7 +465,7 @@ pub fn build_blocks(doc_id: DocumentId, nodes: &[Node]) -> Vec<Block> {
                 id: next_id,
                 document_id: doc_id,
                 block_type,
-                content,
+                content: content.into(),
                 span,
                 pre: pre[slot],
                 post: post[slot],
@@ -553,7 +553,7 @@ mod tests {
             .find(|b| b.block_type == BlockType::Heading)
             .unwrap();
         assert_eq!(h.heading_depth(), Some(2));
-        assert_eq!(h.content, "Section");
+        assert_eq!(&*h.content, "Section");
     }
 
     #[test]
@@ -576,7 +576,7 @@ mod tests {
             .find(|b| {
                 b.block_type == BlockType::Heading
                     && b.heading_depth() == Some(1)
-                    && b.content == "H1"
+                    && &*b.content == "H1"
             })
             .unwrap();
         let h2 = blocks
@@ -585,11 +585,11 @@ mod tests {
             .unwrap();
         let para2 = blocks
             .iter()
-            .find(|b| b.block_type == BlockType::Paragraph && b.content == "para2")
+            .find(|b| b.block_type == BlockType::Paragraph && &*b.content == "para2")
             .unwrap();
         let para3 = blocks
             .iter()
-            .find(|b| b.block_type == BlockType::Paragraph && b.content == "para3")
+            .find(|b| b.block_type == BlockType::Paragraph && &*b.content == "para3")
             .unwrap();
 
         // para2 is under both H1 and H2
@@ -608,8 +608,8 @@ mod tests {
         let md = "## A\n\n## B\n\n## C\n";
         let blocks = parse_blocks(md);
 
-        let a = blocks.iter().find(|b| b.content == "A").unwrap();
-        let b_block = blocks.iter().find(|b| b.content == "B").unwrap();
+        let a = blocks.iter().find(|b| &*b.content == "A").unwrap();
+        let b_block = blocks.iter().find(|b| &*b.content == "B").unwrap();
 
         // For headings with no children (leaf sections), B.pre == A.post + 1
         assert_eq!(
@@ -677,7 +677,7 @@ mod tests {
             .find(|b| b.block_type == BlockType::Heading)
             .unwrap();
         assert_eq!(h.heading_depth(), Some(depth));
-        assert_eq!(&h.content, content);
+        assert_eq!(&*h.content, content);
     }
 
     #[rstest]

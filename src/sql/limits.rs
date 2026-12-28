@@ -44,6 +44,11 @@ impl Drop for LimitScope {
     }
 }
 
+/// The limits of the running statement, to carry to a thread working for it.
+pub(super) fn current() -> QueryLimits {
+    LIMITS.get()
+}
+
 fn expired_now() -> bool {
     let expired = EXPIRED.get() || LIMITS.get().deadline.is_some_and(|d| Instant::now() >= d);
     EXPIRED.set(expired);

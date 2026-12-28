@@ -29,11 +29,7 @@ fn a_failed_append_changes_nothing() {
     let reopened = DocumentStore::open(&db_path).unwrap();
     assert_eq!(
         reopened.committed().tables["t"].rows,
-        [
-            [Some("a".to_string())],
-            [Some("b".to_string())],
-            [Some("d".to_string())]
-        ]
+        [[Some("a".into())], [Some("b".into())], [Some("d".into())]]
     );
 }
 
@@ -76,7 +72,7 @@ fn a_commit_that_reached_the_log_is_not_rolled_back() {
     let reopened = DocumentStore::open(&db).unwrap();
     assert_eq!(
         reopened.committed().tables["t"].rows,
-        [[Some("a".to_string())], [Some("b".to_string())]]
+        [[Some("a".into())], [Some("b".into())]]
     );
 }
 
@@ -149,10 +145,7 @@ fn reopening_clears_an_uncertain_commit_and_can_be_retried() {
 
     assert!(store.reopen_if_uncertain().unwrap());
     store.execute_sql_mut("INSERT INTO t VALUES ('b')").unwrap();
-    assert_eq!(
-        store.committed().tables["t"].rows,
-        [[Some("b".to_string())]]
-    );
+    assert_eq!(store.committed().tables["t"].rows, [[Some("b".into())]]);
     assert!(
         DocumentStore::open(&db).is_err(),
         "the writer lock is held again"
@@ -210,10 +203,7 @@ fn reopening_rewrites_a_commit_whose_sync_failed() {
                 .any(|op| matches!(op, Op::Sync { ino: synced } if *synced == ino)),
             "superblock synced"
         );
-        assert_eq!(
-            store.committed().tables["t"].rows,
-            [[Some("a".to_string())]]
-        );
+        assert_eq!(store.committed().tables["t"].rows, [[Some("a".into())]]);
     }
 }
 
@@ -296,10 +286,7 @@ fn a_failed_page_sync_closes_the_store_until_it_is_reopened() {
     store.execute_sql_mut("INSERT INTO t VALUES ('b')").unwrap();
     drop(store);
     let reopened = DocumentStore::open(&db).unwrap();
-    assert_eq!(
-        reopened.committed().tables["t"].rows,
-        [[Some("b".to_string())]]
-    );
+    assert_eq!(reopened.committed().tables["t"].rows, [[Some("b".into())]]);
 }
 
 /// A failed shared page can take earlier documents of the batch with it, so
@@ -385,10 +372,7 @@ fn each_change_in_a_group_has_its_own_outcome() {
 
     drop(store);
     let reopened = DocumentStore::open(&db).unwrap();
-    assert_eq!(
-        reopened.committed().tables["t"].rows,
-        [[Some("12".to_string())]]
-    );
+    assert_eq!(reopened.committed().tables["t"].rows, [[Some("12".into())]]);
 }
 
 #[test]

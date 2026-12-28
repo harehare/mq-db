@@ -945,7 +945,7 @@ mod tests {
 
         let found = idx.hash.by_content("architecture");
         assert_eq!(found.len(), 1);
-        assert_eq!(blocks[found[0] as usize].content, "Architecture");
+        assert_eq!(&*blocks[found[0] as usize].content, "Architecture");
     }
 
     #[test]

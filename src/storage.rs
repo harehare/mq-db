@@ -2,6 +2,7 @@ pub mod catalog;
 pub mod codec;
 pub(crate) mod integrity;
 mod key_index;
+pub(crate) mod ordered_index;
 pub mod page;
 mod read_ahead;
 pub mod record;
@@ -2295,7 +2296,7 @@ impl Storage {
         for i in range.clone() {
             bytes += rows[i]
                 .iter()
-                .map(|c| c.as_ref().map_or(0, String::len) + 4)
+                .map(|c| c.as_ref().map_or(0, |text| text.len()) + 4)
                 .sum::<usize>();
             let count = i + 1 - start;
 

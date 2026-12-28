@@ -39,7 +39,7 @@ fn zone_map() {
         heading_contents: ["Intro".to_string()].into(),
         code_languages: ["rust".to_string()].into(),
         frontmatter_keys: ["title".to_string(), "tags".to_string()].into(),
-        title: Some("Demo".to_string()),
+        title: Some("Demo".into()),
         tags: vec!["db".to_string(), "rust".to_string()],
         frontmatter: vec![
             ("count".to_string(), PropertyValue::Int(-3)),
@@ -55,8 +55,8 @@ fn zone_map() {
 #[test]
 fn table_rows() {
     let rows = vec![
-        vec![Some("a".to_string()), None],
-        vec![Some(String::new()), Some("héllo".to_string())],
+        vec![Some("a".into()), None],
+        vec![Some("".into()), Some("héllo".into())],
     ];
     assert_eq!(
         hex(&encode_table_rows(&rows)),

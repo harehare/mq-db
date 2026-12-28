@@ -51,7 +51,7 @@ impl<'a> Wildcard<'a> {
     /// Whether it shows `column`, but for `EXCLUDE`.
     fn covers(&self, column: &Column) -> bool {
         match self.table {
-            Some(table) => column.is_from(table),
+            Some(table) => column.is_from(table) && !column.is_unlisted(),
             None => !column.is_hidden(),
         }
     }

@@ -27,7 +27,7 @@ use super::*;
 #[case("CREATE VIEW v AS SELECT no_such_function()", "no_such_function()")]
 #[case("CREATE MATERIALIZED VIEW v AS SELECT 1", "MATERIALIZED")]
 #[case("CREATE TEMP TABLE t (a TEXT)", "CREATE TABLE option")]
-#[case("ALTER TABLE t DROP COLUMN a", "DROP COLUMN")]
+#[case("ALTER TABLE t DROP COLUMN a CASCADE", "CASCADE")]
 #[case("ALTER TABLE t RENAME TO u", "RENAME")]
 #[case("ALTER TABLE t ADD COLUMN a INT UNIQUE", "ADD COLUMN with UNIQUE")]
 #[case(
