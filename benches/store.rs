@@ -5,43 +5,11 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use mq_db::{DocumentStore, SqlEngine};
 use std::hint::black_box;
 
+#[path = "common/corpus.rs"]
+mod corpus;
+use corpus::{doc, word};
+
 const DOCS: usize = 2_000;
-const WORDS: [&str; 20] = [
-    "error", "handling", "parser", "index", "query", "markdown", "section", "database", "vector",
-    "search", "code", "block", "heading", "table", "rust", "async", "tokio", "lock", "page",
-    "storage",
-];
-
-/// Deterministic pseudo-random word picker (no `rand` dependency).
-fn word(seed: &mut u64) -> &'static str {
-    *seed = seed
-        .wrapping_mul(6364136223846793005)
-        .wrapping_add(1442695040888963407);
-    WORDS[(*seed >> 33) as usize % WORDS.len()]
-}
-
-fn doc(i: usize) -> String {
-    let mut seed = i as u64 + 1;
-    let mut out = format!(
-        "---\ntitle: Doc {i}\ntags: [t{}]\n---\n\n# Document {i}\n",
-        i % 20
-    );
-    for s in 0..6 {
-        out.push_str(&format!("\n## Section {s} {}\n\n", word(&mut seed)));
-
-        for _ in 0..3 {
-            let para: Vec<&str> = (0..40).map(|_| word(&mut seed)).collect();
-            out.push_str(&para.join(" "));
-            out.push_str("\n\n");
-        }
-
-        if s % 2 == 0 {
-            out.push_str("```rust\nfn f() {}\n```\n");
-        }
-    }
-
-    out
-}
 
 fn build_store() -> DocumentStore {
     let mut store = DocumentStore::new();
@@ -269,9 +237,84 @@ fn bench_ranking(c: &mut Criterion) {
     }
 }
 
+/// 20k orders of 2k customers in tables made with SQL.
+fn table_store() -> DocumentStore {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+
+    for sql in [
+        "CREATE TABLE customers (id INT PRIMARY KEY, name TEXT, region TEXT)",
+        "INSERT INTO customers SELECT value, 'customer ' || value, 'region ' || (value % 10) \
+         FROM generate_series(1, 2000)",
+        "CREATE TABLE orders (id INT PRIMARY KEY, customer INT, amount INT, state TEXT)",
+        "INSERT INTO orders SELECT value, value * 7 % 2000 + 1, value * 13 % 1000, \
+         'state ' || (value % 5) FROM generate_series(1, 20000)",
+        "CREATE INDEX orders_customer ON orders (customer)",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+
+    drop(engine);
+    store
+}
+
+fn bench_tables(c: &mut Criterion) {
+    let store = table_store();
+    let engine = SqlEngine::new(&store).unwrap();
+    let count = engine.execute("SELECT count(*) FROM orders").unwrap();
+    assert_eq!(count.text_rows(), [["20000"]]);
+
+    for (name, sql) in [
+        (
+            "table_join_group",
+            "SELECT c.region, count(*), sum(o.amount) FROM orders o \
+             JOIN customers c ON c.id = o.customer GROUP BY c.region",
+        ),
+        (
+            "table_group_by",
+            "SELECT customer, sum(amount), max(amount) FROM orders GROUP BY customer",
+        ),
+        (
+            "table_window",
+            "SELECT id, sum(amount) OVER (PARTITION BY customer ORDER BY id) FROM orders",
+        ),
+        (
+            "table_order_by",
+            "SELECT id FROM orders ORDER BY amount, id LIMIT 10",
+        ),
+        (
+            "table_distinct",
+            "SELECT DISTINCT customer, state FROM orders",
+        ),
+        (
+            "table_key_lookup",
+            "SELECT amount FROM orders WHERE id = 12345",
+        ),
+        (
+            "table_index_lookup",
+            "SELECT amount FROM orders WHERE customer = 1234",
+        ),
+        (
+            "table_filter",
+            "SELECT count(*) FROM orders WHERE amount > 500 AND state = 'state 3'",
+        ),
+        (
+            "table_update_one",
+            "UPDATE orders SET amount = amount + 1 WHERE id = 12345",
+        ),
+        (
+            "table_upsert_one",
+            "INSERT INTO orders VALUES (12345, 1, 1, 'x') \
+             ON CONFLICT (id) DO UPDATE SET amount = excluded.amount",
+        ),
+    ] {
+        c.bench_function(name, |b| b.iter(|| black_box(engine.execute(sql).unwrap())));
+    }
+}
+
 criterion_group! {
     name = benches;
     config = Criterion::default().sample_size(20);
-    targets = bench, bench_vectors, bench_ranking
+    targets = bench, bench_vectors, bench_ranking, bench_tables
 }
 criterion_main!(benches);

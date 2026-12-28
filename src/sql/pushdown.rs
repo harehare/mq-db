@@ -3,20 +3,23 @@
 
 use super::analysis::ident_value;
 use super::column::{Column, ColumnRef, Columns, qualified_columns};
-use super::compiled::CompiledExpr;
+use super::compiled::{CompiledExpr, columns_read};
 use super::engine::SqlEngine;
 use super::limits;
-use super::plan::{candidate_hints_for_where, flatten_and_conjuncts};
+use super::plan::{ZoneFilter, candidate_hints_for_where, flatten_and_conjuncts};
+use super::query::int_expr;
 use super::rewrite::fold_constants;
-use super::rows::{BLOCK_COLUMNS, DOCUMENT_COLUMNS, LINK_COLUMNS};
-use super::value::Row;
+use super::rows::{BLOCK_COLUMNS, DOCUMENT_COLUMNS, LINK_COLUMNS, document_value, document_values};
+use super::value::{Row, Value};
 use crate::MqdbError;
+use crate::document::Document;
 use crate::indexes::IndexHint;
 use sqlparser::ast::{
     BinaryOperator, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, InTarget,
     JoinConstraint, JoinOperator, TableFactor, TableWithJoins,
 };
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
 /// Integer columns of the built-in tables, which compare without coercion.
 const INT_COLUMNS: [(&str, &str); 11] = [
@@ -45,6 +48,19 @@ pub(super) struct PushedTable {
     pub(super) alias: String,
     pub(super) columns: Columns,
     pub(super) filter: Option<Expr>,
+}
+
+const MAX_DOCUMENT_IDS: usize = 100;
+
+fn add_conjunct(filter: &mut Option<Expr>, conjunct: Expr) {
+    *filter = Some(match filter.take() {
+        Some(prev) => Expr::BinaryOp {
+            left: Box::new(prev),
+            op: BinaryOperator::And,
+            right: Box::new(conjunct),
+        },
+        None => conjunct,
+    });
 }
 
 /// Table name of a plain `name [AS alias]` factor.
@@ -108,8 +124,22 @@ fn pushable_columns<'e>(expr: &'e Expr, out: &mut Vec<ColumnRef<'e>>) -> bool {
                 .into_iter()
                 .all(|e| pushable_columns(e, out));
         }
-        Expr::Like { expr, pattern, .. } | Expr::ILike { expr, pattern, .. } => {
-            return pushable_columns(expr, out) && pushable_columns(pattern, out);
+        Expr::Like {
+            expr,
+            pattern,
+            escape_char,
+            ..
+        }
+        | Expr::ILike {
+            expr,
+            pattern,
+            escape_char,
+            ..
+        } => {
+            return [expr, pattern]
+                .into_iter()
+                .chain(escape_char)
+                .all(|e| pushable_columns(e, out));
         }
         Expr::Function(f) => return pushable_function(f, out),
         Expr::Trim {
@@ -228,14 +258,7 @@ impl SqlEngine<'_> {
         };
         let mut filters: Vec<Option<Expr>> = vec![None; tables.len()];
         let mut push = |owner: usize, conjunct: &Expr| {
-            filters[owner] = Some(match filters[owner].take() {
-                Some(prev) => Expr::BinaryOp {
-                    left: Box::new(prev),
-                    op: BinaryOperator::And,
-                    right: Box::new(conjunct.clone()),
-                },
-                None => conjunct.clone(),
-            });
+            add_conjunct(&mut filters[owner], conjunct.clone());
         };
         // The single table a pushable conjunct reads, if any.
         let sole_owner = |conjunct: &Expr| {
@@ -409,11 +432,127 @@ impl SqlEngine<'_> {
             return None;
         }
 
+        // Filtered documents, and the columns of other tables that must equal their id.
+        let mut id_sources: Vec<(usize, Vec<(usize, Expr)>)> = Vec::new();
+
+        for (owner, table) in tables.iter().enumerate() {
+            let start: usize = tables[..owner].iter().map(|t| t.columns.len()).sum();
+            let id = table.columns.iter().position(|c| c.is_named("id"));
+            let Some(id) = id.map(|at| start + at) else {
+                continue;
+            };
+
+            if table.name != "documents"
+                || filters[owner].is_none()
+                || known.iter().any(|(c, _)| *c == id)
+            {
+                continue;
+            }
+
+            let mut equal = vec![id];
+            let mut targets = Vec::new();
+            let mut next = 0;
+
+            while let Some(&at) = equal.get(next) {
+                // Not `edges`: a row whose optional document did not match stays.
+                for (l, r) in &equalities {
+                    for ((from, _), (to, to_expr)) in [(l, r), (r, l)] {
+                        if *from == at && !equal.contains(to) {
+                            equal.push(*to);
+                            targets.push((*to, to_expr.clone()));
+                        }
+                    }
+                }
+                next += 1;
+            }
+
+            for ((from, _), (to, to_expr)) in &outer_edges {
+                if equal.contains(from) && !equal.contains(to) {
+                    targets.push((*to, to_expr.clone()));
+                }
+            }
+
+            let targets: Vec<_> = targets
+                .into_iter()
+                .filter_map(|(at, expr)| Some((owner_of(at)?, expr)))
+                .filter(|(t, _)| matches!(tables[*t].name.as_str(), "blocks" | "links"))
+                .collect();
+
+            if !targets.is_empty() {
+                id_sources.push((owner, targets));
+            }
+        }
+
         for (table, filter) in tables.iter_mut().zip(filters) {
             table.filter = filter;
         }
 
+        for (source, targets) in id_sources {
+            let Some(ids) = self.few_document_ids(&tables[source]) else {
+                continue;
+            };
+
+            for (target, column) in targets {
+                let one_of = Expr::In {
+                    expr: Box::new(column),
+                    target: InTarget::List(ids.clone()),
+                    negated: false,
+                    global: false,
+                };
+                add_conjunct(&mut tables[target].filter, one_of);
+            }
+        }
+
         Some(Pushdown { tables, columns })
+    }
+
+    /// Builds only the columns `filter` reads: the JSON ones are costly.
+    fn matching_documents(
+        &self,
+        table: &PushedTable,
+        filter: &Expr,
+        sink: &mut dyn FnMut(&Document) -> ControlFlow<()>,
+    ) {
+        let predicate = CompiledExpr::new(filter, &table.columns);
+        let read = columns_read(filter, &table.columns);
+        let zone = ZoneFilter::new(Some(filter), "id");
+        let mut row = Row {
+            columns: Arc::clone(&table.columns),
+            values: vec![Value::Null; table.columns.len()],
+        };
+
+        for doc in self.docs().documents.iter() {
+            if limits::stop() {
+                return;
+            }
+
+            if zone.skips_id(doc) {
+                continue;
+            }
+
+            for &at in &read {
+                row.values[at] = document_value(doc, at);
+            }
+
+            if predicate.is_truthy(&row) && sink(doc).is_break() {
+                return;
+            }
+        }
+    }
+
+    /// The ids of the documents that pass `table`'s filter, unless there are many.
+    fn few_document_ids(&self, table: &PushedTable) -> Option<Vec<Expr>> {
+        let mut ids = Vec::new();
+        self.matching_documents(table, table.filter.as_ref()?, &mut |doc| {
+            ids.push(int_expr(i64::from(doc.id.get())));
+
+            if ids.len() > MAX_DOCUMENT_IDS {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        (ids.len() <= MAX_DOCUMENT_IDS).then_some(ids)
     }
 
     /// Qualified columns of a real table; `None` for CTEs, views and unknown names.
@@ -471,9 +610,22 @@ impl SqlEngine<'_> {
         table: &PushedTable,
         filter: &Expr,
     ) -> Result<Vec<Row>, MqdbError> {
+        let mut rows = Vec::new();
+
+        if table.name == "documents" {
+            self.matching_documents(table, filter, &mut |doc| {
+                rows.push(Row {
+                    columns: Arc::clone(&table.columns),
+                    values: document_values(doc),
+                });
+                ControlFlow::Continue(())
+            });
+            limits::check()?;
+            return Ok(rows);
+        }
+
         let hint = self.pushed_hint(table)?;
         let predicate = CompiledExpr::new(filter, &table.columns);
-        let mut rows = Vec::new();
         self.scan_table(
             &table.name,
             Some(&table.alias),
@@ -573,6 +725,36 @@ mod tests {
         "SELECT b.content FROM {b} b JOIN {d} d ON d.id = b.document_id WHERE b.pre BETWEEN 3 AND 1"
     )]
     #[case("SELECT a.id, b.id FROM {d} a LEFT JOIN {d} b ON a.id = b.id AND b.id = 99 LIMIT 1")]
+    #[case("SELECT b.content FROM {d} d JOIN {b} b ON b.document_id = d.id WHERE d.title = 'B'")]
+    #[case("SELECT b.content FROM {b} b JOIN {d} d ON b.document_id = d.id AND d.title = 'B'")]
+    #[case("SELECT b.content FROM {b} b JOIN {d} d ON b.document_id = d.id WHERE d.title = 'none'")]
+    #[case(
+        "SELECT d.id, b.id FROM {d} d LEFT JOIN {b} b ON b.document_id = d.id AND b.depth = 1 WHERE d.title = 'A'"
+    )]
+    #[case(
+        "SELECT b.id, d.title FROM {b} b LEFT JOIN {d} d ON d.id = b.document_id AND d.title = 'A'"
+    )]
+    #[case(
+        "SELECT b.id, k.url FROM {b} b LEFT JOIN {d} d ON d.id = b.document_id AND d.title = 'A' \
+         JOIN {k} k ON k.document_id = b.document_id"
+    )]
+    #[case(
+        "SELECT b.id, k.url FROM {b} b JOIN {k} k ON k.document_id = b.document_id \
+         JOIN {d} d ON d.id = k.document_id WHERE d.title IN ('A', 'B')"
+    )]
+    #[case(
+        "SELECT d.id, b.id, k.url FROM {d} d LEFT JOIN {b} b ON b.document_id = d.id AND b.depth = 1 \
+         LEFT JOIN {k} k ON k.document_id = b.document_id WHERE d.title = 'B'"
+    )]
+    #[case("SELECT b.id FROM {b} b, {d} d WHERE d.id = b.document_id AND d.title = 'A' LIMIT 2")]
+    #[case(
+        "SELECT b.id, d.title, k.url FROM {b} b LEFT JOIN {d} d ON d.id = b.document_id AND d.title = 'A' \
+         LEFT JOIN {k} k ON k.document_id = d.id"
+    )]
+    #[case(
+        "SELECT b.id, d.title, c.id FROM {b} b LEFT JOIN {d} d ON d.id = b.document_id AND d.title = 'B' \
+         JOIN {b} c ON c.document_id = d.id"
+    )]
     fn pushdown_matches_unpushed(#[case] sql: &str) {
         let store = store();
         let engine = SqlEngine::new(&store).unwrap();
@@ -613,6 +795,55 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("d: d.id = 0"), "{text}");
+    }
+
+    #[rstest]
+    #[case::documents_first("documents d JOIN blocks b", true)]
+    #[case::blocks_first("blocks b JOIN documents d", true)]
+    #[case::optional_documents("blocks b LEFT JOIN documents d", false)]
+    fn filtered_documents_narrow_the_blocks_read(#[case] from: &str, #[case] narrowed: bool) {
+        let store = store();
+        let out = SqlEngine::new(&store)
+            .unwrap()
+            .execute(&format!(
+                "EXPLAIN SELECT b.content FROM {from} ON d.id = b.document_id AND d.title = 'B'"
+            ))
+            .unwrap();
+        let text = format!("{:?}", out.rows);
+        assert_eq!(text.contains("b.document_id IN (1)"), narrowed, "{text}");
+    }
+
+    #[rstest]
+    #[case::like("LIKE")]
+    #[case::ilike("ILIKE")]
+    fn escape_from_the_other_table_keeps_the_match(#[case] like: &str) {
+        let mut store = DocumentStore::new();
+        store.add_str("# A\n\n!\n").unwrap();
+        let out = SqlEngine::new(&store)
+            .unwrap()
+            .execute(&format!(
+                "SELECT d.id FROM documents d JOIN blocks b ON b.document_id = d.id \
+                 WHERE d.title {like} 'A' ESCAPE b.content AND b.content = '!' LIMIT 1"
+            ))
+            .unwrap();
+        assert_eq!(out.text_rows(), [["0"]]);
+    }
+
+    #[test]
+    fn many_filtered_documents_are_not_listed() {
+        let mut store = DocumentStore::new();
+        for _ in 0..=super::MAX_DOCUMENT_IDS {
+            store.add_str("# A\n").unwrap();
+        }
+        let engine = SqlEngine::new(&store).unwrap();
+        let sql = "SELECT count(*) FROM blocks b JOIN documents d ON d.id = b.document_id \
+                   WHERE d.title = 'A'";
+        let plan = format!(
+            "{:?}",
+            engine.execute(&format!("EXPLAIN {sql}")).unwrap().rows
+        );
+        assert!(!plan.contains(" IN ("), "{plan}");
+        assert_eq!(engine.execute(sql).unwrap().text_rows(), [["101"]]);
     }
 
     #[test]

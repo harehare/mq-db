@@ -82,6 +82,37 @@ fn conditions(atom: impl Strategy<Value = String> + 'static) -> impl Strategy<Va
     prop_oneof![atom, combined]
 }
 
+/// Conditions over `d` (documents), `b` (blocks) and both, to be `AND`ed.
+fn document_block_conditions() -> impl Strategy<Value = Vec<String>> {
+    let atom = prop_oneof![
+        word().prop_map(|w| format!("d.title = '{w}'")),
+        word().prop_map(|w| format!("d.title LIKE '%{w}%'")),
+        (0..4).prop_map(|n| format!("d.id = {n}")),
+        (0..6).prop_map(|n| format!("d.block_count > {n}")),
+        word().prop_map(|w| format!("b.content = '{w}'")),
+        Just("b.content = '!'".to_string()),
+        word().prop_map(|w| format!("b.content ILIKE '%{w}%'")),
+        (1..4).prop_map(|n| format!("b.depth = {n}")),
+        prop::sample::select(vec!["heading", "paragraph", "code"])
+            .prop_map(|k| format!("b.block_type = '{k}'")),
+        (0..4).prop_map(|n| format!("b.document_id = {n}")),
+        (0..8).prop_map(|n| format!("b.pre < {n}")),
+        Just("d.id = b.document_id".to_string()),
+        Just("d.id = b.depth".to_string()),
+        Just("d.title = b.content".to_string()),
+        (prop::sample::select(vec!["LIKE", "ILIKE"]), word())
+            .prop_map(|(like, w)| format!("d.title {like} '%{w}%' ESCAPE b.content")),
+    ]
+    .boxed();
+    // Correlated on its own often enough to be met by some rows.
+    let escaped =
+        word().prop_map(|w| format!("d.title LIKE '%{w}%' ESCAPE b.content AND b.content = '!'"));
+    let atom = prop_oneof![8 => atom, 1 => escaped].boxed();
+    let either = (atom.clone(), atom.clone()).prop_map(|(x, y)| format!("({x} OR {y})"));
+    let negated = atom.clone().prop_map(|x| format!("(NOT {x})"));
+    prop::collection::vec(prop_oneof![6 => atom, 1 => either, 1 => negated], 0..4)
+}
+
 /// A cell as SQL. Equal numbers come in several types.
 fn cell() -> impl Strategy<Value = String> {
     prop_oneof![
@@ -248,6 +279,58 @@ proptest! {
             sorted([pairs.clone(), unmatched(0), unmatched(1)].concat()),
             "FULL {}", on
         );
+    }
+
+    #[test]
+    fn a_join_of_documents_and_blocks_gives_the_same_rows_pushed_down_or_not(
+        documents in prop::collection::vec(
+            (word(), markdown(), prop::bool::weighted(0.8)).prop_map(|(title, text, bang)| {
+                let bang = if bang { "!" } else { "" };
+                format!("# {title}\n\n{text}\n\n{bang}\n")
+            }),
+            1..5,
+        ),
+        on in document_block_conditions(),
+        filter in document_block_conditions(),
+        kind in prop::sample::select(vec!["JOIN", "LEFT JOIN"]),
+        blocks_first in prop::bool::ANY,
+        limit in 1usize..4,
+    ) {
+        let memory = store_of(&documents);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.mq-db");
+        memory.save(&path).unwrap();
+        let lazy = DocumentStore::open_lazy(&path).unwrap();
+
+        let on = [vec!["b.document_id = d.id".to_string()], on].concat().join(" AND ");
+        let filter = if filter.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", filter.join(" AND "))
+        };
+        let select = |documents: &str, blocks: &str| {
+            let (d, b) = (format!("{documents} d"), format!("{blocks} b"));
+            let (left, right) = if blocks_first { (b, d) } else { (d, b) };
+            format!("SELECT d.id, b.id FROM {left} {kind} {right} ON {on}{filter}")
+        };
+        let sql = select("documents", "blocks");
+        // CTE copies are never pre-filtered.
+        let unpushed = format!(
+            "WITH cd AS (SELECT * FROM documents), cb AS (SELECT * FROM blocks) {}",
+            select("cd", "cb")
+        );
+        let expected = query(&memory, &unpushed);
+
+        for (name, store) in [("in memory", &memory), ("lazy", &lazy)] {
+            prop_assert_eq!(&query(store, &sql), &expected, "{}: {}", name, sql);
+
+            let limited = query(store, &format!("{sql} LIMIT {limit}"));
+            prop_assert_eq!(limited.len(), expected.len().min(limit), "{}: {}", name, sql);
+            prop_assert!(
+                limited.iter().all(|row| expected.contains(row)),
+                "{} LIMIT {}: {}: {:?} not in {:?}", name, limit, sql, limited, expected
+            );
+        }
     }
 
     #[test]
