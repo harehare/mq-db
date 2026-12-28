@@ -343,6 +343,14 @@ fn bench_tables(c: &mut Criterion) {
             "SELECT amount FROM orders WHERE customer = 1234",
         ),
         (
+            "table_range_index",
+            "SELECT amount FROM orders WHERE customer BETWEEN 1000 AND 1005",
+        ),
+        (
+            "table_range_scan",
+            "SELECT amount FROM orders WHERE customer + 0 BETWEEN 1000 AND 1005",
+        ),
+        (
             "table_filter",
             "SELECT count(*) FROM orders WHERE amount > 500 AND state = 'state 3'",
         ),
