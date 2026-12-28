@@ -1,6 +1,6 @@
 //! Conversion of documents and blocks to rows, plus shared row/AST helpers.
 
-use super::column::Columns;
+use super::column::{Column, Columns, qualified_columns};
 use super::context;
 use super::output::json_string;
 use super::value::{Row, Value, canonical_float, canonical_int};
@@ -48,6 +48,7 @@ pub(super) struct ColumnNeeds {
     pub(super) content_hash: bool,
     pub(super) properties: bool,
     pub(super) anchor: bool,
+    pub(super) section_path: bool,
     pub(super) depth: bool,
     pub(super) lang: bool,
 }
@@ -58,6 +59,7 @@ impl ColumnNeeds {
         content_hash: false,
         properties: false,
         anchor: false,
+        section_path: false,
         depth: false,
         lang: false,
     };
@@ -66,6 +68,7 @@ impl ColumnNeeds {
         content_hash: true,
         properties: true,
         anchor: true,
+        section_path: true,
         depth: true,
         lang: true,
     };
@@ -76,6 +79,7 @@ impl ColumnNeeds {
             content_hash: self.content_hash || other.content_hash,
             properties: self.properties || other.properties,
             anchor: self.anchor || other.anchor,
+            section_path: self.section_path || other.section_path,
             depth: self.depth || other.depth,
             lang: self.lang || other.lang,
         }
@@ -174,6 +178,60 @@ pub(super) const BLOCK_COLUMNS: [&str; 11] = [
     "anchor",
 ];
 
+/// Left out of `*`: a JSON array of the headings a block is under, itself
+/// included if it is one.
+const SECTION_PATH: &str = "section_path";
+
+/// The columns of `blocks` read as `qualifier`.
+pub(super) fn block_columns(qualifier: &str) -> Columns {
+    let visible = qualified_columns(qualifier, BLOCK_COLUMNS);
+    let hidden = qualified_columns(qualifier, [SECTION_PATH]);
+
+    visible
+        .iter()
+        .cloned()
+        .chain(hidden.iter().cloned().map(Column::unlist))
+        .collect()
+}
+
+/// What the rows of one document's blocks take from its other blocks.
+#[derive(Default)]
+pub(super) struct BlockPaths {
+    anchors: Vec<String>,
+    sections: Vec<Arc<str>>,
+}
+
+/// The [`SECTION_PATH`] of each block.
+fn section_paths(blocks: &[Block]) -> Vec<Arc<str>> {
+    // The `post` and quoted text of each heading the next block may be under.
+    let mut open: Vec<(u32, String)> = Vec::new();
+    let mut current: Arc<str> = Arc::from("[]");
+
+    blocks
+        .iter()
+        .map(|block| {
+            let mut changed = false;
+
+            while open.last().is_some_and(|(post, _)| *post < block.post) {
+                open.pop();
+                changed = true;
+            }
+
+            if block.heading_depth().is_some() {
+                open.push((block.post, json_string(&block.content)));
+                changed = true;
+            }
+
+            if changed {
+                let names: Vec<&str> = open.iter().map(|(_, name)| name.as_str()).collect();
+                current = format!("[{}]", names.join(",")).into();
+            }
+
+            Arc::clone(&current)
+        })
+        .collect()
+}
+
 /// Builds `blocks` rows for one scan, sharing the column names and the
 /// repeated short strings (`block_type`, `lang`) across every row.
 pub(super) struct BlockRowBuilder {
@@ -194,15 +252,27 @@ impl BlockRowBuilder {
         }
     }
 
-    pub(super) fn needs_anchor(&self) -> bool {
-        self.needs.anchor
+    /// The [`BlockPaths`] of a document with `blocks`, as far as they are read.
+    pub(super) fn paths(&self, blocks: &[Block]) -> BlockPaths {
+        BlockPaths {
+            anchors: if self.needs.anchor {
+                block_anchors(blocks)
+            } else {
+                Vec::new()
+            },
+            sections: if self.needs.section_path {
+                section_paths(blocks)
+            } else {
+                Vec::new()
+            },
+        }
     }
 
     /// An empty row with this scan's columns, for [`fill`](Self::fill) to reuse.
     pub(super) fn scratch(&self) -> Row {
         Row {
             columns: Arc::clone(&self.columns),
-            values: Vec::with_capacity(BLOCK_COLUMNS.len()),
+            values: Vec::with_capacity(self.columns.len()),
         }
     }
 
@@ -213,7 +283,8 @@ impl BlockRowBuilder {
         doc_id: DocumentId,
         block: &Block,
         block_idx: u32,
-        anchor: &str,
+        paths: &BlockPaths,
+        local: usize,
     ) {
         let needs = self.needs;
         let block_type = self.types[block.block_type.clone() as usize]
@@ -255,7 +326,13 @@ impl BlockRowBuilder {
             lang,
             opt(needs.properties, &|| properties_to_json(&block.properties)),
             opt(needs.content_hash, &|| content_hash(block)),
-            opt(needs.anchor, &|| anchor.to_string()),
+            opt(needs.anchor, &|| {
+                paths.anchors.get(local).cloned().unwrap_or_default()
+            }),
+            paths
+                .sections
+                .get(local)
+                .map_or(Value::Null, |path| Value::Str(Arc::clone(path))),
         ]);
     }
 }

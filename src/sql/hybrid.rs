@@ -5,7 +5,7 @@ use super::engine::SqlEngine;
 use super::fts::Bm25Corpus;
 use super::limits;
 use super::plan::{expr_int_val, expr_str_val};
-use super::rows::{BLOCK_COLUMNS, BlockRowBuilder, block_anchors, content_hash};
+use super::rows::{BlockPaths, BlockRowBuilder, block_columns, content_hash};
 use super::value::{Row, Value};
 use crate::MqdbError;
 use crate::vector::parse_vector_text;
@@ -145,7 +145,11 @@ impl SqlEngine<'_> {
     }
 
     fn block_rows(&self, hits: &[(BlockRef, f64)], prefix: &str) -> Result<Vec<Row>, MqdbError> {
-        let columns = qualified_columns(prefix, BLOCK_COLUMNS.iter().chain(&["score"]));
+        let columns = block_columns(prefix)
+            .iter()
+            .cloned()
+            .chain(qualified_columns(prefix, ["score"]).iter().cloned())
+            .collect();
         let mut builder = BlockRowBuilder::new(columns);
         let docs = self.docs();
         // Block ids number the blocks across all documents.
@@ -157,24 +161,21 @@ impl SqlEngine<'_> {
             next_id += doc.block_count;
         }
 
-        let mut anchors: FxHashMap<usize, Vec<String>> = FxHashMap::default();
+        let mut paths: FxHashMap<usize, BlockPaths> = FxHashMap::default();
         let mut rows = Vec::with_capacity(hits.len());
 
         for &((di, bi), score) in hits {
             let view = self.doc_view(&docs, di)?;
             let blocks = view.blocks()?;
-            let anchor = if builder.needs_anchor() {
-                anchors.entry(di).or_insert_with(|| block_anchors(blocks))[bi].as_str()
-            } else {
-                ""
-            };
+            let of_doc = paths.entry(di).or_insert_with(|| builder.paths(blocks));
             let mut row = builder.scratch();
             builder.fill(
                 &mut row,
                 view.doc().id,
                 &blocks[bi],
                 first_ids[di] + bi as u32,
-                anchor,
+                of_doc,
+                bi,
             );
             row.values.push(Value::Float(score));
             rows.push(row);

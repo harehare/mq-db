@@ -86,6 +86,15 @@ SELECT url, COUNT(*) AS n FROM links WHERE kind = 'link' GROUP BY url ORDER BY n
 | `properties` | text | Remaining block-type-specific properties as JSON |
 | `content_hash` | text | 64 hex digits of SHA-256 over the block type, a NUL byte and the content. Equal for equal content wherever it appears, so it is a stable key for derived data such as embeddings |
 | `anchor` | text | Location that survives edits elsewhere in the document: a heading is its slug path (`guide/install`, a repeated sibling gets `-2`), any other block is `<section path>::<type>:<n>` (`guide/install::code:1`). Unique within a document |
+| `section_path` | text | JSON array of the headings the block is under, outermost first, a heading counting itself. Left out of `*`; name it to read it |
+
+`section_path` finds everything in a section without `under()` and its subqueries:
+
+```sql
+SELECT block_type, content FROM blocks
+WHERE array_contains(section_path, 'Architecture')
+ORDER BY document_id, pre;
+```
 
 `id` is the block's position across the whole store, so it shifts when an earlier document gains or loses blocks. Key long-lived data on `(documents.path, anchor)` or on `content_hash` instead.
 

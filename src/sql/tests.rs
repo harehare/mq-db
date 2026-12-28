@@ -33,6 +33,7 @@ mod pushdown;
 mod qualify_subqueries;
 mod review_findings;
 mod scalar_robustness;
+mod section_path;
 mod select;
 mod subquery;
 mod subquery_scopes;

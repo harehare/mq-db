@@ -9,7 +9,7 @@ use super::limits;
 use super::plan::{ZoneFilter, candidate_hints_for_where, flatten_and_conjuncts};
 use super::query::int_expr;
 use super::rewrite::fold_constants;
-use super::rows::{BLOCK_COLUMNS, DOCUMENT_COLUMNS, LINK_COLUMNS, document_value, document_values};
+use super::rows::{DOCUMENT_COLUMNS, LINK_COLUMNS, block_columns, document_value, document_values};
 use super::value::{Row, Value};
 use crate::MqdbError;
 use crate::document::Document;
@@ -566,7 +566,7 @@ impl SqlEngine<'_> {
             return None;
         }
         match name {
-            "blocks" => Some(qualified_columns(alias, BLOCK_COLUMNS)),
+            "blocks" => Some(block_columns(alias)),
             "documents" => Some(qualified_columns(alias, DOCUMENT_COLUMNS)),
             "links" => Some(qualified_columns(alias, LINK_COLUMNS)),
             _ if self.catalog().views.contains_key(name) => None,

@@ -11,7 +11,7 @@ use super::analysis::{
     value_to_expr,
 };
 use super::cancel::cancelled;
-use super::column::{Column, ColumnRef, Columns, qualified_columns};
+use super::column::{Column, ColumnRef, Columns};
 use super::compiled::{CompiledExpr, eval_const, eval_once};
 use super::compiled::{in_values, retain_matching};
 use super::context::{self, ContextScope};
@@ -29,7 +29,7 @@ use super::result_ops::{
     offset_expr_of, reorder, sorted_order, unwrap_nested, validate_limit_offset,
 };
 use super::rewrite::{fold_constants, substitute_outer_refs_query};
-use super::rows::{BLOCK_COLUMNS, DOCUMENT_COLUMNS, LINK_COLUMNS};
+use super::rows::{BLOCK_COLUMNS, DOCUMENT_COLUMNS, LINK_COLUMNS, block_columns};
 use super::table_function::TableFunction;
 use super::value::{Row, Value, ValueKey, row_key};
 use super::window;
@@ -1334,7 +1334,11 @@ impl<'a> SqlEngine<'a> {
                 }
 
                 match table.as_str() {
-                    "blocks" => owned(&BLOCK_COLUMNS),
+                    "blocks" => owned(&BLOCK_COLUMNS).map(|mut names: Vec<String>| {
+                        // Hidden from `*`, but still a column of the table.
+                        names.push("section_path".to_string());
+                        names
+                    }),
                     "links" => owned(&LINK_COLUMNS),
                     "documents" => owned(&DOCUMENT_COLUMNS),
                     _ => {
@@ -1406,7 +1410,7 @@ impl<'a> SqlEngine<'a> {
         limit: Option<&Expr>,
         offset: Option<&Expr>,
     ) -> Result<Option<QueryOutput>, MqdbError> {
-        let columns = qualified_columns(prefix, BLOCK_COLUMNS);
+        let columns = block_columns(prefix);
         let where_expr = select.selection.as_ref();
         if let Some(we) = where_expr
             && expr_has_subquery(we)

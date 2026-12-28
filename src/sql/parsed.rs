@@ -401,7 +401,11 @@ impl StatementFacts {
         let named = is_query && !v.all_columns && !v.uses_bm25;
         Self {
             needs: if v.all_columns {
-                ColumnNeeds::ALL
+                // `*` leaves the hidden `section_path` out.
+                ColumnNeeds {
+                    section_path: v.needs.section_path,
+                    ..ColumnNeeds::ALL
+                }
             } else {
                 v.needs
             },
@@ -553,6 +557,7 @@ impl FactsVisitor {
             "content_hash" => self.needs.content_hash = true,
             "properties" => self.needs.properties = true,
             "anchor" => self.needs.anchor = true,
+            "section_path" => self.needs.section_path = true,
             "depth" => self.needs.depth = true,
             "lang" => self.needs.lang = true,
             _ => {}
@@ -693,7 +698,11 @@ mod tests {
     #[case("SELECT id FROM (SELECT * FROM blocks) s")]
     #[case("SELECT a.id FROM blocks a JOIN blocks b USING (content)")]
     fn wildcards_and_using_joins_need_every_column(#[case] sql: &str) {
-        assert_eq!(facts(sql).needs, ColumnNeeds::ALL);
+        let all = ColumnNeeds {
+            section_path: false,
+            ..ColumnNeeds::ALL
+        };
+        assert_eq!(facts(sql).needs, all);
     }
 
     #[rstest]

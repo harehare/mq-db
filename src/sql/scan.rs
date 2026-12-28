@@ -19,8 +19,8 @@ use super::plan::ZoneFilter;
 use super::profile;
 use super::pushdown::Pushdown;
 use super::rows::{
-    BLOCK_COLUMNS, BlockRowBuilder, Cell, DOCUMENT_COLUMNS, LINK_COLUMNS, block_anchors,
-    block_links, document_values, row_values,
+    BlockRowBuilder, Cell, DOCUMENT_COLUMNS, LINK_COLUMNS, block_columns, block_links,
+    document_values, row_values,
 };
 use super::table_function::TableFunction;
 use super::value::{Row, Value};
@@ -460,12 +460,7 @@ impl<'a> SqlEngine<'a> {
             }
 
             let (doc, blocks) = (view.doc(), view.blocks()?);
-            let anchors = if builder.needs_anchor() {
-                block_anchors(blocks)
-            } else {
-                Vec::new()
-            };
-            let anchor_at = |i: usize| anchors.get(i).map_or("", String::as_str);
+            let paths = builder.paths(blocks);
             let mut emit = |local_i: u32| {
                 let Some(block) = blocks.get(local_i as usize) else {
                     return ControlFlow::Continue(());
@@ -479,7 +474,8 @@ impl<'a> SqlEngine<'a> {
                     doc.id,
                     block,
                     global_idx + local_i,
-                    anchor_at(local_i as usize),
+                    &paths,
+                    local_i as usize,
                 );
                 *emitted += 1;
                 sink(&row)
@@ -551,7 +547,7 @@ impl<'a> SqlEngine<'a> {
 
         match table_name {
             "blocks" => {
-                let columns = qualified_columns(prefix, BLOCK_COLUMNS);
+                let columns = block_columns(prefix);
                 self.scan_blocks_counted(&columns, hint, zone_filter, count, sink)?;
             }
             "links" => {
