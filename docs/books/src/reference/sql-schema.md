@@ -83,7 +83,7 @@ SELECT url, COUNT(*) AS n FROM links WHERE kind = 'link' GROUP BY url ORDER BY n
 | `post` | integer | Interval-index post-order boundary |
 | `depth` | integer | Heading depth (`1`–`6`); `NULL`/`0` for non-headings |
 | `lang` | text | Code fence language, when `block_type = 'code'` |
-| `properties` | text | Remaining block-type-specific properties as JSON. `markdown` holds the text with its inline markup, only where it differs from `content` |
+| `properties` | text | Remaining block-type-specific properties as JSON. `markdown` holds the text with its inline markup, only where it differs from `content`; for a definition, the whole `[label]: url` line |
 | `content_hash` | text | 64 hex digits of SHA-256 over the block type, a NUL byte and the content. Equal for equal content wherever it appears, so it is a stable key for derived data such as embeddings |
 | `anchor` | text | Location that survives edits elsewhere in the document: a heading is its slug path (`guide/install`, a repeated sibling gets `-2`), any other block is `<section path>::<type>:<n>` (`guide/install::code:1`). Unique within a document |
 | `section_path` | text | JSON array of the headings the block is under, outermost first, a heading counting itself. Left out of `*`; name it to read it |

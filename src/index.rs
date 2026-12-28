@@ -78,6 +78,7 @@ fn continues_paragraph(first: &Node, prev: &Node, cur: &Node) -> bool {
 }
 
 // The block's inline Markdown, without its heading, list or quote marker.
+// A definition is kept whole.
 fn inline_markdown(nodes: &[Node]) -> Option<String> {
     let inner = match nodes {
         [Node::Heading(h)] => &h.values,
@@ -85,6 +86,7 @@ fn inline_markdown(nodes: &[Node]) -> Option<String> {
         [Node::TableCell(c)] => &c.values,
         [Node::Blockquote(b)] => &b.values,
         [Node::Footnote(f)] => &f.values,
+        [Node::Definition(_)] => nodes,
         [first, ..] if is_paragraph_inline(first) => nodes,
         _ => return None,
     };

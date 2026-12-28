@@ -122,10 +122,30 @@ fn list_line(b: &Block, n: usize) -> String {
         None => "",
     };
     let head = format!("{}{} ", "  ".repeat(level), marker);
-    // Later lines stay inside the item.
-    let indent = format!("\n{}", " ".repeat(head.len()));
 
-    format!("{head}{check}{}", markdown(b).replace('\n', &indent))
+    format!(
+        "{head}{check}{}",
+        indent_continuation(markdown(b), head.len())
+    )
+}
+
+/// Indents every nonempty line after the first, keeping it in its container.
+fn indent_continuation(text: &str, width: usize) -> String {
+    let mut out = String::with_capacity(text.len());
+
+    for (i, line) in text.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+
+            if !line.is_empty() {
+                out.push_str(&" ".repeat(width));
+            }
+        }
+
+        out.push_str(line);
+    }
+
+    out
 }
 
 fn table(rows: &[Vec<String>]) -> String {
@@ -194,7 +214,8 @@ fn block_text(b: &Block) -> String {
             let fence = "$".repeat(fence_len(&b.content, '$', 2));
             format!("{fence}\n{}\n{fence}", b.content)
         }
-        BlockType::Definition => {
+        // Blocks indexed before `markdown` was stored.
+        BlockType::Definition if !b.properties.contains_key("markdown") => {
             let url = b
                 .properties
                 .get("url")
@@ -208,7 +229,7 @@ fn block_text(b: &Block) -> String {
                 .get("ident")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            format!("[^{id}]: {}", markdown(b))
+            format!("[^{id}]: {}", indent_continuation(markdown(b), 4))
         }
         _ => markdown(b).to_string(),
     }
@@ -258,6 +279,47 @@ mod tests {
         let id2 = s.add_str(&md).unwrap();
         let content = |id| s.get_document(id).unwrap().blocks[0].content.clone();
         assert_eq!(content(id), content(id2), "{md}");
+    }
+
+    #[test]
+    fn later_footnote_paragraphs_stay_in_the_footnote() {
+        let src = "a[^n]\n\n[^n]: First paragraph.\n\n    **Second paragraph.**\n\n    \
+            ```sh\n    ls\n\n    pwd\n    ```\n\nafter\n";
+        let mut s = DocumentStore::new();
+        let id = s.add_str(src).unwrap();
+        let md = document_to_markdown(s.get_document(id).unwrap());
+        assert_eq!(md, src);
+
+        let id2 = s.add_str(&md).unwrap();
+        let blocks = &s.get_document(id2).unwrap().blocks;
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[1].block_type, BlockType::Footnote);
+        assert!(blocks[1].content.contains("First paragraph."));
+        assert!(blocks[1].content.contains("Second paragraph."));
+    }
+
+    #[test]
+    fn definitions_stay_valid() {
+        let src = "[open][Guide] [b] [c]\n\n[Guide]: <Setup Guide.md> \"The \\\"title\\\"\"\n\n\
+            [b]: <>\n\n[c]: x.md\n";
+        let mut s = DocumentStore::new();
+        let id = s.add_str(src).unwrap();
+        let md = document_to_markdown(s.get_document(id).unwrap());
+        assert_eq!(md, src);
+
+        // The parser yields a reference only where its definition is valid.
+        let id2 = s.add_str(&md).unwrap();
+        let blocks = &s.get_document(id2).unwrap().blocks;
+        let url = blocks[1].properties.get("url").and_then(|v| v.as_str());
+        assert_eq!(url, Some("Setup Guide.md"));
+
+        let e = crate::SqlEngine::new(&s).unwrap();
+        let out = e
+            .execute(&format!(
+                "SELECT text FROM links WHERE document_id = {id2} AND kind = 'ref'"
+            ))
+            .unwrap();
+        assert_eq!(out.rows.len(), 3);
     }
 
     #[test]
