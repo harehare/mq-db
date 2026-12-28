@@ -507,7 +507,7 @@ impl SqlEngine<'_> {
             values: vec![Value::Null; table.columns.len()],
         };
 
-        for doc in self.docs.documents.iter() {
+        for doc in self.docs().documents.iter() {
             if limits::stop() {
                 return;
             }
