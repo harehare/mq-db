@@ -3,7 +3,9 @@
 use super::column::Column;
 use super::compiled::{column_index, eval_const};
 use super::plan::flatten_and_conjuncts;
+use super::rows::typed_value;
 use super::value::Value;
+use crate::storage::ordered_index::Bound;
 use crate::store::CustomTableState;
 use sqlparser::ast::{BinaryOperator, Expr, InTarget, UnaryOperator};
 
@@ -49,6 +51,49 @@ fn fixed_column(conjunct: &Expr, columns: &[Column]) -> Option<(usize, Vec<Value
     }
 }
 
+/// The bounds that `conjunct` puts on a column.
+fn column_bounds(conjunct: &Expr, columns: &[Column]) -> Vec<(usize, Bound)> {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+
+    let bound = |column: &Expr, value: &Expr, allowed| {
+        let column = column_index(column, columns)?;
+        let value = is_literal(value).then(|| eval_const(value))?;
+        matches!(value, Value::Int(_) | Value::Float(_) | Value::Str(_))
+            .then_some((column, Bound { value, allowed }))
+    };
+
+    match conjunct {
+        Expr::BinaryOp { left, op, right } => {
+            // As written, and with the sides swapped.
+            let (ahead, behind): (&[_], &[_]) = match op {
+                BinaryOperator::Lt => (&[Less], &[Greater]),
+                BinaryOperator::LtEq => (&[Less, Equal], &[Greater, Equal]),
+                BinaryOperator::Gt => (&[Greater], &[Less]),
+                BinaryOperator::GtEq => (&[Greater, Equal], &[Less, Equal]),
+                _ => return Vec::new(),
+            };
+
+            bound(left, right, ahead)
+                .or_else(|| bound(right, left, behind))
+                .into_iter()
+                .collect()
+        }
+        Expr::Between {
+            expr,
+            negated: false,
+            low,
+            high,
+        } => [
+            bound(expr, low, &[Greater, Equal]),
+            bound(expr, high, &[Less, Equal]),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// Every way to pick one value for each of `columns`; `None` if one of them is not
 /// `fixed`, or there are more than `most`.
 fn allowed_keys(
@@ -81,12 +126,13 @@ fn allowed_keys(
     Some(keys)
 }
 
-#[derive(Clone, Copy)]
 enum By {
     /// Position in [`CustomTableState::unique`].
     Unique(usize),
     /// Position in [`CustomTableState::indexes`].
     Index(usize),
+    /// A range of this column, with the rows already found.
+    Range(usize, Vec<usize>),
 }
 
 /// A `UNIQUE` key or an index, of whose columns a `WHERE` allows only some values.
@@ -107,14 +153,11 @@ impl KeyLookup {
             return None;
         }
 
-        let fixed: Vec<(usize, Vec<Value>)> = flatten_and_conjuncts(filter?)
-            .into_iter()
+        let conjuncts = flatten_and_conjuncts(filter?);
+        let fixed: Vec<(usize, Vec<Value>)> = conjuncts
+            .iter()
             .filter_map(|c| fixed_column(c, columns))
             .collect();
-
-        if fixed.is_empty() {
-            return None;
-        }
 
         let len = state.rows.len();
         let most = (len / 4).max(1);
@@ -128,7 +171,7 @@ impl KeyLookup {
             return Some(Self { by, keys });
         }
 
-        state
+        let exact = state
             .indexes
             .iter()
             .enumerate()
@@ -142,18 +185,65 @@ impl KeyLookup {
             })
             .min_by_key(|(rows, ..)| *rows)
             .filter(|(rows, ..)| *rows <= len / 2)
-            .map(|(_, by, keys)| Self { by, keys })
+            .map(|(_, by, keys)| Self { by, keys });
+
+        exact.or_else(|| Self::range(state, columns, &conjuncts))
+    }
+
+    /// Rows within the bounds on the first column of a key or an index.
+    fn range(state: &CustomTableState, columns: &[Column], conjuncts: &[&Expr]) -> Option<Self> {
+        let mut bounds: Vec<(usize, Vec<Bound>)> = Vec::new();
+
+        for (column, bound) in conjuncts.iter().flat_map(|c| column_bounds(c, columns)) {
+            match bounds.iter_mut().find(|(c, _)| *c == column) {
+                Some((_, of_column)) => of_column.push(bound),
+                None => bounds.push((column, vec![bound])),
+            }
+        }
+
+        let leading = |column: &usize| {
+            state.unique.iter().any(|g| g.first() == Some(column))
+                || state
+                    .indexes
+                    .iter()
+                    .any(|i| i.columns.first() == Some(column))
+        };
+
+        bounds
+            .into_iter()
+            .filter(|(column, _)| leading(column))
+            .find_map(|(column, bounds)| {
+                let ty = state.types.get(column).copied().unwrap_or_default();
+                let found = state
+                    .rows
+                    .in_range(column, &bounds, state.rows.len() / 2, |row| {
+                        row.get(column)
+                            .map_or(Value::Null, |cell| typed_value(cell, ty))
+                    })?;
+
+                Some(Self {
+                    by: By::Range(column, found),
+                    keys: Vec::new(),
+                })
+            })
     }
 
     /// Positions, in order, of every row that can match.
     pub(super) fn positions(&self, state: &CustomTableState) -> Vec<usize> {
         let mut found: Vec<usize> = Vec::new();
 
-        for key in &self.keys {
-            match self.by {
-                By::Unique(at) => found.extend(state.rows.candidates(&state.unique, at, key)),
-                By::Index(at) => found.extend(state.rows.indexed(&state.indexes, at, key)),
+        match &self.by {
+            By::Unique(at) => {
+                for key in &self.keys {
+                    found.extend(state.rows.candidates(&state.unique, *at, key));
+                }
             }
+            By::Index(at) => {
+                for key in &self.keys {
+                    found.extend(state.rows.indexed(&state.indexes, *at, key));
+                }
+            }
+            By::Range(_, rows) => found.extend(rows),
         }
 
         found.sort_unstable();
@@ -164,6 +254,7 @@ impl KeyLookup {
     /// The columns used, for `EXPLAIN`.
     pub(super) fn describe(&self, state: &CustomTableState) -> String {
         match self.by {
+            By::Range(column, _) => format!("index range scan ({})", state.columns[column]),
             By::Unique(at) => {
                 format!(
                     "unique key lookup ({})",

@@ -117,7 +117,14 @@ impl Value {
         }
     }
 
-    pub(super) fn cmp_val(&self, other: &Value) -> Option<std::cmp::Ordering> {
+    /// The number that `text` compares as with a number.
+    pub(crate) fn number_in(text: &str) -> Option<Value> {
+        canonical_int(text)
+            .map(Value::Int)
+            .or_else(|| canonical_float(text).map(Value::Float))
+    }
+
+    pub(crate) fn cmp_val(&self, other: &Value) -> Option<std::cmp::Ordering> {
         match (self, other) {
             (Value::Int(a), Value::Str(s)) => canonical_int(s).map_or_else(
                 || (*a as f64).partial_cmp(&canonical_float(s)?),
