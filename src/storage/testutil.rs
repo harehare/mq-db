@@ -150,6 +150,7 @@ fn arb_custom_table(name: String) -> impl Strategy<Value = CustomTableEntry> {
                             .map(|(name, columns)| crate::storage::catalog::TableIndex {
                                 name,
                                 columns,
+                                unique: false,
                             })
                             .collect(),
                     }

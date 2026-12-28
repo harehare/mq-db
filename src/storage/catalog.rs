@@ -39,7 +39,7 @@
 //!
 //! Sections follow in this order. A reader treats a section whose bytes are
 //! missing as empty, so a file written before a section existed still opens;
-//! that is why new sections may only be appended. The last six are written
+//! that is why new sections may only be appended. The last seven are written
 //! only when they have content, so other stores stay byte-identical.
 //!
 //! ```text
@@ -61,6 +61,8 @@
 //! table indexes:  count u32 | count x (table name: len u16 | utf-8,
 //!                     count u16 | count x (name: len u16 | utf-8, columns))
 //! next document:  id u32                  (absent = one after the largest id)
+//! unique indexes: count u32 | count x (table name: len u16 | utf-8,
+//!                     count u16 | count x index name: len u16 | utf-8)
 //! ```
 //!
 //! A page link of 0 means "none": page 0 is the file header, so no chain starts there.
@@ -118,6 +120,8 @@ pub struct TableIndex {
     pub name: String,
     /// By position, at least one.
     pub columns: Vec<usize>,
+    /// Whether it added one of the table's [`CustomTableEntry::unique`] groups.
+    pub unique: bool,
 }
 
 /// How the cells of a custom table column are read.
@@ -382,7 +386,14 @@ fn serialize_tail(out: &mut Vec<u8>, catalog: &CatalogRef) {
         .collect();
     let implied = entries.iter().map(|e| e.document_id.next()).max();
     let has_next = next_document_id > implied.unwrap_or_default();
-    let has_indexes = !indexed.is_empty() || has_next;
+    let unique_indexed: Vec<&CustomTableEntry> = indexed
+        .iter()
+        .copied()
+        .filter(|t| t.indexes.iter().any(|i| i.unique))
+        .collect();
+    // The section after it can only be found if it is there.
+    let writes_next = has_next || !unique_indexed.is_empty();
+    let has_indexes = !indexed.is_empty() || writes_next;
     let has_defaults = !defaulted.is_empty() || has_indexes;
     let has_types = !typed.is_empty() || has_defaults;
     let has_constraints = !constrained.is_empty() || has_types;
@@ -459,8 +470,27 @@ fn serialize_tail(out: &mut Vec<u8>, catalog: &CatalogRef) {
         }
     }
 
-    if has_next {
+    if writes_next {
         out.put_u32(next_document_id.get());
+    }
+
+    if !unique_indexed.is_empty() {
+        out.put_len_u32(unique_indexed.len(), "table with unique indexes count");
+
+        for ct in unique_indexed {
+            out.put_str_u16(&ct.name, "table name length");
+            let names: Vec<&str> = ct
+                .indexes
+                .iter()
+                .filter(|i| i.unique)
+                .map(|i| i.name.as_str())
+                .collect();
+            out.put_len_u16(names.len(), "unique index count");
+
+            for name in names {
+                out.put_str_u16(name, "index name length");
+            }
+        }
     }
 }
 
@@ -956,7 +986,11 @@ pub fn read_catalog_segments(
                     return Err(invalid_data("an index has no columns"));
                 }
 
-                table.indexes.push(TableIndex { name, columns });
+                table.indexes.push(TableIndex {
+                    name,
+                    columns,
+                    unique: false,
+                });
             }
         }
     }
@@ -966,6 +1000,28 @@ pub fn read_catalog_segments(
     } else {
         0
     });
+
+    if decoder.remaining() >= 4 {
+        let count = decoder.read_u32()?;
+
+        for _ in 0..count {
+            let name = decoder.read_str_u16()?;
+            let table = custom_tables
+                .iter_mut()
+                .find(|t| t.name == name)
+                .ok_or_else(|| invalid_data("unique indexes name an unknown table"))?;
+
+            for _ in 0..decoder.read_u16()? {
+                let name = decoder.read_str_u16()?;
+                let index = table
+                    .indexes
+                    .iter_mut()
+                    .find(|i| i.name == name)
+                    .ok_or_else(|| invalid_data("an unknown index is unique"))?;
+                index.unique = true;
+            }
+        }
+    }
 
     Ok((
         CatalogData {

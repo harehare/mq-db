@@ -117,8 +117,9 @@ impl Rows {
         })
     }
 
-    /// To be called when the table gets or loses an index.
+    /// To be called when the table gets or loses an index or a key.
     pub fn forget_indexes(&mut self) {
+        self.keys = OnceLock::new();
         self.indexes = OnceLock::new();
     }
 
@@ -309,6 +310,7 @@ mod tests {
     #[test]
     fn an_index_follows_changes_to_repeated_keys() {
         let indexes = [TableIndex {
+            unique: false,
             name: "i".into(),
             columns: vec![0],
         }];

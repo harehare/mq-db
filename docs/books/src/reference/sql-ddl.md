@@ -74,9 +74,9 @@ CREATE INDEX tasks_state ON tasks (state)
 
 The first column of an index, or of a `UNIQUE` key, also serves `<`, `<=`, `>`, `>=` and `BETWEEN` against constants. The order it needs is kept in memory, built on the second such lookup after a change, so a table that is written between every read is scanned as before.
 
-`SELECT`, `UPDATE` and `DELETE` then find the rows for `state = 'open'` or `state IN ('open', 'late')` without reading the whole table. An index on several columns is used when `WHERE` sets all of them. It does not help with `<`, `BETWEEN`, `LIKE` or `ORDER BY`, and is left aside when more than half of the rows match. `EXPLAIN` shows whether it is used, as `index lookup tasks_state (state)`.
+`SELECT`, `UPDATE` and `DELETE` then find the rows for `state = 'open'` or `state IN ('open', 'late')` without reading the whole table. An index on several columns is used when `WHERE` sets all of them. It does not help with `LIKE` or `ORDER BY`, and is left aside when more than half of the rows match. `EXPLAIN` shows whether it is used, as `index lookup tasks_state (state)`.
 
-Without a name it is called `<table>_<columns>_idx`; vector indexes share the names. `CREATE UNIQUE INDEX` is not supported: declare `UNIQUE` in `CREATE TABLE`, which is an index as well. Only the definition is stored. The index is built in memory the first time it is needed after a start, takes 16 bytes or more per row, and is kept up to date by every change. Writing to a store with an earlier version drops it.
+Without a name it is called `<table>_<columns>_idx`; vector indexes share the names. `CREATE UNIQUE INDEX` also refuses rows that repeat the values, as `UNIQUE` in `CREATE TABLE` does, and fails if the table already has such rows; `DROP INDEX` lifts it. `ON CONFLICT` and `INSERT OR REPLACE` treat it like any other `UNIQUE` key. After an earlier version of mq-db has written to the file, the values still have to be unique but `DROP INDEX` no longer lifts that. Only the definition is stored. The index is built in memory the first time it is needed after a start, takes 16 bytes or more per row, and is kept up to date by every change. Writing to a store with a version that predates indexes drops it.
 
 ## Conflicts and `RETURNING`
 
