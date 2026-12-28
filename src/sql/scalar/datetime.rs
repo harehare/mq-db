@@ -7,6 +7,7 @@ use crate::sql::datetime::{
 };
 use crate::sql::value::Value;
 use sqlparser::ast::DateTimeField;
+use std::time::SystemTime;
 
 pub(super) fn now(_: &[Value]) -> Value {
     Value::str(current_datetime_utc(true, true))
@@ -115,9 +116,14 @@ pub(super) fn unixepoch(args: &[Value]) -> Value {
 }
 
 pub(super) fn julianday(args: &[Value]) -> Value {
+    julianday_at(args, SystemTime::now)
+}
+
+/// `julianday` with `clock` for the current time.
+fn julianday_at(args: &[Value], clock: impl FnOnce() -> SystemTime) -> Value {
     match args {
-        [] => eval_julianday("now"),
-        [Value::Str(s)] => eval_julianday(s),
+        [] => eval_julianday("now", clock),
+        [Value::Str(s)] => eval_julianday(s, clock),
         _ => Value::Null,
     }
 }
@@ -202,4 +208,24 @@ pub(super) fn date_part(args: &[Value]) -> Value {
         _ => return Value::Null,
     };
     extract_value(&field, date)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[rstest::rstest]
+    #[case::no_argument(&[])]
+    #[case::now(&[Value::str("now")])]
+    #[case::upper_case_now(&[Value::str("NOW")])]
+    fn current_julian_day_keeps_the_fraction_of_a_second(#[case] args: &[Value]) {
+        let noon = UNIX_EPOCH + Duration::from_secs(946_728_000);
+
+        let now = julianday_at(args, || noon + Duration::from_millis(750));
+        let earlier = julianday(&[Value::str("2000-01-01T12:00:00.500Z")]);
+
+        let elapsed = (now.as_f64().unwrap() - earlier.as_f64().unwrap()) * 86_400.0;
+        assert!((elapsed - 0.25).abs() < 1e-3, "{elapsed}");
+    }
 }

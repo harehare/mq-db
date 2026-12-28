@@ -3,6 +3,7 @@
 use super::value::Value;
 use sqlparser::ast::DateTimeField;
 use sqlparser::ast::{Expr, Interval, Value as SqlValue};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A unit of the date functions, `INTERVAL` and `generate_series`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,8 +41,8 @@ impl DateUnit {
 
 /// Current UTC time for `now()`, `current_date` etc.
 pub(super) fn current_datetime_utc(with_date: bool, with_time: bool) -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let days = (secs / 86400) as i64;
@@ -351,21 +352,32 @@ pub(super) fn eval_unixepoch(s: &str) -> Value {
     parse_or_now(s).map_or(Value::Null, |(days, secs)| Value::Int(days * 86_400 + secs))
 }
 
-/// Days since noon UTC on 24 November 4714 BC, as SQLite counts them.
-pub(super) fn eval_julianday(s: &str) -> Value {
-    /// Seconds from then to 1970.
-    const TO_UNIX_EPOCH: i64 = 210_866_760_000;
+/// Days since noon UTC on 24 November 4714 BC, as SQLite counts them. `clock`
+/// is read once, and only for `'now'`.
+pub(super) fn eval_julianday(s: &str, clock: impl FnOnce() -> SystemTime) -> Value {
+    if s.eq_ignore_ascii_case("now") {
+        let now = clock().duration_since(UNIX_EPOCH).unwrap_or_default();
+
+        return julian_day(now.as_secs() as i64, f64::from(now.subsec_nanos()) / 1e9);
+    }
 
     let time = time_text(s);
-    let (Some((days, secs)), Some(offset)) = (parse_or_now(s), offset_secs(time)) else {
+    let (Some((days, secs)), Some(offset)) = (parse_datetime(s), offset_secs(time)) else {
         return Value::Null;
     };
-    let fraction: f64 = format!("0.{}", fraction_digits(time))
+    let fraction = format!("0.{}", fraction_digits(time))
         .parse()
         .unwrap_or(0.0);
-    let whole = days * 86_400 + secs - offset + TO_UNIX_EPOCH;
 
-    Value::Float((whole as f64 + fraction) / 86_400.0)
+    julian_day(days * 86_400 + secs - offset, fraction)
+}
+
+/// The Julian day `secs` and `fraction` of a second after 1970-01-01.
+fn julian_day(secs: i64, fraction: f64) -> Value {
+    /// Seconds from the first Julian day to 1970.
+    const TO_UNIX_EPOCH: i64 = 210_866_760_000;
+
+    Value::Float(((secs + TO_UNIX_EPOCH) as f64 + fraction) / 86_400.0)
 }
 
 /// The amount of an `INTERVAL`. Months are kept apart: their length varies.
