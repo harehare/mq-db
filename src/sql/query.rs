@@ -122,16 +122,34 @@ fn single_use_ctes(query: &Query, views: &FxHashMap<String, String>) -> Vec<Stri
         .collect()
 }
 
-/// Feeds `row` through each join in turn, ending at `emit`.
+/// One join of a streamed chain.
+struct Stage<'e> {
+    probe: HashProbe<'e>,
+    /// Rows it has made.
+    produced: usize,
+}
+
+/// Feeds `row` through each join in turn, ending at `emit`. If `limited`, stops
+/// once a join has made more rows than allowed, which its `produced` then tells.
 fn probe_chain(
-    probes: &mut [HashProbe],
+    stages: &mut [Stage],
     row: &Row,
+    limited: bool,
     emit: &mut dyn FnMut(&Row) -> ControlFlow<()>,
 ) -> ControlFlow<()> {
-    match probes.split_first_mut() {
-        Some((first, rest)) => first.probe(row, &mut |joined| probe_chain(rest, joined, emit)),
-        None => emit(row),
-    }
+    let Some((Stage { probe, produced }, rest)) = stages.split_first_mut() else {
+        return emit(row);
+    };
+
+    probe.probe(row, &mut |joined| {
+        *produced += 1;
+
+        if limited && limits::check_rows(*produced).is_err() {
+            return ControlFlow::Break(());
+        }
+
+        probe_chain(rest, joined, limited, emit)
+    })
 }
 
 /// How often each table name is referenced anywhere in `query`.
@@ -1688,7 +1706,7 @@ impl<'a> SqlEngine<'a> {
             Some(t) => t.filter.as_ref(),
             None => select.selection.as_ref().filter(|_| joins.is_empty()),
         };
-        let mut probes = Vec::with_capacity(joins.len());
+        let mut stages = Vec::with_capacity(joins.len());
 
         for (i, (relation, on, outer)) in joins.iter().enumerate() {
             // A CTE's rows can only be taken once, so leave them to the fallback.
@@ -1732,7 +1750,7 @@ impl<'a> SqlEngine<'a> {
             let probe = HashProbe::new(&columns, right, &right_cols, &keys, on, *outer);
             columns = Arc::clone(probe.columns());
             validate_expr_columns(on, &columns)?;
-            probes.push(probe);
+            stages.push(Stage { probe, produced: 0 });
         }
 
         let filter = match &select.selection {
@@ -1740,7 +1758,7 @@ impl<'a> SqlEngine<'a> {
             None => None,
         };
         let predicate = filter.as_ref().map(|e| CompiledExpr::new(e, &columns));
-        let joined = !probes.is_empty();
+        let joined = !stages.is_empty();
         let validate = || {
             select
                 .selection
@@ -1790,7 +1808,6 @@ impl<'a> SqlEngine<'a> {
         let mut joined_any = false;
         let mut invalid = None;
         let mut capped = Ok(());
-        // Joined rows count against the limit, held or not.
         let (mut produced, mut matched) = (0usize, 0u64);
         let filter_timer = profile::Timer::start();
         let mut emit = |row: &Row| {
@@ -1804,17 +1821,6 @@ impl<'a> SqlEngine<'a> {
             }
 
             produced += 1;
-
-            if joined {
-                // A `LIMIT` alone holds only what it returns.
-                if grouped || best_only || keep.is_none() {
-                    capped = limits::check_rows(produced);
-                }
-            }
-
-            if capped.is_err() {
-                return ControlFlow::Break(());
-            }
 
             if predicate.as_ref().is_some_and(|p| !p.is_truthy(row)) {
                 return ControlFlow::Continue(());
@@ -1856,15 +1862,17 @@ impl<'a> SqlEngine<'a> {
 
             ControlFlow::Continue(())
         };
+        let reads_all = grouped || best_only || keep.is_none();
+        // Joined rows count against the limit, held or not. A `LIMIT` alone holds
+        // only what it returns.
         let mut drive = |row: &Row| {
             if limits::stop() {
                 return ControlFlow::Break(());
             }
 
-            probe_chain(&mut probes, row, &mut emit)
+            probe_chain(&mut stages, row, reads_all, &mut emit)
         };
         // Reading every row anyway, so read only those the pushed filter keeps.
-        let reads_all = grouped || best_only || keep.is_none();
         match base.and_then(|t| Some((t, t.filter.as_ref()?))) {
             Some((table, filter)) if reads_all => {
                 let _ = self
@@ -1878,6 +1886,12 @@ impl<'a> SqlEngine<'a> {
         }
         if let Some(e) = invalid {
             return Err(e);
+        }
+
+        if reads_all {
+            for stage in &stages {
+                limits::check_rows(stage.produced)?;
+            }
         }
 
         capped?;

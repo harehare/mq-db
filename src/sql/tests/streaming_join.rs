@@ -58,3 +58,38 @@ fn a_streamed_join_keeps_to_the_row_limit(#[case] sql: &str) {
 
     assert!(error.contains("intermediate rows"), "{error}");
 }
+
+#[rstest::rstest]
+#[case::count("SELECT count(*) FROM a JOIN b ON a.k = b.k JOIN c ON b.k = c.k")]
+#[case::all("SELECT a.k FROM a JOIN b ON a.k = b.k JOIN c ON b.k = c.k")]
+#[case::best("SELECT a.k FROM a JOIN b ON a.k = b.k JOIN c ON b.k = c.k ORDER BY a.k LIMIT 1")]
+#[case::limit("SELECT a.k FROM a JOIN b ON a.k = b.k JOIN c ON b.k = c.k LIMIT 1")]
+fn an_earlier_join_keeps_to_the_row_limit(#[case] sql: &str) {
+    let store = DocumentStore::new();
+    let setup = SqlEngine::new(&store).unwrap();
+
+    for sql in [
+        "CREATE TABLE a (k INT)",
+        "CREATE TABLE b (k INT)",
+        "CREATE TABLE c (k INT)",
+        "INSERT INTO a SELECT 1 FROM generate_series(1, 10)",
+        "INSERT INTO b SELECT 1 FROM generate_series(1, 10)",
+        "INSERT INTO c VALUES (2)",
+    ] {
+        setup.execute(sql).unwrap();
+    }
+
+    let run = |max| {
+        SqlEngine::new(&store)
+            .unwrap()
+            .with_limits(QueryLimits {
+                max_intermediate_rows: Some(max),
+                ..Default::default()
+            })
+            .execute(sql)
+    };
+
+    let error = run(50).unwrap_err().to_string();
+    assert!(error.contains("intermediate rows"), "{error}");
+    assert!(run(100).is_ok());
+}
