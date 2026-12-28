@@ -164,7 +164,7 @@ Integer `+`, `-`, `*` and `/` give a float when the result does not fit in an in
 | `make_date(year, month, day)` | A date; `NULL` if there is no such day |
 | `from_unixtime(n)` / `to_timestamp(n)` | The UTC date and time `n` seconds after 1970-01-01 |
 | `unixepoch()` / `unixepoch(s)` | Seconds since 1970-01-01; the string is read as UTC, ignoring any offset |
-| `julianday()` / `julianday(s)` | The Julian day number, with the time of day as its fraction |
+| `julianday()` / `julianday(s)` | The Julian day number, with the time of day as its fraction. Unlike `unixepoch`, it counts fractions of a second and converts an offset such as `+09:00` to UTC |
 
 ### `INTERVAL`
 

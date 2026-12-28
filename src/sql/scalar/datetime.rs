@@ -2,8 +2,8 @@
 
 use crate::sql::datetime::{
     DateUnit, current_datetime_utc, eval_date, eval_date_add, eval_date_diff, eval_date_trunc,
-    eval_datetime, eval_dayname, eval_from_unixtime, eval_last_day, eval_make_date, eval_monthname,
-    eval_strftime, eval_to_char, eval_unixepoch, extract_value,
+    eval_datetime, eval_dayname, eval_from_unixtime, eval_julianday, eval_last_day, eval_make_date,
+    eval_monthname, eval_strftime, eval_to_char, eval_unixepoch, extract_value,
 };
 use crate::sql::value::Value;
 use sqlparser::ast::DateTimeField;
@@ -114,13 +114,10 @@ pub(super) fn unixepoch(args: &[Value]) -> Value {
     }
 }
 
-/// Days since noon UTC on 24 November 4714 BC, as SQLite counts them.
 pub(super) fn julianday(args: &[Value]) -> Value {
-    /// The Julian day at the start of 1970.
-    const UNIX_EPOCH: f64 = 2_440_587.5;
-
-    match unixepoch(args) {
-        Value::Int(seconds) => Value::Float(seconds as f64 / 86_400.0 + UNIX_EPOCH),
+    match args {
+        [] => eval_julianday("now"),
+        [Value::Str(s)] => eval_julianday(s),
         _ => Value::Null,
     }
 }
