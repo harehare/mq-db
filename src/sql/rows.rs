@@ -432,14 +432,15 @@ pub(super) fn document_value(doc: &Document, at: usize) -> Value {
 pub(super) fn cell_text(value: &Value) -> Cell {
     match value {
         Value::Null => None,
-        other => Some(other.display()),
+        Value::Str(s) => Some(Arc::clone(s)),
+        other => Some(other.display().into()),
     }
 }
 
 /// Whether a `NOT NULL` column rejects `cell`: NULL, or the empty / `NULL` text older files used for it.
 pub(super) fn cell_is_missing(cell: Option<&Cell>) -> bool {
     match cell {
-        Some(Some(text)) => text.is_empty() || text == "NULL",
+        Some(Some(text)) => text.is_empty() || &**text == "NULL",
         _ => true,
     }
 }
@@ -458,7 +459,7 @@ pub(super) fn typed_value(cell: &Cell, ty: ColumnType) -> Value {
         ColumnType::Real => canonical_float(text).map(Value::Float),
     };
 
-    number.unwrap_or_else(|| Value::str(text.as_str()))
+    number.unwrap_or_else(|| Value::Str(Arc::clone(text)))
 }
 
 /// The values of a stored row of a table with these column types.
@@ -489,7 +490,7 @@ pub(super) fn typed_cell(value: &Value, ty: ColumnType) -> Cell {
 
     Some(match ty {
         ColumnType::Text => text,
-        ColumnType::Integer | ColumnType::Real => normalize_number(&text).unwrap_or(text),
+        ColumnType::Integer | ColumnType::Real => normalize_number(&text).map_or(text, Arc::from),
     })
 }
 

@@ -232,7 +232,7 @@ mod tests {
     use super::*;
 
     fn row(i: usize) -> Vec<Cell> {
-        vec![Some(i.to_string())]
+        vec![Some(i.to_string().into())]
     }
 
     #[rstest::rstest]
@@ -264,8 +264,8 @@ mod tests {
         let groups = [vec![0], vec![1, 0]];
         let cells = |i: usize| {
             vec![
-                Some(i.to_string()),
-                (!i.is_multiple_of(7)).then(|| (i % 5).to_string()),
+                Some(i.to_string().into()),
+                (!i.is_multiple_of(7)).then(|| (i % 5).to_string().into()),
             ]
         };
         let old: Rows = (0..3000).map(cells).collect();
@@ -314,7 +314,7 @@ mod tests {
             name: "i".into(),
             columns: vec![0],
         }];
-        let cells = |key: usize| vec![(key != 9).then(|| key.to_string())];
+        let cells = |key: usize| vec![(key != 9).then(|| key.to_string().into())];
         let find = |rows: &Rows, key: usize| -> Vec<usize> {
             let value = [Value::str(key.to_string())];
             let found: Vec<_> = rows.indexed(&indexes, 0, &value).collect();

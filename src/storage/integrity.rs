@@ -496,7 +496,7 @@ mod tests {
         let db = dir.path().join("s.mq-db");
         let mut storage = Storage::create(&db).unwrap();
         let (first, _) = storage
-            .write_table_rows(&[vec![Some("a".to_string())]])
+            .write_table_rows(&[vec![Some("a".into())]])
             .unwrap()
             .unwrap();
         let table = |name: &str| CustomTableEntry {
@@ -564,7 +564,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut storage = Storage::create(&dir.path().join("s.mq-db")).unwrap();
         let (segment, _) = storage
-            .write_table_rows(&[vec![Some("a".to_string())]])
+            .write_table_rows(&[vec![Some("a".into())]])
             .unwrap()
             .unwrap();
         let entry = [segment.get().to_le_bytes(), 1u32.to_le_bytes()].concat();

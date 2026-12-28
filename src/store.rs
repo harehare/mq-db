@@ -356,7 +356,7 @@ impl DocumentStore {
             columns,
             rows: rows
                 .into_iter()
-                .map(|r| r.into_iter().map(Some).collect::<Vec<_>>())
+                .map(|r| r.into_iter().map(|c| Some(c.into())).collect::<Vec<_>>())
                 .collect(),
             first_row_page: None,
             last_row_page: None,
