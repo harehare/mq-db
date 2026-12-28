@@ -14,29 +14,29 @@ mq-markdown = "0.12.0"
 mq-lang = "0.12.0"
 thiserror = "2.0"
 sqlparser = { version = "0.64", features = ["visitor"] }
-clap = { version = "4", features = ["derive", "env"] }
-anyhow = "1"
+clap = { version = "4", features = ["derive", "env"], optional = true }
+anyhow = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-ratatui = "0.30"
-crossterm = "0.29"
-axum = "0.8"
-futures-util = { version = "0.3", default-features = false }
-axum-server = { version = "0.9", features = ["tls-rustls"] }
-rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws-lc-rs"] }
-rustls-pki-types = { version = "1", features = ["std"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync"] }
+ratatui = { version = "0.30", optional = true }
+crossterm = { version = "0.29", optional = true }
+axum = { version = "0.8", optional = true }
+futures-util = { version = "0.3", default-features = false, optional = true }
+axum-server = { version = "0.9", features = ["tls-rustls"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws-lc-rs"], optional = true }
+rustls-pki-types = { version = "1", features = ["std"], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync"], optional = true }
 mimalloc = {version = "0.1.48", optional = true}
 rustc-hash = "2"
 sha2 = "0.11"
 getrandom = "0.4"
-base64 = "0.23"
+base64 = { version = "0.23", optional = true }
 regex = "1.13.1"
 fs2 = "0.4"
 saphyr = "0.4.1"
 saphyr-parser = "0.4.1"
 ureq = { version = "3", features = ["json"], optional = true }
-humantime = "2"
+humantime = { version = "2", optional = true }
 notify = { version = "9", default-features = false, features = ["macos_fsevent"], optional = true }
 md5 = { package = "md-5", version = "0.11" }
 
@@ -61,6 +61,44 @@ harness = false
 [[bin]]
 name = "mq-db"
 path = "src/main.rs"
+required-features = ["cli"]
+
+# These run the binary.
+[[test]]
+name = "allow_root_cli"
+required-features = ["cli"]
+
+[[test]]
+name = "backup_cli"
+required-features = ["cli"]
+
+[[test]]
+name = "book_examples"
+required-features = ["cli"]
+
+[[test]]
+name = "branch"
+required-features = ["cli"]
+
+[[test]]
+name = "export_cli"
+required-features = ["cli"]
+
+[[test]]
+name = "lazy_cli"
+required-features = ["cli"]
+
+[[test]]
+name = "migrate_cli"
+required-features = ["cli"]
+
+[[test]]
+name = "serve_lifecycle"
+required-features = ["cli"]
+
+[[test]]
+name = "write_back_recovery"
+required-features = ["cli"]
 
 [profile.release]
 codegen-units = 1
@@ -70,7 +108,22 @@ strip = true
 
 
 [features]
-default = ["std", "use_mimalloc", "embed", "watch"]
+default = ["std", "use_mimalloc", "embed", "watch", "cli"]
+# What the `mq-db` binary needs; a library user can leave it out.
+cli = [
+    "tui",
+    "dep:anyhow",
+    "dep:axum",
+    "dep:axum-server",
+    "dep:base64",
+    "dep:clap",
+    "dep:futures-util",
+    "dep:humantime",
+    "dep:rustls",
+    "dep:rustls-pki-types",
+    "dep:tokio",
+]
+tui = ["dep:ratatui", "dep:crossterm"]
 use_mimalloc = ["dep:mimalloc"]
 embed = ["dep:ureq"]
 std = []

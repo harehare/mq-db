@@ -43,6 +43,21 @@ store.load_all_indexes()?;
 let store = DocumentStore::load_catalog_only("store.mq-db")?;
 ```
 
+## Features
+
+The default features build the `mq-db` program too. A library needs none of them:
+
+```toml
+mq-db = { version = "0.5", default-features = false }
+```
+
+| Feature | Adds |
+|---|---|
+| `cli` | The `mq-db` binary, with its HTTP server; includes `tui` |
+| `tui` | The `tui` module |
+| `embed` | The `embed` module, to compute embeddings |
+| `watch` | The `watch` module |
+
 ## Prepared statements
 
 Parse once and run many times. Parameters are typed values, never SQL text, so they need no escaping.

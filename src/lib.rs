@@ -54,6 +54,7 @@ pub mod sql;
 mod stats;
 pub mod storage;
 pub mod store;
+#[cfg(feature = "tui")]
 pub mod tui;
 mod undo_journal;
 pub mod vector;
