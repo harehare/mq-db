@@ -108,6 +108,15 @@ fn bench(c: &mut Criterion) {
             "SELECT id, count(*) FROM blocks GROUP BY id",
         ),
         (
+            "sql_join_count",
+            "SELECT count(*) FROM blocks b JOIN documents d ON d.id = b.document_id",
+        ),
+        (
+            "sql_join_top",
+            "SELECT d.path, b.content FROM blocks b JOIN documents d ON d.id = b.document_id \
+             ORDER BY b.content LIMIT 10",
+        ),
+        (
             "sql_join_documents",
             "SELECT d.path, count(*) FROM blocks b JOIN documents d ON d.id = b.document_id \
              GROUP BY d.path LIMIT 3",

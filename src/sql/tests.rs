@@ -37,6 +37,7 @@ mod review_findings;
 mod scalar_robustness;
 mod section_path;
 mod select;
+mod streaming_join;
 mod subquery;
 mod subquery_scopes;
 mod syntax;
