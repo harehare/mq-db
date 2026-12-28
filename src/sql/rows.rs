@@ -307,34 +307,38 @@ impl BlockRowBuilder {
             if need { Value::str(f()) } else { Value::Null }
         };
         let values = &mut row.values;
+        // Pushed one by one: an array would be built first and then moved.
         values.clear();
-        values.extend([
-            Value::Int(block_idx as i64),
-            Value::Int(i64::from(doc_id.get())),
-            Value::Str(block_type),
-            if needs.content {
-                Value::Str(Arc::clone(&block.content))
-            } else {
-                Value::Null
-            },
-            Value::Int(block.pre as i64),
-            Value::Int(block.post as i64),
-            if needs.depth {
-                Value::Int(block.heading_depth().unwrap_or(0) as i64)
-            } else {
-                Value::Null
-            },
-            lang,
-            opt(needs.properties, &|| properties_to_json(&block.properties)),
-            opt(needs.content_hash, &|| content_hash(block)),
-            opt(needs.anchor, &|| {
-                paths.anchors.get(local).cloned().unwrap_or_default()
-            }),
+        values.reserve(BLOCK_COLUMNS.len() + 1);
+        values.push(Value::Int(block_idx as i64));
+        values.push(Value::Int(i64::from(doc_id.get())));
+        values.push(Value::Str(block_type));
+        values.push(if needs.content {
+            Value::Str(Arc::clone(&block.content))
+        } else {
+            Value::Null
+        });
+        values.push(Value::Int(block.pre as i64));
+        values.push(Value::Int(block.post as i64));
+        values.push(if needs.depth {
+            Value::Int(block.heading_depth().unwrap_or(0) as i64)
+        } else {
+            Value::Null
+        });
+        values.push(lang);
+        values.push(opt(needs.properties, &|| {
+            properties_to_json(&block.properties)
+        }));
+        values.push(opt(needs.content_hash, &|| content_hash(block)));
+        values.push(opt(needs.anchor, &|| {
+            paths.anchors.get(local).cloned().unwrap_or_default()
+        }));
+        values.push(
             paths
                 .sections
                 .get(local)
                 .map_or(Value::Null, |path| Value::Str(Arc::clone(path))),
-        ]);
+        );
     }
 }
 
