@@ -26,6 +26,7 @@ mod null_semantics;
 mod operators;
 mod path_array_series;
 mod planner;
+mod prepared;
 mod properties;
 mod pruning;
 mod pushdown;

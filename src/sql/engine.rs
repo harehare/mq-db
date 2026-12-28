@@ -10,6 +10,7 @@ use super::output::QueryOutput;
 use super::output::ok_result;
 use super::parsed::{Kind, ParsedStatement, StatementClass};
 use super::plan::expr_str_val;
+use super::value::Value;
 use crate::indexes::{DocumentIndex, TokenizerKind};
 use crate::stats;
 use crate::store::lazy::DocView;
@@ -240,6 +241,27 @@ impl<'a> SqlEngine<'a> {
     /// Execute a SQL statement against the store.
     pub fn execute(&self, sql: &str) -> Result<QueryOutput, MqdbError> {
         self.execute_parsed(&ParsedStatement::parse(sql)?)
+    }
+
+    /// Runs a prepared statement, replacing `$1`, `$2`, ... with `params`. Prepare
+    /// once with [`ParsedStatement::parse`] to skip parsing on every call.
+    ///
+    /// ```
+    /// # use mq_db::{DocumentStore, ParsedStatement, SqlEngine, Value};
+    /// # let store = DocumentStore::new();
+    /// let engine = SqlEngine::new(&store)?;
+    /// let stmt = ParsedStatement::parse("SELECT $1 + 1")?;
+    /// let out = engine.execute_with(&stmt, &[Value::Int(2)])?;
+    /// assert_eq!(out.rows[0][0], Value::Int(3));
+    /// # Ok::<(), mq_db::MqdbError>(())
+    /// ```
+    pub fn execute_with(
+        &self,
+        stmt: &ParsedStatement,
+        params: &[Value],
+    ) -> Result<QueryOutput, MqdbError> {
+        // With nothing to bind, a placeholder left in the statement is still refused.
+        self.execute_parsed(&stmt.bind_values(params)?)
     }
 
     /// [`execute`](Self::execute) for an already parsed statement.

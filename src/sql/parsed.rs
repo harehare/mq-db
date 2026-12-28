@@ -7,6 +7,7 @@ use super::desugar::desugar;
 use super::output::QueryOutput;
 use super::rows::{ColumnNeeds, ReferencedColumns};
 use super::table_function::TableFunction;
+use super::value::Value as Param;
 use super::write_back::statement_writes_markdown;
 use crate::MqdbError;
 use sqlparser::ast::{
@@ -180,7 +181,21 @@ impl ParsedStatement {
 
     /// Replaces each `$1`, `$2`, ... with the matching entry of `params`, as a
     /// typed value in the AST, never as SQL text. The count must match exactly.
-    pub fn bind(mut self, params: &[serde_json::Value]) -> Result<Self, MqdbError> {
+    pub fn bind(self, params: &[serde_json::Value]) -> Result<Self, MqdbError> {
+        let params = params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| json_param(i + 1, p))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.bind_owned(&params)
+    }
+
+    /// [`bind`](Self::bind) on a copy, so one parsed statement runs many times.
+    pub fn bind_values(&self, params: &[Param]) -> Result<Self, MqdbError> {
+        self.clone().bind_owned(params)
+    }
+
+    fn bind_owned(mut self, params: &[Param]) -> Result<Self, MqdbError> {
         let Kind::Sql(stmt, facts) = &mut self.kind else {
             return if params.is_empty() {
                 Ok(self)
@@ -405,9 +420,28 @@ impl StatementFacts {
 }
 
 struct Binder<'a> {
-    params: &'a [serde_json::Value],
+    params: &'a [Param],
     used: Vec<bool>,
     error: Option<String>,
+}
+
+fn json_param(index: usize, param: &serde_json::Value) -> Result<Param, MqdbError> {
+    Ok(match param {
+        serde_json::Value::Null => Param::Null,
+        serde_json::Value::Bool(b) => Param::Bool(*b),
+        // An integer past `i64` keeps the value a literal of its digits would have.
+        serde_json::Value::Number(n) => match (n.as_i64(), n.as_f64()) {
+            (Some(i), _) => Param::Int(i),
+            (None, Some(f)) => Param::Float(f),
+            (None, None) => Param::Null,
+        },
+        serde_json::Value::String(s) => Param::str(s.as_str()),
+        _ => {
+            return Err(MqdbError::SqlParse(format!(
+                "${index} must be a string, number, boolean or null"
+            )));
+        }
+    })
 }
 
 impl Binder<'_> {
@@ -426,13 +460,13 @@ impl Binder<'_> {
         self.used[index - 1] = true;
 
         match param {
-            serde_json::Value::Null => Ok(Value::Null),
-            serde_json::Value::Bool(b) => Ok(Value::Boolean(*b)),
-            serde_json::Value::Number(n) => Ok(Value::Number(n.to_string(), false)),
-            serde_json::Value::String(s) => Ok(Value::SingleQuotedString(s.clone())),
-            _ => Err(format!(
-                "${index} must be a string, number, boolean or null"
-            )),
+            Param::Null => Ok(Value::Null),
+            Param::Bool(b) => Ok(Value::Boolean(*b)),
+            Param::Int(n) => Ok(Value::Number(n.to_string(), false)),
+            // `Debug` keeps the point of `1.0`, so it stays a float.
+            Param::Float(f) if f.is_finite() => Ok(Value::Number(format!("{f:?}"), false)),
+            Param::Float(_) => Err(format!("${index} must be a finite number")),
+            Param::Str(s) => Ok(Value::SingleQuotedString(s.to_string())),
         }
     }
 }
