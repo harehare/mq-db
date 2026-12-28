@@ -347,14 +347,9 @@ impl<'a> SqlEngine<'a> {
         self.store.check_commit_certain()?;
         let _limit_scope = self.limits.map(LimitScope::enter);
         let _file_scope = super::external::MarkdownQueryScope::enter();
-        if let Some(name) = parsed
-            .user_functions
-            .iter()
-            .find(|n| !self.functions.contains_key(*n))
-        {
-            return Err(MqdbError::SqlExec(format!(
-                "unsupported: function {name}()"
-            )));
+
+        for call in &parsed.user_functions {
+            call.check(&self.functions)?;
         }
 
         let _tokenizer_scope = ContextScope::enter(|c| {

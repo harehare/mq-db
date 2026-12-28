@@ -9,7 +9,7 @@ use super::datetime::IntervalSpan;
 use super::expand::is_expansion;
 use super::function::function_name;
 use super::scalar::{arity, scalar_function};
-use super::user_function::Functions;
+use super::user_function::{CalledFunction, Functions};
 use super::window::is_window_only_name;
 use crate::MqdbError;
 use sqlparser::ast::helpers::stmt_create_table::CreateTableBuilder;
@@ -26,9 +26,12 @@ use std::ops::ControlFlow;
 
 /// Fails on any clause, operator or function of `stmt` that execution does not implement.
 ///
-/// Returns the names of the `functions` it calls. A view, default or other schema
+/// Returns the calls it makes to `functions`. A view, default or other schema
 /// may call none, so that opening a database never runs the application's code.
-pub(super) fn check(stmt: &Statement, functions: &Functions) -> Result<Vec<String>, MqdbError> {
+pub(super) fn check(
+    stmt: &Statement,
+    functions: &Functions,
+) -> Result<Vec<CalledFunction>, MqdbError> {
     let may_call = matches!(
         stmt,
         Statement::Query(_)
@@ -51,8 +54,8 @@ pub(super) fn check(stmt: &Statement, functions: &Functions) -> Result<Vec<Strin
 #[derive(Default)]
 struct Checker<'f> {
     functions: Option<&'f Functions>,
-    /// Those of `functions` the statement calls.
-    called: Vec<String>,
+    /// Calls the statement makes to `functions`.
+    called: Vec<CalledFunction>,
     /// `INTERVAL`s met as an operand of `+` or `-`, the only place they work.
     operands: Vec<*const Expr>,
 }
@@ -281,7 +284,10 @@ impl Checker<'_> {
                 user.args
             ),
         )?;
-        self.called.push(name);
+        self.called.push(CalledFunction {
+            name,
+            args: user.args,
+        });
         ControlFlow::Continue(true)
     }
 

@@ -17,6 +17,30 @@ pub(super) struct UserFunction {
     pub(super) body: Body,
 }
 
+/// A call that a statement makes, to check against the engine that runs it.
+#[derive(Debug, Clone)]
+pub(super) struct CalledFunction {
+    pub(super) name: String,
+    pub(super) args: usize,
+}
+
+impl CalledFunction {
+    pub(super) fn check(&self, functions: &Functions) -> Result<(), MqdbError> {
+        let Self { name, args } = self;
+
+        match functions.get(name) {
+            Some(f) if f.args == *args => Ok(()),
+            Some(f) => Err(MqdbError::SqlExec(format!(
+                "unsupported: {name}() called with {args} argument(s), which takes {} argument(s)",
+                f.args
+            ))),
+            None => Err(MqdbError::SqlExec(format!(
+                "unsupported: function {name}()"
+            ))),
+        }
+    }
+}
+
 /// By lowercase name.
 pub(super) type Functions = Arc<FxHashMap<String, UserFunction>>;
 

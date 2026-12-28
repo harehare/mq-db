@@ -71,3 +71,17 @@ fn a_taken_or_odd_name_cannot_be_registered(#[case] name: &str) {
 
     assert!(engine.with_function(name, 0, |_| Value::Null).is_err());
 }
+
+#[test]
+fn a_function_of_another_arity_is_not_called() {
+    let store = store();
+    let prepared = engine(&store).prepare("SELECT shout('a')").unwrap();
+    let other = engine(&store)
+        .with_function("shout", 2, |args| args[1].clone())
+        .unwrap();
+
+    let error = other.execute_parsed(&prepared).unwrap_err().to_string();
+
+    assert!(error.contains("takes 2 argument(s)"), "{error}");
+    assert!(other.execute("SELECT shout('a', 'b')").is_ok());
+}

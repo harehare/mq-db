@@ -7,7 +7,7 @@ use super::desugar::desugar;
 use super::output::QueryOutput;
 use super::rows::{ColumnNeeds, ReferencedColumns};
 use super::table_function::TableFunction;
-use super::user_function::Functions;
+use super::user_function::{CalledFunction, Functions};
 use super::value::Value as Param;
 use super::write_back::statement_writes_markdown;
 use crate::MqdbError;
@@ -27,7 +27,7 @@ use std::sync::Arc;
 pub struct ParsedStatement {
     pub(super) kind: Kind,
     /// Registered functions it calls, which whatever runs it must have.
-    pub(super) user_functions: Vec<String>,
+    pub(super) user_functions: Vec<CalledFunction>,
     /// Rows it must change or return when run in a transaction.
     expected_rows: Option<usize>,
 }
