@@ -1099,6 +1099,12 @@ impl DocumentStore {
                         tables
                     }
                 };
+                if delete.using.is_some() {
+                    return Err(MqdbError::SqlExec(
+                        "DELETE ... USING is not supported for write-back".into(),
+                    ));
+                }
+
                 if tables.len() != 1 {
                     return Err(MqdbError::SqlExec(
                         "write-back DELETE supports exactly one target table".into(),

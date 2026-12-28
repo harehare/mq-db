@@ -46,6 +46,7 @@ mod table_functions;
 mod table_nulls;
 mod text_and_picking_functions;
 mod transaction;
+mod update_from;
 mod unsupported;
 mod upsert;
 mod user_function;

@@ -23,7 +23,16 @@
 | `ATTACH DATABASE 'path' AS alias` | Mount another `.mq-db` store as `alias.<table>` |
 | `DETACH alias` | Unmount a previously attached store |
 
-`UPDATE` and `DELETE` accept an alias and subqueries in `WHERE`, enforce `NOT NULL` and `UNIQUE`, and take effect atomically: a failing statement leaves the table unchanged. They roll back with `ROLLBACK`. `UPDATE ... FROM`, `JOIN`, `ORDER BY` and `LIMIT` are not supported. The same statements on `blocks` are [write-back](write-back.md) and need `--write-back`.
+`UPDATE` and `DELETE` accept an alias and subqueries in `WHERE`, enforce `NOT NULL` and `UNIQUE`, and take effect atomically: a failing statement leaves the table unchanged. They roll back with `ROLLBACK`. `JOIN` on the target, `ORDER BY` and `LIMIT` are not supported. The same statements on `blocks` are [write-back](write-back.md) and need `--write-back`.
+
+`UPDATE ... FROM` and `DELETE ... USING` match the rows of the target against other tables, views or subqueries:
+
+```sql
+UPDATE tasks SET owner = p.name FROM people AS p WHERE p.id = tasks.owner_id
+DELETE FROM tasks USING archived AS a WHERE a.id = tasks.id
+```
+
+A row changes at most once: where several source rows match, the first is used. A `column = column` condition between the two sides is looked up by hash; without one every pair is tried. The source cannot have the name of the target, and the `WHERE` cannot hold a correlated subquery. Neither form writes to Markdown.
 
 ### Column types
 

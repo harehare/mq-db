@@ -345,7 +345,9 @@ impl ParsedStatement {
                         .as_ref()
                         .is_some_and(|q| matches!(*q.body, SetExpr::Values(_)))
             }
-            Statement::Update(_) | Statement::Delete(_) => facts.queries == 0,
+            // Joining other tables may take long.
+            Statement::Update(u) => facts.queries == 0 && u.from.is_none(),
+            Statement::Delete(d) => facts.queries == 0 && d.using.is_none(),
             _ => false,
         };
 

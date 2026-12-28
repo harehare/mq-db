@@ -743,7 +743,6 @@ fn returning_list(items: Option<&[SelectItem]>) -> Check {
 
 fn update(u: &Update) -> Check {
     reject(u.or.is_some(), "UPDATE OR ...")?;
-    reject(u.from.is_some(), "UPDATE ... FROM")?;
     returning_list(u.returning.as_deref())?;
     reject(u.output.is_some(), "OUTPUT")?;
     reject(!u.order_by.is_empty(), "UPDATE ... ORDER BY")?;
@@ -751,7 +750,6 @@ fn update(u: &Update) -> Check {
 }
 
 fn delete(d: &Delete) -> Check {
-    reject(d.using.is_some(), "DELETE ... USING")?;
     returning_list(d.returning.as_deref())?;
     reject(d.output.is_some(), "OUTPUT")?;
     reject(!d.order_by.is_empty(), "DELETE ... ORDER BY")?;
