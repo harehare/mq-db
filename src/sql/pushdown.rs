@@ -124,8 +124,22 @@ fn pushable_columns<'e>(expr: &'e Expr, out: &mut Vec<ColumnRef<'e>>) -> bool {
                 .into_iter()
                 .all(|e| pushable_columns(e, out));
         }
-        Expr::Like { expr, pattern, .. } | Expr::ILike { expr, pattern, .. } => {
-            return pushable_columns(expr, out) && pushable_columns(pattern, out);
+        Expr::Like {
+            expr,
+            pattern,
+            escape_char,
+            ..
+        }
+        | Expr::ILike {
+            expr,
+            pattern,
+            escape_char,
+            ..
+        } => {
+            return [expr, pattern]
+                .into_iter()
+                .chain(escape_char)
+                .all(|e| pushable_columns(e, out));
         }
         Expr::Function(f) => return pushable_function(f, out),
         Expr::Trim {
@@ -797,6 +811,22 @@ mod tests {
             .unwrap();
         let text = format!("{:?}", out.rows);
         assert_eq!(text.contains("b.document_id IN (1)"), narrowed, "{text}");
+    }
+
+    #[rstest]
+    #[case::like("LIKE")]
+    #[case::ilike("ILIKE")]
+    fn escape_from_the_other_table_keeps_the_match(#[case] like: &str) {
+        let mut store = DocumentStore::new();
+        store.add_str("# A\n\n!\n").unwrap();
+        let out = SqlEngine::new(&store)
+            .unwrap()
+            .execute(&format!(
+                "SELECT d.id FROM documents d JOIN blocks b ON b.document_id = d.id \
+                 WHERE d.title {like} 'A' ESCAPE b.content AND b.content = '!' LIMIT 1"
+            ))
+            .unwrap();
+        assert_eq!(out.text_rows(), [["0"]]);
     }
 
     #[test]
