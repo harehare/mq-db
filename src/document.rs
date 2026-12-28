@@ -135,7 +135,7 @@ impl ZoneMaps {
                         maps.max_heading_depth = maps.max_heading_depth.max(d);
                     }
 
-                    maps.heading_contents.insert(block.content.clone());
+                    maps.heading_contents.insert(block.content.to_string());
 
                     if let Some(PropertyValue::String(slug)) = block.properties.get("slug") {
                         maps.heading_slugs.insert(slug.clone());
@@ -143,7 +143,7 @@ impl ZoneMaps {
 
                     // Front-matter `title` takes precedence
                     if block.heading_depth() == Some(1) && maps.title.is_none() {
-                        maps.title = Some(block.content.clone());
+                        maps.title = Some(block.content.to_string());
                     }
                 }
                 BlockType::Code => {

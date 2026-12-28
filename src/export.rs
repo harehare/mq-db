@@ -182,7 +182,7 @@ fn block_text(b: &Block) -> String {
                 .unwrap_or("");
             format!("[^{id}]: {}", b.content)
         }
-        _ => b.content.clone(),
+        _ => b.content.to_string(),
     }
 }
 

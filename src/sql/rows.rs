@@ -313,7 +313,7 @@ impl BlockRowBuilder {
             Value::Int(i64::from(doc_id.get())),
             Value::Str(block_type),
             if needs.content {
-                Value::str(block.content.as_str())
+                Value::Str(Arc::clone(&block.content))
             } else {
                 Value::Null
             },

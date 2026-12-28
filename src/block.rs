@@ -1,4 +1,5 @@
 use rustc_hash::FxHashMap;
+use std::sync::Arc;
 
 /// Unique identifier for a block within a document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -255,7 +256,7 @@ pub struct Block {
     pub document_id: DocumentId,
     pub block_type: BlockType,
     /// Plain-text content rendered from the block (without markup).
-    pub content: String,
+    pub content: Arc<str>,
     /// Source location (line/column, 1-based). `None` for synthetic blocks.
     pub span: Option<Span>,
     /// Left bound of the section interval.

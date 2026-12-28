@@ -94,7 +94,7 @@ fn reindex_replaces_changed_file_keeping_document_id() {
         store.documents()[0]
             .blocks
             .iter()
-            .any(|b| b.content == "A Changed")
+            .any(|b| &*b.content == "A Changed")
     );
 }
 

@@ -16,7 +16,7 @@ fn saved_headings(db: &Path) -> Vec<String> {
         .unwrap()
         .documents()
         .iter()
-        .map(|d| d.blocks[0].content.clone())
+        .map(|d| d.blocks[0].content.to_string())
         .collect()
 }
 
@@ -54,7 +54,7 @@ fn a_write_leaves_added_documents_in_memory_only(
     let (db, mut store) = opened_with_draft(dir.path());
 
     write(&mut store);
-    assert_eq!(store.documents()[1].blocks[0].content, "Draft");
+    assert_eq!(&*store.documents()[1].blocks[0].content, "Draft");
     drop(store);
 
     assert_eq!(saved_headings(&db), saved);

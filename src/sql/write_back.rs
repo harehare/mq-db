@@ -385,7 +385,7 @@ fn plan_edit(
                 .join("\n");
             // `content` is the paragraph without its link/emphasis markup;
             // edit only the changed text so that markup survives.
-            let text = if source == block.content {
+            let text = if *source == *block.content {
                 render_replacement(block, new_content)?
             } else {
                 inline_edit::splice_paragraph(original, span, &block.content, new_content)

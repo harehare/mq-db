@@ -8,7 +8,7 @@ fn storage_round_trip_multi_page_document() {
     let blocks: Vec<Block> = (0..32)
         .map(|id| {
             let mut block = sample_block(BlockType::Paragraph, id + 1);
-            block.content = "x".repeat(PAGE_BODY_SIZE / 2);
+            block.content = "x".repeat(PAGE_BODY_SIZE / 2).into();
             block.pre = id * 2;
             block.post = id * 2 + 1;
             block

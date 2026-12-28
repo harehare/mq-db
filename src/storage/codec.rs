@@ -359,7 +359,7 @@ pub fn decode_block(data: &[u8]) -> Result<(Block, usize), MqdbError> {
         value => return Err(invalid_data(format!("invalid span presence tag: {value}"))),
     };
 
-    let content = decoder.read_str_u32()?;
+    let content = decoder.read_text_u32()?.into();
 
     let prop_count = usize::from(decoder.read_u16()?);
     let mut properties = Properties::new();
@@ -663,7 +663,7 @@ mod prop_tests {
                         id: BlockId::new(id),
                         document_id: DocumentId::new(document_id),
                         block_type,
-                        content,
+                        content: content.into(),
                         span,
                         pre,
                         post,
@@ -749,7 +749,7 @@ mod encodable_tests {
             id: BlockId::new(1),
             document_id: DocumentId::new(1),
             block_type: BlockType::Paragraph,
-            content: String::new(),
+            content: Default::default(),
             span: None,
             pre: 0,
             post: 0,

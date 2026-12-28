@@ -7,7 +7,7 @@ fn headings(store: &DocumentStore) -> Vec<String> {
         .iter()
         .flat_map(|d| &d.blocks)
         .filter(|b| b.block_type == BlockType::Heading)
-        .map(|b| b.content.clone())
+        .map(|b| b.content.to_string())
         .collect()
 }
 
@@ -342,7 +342,7 @@ fn write_back_update_rewrites_heading_and_keeps_rest_of_file() {
         store.documents()[0]
             .blocks
             .iter()
-            .any(|b| b.content == "New Title")
+            .any(|b| &*b.content == "New Title")
     );
 }
 
@@ -381,7 +381,7 @@ fn write_back_delete_removes_matched_block_and_blank_line() {
         !store.documents()[0]
             .blocks
             .iter()
-            .any(|b| b.content == "Remove me")
+            .any(|b| &*b.content == "Remove me")
     );
 }
 
@@ -471,7 +471,7 @@ fn write_back_insert_heading_after_pre_anchor() {
         store.documents()[0]
             .blocks
             .iter()
-            .any(|b| b.content == "Subsection")
+            .any(|b| &*b.content == "Subsection")
     );
 }
 
@@ -753,7 +753,7 @@ fn write_back_update_code_block_with_backticks_uses_longer_fence() {
         .iter()
         .find(|b| b.block_type == crate::block::BlockType::Code)
         .unwrap();
-    assert_eq!(code.content, "```inner```");
+    assert_eq!(&*code.content, "```inner```");
 }
 
 #[test]
@@ -846,7 +846,7 @@ fn contents(store: &DocumentStore, block_type: &str) -> Vec<String> {
         .blocks
         .iter()
         .filter(|b| b.block_type.as_str() == block_type)
-        .map(|b| b.content.clone())
+        .map(|b| b.content.to_string())
         .collect()
 }
 
@@ -960,7 +960,7 @@ fn write_back_insert_list_item_after_an_item() {
         s.documents()[0]
             .blocks
             .iter()
-            .find(|b| b.content == "one")
+            .find(|b| &*b.content == "one")
             .unwrap()
             .pre
     };
@@ -984,7 +984,7 @@ fn write_back_insert_list_item_goes_after_nested_items_and_copies_the_marker() {
         s.documents()[0]
             .blocks
             .iter()
-            .find(|b| b.content == text)
+            .find(|b| &*b.content == text)
             .unwrap()
             .pre
     };
@@ -1019,7 +1019,7 @@ fn write_back_insert_list_item_in_order_and_as_a_new_list() {
         s.documents()[0]
             .blocks
             .iter()
-            .find(|b| b.content == "a")
+            .find(|b| &*b.content == "a")
             .unwrap()
             .pre
     };
@@ -1131,7 +1131,13 @@ fn write_back_update_of_any_single_list_item_or_cell_is_isolated() {
     let blocks: Vec<(u32, String, String)> = baseline.documents()[0]
         .blocks
         .iter()
-        .map(|b| (b.pre, b.block_type.as_str().to_string(), b.content.clone()))
+        .map(|b| {
+            (
+                b.pre,
+                b.block_type.as_str().to_string(),
+                b.content.to_string(),
+            )
+        })
         .collect();
     let targets: Vec<&(u32, String, String)> = blocks
         .iter()
@@ -1156,7 +1162,7 @@ fn write_back_update_of_any_single_list_item_or_cell_is_isolated() {
         let after: Vec<(String, String)> = store.documents()[0]
             .blocks
             .iter()
-            .map(|b| (b.block_type.as_str().to_string(), b.content.clone()))
+            .map(|b| (b.block_type.as_str().to_string(), b.content.to_string()))
             .collect();
         assert_eq!(
             after.len(),
@@ -1195,7 +1201,13 @@ fn write_back_delete_of_any_single_block_removes_only_that_block() {
     let blocks: Vec<(u32, String, String)> = baseline.documents()[0]
         .blocks
         .iter()
-        .map(|b| (b.pre, b.block_type.as_str().to_string(), b.content.clone()))
+        .map(|b| {
+            (
+                b.pre,
+                b.block_type.as_str().to_string(),
+                b.content.to_string(),
+            )
+        })
         .collect();
 
     let mut deleted = 0;
@@ -1228,7 +1240,7 @@ fn write_back_delete_of_any_single_block_removes_only_that_block() {
         let after: Vec<(String, String)> = store.documents()[0]
             .blocks
             .iter()
-            .map(|b| (b.block_type.as_str().to_string(), b.content.clone()))
+            .map(|b| (b.block_type.as_str().to_string(), b.content.to_string()))
             .collect();
         let expected: Vec<(String, String)> = blocks
             .iter()
@@ -1695,7 +1707,7 @@ fn write_back_transaction_without_commit_leaves_store_file_unchanged() {
         reopened.documents()[0]
             .blocks
             .iter()
-            .any(|b| b.content == "Old Title")
+            .any(|b| &*b.content == "Old Title")
     );
 }
 
