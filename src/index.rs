@@ -1,4 +1,4 @@
-use mq_markdown::{Markdown, Node};
+use mq_markdown::{Markdown, Node, Title, Url};
 use rustc_hash::FxHashMap;
 use saphyr::{LoadableYamlNode, ScalarOwned, YamlOwned};
 use saphyr_parser::{Event, Parser};
@@ -77,6 +77,86 @@ fn continues_paragraph(first: &Node, prev: &Node, cur: &Node) -> bool {
     !html(first) && inline(prev) && inline(cur) && c.start.line <= p.end.line + gap
 }
 
+// Whether `s`, which follows an `&`, completes a character reference.
+fn completes_char_ref(s: &str) -> bool {
+    let name = s.strip_prefix('#').unwrap_or(s);
+
+    name.find(|c: char| !c.is_ascii_alphanumeric())
+        .is_some_and(|end| end > 0 && name[end..].starts_with(';'))
+}
+
+// `None` where `s` can be written as it is.
+fn encode_char_refs(s: &str) -> Option<String> {
+    if !s.contains(['\n', '\r', '&']) {
+        return None;
+    }
+
+    let mut out = String::with_capacity(s.len() + 8);
+
+    for (i, c) in s.char_indices() {
+        match c {
+            '\n' => out.push_str("&#10;"),
+            '\r' => out.push_str("&#13;"),
+            '&' if completes_char_ref(&s[i + 1..]) => out.push_str("&amp;"),
+            _ => out.push(c),
+        }
+    }
+
+    (out != s).then_some(out)
+}
+
+// mq-markdown writes URLs and titles decoded: a blank line would end the link or
+// definition, and a literal `&#10;` would read back as a line ending.
+fn encode_link_char_refs(node: &mut Node) {
+    let encode_url = |url: &mut Url| {
+        if let Some(encoded) = encode_char_refs(url.as_str()) {
+            *url = Url::new(encoded);
+        }
+    };
+    let encode_title = |title: &mut Option<Title>| {
+        if let Some(encoded) = title.as_ref().and_then(|t| encode_char_refs(&t.to_value())) {
+            *title = Some(Title::new(encoded));
+        }
+    };
+
+    let children = match node {
+        Node::Definition(d) => {
+            encode_url(&mut d.url);
+            encode_title(&mut d.title);
+            return;
+        }
+        Node::Image(i) => {
+            if let Some(encoded) = encode_char_refs(&i.url) {
+                i.url = encoded;
+            }
+
+            if let Some(encoded) = i.title.as_deref().and_then(encode_char_refs) {
+                i.title = Some(encoded);
+            }
+            return;
+        }
+        Node::Link(l) => {
+            encode_url(&mut l.url);
+            encode_title(&mut l.title);
+            &mut l.values
+        }
+        Node::LinkRef(l) => &mut l.values,
+        Node::Emphasis(e) => &mut e.values,
+        Node::Strong(e) => &mut e.values,
+        Node::Delete(e) => &mut e.values,
+        Node::Heading(h) => &mut h.values,
+        Node::List(l) => &mut l.values,
+        Node::Blockquote(b) => &mut b.values,
+        Node::Footnote(f) => &mut f.values,
+        Node::TableRow(r) => &mut r.values,
+        Node::TableCell(c) => &mut c.values,
+        Node::Fragment(f) => &mut f.values,
+        _ => return,
+    };
+
+    children.iter_mut().for_each(encode_link_char_refs);
+}
+
 // The block's inline Markdown, without its heading, list or quote marker.
 // A definition is kept whole.
 fn inline_markdown(nodes: &[Node]) -> Option<String> {
@@ -90,7 +170,9 @@ fn inline_markdown(nodes: &[Node]) -> Option<String> {
         [first, ..] if is_paragraph_inline(first) => nodes,
         _ => return None,
     };
-    let text = Markdown::new(inner.to_vec()).to_string();
+    let mut inner = inner.to_vec();
+    inner.iter_mut().for_each(encode_link_char_refs);
+    let text = Markdown::new(inner).to_string();
 
     Some(text.trim_end_matches('\n').to_string())
 }

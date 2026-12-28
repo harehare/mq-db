@@ -323,6 +323,41 @@ mod tests {
     }
 
     #[test]
+    fn encoded_line_endings_keep_links_valid() {
+        let src = "[Read][guide]\n\n\
+            # [a](a.md \"b&#10;&#10;c\")\n\n\
+            **[![d](d.png \"e&#10;&#13;f\")](g&#10;h)** [![i](i.png \"j&#10;&#10;k\")][guide]\n\n\
+            > [l](l.md \"m&#10;&#10;n\")\n\n\
+            [guide]: guide.md \"Overview&#10;&#10;Details\"\n";
+        let mut s = DocumentStore::new();
+        let id = s.add_str(src).unwrap();
+        let md = document_to_markdown(s.get_document(id).unwrap());
+        assert_eq!(md, src);
+
+        // The reference still resolves, and its title decodes to the same text.
+        let nodes = md.parse::<mq_markdown::Markdown>().unwrap().nodes;
+        assert!(matches!(&nodes[0], mq_markdown::Node::LinkRef(_)));
+        let Some(mq_markdown::Node::Definition(d)) = nodes.last() else {
+            panic!("no definition in {md}");
+        };
+        assert_eq!(d.url.as_str(), "guide.md");
+        assert_eq!(
+            d.title.as_ref().map(|t| t.to_value()).as_deref(),
+            Some("Overview\n\nDetails")
+        );
+    }
+
+    #[test]
+    fn literal_character_references_stay_literal() {
+        let src = "[a](a.md?x=1&y=2 \"R&D &amp;#10; &amp;copy; & b;\") ![i](i.png \"&amp;#xA;\")\n\n\
+            [g]: g.md?a&amp;lt;b \"&amp;amp;&#10;\"\n";
+        let mut s = DocumentStore::new();
+        let id = s.add_str(src).unwrap();
+        let md = document_to_markdown(s.get_document(id).unwrap());
+        assert_eq!(md, src);
+    }
+
+    #[test]
     fn fences_outgrow_content() {
         let src = "````md\n```rust\nfn x() {}\n```\n````\n\nafter\n";
         let mut s = DocumentStore::new();
