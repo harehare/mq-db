@@ -84,3 +84,29 @@ fn a_stopped_parallel_scan_fails(#[case] limits: QueryLimits, #[case] cancelled:
             .is_err()
     );
 }
+
+#[rstest::rstest]
+#[case::limit("LIMIT 1", 1)]
+#[case::offset("LIMIT 1 OFFSET 1", 2)]
+#[case::zero("LIMIT 0", 0)]
+fn a_scan_stops_at_the_row_that_fills_the_limit(#[case] limit: &str, #[case] calls: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let store = store();
+    let called = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&called);
+    let engine = SqlEngine::new(&store)
+        .unwrap()
+        .with_threads(1)
+        .with_function("early", 1, move |args| {
+            counter.fetch_add(1, Relaxed);
+            crate::Value::Bool(args[0].as_i64().is_some_and(|id| id < 2))
+        })
+        .unwrap();
+
+    engine
+        .execute(&format!("SELECT id FROM blocks WHERE early(id) {limit}"))
+        .unwrap();
+
+    assert_eq!(called.load(Relaxed), calls);
+}

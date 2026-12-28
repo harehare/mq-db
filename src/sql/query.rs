@@ -1493,16 +1493,21 @@ impl<'a> SqlEngine<'a> {
         // scratch row and stop once enough (distinct) rows are out.
         if order_by.is_none() {
             let stop_at = take.map(|t| t.saturating_add(skip));
+            let columns_out = projection_columns(&select.projection, known_columns);
+
+            if take == Some(0) {
+                return Ok(Some(QueryOutput {
+                    columns: columns_out,
+                    rows: Vec::new(),
+                }));
+            }
+
             let distinct = select.distinct.is_some();
             let projector = Projector::new(&select.projection, &columns);
             let mut seen = rustc_hash::FxHashSet::default();
             let mut out = Vec::new();
             let mut passed = 0usize;
             self.scan_blocks_filtered(&columns, hint, zone_filter, filter.as_ref(), &mut |row| {
-                if stop_at.is_some_and(|n| passed >= n) {
-                    return ControlFlow::Break(());
-                }
-
                 if distinct {
                     let cells = projector.project(row);
 
@@ -1520,10 +1525,15 @@ impl<'a> SqlEngine<'a> {
                         out.push(projector.project(row));
                     }
                 }
+
+                if stop_at.is_some_and(|n| passed >= n) {
+                    return ControlFlow::Break(());
+                }
+
                 ControlFlow::Continue(())
             })?;
             return Ok(Some(QueryOutput {
-                columns: projection_columns(&select.projection, known_columns),
+                columns: columns_out,
                 rows: out,
             }));
         }
