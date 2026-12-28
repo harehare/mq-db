@@ -72,3 +72,40 @@ fn a_wildcard_leaves_it_out(#[case] sql: &str) {
 fn it_is_read_through_joins_and_subqueries(#[case] sql: &str) {
     assert_eq!(column(sql), [r#"["Top"]"#]);
 }
+
+#[rstest::rstest]
+#[case::natural("SELECT count(*) FROM blocks a NATURAL JOIN blocks b", "10")]
+#[case::using(
+    "SELECT count(*) FROM blocks a JOIN blocks b USING (document_id, pre, section_path)",
+    "10"
+)]
+#[case::cte(
+    "WITH c AS (SELECT a.id FROM blocks a JOIN blocks b USING (id, section_path)) SELECT count(*) FROM c",
+    "10"
+)]
+#[case::subquery(
+    "SELECT count(*) FROM documents d WHERE EXISTS (SELECT 1 FROM blocks a JOIN blocks b USING (section_path) WHERE a.document_id = d.id)",
+    "2"
+)]
+fn a_join_without_naming_it_elsewhere_keeps_its_rows(#[case] sql: &str, #[case] count: &str) {
+    assert_eq!(column(sql), [count]);
+}
+
+#[rstest::rstest]
+#[case::update(
+    "UPDATE t SET n = 1 FROM blocks a JOIN blocks b USING (section_path, content) WHERE t.id = a.id"
+)]
+#[case::delete(
+    "DELETE FROM t USING blocks a JOIN blocks b USING (section_path, content) WHERE t.id = a.id"
+)]
+fn a_change_reads_the_columns_its_join_uses(#[case] sql: &str) {
+    let store = store();
+    let engine = SqlEngine::new(&store).unwrap();
+    engine.execute("CREATE TABLE t (id INT, n INT)").unwrap();
+    engine.execute("INSERT INTO t VALUES (1, 0)").unwrap();
+
+    engine.execute(sql).unwrap();
+
+    let left = engine.execute("SELECT * FROM t WHERE n = 0").unwrap();
+    assert!(left.rows.is_empty(), "{:?}", left.rows);
+}

@@ -2,6 +2,7 @@
 
 use super::aggregate::{agg_kind, percentile_fraction};
 use super::aggregate_kind::AggKind;
+use super::analysis::ident_value;
 use super::copy::writes_files;
 use super::desugar::desugar;
 use super::output::QueryOutput;
@@ -12,8 +13,8 @@ use super::value::Value as Param;
 use super::write_back::statement_writes_markdown;
 use crate::MqdbError;
 use sqlparser::ast::{
-    Expr, JoinConstraint, JoinOperator, Query, SelectItem, SetExpr, Statement, TableFactor, Value,
-    Visit, VisitMut, Visitor, VisitorMut,
+    Expr, JoinConstraint, JoinOperator, Query, SelectItem, SetExpr, Statement, TableFactor,
+    TableWithJoins, UpdateTableFromKind, Value, Visit, VisitMut, Visitor, VisitorMut,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
@@ -578,7 +579,36 @@ impl FactsVisitor {
         self.columns.insert(name.into());
     }
 
-    // A wildcard, `USING` or `NATURAL` join reads columns no expression names.
+    /// A `USING` or `NATURAL` join reads columns no expression names.
+    fn note_joins(&mut self, from: &[TableWithJoins]) {
+        for join in from.iter().flat_map(|t| &t.joins) {
+            let (JoinOperator::Join(constraint)
+            | JoinOperator::Inner(constraint)
+            | JoinOperator::Left(constraint)
+            | JoinOperator::LeftOuter(constraint)
+            | JoinOperator::Right(constraint)
+            | JoinOperator::RightOuter(constraint)
+            | JoinOperator::FullOuter(constraint)
+            | JoinOperator::CrossJoin(constraint)) = &join.join_operator
+            else {
+                continue;
+            };
+
+            match constraint {
+                JoinConstraint::Using(names) => {
+                    self.all_columns = true;
+
+                    for name in names.iter().filter_map(|n| n.0.last()) {
+                        self.note_column(ident_value(name));
+                    }
+                }
+                JoinConstraint::Natural => self.all_columns = true,
+                _ => {}
+            }
+        }
+    }
+
+    // So does a wildcard.
     fn note_set_expr(&mut self, body: &SetExpr) {
         match body {
             SetExpr::Select(select) => {
@@ -590,22 +620,8 @@ impl FactsVisitor {
                 }) {
                     self.all_columns = true;
                 }
-                let implicit_join = select.from.iter().flat_map(|t| &t.joins).any(|j| {
-                    matches!(
-                        &j.join_operator,
-                        JoinOperator::Join(c)
-                            | JoinOperator::Inner(c)
-                            | JoinOperator::Left(c)
-                            | JoinOperator::LeftOuter(c)
-                            | JoinOperator::Right(c)
-                            | JoinOperator::RightOuter(c)
-                            | JoinOperator::FullOuter(c)
-                            if matches!(c, JoinConstraint::Using(_) | JoinConstraint::Natural)
-                    )
-                });
-                if implicit_join {
-                    self.all_columns = true;
-                }
+
+                self.note_joins(&select.from);
             }
             SetExpr::SetOperation { left, right, .. } => {
                 self.note_set_expr(left);
@@ -618,6 +634,27 @@ impl FactsVisitor {
 
 impl Visitor for FactsVisitor {
     type Break = ();
+
+    fn pre_visit_statement(&mut self, stmt: &Statement) -> ControlFlow<()> {
+        match stmt {
+            Statement::Update(update) => {
+                if let Some(
+                    UpdateTableFromKind::BeforeSet(from) | UpdateTableFromKind::AfterSet(from),
+                ) = &update.from
+                {
+                    self.note_joins(from);
+                }
+            }
+            Statement::Delete(delete) => {
+                if let Some(using) = &delete.using {
+                    self.note_joins(using);
+                }
+            }
+            _ => {}
+        }
+
+        ControlFlow::Continue(())
+    }
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
         self.queries += 1;
