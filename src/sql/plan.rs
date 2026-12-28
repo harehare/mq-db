@@ -4,8 +4,8 @@ use super::analysis::expr_has_subquery;
 use super::analysis::ident_value;
 use super::column::{Column, Columns};
 use super::compiled::column_index;
+use super::context;
 use super::engine::SqlEngine;
-use super::fts::query_tokenizer;
 use super::function::function_name;
 use super::join::combined_columns;
 use super::limits;
@@ -402,7 +402,7 @@ fn match_terms_from_expr(expr: &Expr) -> Option<Vec<String>> {
     }
 
     let query_str = expr_str_val(q)?;
-    let terms = tokenize(&query_str, query_tokenizer());
+    let terms = tokenize(&query_str, context::tokenizer());
     if terms.is_empty() { None } else { Some(terms) }
 }
 

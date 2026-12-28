@@ -4,9 +4,9 @@
 use super::aggregate::is_aggregate_name;
 use super::analysis::expr_has_subquery;
 use super::column::{Column, ColumnRef, Columns};
+use super::context::{self, ContextScope};
 use super::datetime::IntervalSpan;
 use super::datetime::{cast_datetime, eval_date, extract_value};
-use super::fts::{Bm25CorpusScope, QUERY_TABLE_BM25, QUERY_TABLE_TOKENIZERS, TokenizerScope};
 use super::function::{function_arg_exprs, function_name};
 use super::limits;
 use super::limits::join_within_limit;
@@ -1015,15 +1015,13 @@ fn call_scoped(function: ScalarFn, scope: &FuncScope, args: &[Value]) -> Value {
     match scope {
         FuncScope::None => function(args),
         FuncScope::Tokenizer(alias) => {
-            let _scope = QUERY_TABLE_TOKENIZERS
-                .with(|m| m.borrow().get(alias).copied())
-                .map(TokenizerScope::set);
+            let _scope = context::with(|c| c.table_tokenizers.get(alias).copied())
+                .map(|kind| ContextScope::enter(|c| c.tokenizer = kind));
             function(args)
         }
         FuncScope::Bm25(alias) => {
-            let _scope = QUERY_TABLE_BM25
-                .with(|m| m.borrow().get(alias).cloned())
-                .map(|corpus| Bm25CorpusScope::set(Some(corpus)));
+            let _scope = context::with(|c| c.table_bm25.get(alias).cloned())
+                .map(|corpus| ContextScope::enter(|c| c.bm25 = Some(corpus)));
             function(args)
         }
     }

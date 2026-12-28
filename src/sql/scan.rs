@@ -2,10 +2,10 @@
 
 use super::analysis::{ident_value, validate_expr_columns};
 use super::column::{Columns, qualified_columns};
+use super::context::{self, ContextScope};
 use super::engine::SqlEngine;
 use super::expand::{expand_lateral, expansion_columns, is_expansion};
 use super::external::{resolve_file_function, unknown_table_function};
-use super::fts::QUERY_HAS_BM25;
 use super::join::{
     EMPTY_SCHEMA, Keep, combined_columns, cross_join, into_rows, merge_using, natural_keys,
     output_to_rows, predicate_join, using_predicate,
@@ -19,8 +19,8 @@ use super::plan::ZoneFilter;
 use super::profile;
 use super::pushdown::Pushdown;
 use super::rows::{
-    BLOCK_COLUMNS, BlockRowBuilder, Cell, DOCUMENT_COLUMNS, LINK_COLUMNS, QUERY_COLUMNS,
-    QUERY_NEEDS, block_anchors, block_links, document_values, row_values,
+    BLOCK_COLUMNS, BlockRowBuilder, Cell, DOCUMENT_COLUMNS, LINK_COLUMNS, block_anchors,
+    block_links, document_values, row_values,
 };
 use super::table_function::TableFunction;
 use super::value::{Row, Value};
@@ -678,10 +678,8 @@ impl<'a> SqlEngine<'a> {
         }
 
         self.view_stack.borrow_mut().push(name.to_string());
-        let outer_needs = QUERY_NEEDS.with(std::cell::Cell::get);
         // The view body names columns the outer statement does not.
-        let outer_columns = QUERY_COLUMNS.with(|c| c.replace(None));
-        let outer_bm25 = QUERY_HAS_BM25.with(std::cell::Cell::get);
+        let _columns_scope = ContextScope::enter(|c| c.columns = None);
         let result = (|| {
             let stmt = Parser::parse_sql(&GenericDialect {}, sql_text)
                 .map_err(|e| MqdbError::SqlParse(e.to_string()))?
@@ -692,13 +690,12 @@ impl<'a> SqlEngine<'a> {
                 return Err(MqdbError::SqlExec("view query is not a SELECT".into()));
             };
             let facts = StatementFacts::of(&stmt);
-            QUERY_NEEDS.with(|c| c.set(outer_needs.merge(facts.needs)));
-            QUERY_HAS_BM25.with(|c| c.set(outer_bm25 || facts.uses_bm25));
+            let _facts_scope = ContextScope::enter(|c| {
+                c.needs = c.needs.merge(facts.needs);
+                c.has_bm25 |= facts.uses_bm25;
+            });
             self.exec_query(query)
         })();
-        QUERY_NEEDS.with(|c| c.set(outer_needs));
-        QUERY_HAS_BM25.with(|c| c.set(outer_bm25));
-        QUERY_COLUMNS.with(|c| *c.borrow_mut() = outer_columns);
         self.view_stack.borrow_mut().pop();
         result
     }
@@ -720,7 +717,7 @@ pub(super) fn prune_to_referenced(rows: &mut [Row]) {
         return;
     }
 
-    let Some(referenced) = QUERY_COLUMNS.with(|c| c.borrow().clone()) else {
+    let Some(referenced) = context::with(|c| c.columns.clone()) else {
         return;
     };
     let Some(first) = rows.first() else {

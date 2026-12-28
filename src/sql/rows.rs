@@ -1,6 +1,7 @@
 //! Conversion of documents and blocks to rows, plus shared row/AST helpers.
 
 use super::column::Columns;
+use super::context;
 use super::output::json_string;
 use super::value::{Row, Value, canonical_float, canonical_int};
 use crate::block::{Block, BlockType, DocumentId, Properties, PropertyValue};
@@ -81,22 +82,8 @@ impl ColumnNeeds {
     }
 }
 
-thread_local! {
-    /// Defaults to everything so a query run outside `SqlEngine::execute`
-    /// is never given a placeholder.
-    pub(super) static QUERY_NEEDS: std::cell::Cell<ColumnNeeds> =
-        const { std::cell::Cell::new(ColumnNeeds::ALL) };
-}
-
 /// Short lowercase names of every column a `SELECT` statement mentions.
 pub(super) type ReferencedColumns = Arc<rustc_hash::FxHashSet<Box<str>>>;
-
-thread_local! {
-    /// `None` unless the statement is a `SELECT` whose columns are all named,
-    /// so the rows joined may be cut down to them.
-    pub(super) static QUERY_COLUMNS: std::cell::RefCell<Option<ReferencedColumns>> =
-        const { std::cell::RefCell::new(None) };
-}
 
 #[cfg(test)]
 thread_local! {
@@ -201,7 +188,7 @@ impl BlockRowBuilder {
     pub(super) fn new(columns: Columns) -> Self {
         Self {
             columns,
-            needs: QUERY_NEEDS.with(std::cell::Cell::get),
+            needs: context::with(|c| c.needs),
             types: Default::default(),
             last_lang: Arc::from(""),
         }

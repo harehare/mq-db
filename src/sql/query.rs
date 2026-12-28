@@ -14,12 +14,10 @@ use super::cancel::cancelled;
 use super::column::{Column, ColumnRef, Columns, qualified_columns};
 use super::compiled::{CompiledExpr, eval_const, eval_once};
 use super::compiled::{in_values, retain_matching};
+use super::context::{self, ContextScope};
 use super::engine::SqlEngine;
 use super::expand::{expanded_columns, is_expansion};
 use super::external::{csv_columns, table_factor_ident};
-use super::fts::{
-    Bm25CorpusScope, QUERY_HAS_BM25, TableBm25Scope, TableTokenizersScope, TokenizerScope,
-};
 use super::join::{EMPTY_SCHEMA, HashProbe};
 use super::limits;
 use super::output::QueryOutput;
@@ -796,12 +794,15 @@ impl<'a> SqlEngine<'a> {
         }
 
         // FROM's tokenizer is the default; aliases of other tables override it.
-        let _tokenizer_scope = TokenizerScope::set(self.tokenizer_for_from(&select.from));
-        let _table_tokenizers_scope =
-            TableTokenizersScope::set(self.tokenizer_map_for_from(&select.from));
+        let tokenizer = self.tokenizer_for_from(&select.from);
+        let table_tokenizers = Arc::new(self.tokenizer_map_for_from(&select.from));
+        let _tokenizer_scope = ContextScope::enter(|c| {
+            c.tokenizer = tokenizer;
+            c.table_tokenizers = table_tokenizers;
+        });
 
         // Likewise for the `bm25()` corpus, built only if the statement uses it.
-        let (default_bm25, table_bm25) = if QUERY_HAS_BM25.with(std::cell::Cell::get) {
+        let (bm25, table_bm25) = if context::with(|c| c.has_bm25) {
             (
                 Some(self.bm25_corpus_for_from(&select.from)?),
                 self.bm25_corpus_map_for_from(&select.from)?,
@@ -809,8 +810,10 @@ impl<'a> SqlEngine<'a> {
         } else {
             (None, FxHashMap::default())
         };
-        let _bm25_scope = Bm25CorpusScope::set(default_bm25);
-        let _table_bm25_scope = TableBm25Scope::set(table_bm25);
+        let _bm25_scope = ContextScope::enter(|c| {
+            c.bm25 = bm25;
+            c.table_bm25 = std::rc::Rc::new(table_bm25);
+        });
 
         // 1. Materialise FROM, with cost-based index pushdown
         let where_expr = select.selection.as_ref();

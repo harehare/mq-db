@@ -251,7 +251,6 @@ fn column_names(row: &crate::sql::value::Row) -> Vec<&str> {
 }
 
 fn with_referenced(names: Option<&[&str]>, f: impl FnOnce()) {
-    use crate::sql::rows::QUERY_COLUMNS;
     let set = names.map(|n| {
         std::sync::Arc::new(
             n.iter()
@@ -259,9 +258,8 @@ fn with_referenced(names: Option<&[&str]>, f: impl FnOnce()) {
                 .collect::<rustc_hash::FxHashSet<_>>(),
         )
     });
-    let prev = QUERY_COLUMNS.with(|c| c.replace(set));
+    let _scope = crate::sql::context::ContextScope::enter(|c| c.columns = set);
     f();
-    QUERY_COLUMNS.with(|c| *c.borrow_mut() = prev);
 }
 
 #[test]

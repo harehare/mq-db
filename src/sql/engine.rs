@@ -2,14 +2,14 @@
 
 use super::aggregate::PERCENTILE_FRACTION;
 use super::cancel::{CancelScope, CommitScope, cancelled};
-use super::fts::{BM25_CACHE, QUERY_HAS_BM25, QUERY_TOKENIZER};
+use super::context::ContextScope;
+use super::fts::BM25_CACHE;
 use super::limits::{LimitScope, QueryLimits};
 use super::memo::SubqueryMemo;
 use super::output::QueryOutput;
 use super::output::ok_result;
 use super::parsed::{Kind, ParsedStatement, StatementClass};
 use super::plan::expr_str_val;
-use super::rows::{ColumnNeeds, QUERY_COLUMNS, QUERY_NEEDS, ReferencedColumns};
 use crate::indexes::{DocumentIndex, TokenizerKind};
 use crate::stats;
 use crate::store::lazy::DocView;
@@ -21,41 +21,12 @@ use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Restores the query tokenizer on drop, so a nested engine (e.g.
-/// `read_markdown()`'s scratch store) doesn't leak its own to the outer query.
-struct TokenizerRestore(TokenizerKind);
+/// Clears the BM25 corpora of the statement on drop.
+struct Bm25CacheScope;
 
-impl Drop for TokenizerRestore {
+impl Drop for Bm25CacheScope {
     fn drop(&mut self) {
-        QUERY_TOKENIZER.with(|c| c.set(self.0));
-    }
-}
-
-/// Restores the BM25 flag on drop and clears the BM25 cache.
-struct Bm25QueryScope(bool);
-
-impl Drop for Bm25QueryScope {
-    fn drop(&mut self) {
-        QUERY_HAS_BM25.with(|c| c.set(self.0));
         BM25_CACHE.with(|c| c.borrow_mut().clear());
-    }
-}
-
-/// Restores the column needs on drop.
-struct ColumnNeedsScope(ColumnNeeds);
-
-impl Drop for ColumnNeedsScope {
-    fn drop(&mut self) {
-        QUERY_NEEDS.with(|c| c.set(self.0));
-    }
-}
-
-/// Restores the referenced columns on drop.
-struct QueryColumnsScope(Option<ReferencedColumns>);
-
-impl Drop for QueryColumnsScope {
-    fn drop(&mut self) {
-        QUERY_COLUMNS.with(|c| *c.borrow_mut() = self.0.take());
     }
 }
 
@@ -302,8 +273,7 @@ impl<'a> SqlEngine<'a> {
         self.store.check_commit_certain()?;
         let _limit_scope = self.limits.map(LimitScope::enter);
         let _file_scope = super::external::MarkdownQueryScope::enter();
-        let _tokenizer_guard = TokenizerRestore(QUERY_TOKENIZER.with(std::cell::Cell::get));
-        QUERY_TOKENIZER.with(|c| c.set(self.store.tokenizer()));
+        let _tokenizer_scope = ContextScope::enter(|c| c.tokenizer = self.store.tokenizer());
         let (stmt, facts) = match &parsed.kind {
             Kind::Meta(text) => return self.exec_meta(text),
             Kind::Sql(stmt, facts) => (stmt.as_ref(), facts),
@@ -314,16 +284,12 @@ impl<'a> SqlEngine<'a> {
             return Err(MqdbError::SqlExec(PERCENTILE_FRACTION.into()));
         }
 
-        let prev_has_bm25 = QUERY_HAS_BM25.with(std::cell::Cell::get);
-        QUERY_HAS_BM25.with(|c| c.set(facts.uses_bm25));
-        let _bm25_guard = Bm25QueryScope(prev_has_bm25);
-
-        let prev_needs = QUERY_NEEDS.with(std::cell::Cell::get);
-        QUERY_NEEDS.with(|c| c.set(facts.needs));
-        let _needs_guard = ColumnNeedsScope(prev_needs);
-
-        let _columns_guard =
-            QueryColumnsScope(QUERY_COLUMNS.with(|c| c.replace(facts.referenced.clone())));
+        let _bm25_cache = Bm25CacheScope;
+        let _facts_scope = ContextScope::enter(|c| {
+            c.has_bm25 = facts.uses_bm25;
+            c.needs = facts.needs;
+            c.columns.clone_from(&facts.referenced);
+        });
 
         match stmt {
             Statement::Query(q) => self.exec_query(q),

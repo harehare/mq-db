@@ -60,6 +60,7 @@ mod analysis;
 mod cancel;
 mod column;
 mod compiled;
+mod context;
 mod copy;
 mod datetime;
 mod ddl;
