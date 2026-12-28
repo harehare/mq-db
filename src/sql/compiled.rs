@@ -52,6 +52,54 @@ impl<'e> CompiledExpr<'e> {
     pub(super) fn is_truthy(&self, row: &Row) -> bool {
         self.eval(row).is_truthy()
     }
+
+    /// Whether it does enough per row for threads to pay off. A simple comparison
+    /// or regex costs less than building the row, which threads do not speed up.
+    pub(super) fn is_costly(&self) -> bool {
+        const COSTLY: [&str; 10] = [
+            "match",
+            "score",
+            "word_count",
+            "levenshtein",
+            "json_extract",
+            "sha256",
+            "md5",
+            "cosine_similarity",
+            "dot_product",
+            "l2_distance",
+        ];
+
+        visit_expressions(self.ast, |e| match e {
+            Expr::Like { .. } | Expr::ILike { .. } => ControlFlow::Break(()),
+            Expr::Function(f)
+                if COSTLY
+                    .iter()
+                    .any(|n| function_name(f).eq_ignore_ascii_case(n)) =>
+            {
+                ControlFlow::Break(())
+            }
+            _ => ControlFlow::Continue(()),
+        })
+        .is_break()
+    }
+
+    /// Whether other threads may evaluate it: `bm25()` and `mq()` keep state on the
+    /// thread of the statement, and a subquery needs the engine.
+    pub(super) fn is_parallel_safe(&self) -> bool {
+        let subquery = expr_has_subquery(self.ast);
+        let stateful = visit_expressions(self.ast, |e| match e {
+            Expr::Function(f)
+                if ["bm25", "mq"]
+                    .iter()
+                    .any(|n| function_name(f).eq_ignore_ascii_case(n)) =>
+            {
+                ControlFlow::Break(())
+            }
+            _ => ControlFlow::Continue(()),
+        });
+
+        !subquery && stateful.is_continue()
+    }
 }
 
 /// Evaluates an expression that reads no columns.

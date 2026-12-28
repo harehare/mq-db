@@ -24,6 +24,7 @@ mod links;
 mod more_functions;
 mod null_semantics;
 mod operators;
+mod parallel_scan;
 mod path_array_series;
 mod planner;
 mod prepared;

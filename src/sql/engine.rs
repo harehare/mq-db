@@ -98,6 +98,9 @@ pub struct SqlEngine<'a> {
     /// The version the running statement reads throughout.
     pub(super) pinned: std::cell::RefCell<Option<Arc<Catalog>>>,
     deny_files: bool,
+    /// Most threads a scan may use; `None` for one per core.
+    pub(super) threads: Option<usize>,
+    pub(super) parallel_min_blocks: usize,
     pub(super) limits: Option<QueryLimits>,
     pub(super) cancel: Option<Arc<AtomicBool>>,
 }
@@ -130,6 +133,8 @@ impl<'a> SqlEngine<'a> {
             alive: None,
             pinned: Default::default(),
             deny_files: false,
+            threads: None,
+            parallel_min_blocks: super::parallel_scan::MIN_PARALLEL_BLOCKS,
             limits: None,
             cancel: None,
         })
@@ -236,6 +241,20 @@ impl<'a> SqlEngine<'a> {
 
     pub(super) fn store_change(&self, next: Catalog) -> Result<(), MqdbError> {
         self.store.store_catalog(self.session_id, next)
+    }
+
+    /// Most threads one statement may filter blocks with; `1` keeps it on the
+    /// calling thread. The default is one per core.
+    pub fn with_threads(mut self, threads: usize) -> Self {
+        self.threads = Some(threads.max(1));
+        self
+    }
+
+    /// Scans in parallel however small the store is.
+    #[cfg(test)]
+    pub(super) fn parallel_always(mut self) -> Self {
+        self.parallel_min_blocks = 1;
+        self
     }
 
     /// Execute a SQL statement against the store.

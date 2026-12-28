@@ -234,6 +234,7 @@ fn section_paths(blocks: &[Block]) -> Vec<Arc<str>> {
 
 /// Builds `blocks` rows for one scan, sharing the column names and the
 /// repeated short strings (`block_type`, `lang`) across every row.
+#[derive(Clone)]
 pub(super) struct BlockRowBuilder {
     columns: Columns,
     needs: ColumnNeeds,

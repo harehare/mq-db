@@ -70,6 +70,18 @@ fn bench(c: &mut Criterion) {
             "SELECT content FROM blocks WHERE block_type = 'paragraph'",
         ),
         (
+            "sql_scan_like_count",
+            "SELECT count(*) FROM blocks WHERE content LIKE '%parser%index%'",
+        ),
+        (
+            "sql_scan_regex_count",
+            "SELECT count(*) FROM blocks WHERE content ~ 'tokio (lock|page)'",
+        ),
+        (
+            "sql_scan_cheap_count",
+            "SELECT count(*) FROM blocks WHERE post - pre > 3",
+        ),
+        (
             "sql_order_limit",
             "SELECT content FROM blocks WHERE block_type = 'paragraph' ORDER BY pre DESC LIMIT 10",
         ),

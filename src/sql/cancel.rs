@@ -52,6 +52,11 @@ pub(super) fn cancelled() -> bool {
     cancelled
 }
 
+/// The running statement's cancel flag, to carry to a thread working for it.
+pub(super) fn current_flag() -> Option<Arc<AtomicBool>> {
+    FLAG.with(|f| f.borrow().clone())
+}
+
 /// Whether this statement has already observed its cancellation.
 pub(super) fn seen_cancelled() -> bool {
     SEEN.get()

@@ -85,6 +85,7 @@ mod memo;
 mod named_view;
 mod nesting;
 mod output;
+mod parallel_scan;
 mod parsed;
 mod pattern;
 mod plan;

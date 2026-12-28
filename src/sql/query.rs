@@ -1439,7 +1439,6 @@ impl<'a> SqlEngine<'a> {
             _ => None,
         };
         let filter = resolved.as_ref().map(|e| CompiledExpr::new(e, &columns));
-        let passes = |row: &Row| filter.as_ref().is_none_or(|f| f.is_truthy(row));
         // With its subqueries resolved, it may rule out more documents.
         let zone_filter = zone_filter.map(|we| resolved.as_ref().unwrap_or(we));
 
@@ -1465,10 +1464,8 @@ impl<'a> SqlEngine<'a> {
                 }
             }
 
-            self.scan_blocks(&columns, hint, zone_filter, &mut |row| {
-                if passes(row) {
-                    agg.push(row);
-                }
+            self.scan_blocks_filtered(&columns, hint, zone_filter, filter.as_ref(), &mut |row| {
+                agg.push(row);
 
                 ControlFlow::Continue(())
             })?;
@@ -1485,13 +1482,9 @@ impl<'a> SqlEngine<'a> {
             let mut seen = rustc_hash::FxHashSet::default();
             let mut out = Vec::new();
             let mut passed = 0usize;
-            self.scan_blocks(&columns, hint, zone_filter, &mut |row| {
+            self.scan_blocks_filtered(&columns, hint, zone_filter, filter.as_ref(), &mut |row| {
                 if stop_at.is_some_and(|n| passed >= n) {
                     return ControlFlow::Break(());
-                }
-
-                if !passes(row) {
-                    return ControlFlow::Continue(());
                 }
 
                 if distinct {
@@ -1539,10 +1532,8 @@ impl<'a> SqlEngine<'a> {
             }
 
             let mut top = TopK::new(&resolved, &columns, keep);
-            self.scan_blocks(&columns, hint, zone_filter, &mut |row| {
-                if passes(row) {
-                    top.offer(row);
-                }
+            self.scan_blocks_filtered(&columns, hint, zone_filter, filter.as_ref(), &mut |row| {
+                top.offer(row);
 
                 ControlFlow::Continue(())
             })?;
@@ -1551,10 +1542,8 @@ impl<'a> SqlEngine<'a> {
                 .map(Some);
         }
         let mut rows = Vec::new();
-        self.scan_blocks(&columns, hint, zone_filter, &mut |row| {
-            if passes(row) {
-                rows.push(row.clone());
-            }
+        self.scan_blocks_filtered(&columns, hint, zone_filter, filter.as_ref(), &mut |row| {
+            rows.push(row.clone());
 
             ControlFlow::Continue(())
         })?;
