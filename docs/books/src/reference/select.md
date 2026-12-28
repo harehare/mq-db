@@ -205,6 +205,22 @@ ORDER BY m.month
 
 An argument may be a subquery or read the tables before it, as in `generate_series(1, (SELECT max(depth) FROM blocks))`. A `NULL` argument gives no rows. A call that would return more than 1,000,000 rows is an error.
 
+## chunks
+
+`chunks([max_chars [, doc_id]])` cuts documents into pieces of Markdown to embed or search. A chunk stays within one section and `max_chars` characters (default 2000). Lists and tables are never cut, so one of them, or a single block, may be longer. A heading with nothing but subsections under it is left out, since `section_path` of their chunks names it.
+
+| Column | Meaning |
+|---|---|
+| `doc_id`, `path` | The document |
+| `chunk` | Position within the document, from 0 |
+| `section_path` | JSON array of the headings the chunk is under |
+| `anchor` | `blocks.anchor` of its first block |
+| `content` | The Markdown, rebuilt from the blocks; inline markup such as emphasis and links is not restored |
+
+```sql
+SELECT path, anchor, content FROM chunks(1200)
+```
+
 ## `SUMMARIZE`
 
 `SUMMARIZE <table>` or `SUMMARIZE <SELECT ...>` profiles every column: type, minimum, maximum, distinct count, average (numeric columns), most common value, count, and `NULL` count and percentage.

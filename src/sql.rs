@@ -58,6 +58,7 @@ mod aggregate_kind;
 mod alter;
 mod analysis;
 mod cancel;
+mod chunks;
 mod column;
 mod compiled;
 mod context;

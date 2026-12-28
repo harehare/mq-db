@@ -305,6 +305,7 @@ impl<'a> SqlEngine<'a> {
                 TableFunction::VectorSearch => self.vector_search_rows(func_args, &prefix),
                 TableFunction::HybridSearch => self.hybrid_search_rows(func_args, &prefix),
                 TableFunction::ExportMarkdown => self.export_markdown_rows(func_args, &prefix),
+                TableFunction::Chunks => self.chunk_rows(func_args, &prefix),
                 TableFunction::ReadCsv | TableFunction::ReadJson | TableFunction::ReadMarkdown => {
                     resolve_file_function(function, &table_name, func_args, &prefix)
                 }

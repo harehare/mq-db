@@ -202,7 +202,7 @@ pub(super) struct BlockPaths {
 }
 
 /// The [`SECTION_PATH`] of each block.
-fn section_paths(blocks: &[Block]) -> Vec<Arc<str>> {
+pub(super) fn section_paths(blocks: &[Block]) -> Vec<Arc<str>> {
     // The `post` and quoted text of each heading the next block may be under.
     let mut open: Vec<(u32, String)> = Vec::new();
     let mut current: Arc<str> = Arc::from("[]");
