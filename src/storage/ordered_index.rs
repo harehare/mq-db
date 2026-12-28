@@ -17,12 +17,26 @@ pub(crate) struct Bound {
 }
 
 struct Column {
-    /// Cells that are numbers, in numeric order.
-    numbers: Vec<(Value, u32)>,
-    /// Text that compares with a number as `numbers` do, in that order.
-    numeric_texts: Vec<(Value, u32)>,
+    /// Cells that are numbers, rounded to floats, in order.
+    numbers: Vec<(f64, u32)>,
+    /// The same for text that compares with a number.
+    numeric_texts: Vec<(f64, u32)>,
     /// All text, in text order.
     texts: Vec<(Arc<str>, u32)>,
+}
+
+/// From here on, integers that differ may round to the same float.
+const ROUNDED_FROM: f64 = 9_007_199_254_740_992.0;
+
+/// The number that `value` compares as, rounded: SQL rounds some pairs and compares
+/// others exactly, and only rounding both keeps one order for all of them.
+fn rounded(value: &Value) -> Option<f64> {
+    match value {
+        Value::Int(i) => Some(*i as f64),
+        Value::Float(f) => (!f.is_nan()).then_some(*f),
+        Value::Str(text) => rounded(&Value::number_in(text)?),
+        Value::Bool(_) | Value::Null => None,
+    }
 }
 
 #[derive(Default)]
@@ -36,13 +50,15 @@ fn range<T>(
     sorted: &[(T, u32)],
     bounds: &[Bound],
     compare: impl Fn(&T, &Value) -> Option<Ordering>,
+    // Whether entries equal to a bound may still be past it.
+    is_rough: impl Fn(&Value) -> bool,
 ) -> std::ops::Range<usize> {
     let (mut start, mut end) = (0, sorted.len());
 
     for bound in bounds {
         let lower = bound.allowed.contains(&Ordering::Greater);
         let upper = bound.allowed.contains(&Ordering::Less);
-        let inclusive = bound.allowed.contains(&Ordering::Equal);
+        let inclusive = bound.allowed.contains(&Ordering::Equal) || is_rough(&bound.value);
         // How many entries come before the first one past `edge`.
         let before = |edge: bool| {
             sorted.partition_point(|(key, _)| match compare(key, &bound.value) {
@@ -95,14 +111,22 @@ impl OrderedIndexes {
             .filter(|b| matches!(b.value, Value::Int(_) | Value::Float(_)))
             .cloned()
             .collect();
-        let by_number = |sorted: &[(Value, u32)], bounds: &[Bound]| {
-            range(sorted, bounds, |key, value| key.cmp_val(value))
+        let by_number = |sorted: &[(f64, u32)], bounds: &[Bound]| {
+            range(
+                sorted,
+                bounds,
+                |key, value| key.partial_cmp(&rounded(value)?),
+                |value| rounded(value).is_some_and(|v| v.abs() >= ROUNDED_FROM),
+            )
         };
         let found = if numeric.is_empty() {
             let numbers = by_number(&sorted.numbers, bounds);
-            let texts = range(&sorted.texts, bounds, |key, value| {
-                value.as_str().map(|v| (**key).cmp(v))
-            });
+            let texts = range(
+                &sorted.texts,
+                bounds,
+                |key, value| value.as_str().map(|v| (**key).cmp(v)),
+                |_| false,
+            );
             sorted.numbers[numbers]
                 .iter()
                 .map(|(_, at)| *at)
@@ -133,9 +157,11 @@ fn sort(values: impl Iterator<Item = Value>) -> Column {
         let at = at as u32;
 
         match value {
-            Value::Int(_) | Value::Float(_) => column.numbers.push((value, at)),
+            Value::Int(_) | Value::Float(_) => {
+                column.numbers.extend(rounded(&value).map(|n| (n, at)));
+            }
             Value::Str(text) => {
-                if let Some(number) = Value::number_in(&text) {
+                if let Some(number) = Value::number_in(&text).as_ref().and_then(rounded) {
                     column.numeric_texts.push((number, at));
                 }
 
@@ -145,8 +171,7 @@ fn sort(values: impl Iterator<Item = Value>) -> Column {
         }
     }
 
-    let by_number =
-        |a: &(Value, u32), b: &(Value, u32)| a.0.cmp_val(&b.0).unwrap_or(Ordering::Equal);
+    let by_number = |a: &(f64, u32), b: &(f64, u32)| a.0.total_cmp(&b.0);
     column.numbers.sort_by(by_number);
     column.numeric_texts.sort_by(by_number);
     column.texts.sort();

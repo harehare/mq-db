@@ -102,3 +102,49 @@ fn explain_names_a_range_scan() {
     explain();
     assert!(explain().contains("index range scan (v)"), "{}", explain());
 }
+
+/// Text is compared with a float after rounding, and with an integer exactly.
+#[rstest::rstest]
+#[case("TEXT")]
+#[case("INT")]
+#[case("REAL")]
+fn a_range_lookup_rounds_large_numbers_as_a_scan_does(#[case] ty: &str) {
+    const NUMBERS: [&str; 14] = [
+        "1000000000000000100",
+        "1000000000000000128",
+        "1000000000000000129",
+        "9007199254740991",
+        "9007199254740992",
+        "9007199254740993",
+        "9007199254740994",
+        "9223372036854775806",
+        "9223372036854775807",
+        "9223372036854775808",
+        "-9007199254740993",
+        "-9223372036854775808",
+        "-9223372036854775809",
+        "1.0000000000000001e18",
+    ];
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    tables(&engine, ty);
+
+    for table in ["plain", "keyed"] {
+        for (i, number) in NUMBERS.iter().enumerate() {
+            engine
+                .execute(&format!(
+                    "INSERT INTO {table} VALUES ({}, '{number}')",
+                    1000 + i
+                ))
+                .unwrap();
+        }
+    }
+
+    for number in NUMBERS {
+        for bound in [number.to_string(), format!("'{number}'")] {
+            for op in ["<", "<=", ">", ">="] {
+                assert_same(&engine, &format!("v {op} {bound}"));
+            }
+        }
+    }
+}
