@@ -114,6 +114,17 @@ pub(super) fn unixepoch(args: &[Value]) -> Value {
     }
 }
 
+/// Days since noon UTC on 24 November 4714 BC, as SQLite counts them.
+pub(super) fn julianday(args: &[Value]) -> Value {
+    /// The Julian day at the start of 1970.
+    const UNIX_EPOCH: f64 = 2_440_587.5;
+
+    match unixepoch(args) {
+        Value::Int(seconds) => Value::Float(seconds as f64 / 86_400.0 + UNIX_EPOCH),
+        _ => Value::Null,
+    }
+}
+
 pub(super) fn datetime(args: &[Value]) -> Value {
     match args {
         [Value::Str(s)] => eval_datetime(s),

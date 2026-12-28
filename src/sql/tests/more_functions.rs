@@ -130,3 +130,27 @@ fn bad_calls_are_errors(#[case] sql: &str, #[case] message: &str) {
 fn instr_handles_a_needle_longer_than_the_text(#[case] expr: &str, #[case] expected: &str) {
     assert_eq!(run(&format!("SELECT {expr}")), [expected], "{expr}");
 }
+
+#[rstest::rstest]
+#[case("hex('a€')", "61E282AC")]
+#[case("unhex('61e282ac')", "a€")]
+#[case("unhex('6')", "NULL")]
+#[case("unhex('zz')", "NULL")]
+#[case("unhex('ff')", "NULL")]
+#[case("julianday('1970-01-01')", "2440587.5")]
+#[case("julianday('2000-01-01 12:00:00')", "2451545")]
+#[case("julianday('nonsense')", "NULL")]
+#[case(
+    "json_patch('{\"a\":1,\"b\":{\"c\":2,\"d\":3}}', '{\"a\":null,\"b\":{\"c\":4}}')",
+    r#"{"b":{"c":4,"d":3}}"#
+)]
+#[case("json_patch('[1]', '{\"a\":1}')", r#"{"a":1}"#)]
+#[case("json_patch('{', '{}')", "NULL")]
+fn functions_known_from_sqlite(#[case] expr: &str, #[case] expected: &str) {
+    let store = crate::DocumentStore::new();
+    let engine = crate::SqlEngine::new(&store).unwrap();
+
+    let out = engine.execute(&format!("SELECT {expr}")).unwrap();
+
+    assert_eq!(out.rows[0][0].display(), expected);
+}

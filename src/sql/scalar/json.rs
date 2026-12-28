@@ -226,6 +226,40 @@ pub(super) fn json_set(args: &[Value]) -> Value {
     built(json)
 }
 
+/// Applies `patch` to `target` as a JSON merge patch (RFC 7386).
+fn merge_patch(target: &mut serde_json::Value, patch: serde_json::Value) {
+    let serde_json::Value::Object(patch) = patch else {
+        *target = patch;
+        return;
+    };
+
+    if !target.is_object() {
+        *target = serde_json::Value::Object(Default::default());
+    }
+
+    if let serde_json::Value::Object(target) = target {
+        for (key, value) in patch {
+            if value.is_null() {
+                target.remove(&key);
+            } else {
+                merge_patch(target.entry(key).or_insert(serde_json::Value::Null), value);
+            }
+        }
+    }
+}
+
+/// `json_patch(target, patch)`; `NULL` if either is not JSON.
+pub(super) fn json_patch(args: &[Value]) -> Value {
+    let (Some(mut target), Some(patch)) = (
+        args.first().and_then(parse_json),
+        args.get(1).and_then(parse_json),
+    ) else {
+        return Value::Null;
+    };
+    merge_patch(&mut target, patch);
+    Value::str(target.to_string())
+}
+
 /// `json_remove(json, path [, path]...)`; a missing path changes nothing.
 pub(super) fn json_remove(args: &[Value]) -> Value {
     let Some((json, paths)) = args.split_first() else {

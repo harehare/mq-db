@@ -64,6 +64,10 @@ pub(super) fn scalar_function(name: &str) -> Option<ScalarFn> {
         "levenshtein" => string::levenshtein,
         "sha256" => string::sha256,
         "md5" => string::md5,
+        "hex" => string::hex_text,
+        "unhex" => string::unhex,
+        "json_patch" => json::json_patch,
+        "julianday" => datetime::julianday,
         "regexp_split_to_array" => string::regexp_split_to_array,
         "array_to_string" => json::array_to_string,
         "array_contains" => json::array_contains,
@@ -162,13 +166,14 @@ pub(super) fn arity(name: &str) -> (usize, usize) {
     match name {
         "pi" | "random" | "now" => (0, 0),
         // The clock functions take a precision, which is ignored.
-        "current_date" | "current_time" | "current_timestamp" | "unixepoch" => (0, 1),
+        "current_date" | "current_time" | "current_timestamp" | "unixepoch" | "julianday" => (0, 1),
         "json_array" | "json_object" => (0, ANY),
         "trim" | "btrim" | "ltrim" | "rtrim" | "round" | "trunc" | "truncate" | "ceil"
         | "ceiling" | "floor" | "log" | "basename" => (1, 2),
         "concat" | "concat_ws" | "greatest" | "least" | "coalesce" | "ifnull" | "format"
         | "printf" => (1, ANY),
         "json_extract"
+        | "json_patch"
         | "cosine_similarity"
         | "dot_product"
         | "l2_distance"

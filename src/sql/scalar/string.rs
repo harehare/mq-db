@@ -469,6 +469,35 @@ pub(super) fn md5(args: &[Value]) -> Value {
     str_fn(args, |s| hex(&Md5::digest(s)))
 }
 
+/// The bytes of the text, in uppercase hexadecimal.
+pub(super) fn hex_text(args: &[Value]) -> Value {
+    str_fn(args, |s| hex(s.as_bytes()).to_ascii_uppercase())
+}
+
+/// The text that hexadecimal digits spell; `NULL` unless it is UTF-8.
+pub(super) fn unhex(args: &[Value]) -> Value {
+    let bytes = || {
+        let digits = args.first()?.as_text()?;
+        let digits = digits.as_bytes();
+
+        if !digits.len().is_multiple_of(2) {
+            return None;
+        }
+
+        let digit = |d: u8| char::from(d).to_digit(16);
+        digits
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u8::try_from(digit(pair[0])? * 16 + digit(pair[1])?).ok())
+            .collect::<Option<Vec<u8>>>()
+    };
+
+    bytes()
+        .and_then(|b| String::from_utf8(b).ok())
+        .map_or(Value::Null, Value::str)
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
