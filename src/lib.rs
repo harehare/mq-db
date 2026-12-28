@@ -64,7 +64,7 @@ pub mod watch;
 pub use block::DocumentId;
 pub use document::Document;
 pub use error::MqdbError;
-pub use sql::{ParsedStatement, QueryLimits, QueryOutput, SqlEngine, Value};
+pub use sql::{FromValue, ParsedStatement, QueryLimits, QueryOutput, SqlEngine, Value};
 pub use storage::Storage;
 pub use storage::catalog::CatalogEntry;
 pub use store::{
