@@ -53,7 +53,9 @@ CREATE TABLE tasks (id INTEGER PRIMARY KEY, state TEXT NOT NULL DEFAULT 'open', 
 ALTER TABLE tasks ADD COLUMN priority INTEGER NOT NULL DEFAULT 0, ADD COLUMN note TEXT
 ```
 
-The columns go last, and earlier rows get the default, or `NULL` without one. `NOT NULL` needs a default if the table has rows. `ADD COLUMN IF NOT EXISTS` skips a column that is there. All rows are written again, so it takes longer on a large table; vector indexes are kept. A view shows the new columns where it says `SELECT *`, unless it was created with column names (`CREATE VIEW v (a, b) AS …`): it keeps the columns it had, and where that is not possible, such as when it reads another view that grows, the `ALTER TABLE` is refused. `UNIQUE` and `PRIMARY KEY` cannot be added, and no other form of `ALTER TABLE` is supported.
+The columns go last, and earlier rows get the default, or `NULL` without one. `NOT NULL` needs a default if the table has rows. `ADD COLUMN IF NOT EXISTS` skips a column that is there. All rows are written again, so it takes longer on a large table; vector indexes are kept. A view shows the new columns where it says `SELECT *`, unless it was created with column names (`CREATE VIEW v (a, b) AS …`): it keeps the columns it had, and where that is not possible, such as when it reads another view that grows, the `ALTER TABLE` is refused. `UNIQUE` and `PRIMARY KEY` cannot be added.
+
+`ALTER TABLE t DROP COLUMN [IF EXISTS] col` and `ALTER TABLE t RENAME COLUMN col TO name` each take one change per statement. A change is refused if a view would stop working, if the column to drop is part of a key or an index or is the only one, and while the table has a vector index that the change would affect. No other form of `ALTER TABLE` is supported.
 
 ### Indexes
 

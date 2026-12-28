@@ -306,6 +306,23 @@ impl SqlEngine<'_> {
         result.map(|_| ())
     }
 
+    /// Fails if a view works now but would not in `next`.
+    pub(super) fn keep_working_views(&self, next: &Catalog) -> Result<(), MqdbError> {
+        let after = Arc::new(next.clone());
+
+        for (name, sql) in &next.views {
+            if let Err(broken) = self.try_view(&after, name, sql)
+                && self.try_view(&self.catalog(), name, sql).is_ok()
+            {
+                return Err(MqdbError::SqlExec(format!(
+                    "view '{name}' would no longer work: {broken}; drop the view first"
+                )));
+            }
+        }
+
+        Ok(())
+    }
+
     /// Keeps views with column names working in `next`, where `table` has gained the
     /// columns `added`. Fails if one that works now cannot be kept so.
     pub(super) fn keep_named_views(

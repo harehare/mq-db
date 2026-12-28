@@ -630,6 +630,24 @@ fn alter_table(a: &AlterTable) -> Check {
     )?;
 
     for operation in operations {
+        let alone = operations.len() == 1;
+
+        match operation {
+            AlterTableOperation::DropColumn { drop_behavior, .. } => {
+                reject(!alone, "DROP COLUMN with other changes")?;
+                reject(
+                    drop_behavior.is_some(),
+                    "DROP COLUMN ... CASCADE / RESTRICT",
+                )?;
+                continue;
+            }
+            AlterTableOperation::RenameColumn { .. } => {
+                reject(!alone, "RENAME COLUMN with other changes")?;
+                continue;
+            }
+            _ => {}
+        }
+
         let AlterTableOperation::AddColumn {
             column_def,
             column_position: None,
