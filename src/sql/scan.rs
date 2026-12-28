@@ -20,7 +20,7 @@ use super::profile;
 use super::pushdown::Pushdown;
 use super::rows::{
     BlockRowBuilder, Cell, DOCUMENT_COLUMNS, LINK_COLUMNS, block_columns, block_links,
-    document_values, row_values,
+    document_values, row_values, row_values_where,
 };
 use super::table_function::TableFunction;
 use super::value::{Row, Value};
@@ -634,11 +634,15 @@ impl<'a> SqlEngine<'a> {
                     return Ok(false);
                 };
                 let columns = qualified_columns(prefix, &state.columns);
+                let keep = referenced_mask(&columns);
 
                 let mut emit = |cells: &Arc<Vec<Cell>>| {
                     let row = Row {
                         columns: Arc::clone(&columns),
-                        values: row_values(cells, &state.types),
+                        values: match &keep {
+                            Some(keep) => row_values_where(cells, &state.types, keep),
+                            None => row_values(cells, &state.types),
+                        },
                     };
 
                     if limits::stop() {
@@ -711,24 +715,32 @@ impl<'a> SqlEngine<'a> {
     }
 }
 
-/// Drops the columns the statement never mentions, so a join copies fewer values.
-pub(super) fn prune_to_referenced(rows: &mut [Row]) {
+/// Which of `columns` the statement mentions; `None` if it may read any.
+fn referenced_mask(columns: &Columns) -> Option<Vec<bool>> {
     #[cfg(test)]
     if super::rows::PRUNING_OFF.with(std::cell::Cell::get) {
-        return;
+        return None;
     }
 
-    let Some(referenced) = context::with(|c| c.columns.clone()) else {
-        return;
-    };
+    let referenced = context::with(|c| c.columns.clone())?;
+
+    Some(
+        columns
+            .iter()
+            .map(|c| referenced.contains(c.name().to_ascii_lowercase().as_str()))
+            .collect(),
+    )
+}
+
+/// Drops the columns the statement never mentions, so a join copies fewer values.
+pub(super) fn prune_to_referenced(rows: &mut [Row]) {
     let Some(first) = rows.first() else {
         return;
     };
-    let mut keep: Vec<bool> = first
-        .columns
-        .iter()
-        .map(|c| referenced.contains(c.name().to_ascii_lowercase().as_str()))
-        .collect();
+    let Some(mut keep) = referenced_mask(&first.columns) else {
+        return;
+    };
+
     if keep.iter().all(|&k| k) || !rows.iter().all(|r| Arc::ptr_eq(&r.columns, &first.columns)) {
         return;
     }

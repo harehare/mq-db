@@ -470,6 +470,18 @@ pub(super) fn row_values(cells: &[Cell], types: &[ColumnType]) -> Vec<Value> {
         .collect()
 }
 
+/// [`row_values`] with `NULL` for the cells `keep` leaves out, which are not read.
+pub(super) fn row_values_where(cells: &[Cell], types: &[ColumnType], keep: &[bool]) -> Vec<Value> {
+    cells
+        .iter()
+        .enumerate()
+        .map(|(i, cell)| match keep.get(i) {
+            Some(false) => Value::Null,
+            _ => typed_value(cell, types.get(i).copied().unwrap_or_default()),
+        })
+        .collect()
+}
+
 /// The cell a column of type `ty` stores for `value`. A numeric column rewrites
 /// a number to one spelling (`01` to `1`), so that `UNIQUE` sees equal numbers.
 pub(super) fn typed_cell(value: &Value, ty: ColumnType) -> Cell {
