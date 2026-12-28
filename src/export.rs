@@ -40,12 +40,8 @@ pub(crate) fn blocks_to_markdown(blocks: &[Block]) -> String {
                     )
                 {
                     let t = &blocks[i];
-                    // A cell at (0, 0) starts a new table.
-                    if t.block_type == BlockType::TableCell
-                        && prop_int(t, "row") == 0
-                        && prop_int(t, "column") == 0
-                        && !rows.is_empty()
-                    {
+
+                    if starts_table(t) && !rows.is_empty() {
                         parts.push(table(&rows));
                         rows.clear();
                     }
@@ -73,6 +69,11 @@ pub(crate) fn blocks_to_markdown(blocks: &[Block]) -> String {
     let mut out = parts.join("\n\n");
     out.push('\n');
     out
+}
+
+/// Whether `b` is the first cell of a table.
+pub(crate) fn starts_table(b: &Block) -> bool {
+    b.block_type == BlockType::TableCell && prop_int(b, "row") == 0 && prop_int(b, "column") == 0
 }
 
 fn prop_int(b: &Block, key: &str) -> i64 {

@@ -55,3 +55,28 @@ fn refuses(#[case] args: &str) {
 
     assert!(error.contains("max_chars"), "{error}");
 }
+
+#[rstest::rstest]
+#[case::either("60", 2)]
+#[case::both("200", 1)]
+fn neighbouring_tables_are_cut_apart(#[case] max_chars: &str, #[case] expected: usize) {
+    let table = |name: &str| format!("| {name} | value |\n| --- | --- |\n| one | two |");
+    let mut store = DocumentStore::new();
+    store
+        .add_str(&format!("{}\n\n{}\n", table("first"), table("second")))
+        .unwrap();
+    let engine = SqlEngine::new(&store).unwrap();
+
+    let out = engine
+        .execute(&format!(
+            "SELECT content FROM chunks({max_chars}) ORDER BY chunk"
+        ))
+        .unwrap();
+
+    let got: Vec<String> = out.rows.iter().map(|r| r[0].display()).collect();
+    assert_eq!(got.len(), expected, "{got:?}");
+    assert_eq!(
+        got.join("\n\n"),
+        [table("first"), table("second")].join("\n\n")
+    );
+}

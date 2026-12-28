@@ -9,7 +9,7 @@ use super::rows::{block_anchors, section_paths};
 use super::value::{Row, Value};
 use crate::MqdbError;
 use crate::block::{Block, BlockType};
-use crate::export::blocks_to_markdown;
+use crate::export::{blocks_to_markdown, starts_table};
 use sqlparser::ast::{FunctionArg, FunctionArgExpr, TableFunctionArgs};
 use std::ops::Range;
 
@@ -24,10 +24,22 @@ fn unit_len(blocks: &[Block]) -> usize {
         _ => 0,
     };
 
-    match kind(&blocks[0]) {
-        0 => 1,
-        first => blocks.iter().take_while(|b| kind(b) == first).count(),
+    let first = kind(&blocks[0]);
+
+    if first == 0 {
+        return 1;
     }
+
+    let mut in_table = false;
+    blocks
+        .iter()
+        .take_while(|b| {
+            let next_table = in_table && starts_table(b);
+            in_table |= b.block_type == BlockType::TableCell;
+
+            kind(b) == first && !next_table
+        })
+        .count()
 }
 
 /// The blocks of each chunk and its Markdown. A chunk stays within one section
