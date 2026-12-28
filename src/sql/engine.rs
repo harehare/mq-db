@@ -10,6 +10,7 @@ use super::output::QueryOutput;
 use super::output::ok_result;
 use super::parsed::{Kind, ParsedStatement, StatementClass};
 use super::plan::expr_str_val;
+use super::user_function::{self, Functions, UserFunction};
 use super::value::Value;
 use crate::indexes::{DocumentIndex, TokenizerKind};
 use crate::stats;
@@ -101,6 +102,7 @@ pub struct SqlEngine<'a> {
     /// Most threads a scan may use; `None` for one per core.
     pub(super) threads: Option<usize>,
     pub(super) parallel_min_blocks: usize,
+    functions: Functions,
     pub(super) limits: Option<QueryLimits>,
     pub(super) cancel: Option<Arc<AtomicBool>>,
 }
@@ -135,6 +137,7 @@ impl<'a> SqlEngine<'a> {
             deny_files: false,
             threads: None,
             parallel_min_blocks: super::parallel_scan::MIN_PARALLEL_BLOCKS,
+            functions: Functions::default(),
             limits: None,
             cancel: None,
         })
@@ -257,9 +260,39 @@ impl<'a> SqlEngine<'a> {
         self
     }
 
+    /// Adds the scalar function `name` of `args` arguments for the statements of
+    /// this engine. It should depend on its arguments only, and may run on several
+    /// threads. Views and column defaults cannot call it.
+    ///
+    /// ```
+    /// # use mq_db::{DocumentStore, SqlEngine, Value};
+    /// # let store = DocumentStore::new();
+    /// let engine = SqlEngine::new(&store)?.with_function("twice", 1, |args| {
+    ///     args[0].as_i64().map_or(Value::Null, |n| Value::Int(n.saturating_mul(2)))
+    /// })?;
+    /// assert_eq!(engine.execute("SELECT twice(21)")?.rows[0][0], Value::Int(42));
+    /// # Ok::<(), mq_db::MqdbError>(())
+    /// ```
+    pub fn with_function(
+        mut self,
+        name: &str,
+        args: usize,
+        body: impl Fn(&[Value]) -> Value + Send + Sync + 'static,
+    ) -> Result<Self, MqdbError> {
+        let name = user_function::checked_name(name)?;
+        let body = Arc::new(body);
+        Arc::make_mut(&mut self.functions).insert(name, UserFunction { args, body });
+        Ok(self)
+    }
+
+    /// [`ParsedStatement::parse`] that also knows the registered functions.
+    pub fn prepare(&self, sql: &str) -> Result<ParsedStatement, MqdbError> {
+        ParsedStatement::parse_with(sql, &self.functions)
+    }
+
     /// Execute a SQL statement against the store.
     pub fn execute(&self, sql: &str) -> Result<QueryOutput, MqdbError> {
-        self.execute_parsed(&ParsedStatement::parse(sql)?)
+        self.execute_parsed(&self.prepare(sql)?)
     }
 
     /// Runs a prepared statement, replacing `$1`, `$2`, ... with `params`. Prepare
@@ -314,7 +347,20 @@ impl<'a> SqlEngine<'a> {
         self.store.check_commit_certain()?;
         let _limit_scope = self.limits.map(LimitScope::enter);
         let _file_scope = super::external::MarkdownQueryScope::enter();
-        let _tokenizer_scope = ContextScope::enter(|c| c.tokenizer = self.store.tokenizer());
+        if let Some(name) = parsed
+            .user_functions
+            .iter()
+            .find(|n| !self.functions.contains_key(*n))
+        {
+            return Err(MqdbError::SqlExec(format!(
+                "unsupported: function {name}()"
+            )));
+        }
+
+        let _tokenizer_scope = ContextScope::enter(|c| {
+            c.tokenizer = self.store.tokenizer();
+            c.functions = Arc::clone(&self.functions);
+        });
         let (stmt, facts) = match &parsed.kind {
             Kind::Meta(text) => return self.exec_meta(text),
             Kind::Sql(stmt, facts) => (stmt.as_ref(), facts),

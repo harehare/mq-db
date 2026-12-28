@@ -3,6 +3,7 @@
 
 use super::fts::Bm25Corpus;
 use super::rows::{ColumnNeeds, ReferencedColumns};
+use super::user_function::Functions;
 use crate::indexes::TokenizerKind;
 use rustc_hash::FxHashMap;
 use std::cell::RefCell;
@@ -24,6 +25,8 @@ pub(super) struct QueryContext {
     /// `None` unless the statement is a `SELECT` whose columns are all named,
     /// so the rows joined may be cut down to them.
     pub(super) columns: Option<ReferencedColumns>,
+    /// Those registered with the engine running the statement.
+    pub(super) functions: Functions,
 }
 
 impl Default for QueryContext {
@@ -36,6 +39,7 @@ impl Default for QueryContext {
             has_bm25: false,
             needs: ColumnNeeds::ALL,
             columns: None,
+            functions: Functions::default(),
         }
     }
 }

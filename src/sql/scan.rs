@@ -675,7 +675,11 @@ impl<'a> SqlEngine<'a> {
 
         self.view_stack.borrow_mut().push(name.to_string());
         // The view body names columns the outer statement does not.
-        let _columns_scope = ContextScope::enter(|c| c.columns = None);
+        // Nor may it call the functions of the application, however it was saved.
+        let _columns_scope = ContextScope::enter(|c| {
+            c.columns = None;
+            c.functions = Default::default();
+        });
         let result = (|| {
             let stmt = Parser::parse_sql(&GenericDialect {}, sql_text)
                 .map_err(|e| MqdbError::SqlParse(e.to_string()))?

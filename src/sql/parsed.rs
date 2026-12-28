@@ -7,6 +7,7 @@ use super::desugar::desugar;
 use super::output::QueryOutput;
 use super::rows::{ColumnNeeds, ReferencedColumns};
 use super::table_function::TableFunction;
+use super::user_function::Functions;
 use super::value::Value as Param;
 use super::write_back::statement_writes_markdown;
 use crate::MqdbError;
@@ -25,6 +26,8 @@ use std::sync::Arc;
 #[derive(Debug, Clone)]
 pub struct ParsedStatement {
     pub(super) kind: Kind,
+    /// Registered functions it calls, which whatever runs it must have.
+    pub(super) user_functions: Vec<String>,
     /// Rows it must change or return when run in a transaction.
     expected_rows: Option<usize>,
 }
@@ -98,8 +101,13 @@ impl ParsedStatement {
         Self::parse(sql)
     }
 
-    /// Parses the first statement of `sql`.
+    /// Parses the first statement of `sql`. To call registered functions, use
+    /// [`SqlEngine::prepare`](super::SqlEngine::prepare).
     pub fn parse(sql: &str) -> Result<Self, MqdbError> {
+        Self::parse_with(sql, &Functions::default())
+    }
+
+    pub(super) fn parse_with(sql: &str, functions: &Functions) -> Result<Self, MqdbError> {
         let trimmed = sql.trim().trim_end_matches(';').trim();
         let upper = trimmed.to_ascii_uppercase();
         if upper.starts_with("DESC ")
@@ -119,6 +127,7 @@ impl ParsedStatement {
             return Ok(Self {
                 kind: Kind::Meta(trimmed.to_string()),
                 expected_rows: None,
+                user_functions: Vec::new(),
             });
         }
         super::nesting::check(sql)?;
@@ -128,11 +137,12 @@ impl ParsedStatement {
             .next()
             .ok_or_else(|| MqdbError::SqlParse("empty query".into()))?;
         desugar(&mut stmt)?;
-        super::supported::check(&stmt)?;
+        let user_functions = super::supported::check(&stmt, functions)?;
         let facts = StatementFacts::of(&stmt);
         Ok(Self {
             kind: Kind::Sql(Box::new(stmt), facts),
             expected_rows: None,
+            user_functions,
         })
     }
 

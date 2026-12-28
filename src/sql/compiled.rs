@@ -12,6 +12,7 @@ use super::limits;
 use super::limits::join_within_limit;
 use super::pattern::{LikePattern, compile_regex, similar_to_regex};
 use super::scalar::{ScalarFn, json_arrow, round_to_scale, scalar_function};
+use super::user_function::Body;
 use super::value::{JoinKey, Row, Value, numeric, value_join_key};
 use super::value::{cast_decimal, eval_sql_value, float_to_i64};
 use super::window::visit_own_expressions;
@@ -178,6 +179,7 @@ enum Node<'e> {
         Option<Box<Node<'e>>>,
     ),
     Func(ScalarFn, FuncScope, Vec<Node<'e>>),
+    UserFunc(Body, Vec<Node<'e>>),
     Shift(Box<Node<'e>>, IntervalSpan),
     Cast(Box<Node<'e>>, &'e DataType),
     Case(
@@ -464,9 +466,14 @@ fn compile<'e>(expr: &'e Expr, columns: &[Column]) -> Node<'e> {
                 return Node::Lit(Value::Int(1));
             }
 
-            // Only a view saved by an older version can name an unknown function.
             let Some(function) = scalar_function(&name) else {
-                return Node::Lit(Value::Null);
+                // Else only a view saved by an older version names an unknown one.
+                let user = context::with(|c| c.functions.get(&name).map(|f| f.body.clone()));
+
+                return user.map_or(Node::Lit(Value::Null), |body| {
+                    let args = function_arg_exprs(f).map(|e| compile(e, columns)).collect();
+                    Node::UserFunc(body, args)
+                });
             };
             let scope = match name.as_str() {
                 "match" | "score" | "highlight" | "snippet" => {
@@ -586,6 +593,10 @@ impl Node<'_> {
             Node::Func(function, scope, args) => {
                 let args: Vec<Value> = args.iter().map(|a| a.eval(row)).collect();
                 call_scoped(*function, scope, &args)
+            }
+            Node::UserFunc(body, args) => {
+                let args: Vec<Value> = args.iter().map(|a| a.eval(row)).collect();
+                body(&args)
             }
             Node::Shift(date, span) => span.shift(&date.eval(row)),
             Node::Cast(e, ty) => eval_cast(e.eval(row), ty),

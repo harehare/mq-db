@@ -47,6 +47,7 @@ mod text_and_picking_functions;
 mod transaction;
 mod unsupported;
 mod upsert;
+mod user_function;
 mod value_fixes;
 mod window;
 mod write_back;

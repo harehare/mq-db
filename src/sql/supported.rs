@@ -9,6 +9,7 @@ use super::datetime::IntervalSpan;
 use super::expand::is_expansion;
 use super::function::function_name;
 use super::scalar::{arity, scalar_function};
+use super::user_function::Functions;
 use super::window::is_window_only_name;
 use crate::MqdbError;
 use sqlparser::ast::helpers::stmt_create_table::CreateTableBuilder;
@@ -24,15 +25,34 @@ use sqlparser::ast::{
 use std::ops::ControlFlow;
 
 /// Fails on any clause, operator or function of `stmt` that execution does not implement.
-pub(super) fn check(stmt: &Statement) -> Result<(), MqdbError> {
-    match stmt.visit(&mut Checker::default()) {
-        ControlFlow::Continue(()) => Ok(()),
+///
+/// Returns the names of the `functions` it calls. A view, default or other schema
+/// may call none, so that opening a database never runs the application's code.
+pub(super) fn check(stmt: &Statement, functions: &Functions) -> Result<Vec<String>, MqdbError> {
+    let may_call = matches!(
+        stmt,
+        Statement::Query(_)
+            | Statement::Insert(_)
+            | Statement::Update(_)
+            | Statement::Delete(_)
+            | Statement::Explain { .. }
+    );
+    let mut checker = Checker {
+        functions: may_call.then_some(functions),
+        ..Default::default()
+    };
+
+    match stmt.visit(&mut checker) {
+        ControlFlow::Continue(()) => Ok(checker.called),
         ControlFlow::Break(what) => Err(MqdbError::SqlExec(format!("unsupported: {what}"))),
     }
 }
 
 #[derive(Default)]
-struct Checker {
+struct Checker<'f> {
+    functions: Option<&'f Functions>,
+    /// Those of `functions` the statement calls.
+    called: Vec<String>,
     /// `INTERVAL`s met as an operand of `+` or `-`, the only place they work.
     operands: Vec<*const Expr>,
 }
@@ -47,7 +67,7 @@ fn reject(present: bool, what: &str) -> Check {
     }
 }
 
-impl Visitor for Checker {
+impl Visitor for Checker<'_> {
     type Break = String;
 
     fn pre_visit_statement(&mut self, stmt: &Statement) -> Check {
@@ -218,13 +238,53 @@ impl Visitor for Checker {
                     &format!("{expr} (use years to seconds in whole numbers)"),
                 )
             }
-            Expr::Function(f) => function(f),
+            Expr::Function(f) => {
+                if self.user_function(f)? {
+                    ControlFlow::Continue(())
+                } else {
+                    function(f)
+                }
+            }
             other => reject(true, &format!("expression {other}")),
         }
     }
 }
 
-impl Checker {
+impl Checker<'_> {
+    /// Checks a call of a registered function; `false` if `f` calls none.
+    fn user_function(&mut self, f: &Function) -> ControlFlow<String, bool> {
+        let name = function_name(f).to_ascii_lowercase();
+        let Some(user) = self.functions.and_then(|all| all.get(&name)) else {
+            return ControlFlow::Continue(false);
+        };
+        let plain = f.name.0.len() == 1
+            && f.over.is_none()
+            && f.filter.is_none()
+            && f.within_group.is_empty()
+            && f.null_treatment.is_none()
+            && matches!(f.parameters, FunctionArguments::None);
+        let args = match &f.args {
+            FunctionArguments::List(l)
+                if l.duplicate_treatment.is_none() && l.clauses.is_empty() =>
+            {
+                l.args
+                    .iter()
+                    .all(|a| matches!(a, FunctionArg::Unnamed(FunctionArgExpr::Expr(_))))
+                    .then_some(l.args.len())
+            }
+            _ => None,
+        };
+        reject(
+            !plain || args != Some(user.args),
+            &format!(
+                "this call of {name}(), which takes {} argument(s)",
+                user.args
+            ),
+        )?;
+        self.called.push(name);
+        ControlFlow::Continue(true)
+    }
+
     fn note_interval_operand(&mut self, left: &Expr, op: &BinaryOperator, right: &Expr) {
         let operands = match op {
             // Two intervals added together have no date to move.

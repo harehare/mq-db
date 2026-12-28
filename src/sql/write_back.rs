@@ -1000,6 +1000,12 @@ impl DocumentStore {
         let _commit_scope = CommitScope::enter();
         // Before write-back touches any Markdown file.
         self.check_commit_certain()?;
+        if !parsed.user_functions.is_empty() {
+            return Err(MqdbError::SqlExec(
+                "a statement that changes the store cannot call registered functions".into(),
+            ));
+        }
+
         // Mutations read and replace `documents` in place.
         self.make_resident()?;
         let out = self.execute_parsed_mut_inner(parsed)?;

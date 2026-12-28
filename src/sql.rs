@@ -109,6 +109,7 @@ mod tests;
 mod text_edit;
 mod transaction;
 mod upsert;
+mod user_function;
 mod value;
 mod vector_index;
 mod wildcard;
