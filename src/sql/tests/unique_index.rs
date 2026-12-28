@@ -79,3 +79,26 @@ fn survives_reopening() {
     engine.execute("DROP INDEX u").unwrap();
     engine.execute("INSERT INTO t VALUES (1, 'z')").unwrap();
 }
+
+#[test]
+fn is_not_created_past_the_deadline() {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    engine.execute("CREATE TABLE t (a INT)").unwrap();
+    engine
+        .execute("INSERT INTO t SELECT value FROM generate_series(1, 50000)")
+        .unwrap();
+
+    // Passes while the rows are being checked.
+    let error = SqlEngine::new(&store)
+        .unwrap()
+        .with_limits(crate::QueryLimits {
+            deadline: Some(std::time::Instant::now() + std::time::Duration::from_millis(5)),
+            ..Default::default()
+        })
+        .execute("CREATE UNIQUE INDEX u ON t (a)")
+        .unwrap_err();
+
+    assert!(error.is_timeout(), "{error}");
+    engine.execute("INSERT INTO t VALUES (1)").unwrap();
+}

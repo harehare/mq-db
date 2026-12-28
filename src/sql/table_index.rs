@@ -179,7 +179,6 @@ impl SqlEngine<'_> {
             return Err(err(format!("index '{name}' already exists")));
         }
 
-        limits::commit_point()?;
         let state = next.table_mut(&table)?;
         state.rows.forget_indexes();
 
@@ -207,6 +206,7 @@ impl SqlEngine<'_> {
             columns,
             unique: ci.unique,
         });
+        limits::commit_point()?;
         self.store_change(next)?;
 
         Ok(ok_result())
