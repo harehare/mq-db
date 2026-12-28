@@ -24,11 +24,13 @@ use sqlparser::ast::{
 };
 use std::borrow::Cow;
 use std::ops::ControlFlow;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// An [`Expr`] bound to one schema; rows of another schema are compiled on the fly.
 pub(super) struct CompiledExpr<'e> {
     columns: Columns,
+    /// Another allocation of the same schema, held so that its address stays its own.
+    same: OnceLock<Columns>,
     root: Node<'e>,
     ast: &'e Expr,
 }
@@ -37,17 +39,35 @@ impl<'e> CompiledExpr<'e> {
     pub(super) fn new(ast: &'e Expr, columns: &Columns) -> Self {
         Self {
             columns: Arc::clone(columns),
+            same: OnceLock::new(),
             root: compile(ast, columns),
             ast,
         }
     }
 
     pub(super) fn eval(&self, row: &Row) -> Value {
-        if Arc::ptr_eq(&row.columns, &self.columns) || *row.columns == *self.columns {
+        if self.fits(&row.columns) {
             self.root.eval(row)
         } else {
             compile(self.ast, &row.columns).eval(row)
         }
+    }
+
+    fn fits(&self, columns: &Columns) -> bool {
+        if Arc::ptr_eq(columns, &self.columns)
+            || self.same.get().is_some_and(|s| Arc::ptr_eq(columns, s))
+        {
+            return true;
+        }
+
+        let equal = **columns == *self.columns;
+
+        if equal {
+            // Comparing the names again for every row costs more than the expression.
+            let _ = self.same.set(Arc::clone(columns));
+        }
+
+        equal
     }
 
     pub(super) fn is_truthy(&self, row: &Row) -> bool {
