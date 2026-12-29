@@ -551,11 +551,11 @@ impl Node<'_> {
             Node::Binary(op, l, r) => binary_values(op, l.eval(row), r.eval(row)),
             Node::IsNull(e, negated) => Value::Bool(e.eval_ref(row).is_null() != *negated),
             Node::InList(e, list, negated) => {
-                let val = e.eval(row);
+                let val = e.eval_ref(row);
                 in_values(&val, list.iter().map(|item| item.eval(row)), *negated)
             }
             Node::InSet(e, set, negated) => {
-                let val = e.eval(row);
+                let val = e.eval_ref(row);
 
                 if set.contains(&val) {
                     Value::Bool(!*negated)
@@ -565,16 +565,19 @@ impl Node<'_> {
                     Value::Bool(*negated)
                 }
             }
-            Node::Between(e, lo, hi, negated) => {
-                between_values(&e.eval(row), &lo.eval(row), &hi.eval(row), *negated)
-            }
+            Node::Between(e, lo, hi, negated) => between_values(
+                &e.eval_ref(row),
+                &lo.eval_ref(row),
+                &hi.eval_ref(row),
+                *negated,
+            ),
             Node::Like(e, p, negated, esc) => {
                 let escape = match esc.as_ref().map(|e| e.eval(row)) {
                     Some(v) if v.is_null() => return Value::Null,
                     Some(v) => escape_char(&v),
                     None => None,
                 };
-                like_values(&e.eval(row), &p.eval(row), *negated, escape)
+                like_values(&e.eval_ref(row), &p.eval_ref(row), *negated, escape)
             }
             Node::LikeConst(e, pattern, negated) => {
                 let value = e.eval_ref(row);
@@ -611,8 +614,15 @@ impl Node<'_> {
                 take.as_ref().map(|t| t.eval(row)),
             ),
             Node::Func(function, scope, args) => {
-                let args: Vec<Value> = args.iter().map(|a| a.eval(row)).collect();
-                call_scoped(*function, scope, &args)
+                let call = |args: &[Value]| call_scoped(*function, scope, args);
+
+                // Arrays spare the common arities an allocation per row.
+                match args.as_slice() {
+                    [a] => call(&[a.eval(row)]),
+                    [a, b] => call(&[a.eval(row), b.eval(row)]),
+                    [a, b, c] => call(&[a.eval(row), b.eval(row), c.eval(row)]),
+                    _ => call(&args.iter().map(|a| a.eval(row)).collect::<Vec<_>>()),
+                }
             }
             Node::UserFunc(body, args) => {
                 let args: Vec<Value> = args.iter().map(|a| a.eval(row)).collect();

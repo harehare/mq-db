@@ -128,6 +128,7 @@ pub(super) struct TopK<'e> {
     seq: usize,
     buf: Vec<(Vec<Value>, usize, Row)>,
     worst: Option<Vec<Value>>,
+    scratch: Vec<Value>,
 }
 
 impl<'e> TopK<'e> {
@@ -142,6 +143,7 @@ impl<'e> TopK<'e> {
             seq: 0,
             buf: Vec::new(),
             worst: None,
+            scratch: Vec::new(),
         }
     }
 
@@ -158,12 +160,15 @@ impl<'e> TopK<'e> {
     }
 
     pub(super) fn offer(&mut self, row: &Row) {
-        let keys: Vec<Value> = self.compiled.iter().map(|c| c.eval(row)).collect();
+        let mut keys = std::mem::take(&mut self.scratch);
+        keys.clear();
+        keys.extend(self.compiled.iter().map(|c| c.eval(row)));
         self.seq += 1;
         // Later arrivals lose ties, so equal-to-worst is out too.
         if let Some(w) = &self.worst
             && self.cmp_keys(&keys, w).is_ge()
         {
+            self.scratch = keys;
             return;
         }
         self.buf.push((keys, self.seq, row.clone()));

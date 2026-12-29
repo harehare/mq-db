@@ -82,6 +82,14 @@ fn bench(c: &mut Criterion) {
             "SELECT count(*) FROM blocks WHERE post - pre > 3",
         ),
         (
+            "sql_scan_func_count",
+            "SELECT count(*) FROM blocks WHERE length(content) > 100",
+        ),
+        (
+            "sql_scan_between_text",
+            "SELECT count(*) FROM blocks WHERE content BETWEEN 'a' AND 'm'",
+        ),
+        (
             "sql_order_limit",
             "SELECT content FROM blocks WHERE block_type = 'paragraph' ORDER BY pre DESC LIMIT 10",
         ),
