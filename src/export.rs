@@ -1,5 +1,5 @@
-//! Rebuilding Markdown text from a document's blocks (best effort: inline
-//! markup such as emphasis and links is not stored, so it is not restored).
+//! Rebuilding Markdown text from a document's blocks. Inline markup is kept,
+//! but the source's exact spelling is not.
 
 use crate::{
     block::{Block, BlockType},
@@ -52,7 +52,7 @@ pub(crate) fn blocks_to_markdown(blocks: &[Block]) -> String {
                             rows.push(Vec::new());
                         }
 
-                        rows[row].push(t.content.replace('|', "\\|").replace('\n', " "));
+                        rows[row].push(escape_pipes(markdown(t)).replace('\n', " "));
                     }
 
                     i += 1;
@@ -76,6 +76,30 @@ pub(crate) fn starts_table(b: &Block) -> bool {
     b.block_type == BlockType::TableCell && prop_int(b, "row") == 0 && prop_int(b, "column") == 0
 }
 
+/// The block's text with its inline markup.
+fn markdown(b: &Block) -> &str {
+    b.properties
+        .get("markdown")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&b.content)
+}
+
+fn escape_pipes(cell: &str) -> String {
+    let mut out = String::with_capacity(cell.len());
+    let mut escaped = false;
+
+    for c in cell.chars() {
+        if c == '|' && !escaped {
+            out.push('\\');
+        }
+
+        escaped = c == '\\' && !escaped;
+        out.push(c);
+    }
+
+    out
+}
+
 fn prop_int(b: &Block, key: &str) -> i64 {
     b.properties.get(key).and_then(|v| v.as_int()).unwrap_or(0)
 }
@@ -97,7 +121,31 @@ fn list_line(b: &Block, n: usize) -> String {
         Some(false) => "[ ] ",
         None => "",
     };
-    format!("{}{} {}{}", "  ".repeat(level), marker, check, b.content)
+    let head = format!("{}{} ", "  ".repeat(level), marker);
+
+    format!(
+        "{head}{check}{}",
+        indent_continuation(markdown(b), head.len())
+    )
+}
+
+/// Indents every nonempty line after the first, keeping it in its container.
+fn indent_continuation(text: &str, width: usize) -> String {
+    let mut out = String::with_capacity(text.len());
+
+    for (i, line) in text.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+
+            if !line.is_empty() {
+                out.push_str(&" ".repeat(width));
+            }
+        }
+
+        out.push_str(line);
+    }
+
+    out
 }
 
 fn table(rows: &[Vec<String>]) -> String {
@@ -141,7 +189,7 @@ fn block_text(b: &Block) -> String {
     match b.block_type {
         BlockType::Heading => {
             let d = prop_int(b, "depth").clamp(1, 6) as usize;
-            format!("{} {}", "#".repeat(d), b.content)
+            format!("{} {}", "#".repeat(d), markdown(b))
         }
         BlockType::Code => {
             let lang = b.code_lang().unwrap_or("");
@@ -154,8 +202,7 @@ fn block_text(b: &Block) -> String {
             let fence = "`".repeat(fence_len(&b.content, '`', 3));
             format!("{fence}{lang}{meta}\n{}\n{fence}", b.content)
         }
-        BlockType::Blockquote => b
-            .content
+        BlockType::Blockquote => markdown(b)
             .lines()
             .map(|l| format!("> {l}"))
             .collect::<Vec<_>>()
@@ -167,7 +214,8 @@ fn block_text(b: &Block) -> String {
             let fence = "$".repeat(fence_len(&b.content, '$', 2));
             format!("{fence}\n{}\n{fence}", b.content)
         }
-        BlockType::Definition => {
+        // Blocks indexed before `markdown` was stored.
+        BlockType::Definition if !b.properties.contains_key("markdown") => {
             let url = b
                 .properties
                 .get("url")
@@ -181,9 +229,9 @@ fn block_text(b: &Block) -> String {
                 .get("ident")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            format!("[^{id}]: {}", b.content)
+            format!("[^{id}]: {}", indent_continuation(markdown(b), 4))
         }
-        _ => b.content.to_string(),
+        _ => markdown(b).to_string(),
     }
 }
 
@@ -209,6 +257,146 @@ mod tests {
         let id = s.add_str(src).unwrap();
         let md = document_to_markdown(s.get_document(id).unwrap());
         assert_eq!(md, src);
+    }
+
+    #[test]
+    fn inline_markup_survives_the_round_trip() {
+        let src = "# The **bold** `code`\n\n*a* [d](u \"t\") ![e](i.png) ~~f~~ <br> g[^1]\n\n\
+            - [x] **done** [l](x.md)\n\n| *h* |\n| --- |\n| [k](y) |\n\n> *q*\n> [r][ref]\n\n\
+            \\*not emphasis\\*\n\n| a\\|b |\n| --- |\n| `c\\|d` |\n\n[^1]: **n**\n\n[ref]: z\n";
+        let mut s = DocumentStore::new();
+        let id = s.add_str(src).unwrap();
+        let md = document_to_markdown(s.get_document(id).unwrap());
+        assert_eq!(md, src);
+    }
+
+    #[test]
+    fn a_code_block_stays_in_its_list_item() {
+        let src = "1. run:\n\n   ```sh\n   ls\n   ```\n";
+        let mut s = DocumentStore::new();
+        let id = s.add_str(src).unwrap();
+        let md = document_to_markdown(s.get_document(id).unwrap());
+        let id2 = s.add_str(&md).unwrap();
+        let content = |id| s.get_document(id).unwrap().blocks[0].content.clone();
+        assert_eq!(content(id), content(id2), "{md}");
+    }
+
+    #[test]
+    fn later_footnote_paragraphs_stay_in_the_footnote() {
+        let src = "a[^n]\n\n[^n]: First paragraph.\n\n    **Second paragraph.**\n\n    \
+            ```sh\n    ls\n\n    pwd\n    ```\n\nafter\n";
+        let mut s = DocumentStore::new();
+        let id = s.add_str(src).unwrap();
+        let md = document_to_markdown(s.get_document(id).unwrap());
+        assert_eq!(md, src);
+
+        let id2 = s.add_str(&md).unwrap();
+        let blocks = &s.get_document(id2).unwrap().blocks;
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[1].block_type, BlockType::Footnote);
+        assert!(blocks[1].content.contains("First paragraph."));
+        assert!(blocks[1].content.contains("Second paragraph."));
+    }
+
+    #[test]
+    fn definitions_stay_valid() {
+        let src = "[open][Guide] [b] [c]\n\n[Guide]: <Setup Guide.md> \"The \\\"title\\\"\"\n\n\
+            [b]: <>\n\n[c]: x.md\n";
+        let mut s = DocumentStore::new();
+        let id = s.add_str(src).unwrap();
+        let md = document_to_markdown(s.get_document(id).unwrap());
+        assert_eq!(md, src);
+
+        // The parser yields a reference only where its definition is valid.
+        let id2 = s.add_str(&md).unwrap();
+        let blocks = &s.get_document(id2).unwrap().blocks;
+        let url = blocks[1].properties.get("url").and_then(|v| v.as_str());
+        assert_eq!(url, Some("Setup Guide.md"));
+
+        let e = crate::SqlEngine::new(&s).unwrap();
+        let out = e
+            .execute(&format!(
+                "SELECT text FROM links WHERE document_id = {id2} AND kind = 'ref'"
+            ))
+            .unwrap();
+        assert_eq!(out.rows.len(), 3);
+    }
+
+    #[test]
+    fn encoded_line_endings_keep_links_valid() {
+        let src = "[Read][guide]\n\n\
+            # [a](a.md \"b&#10;&#10;c\")\n\n\
+            **[![d](d.png \"e&#10;&#13;f\")](g&#10;h)** [![i](i.png \"j&#10;&#10;k\")][guide]\n\n\
+            > [l](l.md \"m&#10;&#10;n\")\n\n\
+            [guide]: guide.md \"Overview&#10;&#10;Details\"\n";
+        let mut s = DocumentStore::new();
+        let id = s.add_str(src).unwrap();
+        let md = document_to_markdown(s.get_document(id).unwrap());
+        assert_eq!(md, src);
+
+        // The reference still resolves, and its title decodes to the same text.
+        let nodes = md.parse::<mq_markdown::Markdown>().unwrap().nodes;
+        assert!(matches!(&nodes[0], mq_markdown::Node::LinkRef(_)));
+        let Some(mq_markdown::Node::Definition(d)) = nodes.last() else {
+            panic!("no definition in {md}");
+        };
+        assert_eq!(d.url.as_str(), "guide.md");
+        assert_eq!(
+            d.title.as_ref().map(|t| t.to_value()).as_deref(),
+            Some("Overview\n\nDetails")
+        );
+    }
+
+    #[test]
+    fn literal_character_references_stay_literal() {
+        let src = "[a](a.md?x=1&y=2 \"R&D &amp;#10; &amp;copy; & b;\") ![i](i.png \"&amp;#xA;\")\n\n\
+            [g]: g.md?a&amp;lt;b \"&amp;amp;&#10;\"\n";
+        let mut s = DocumentStore::new();
+        let id = s.add_str(src).unwrap();
+        let md = document_to_markdown(s.get_document(id).unwrap());
+        assert_eq!(md, src);
+    }
+
+    #[rstest::rstest]
+    #[case::autolink_after_reference(
+        "[docs]<https://example.com/?x=1&amp;y=2>\n\n[docs]: docs.md\n"
+    )]
+    #[case::plain_autolink_after_reference("[docs]<https://example.com>\n\n[docs]: docs.md\n")]
+    #[case::email_after_reference("[docs]<a@example.com>\n\n[docs]: docs.md\n")]
+    #[case::literal_after_reference("[docs]www.example.com\n\n[docs]: docs.md\n")]
+    #[case::after_image_reference("![docs]<https://example.com>\n\n[docs]: docs.png\n")]
+    #[case::after_full_reference("[a][docs]<https://example.com>\n\n[docs]: docs.md\n")]
+    #[case::after_footnote("[^1]<https://example.com>\n\n[^1]: note\n")]
+    #[case::nested("# **[docs]<https://example.com>**\n\n[docs]: docs.md\n")]
+    #[case::autolink("<https://example.com/a_b?x=1&amp;y=2>\n")]
+    #[case::label_like_encoded_url(
+        "[https://example.com/#&amp;amp;D;x](https://example.com/#&D;x)\n"
+    )]
+    #[case::label_like_encoded_url_at_end(
+        "[https://example.com/#R&amp;amp;D;](https://example.com/#R&D;)\n"
+    )]
+    fn character_references_keep_link_targets(#[case] src: &str) {
+        let mut s = DocumentStore::new();
+        let id = s.add_str(src).unwrap();
+        let md = document_to_markdown(s.get_document(id).unwrap());
+        assert_eq!(link_targets(&md), link_targets(src), "{md}");
+        assert_eq!(mq_markdown::to_html(&md), mq_markdown::to_html(src), "{md}");
+
+        let id = s.add_str(&md).unwrap();
+        assert_eq!(document_to_markdown(s.get_document(id).unwrap()), md);
+    }
+
+    fn link_targets(src: &str) -> Vec<(String, String)> {
+        src.parse::<mq_markdown::Markdown>()
+            .unwrap()
+            .nodes
+            .iter()
+            .filter_map(|node| match node {
+                mq_markdown::Node::Link(l) => Some(("link".into(), l.url.as_str().into())),
+                mq_markdown::Node::LinkRef(l) => Some(("ref".into(), l.ident.clone())),
+                _ => None,
+            })
+            .collect()
     }
 
     #[test]

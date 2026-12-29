@@ -215,7 +215,7 @@ An argument may be a subquery or read the tables before it, as in `generate_seri
 | `chunk` | Position within the document, from 0 |
 | `section_path` | JSON array of the headings the chunk is under |
 | `anchor` | `blocks.anchor` of its first block |
-| `content` | The Markdown, rebuilt from the blocks; inline markup such as emphasis and links is not restored |
+| `content` | The Markdown, rebuilt from the blocks. Inline markup is kept; the source's exact spelling may not be |
 
 ```sql
 SELECT path, anchor, content FROM chunks(1200)

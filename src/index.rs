@@ -1,4 +1,4 @@
-use mq_markdown::Node;
+use mq_markdown::{Link, Markdown, Node, Point, Position, Text, Title, Url};
 use rustc_hash::FxHashMap;
 use saphyr::{LoadableYamlNode, ScalarOwned, YamlOwned};
 use saphyr_parser::{Event, Parser};
@@ -65,6 +65,161 @@ fn is_paragraph_inline(node: &Node) -> bool {
     )
 }
 
+// Inline HTML joins only on the same line; HTML starting a unit is a block of its own.
+fn continues_paragraph(first: &Node, prev: &Node, cur: &Node) -> bool {
+    let html = |n: &Node| matches!(n, Node::Html(_));
+    let inline = |n: &Node| is_paragraph_inline(n) || html(n);
+    let (Some(p), Some(c)) = (prev.position(), cur.position()) else {
+        return false;
+    };
+    let gap = if html(prev) || html(cur) { 0 } else { 1 };
+
+    !html(first) && inline(prev) && inline(cur) && c.start.line <= p.end.line + gap
+}
+
+// Whether `s`, which follows an `&`, completes a character reference.
+fn completes_char_ref(s: &str) -> bool {
+    let name = s.strip_prefix('#').unwrap_or(s);
+
+    name.find(|c: char| !c.is_ascii_alphanumeric())
+        .is_some_and(|end| end > 0 && name[end..].starts_with(';'))
+}
+
+// `None` where `s` can be written as it is.
+fn encode_char_refs(s: &str) -> Option<String> {
+    if !s.contains(['\n', '\r', '&']) {
+        return None;
+    }
+
+    let mut out = String::with_capacity(s.len() + 8);
+
+    for (i, c) in s.char_indices() {
+        match c {
+            '\n' => out.push_str("&#10;"),
+            '\r' => out.push_str("&#13;"),
+            '&' if completes_char_ref(&s[i + 1..]) => out.push_str("&amp;"),
+            _ => out.push(c),
+        }
+    }
+
+    (out != s).then_some(out)
+}
+
+// Asks the renderer, which picks the syntax by comparing the URL with the label.
+fn is_autolink(link: &Link) -> bool {
+    Node::Link(Box::new(link.clone()))
+        .to_string()
+        .starts_with('<')
+}
+
+// `[a][b](url)` reads `[b]` as the label of `[a]`, so a shortcut reference is written `[a][]`.
+fn separate_shortcut_refs(nodes: &mut Vec<Node>) {
+    for i in (1..nodes.len()).rev() {
+        if matches!(nodes[i - 1], Node::LinkRef(_) | Node::ImageRef(_))
+            && matches!(nodes[i], Node::Link(_))
+            && nodes[i].to_string().starts_with('[')
+            && !nodes[i - 1].to_string().contains("][")
+        {
+            // The renderer breaks the line before a node that does not start after the previous one.
+            let position = nodes[i - 1].position().map(|p| Position {
+                start: Point {
+                    column: p.end.column.saturating_sub(1),
+                    ..p.end.clone()
+                },
+                end: p.end,
+            });
+            let brackets = Text {
+                value: "[]".to_string(),
+                escaped: true,
+                position,
+            };
+            nodes.insert(i, Node::Text(brackets));
+        }
+    }
+}
+
+// mq-markdown writes URLs and titles decoded: a blank line would end the link or
+// definition, and a literal `&#10;` would read back as a line ending.
+fn encode_link_char_refs(node: &mut Node) {
+    let encode_url = |url: &mut Url| {
+        if let Some(encoded) = encode_char_refs(url.as_str()) {
+            *url = Url::new(encoded);
+        }
+    };
+    let encode_title = |title: &mut Option<Title>| {
+        if let Some(encoded) = title.as_ref().and_then(|t| encode_char_refs(&t.to_value())) {
+            *title = Some(Title::new(encoded));
+        }
+    };
+
+    let children = match node {
+        Node::Definition(d) => {
+            encode_url(&mut d.url);
+            encode_title(&mut d.title);
+            return;
+        }
+        Node::Image(i) => {
+            if let Some(encoded) = encode_char_refs(&i.url) {
+                i.url = encoded;
+            }
+
+            if let Some(encoded) = i.title.as_deref().and_then(encode_char_refs) {
+                i.title = Some(encoded);
+            }
+            return;
+        }
+        Node::Link(l) => {
+            // An autolink is read as it is, so encoding it would change its destination.
+            if !is_autolink(l) {
+                encode_url(&mut l.url);
+                encode_title(&mut l.title);
+
+                // The encoded URL may match the label; a second child keeps the link explicit.
+                if is_autolink(l) {
+                    l.values.push(String::new().into());
+                }
+            }
+            &mut l.values
+        }
+        Node::LinkRef(l) => &mut l.values,
+        Node::Emphasis(e) => &mut e.values,
+        Node::Strong(e) => &mut e.values,
+        Node::Delete(e) => &mut e.values,
+        Node::Heading(h) => &mut h.values,
+        Node::List(l) => &mut l.values,
+        Node::Blockquote(b) => &mut b.values,
+        Node::Footnote(f) => &mut f.values,
+        Node::TableRow(r) => &mut r.values,
+        Node::TableCell(c) => &mut c.values,
+        Node::Fragment(f) => &mut f.values,
+        _ => return,
+    };
+
+    children.iter_mut().for_each(encode_link_char_refs);
+    separate_shortcut_refs(children);
+}
+
+// The block's inline Markdown, without its heading, list or quote marker.
+// A definition is kept whole.
+fn inline_markdown(nodes: &[Node]) -> Option<String> {
+    let inner = match nodes {
+        [Node::Heading(h)] => &h.values,
+        [Node::List(l)] => &l.values,
+        [Node::TableCell(c)] => &c.values,
+        [Node::Blockquote(b)] => &b.values,
+        [Node::Footnote(f)] => &f.values,
+        [Node::Definition(_)] => nodes,
+        [first, ..] if is_paragraph_inline(first) => nodes,
+        _ => return None,
+    };
+    let mut inner = inner.to_vec();
+    inner.iter_mut().for_each(encode_link_char_refs);
+    separate_shortcut_refs(&mut inner);
+    let text = Markdown::new(inner).to_string();
+
+    Some(text.trim_end_matches('\n').to_string())
+}
+
 // Consecutive inline nodes with no blank line form one paragraph.
 fn block_units(nodes: &[Node]) -> Vec<std::ops::Range<usize>> {
     let mut units: Vec<std::ops::Range<usize>> = Vec::with_capacity(nodes.len());
@@ -72,10 +227,7 @@ fn block_units(nodes: &[Node]) -> Vec<std::ops::Range<usize>> {
     for (i, node) in nodes.iter().enumerate() {
         if let Some(last) = units.last_mut()
             && last.end == i
-            && is_paragraph_inline(node)
-            && is_paragraph_inline(&nodes[i - 1])
-            && let (Some(prev), Some(cur)) = (nodes[i - 1].position(), node.position())
-            && cur.start.line <= prev.end.line + 1
+            && continues_paragraph(&nodes[last.start], &nodes[i - 1], node)
         {
             last.end = i + 1;
             continue;
@@ -443,6 +595,13 @@ pub fn build_blocks(doc_id: DocumentId, nodes: &[Node]) -> Vec<Block> {
 
             for node in unit_nodes {
                 collect_links(node, &mut links);
+            }
+
+            // Kept only where `content` alone would lose something.
+            if let Some(markdown) = inline_markdown(unit_nodes)
+                && markdown != content
+            {
+                properties.set("markdown", PropertyValue::String(markdown));
             }
 
             if !links.is_empty() {

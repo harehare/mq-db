@@ -288,7 +288,8 @@ fn containing_dir(path: &Path) -> &Path {
 // Bump when `index::build_blocks` produces different blocks for the same
 // Markdown, so `reindex_paths` re-parses everything.
 // 2: one block per paragraph, link text instead of URLs in `content`.
-const BLOCK_MODEL_VERSION: u32 = 2;
+// 3: `markdown` property, inline HTML stays in its paragraph.
+const BLOCK_MODEL_VERSION: u32 = 3;
 
 fn hash_bytes(bytes: &[u8]) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
