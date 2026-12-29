@@ -99,10 +99,15 @@ jobs:
         run: |
           wasm-pack build crates/mq-db-wasm --dev --target nodejs --out-dir "$RUNNER_TEMP/wasm"
           node crates/mq-db-wasm/tests/smoke.cjs "$RUNNER_TEMP/wasm/mq_db_wasm.js"
+      - name: Set up pnpm
+        uses: pnpm/setup@v3.2.0
+        with:
+          working-directory: packages/playground
+          runtime: node@24
+          require-lockfile: true
       - name: Test and build the playground
         working-directory: packages/playground
         run: |
-          npx --yes pnpm@11.5.2 install --frozen-lockfile
-          npx --yes pnpm@11.5.2 wasm
-          npx --yes pnpm@11.5.2 test
-          npx --yes pnpm@11.5.2 build
+          pnpm wasm
+          pnpm test
+          pnpm build
