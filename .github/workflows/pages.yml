@@ -5,6 +5,11 @@ on:
     branches: ["main"]
     paths:
       - "docs/**"
+      - "packages/playground/**"
+      - "crates/mq-db-wasm/**"
+      - "src/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
   workflow_dispatch:
 
 permissions:
@@ -25,10 +30,17 @@ jobs:
       - name: Install mdbook
         uses: taiki-e/install-action@v2.91.6
         with:
-          tool: mdbook
+          tool: mdbook,wasm-pack
       - name: Build mdbook
         run: mdbook build -d ../book
         working-directory: ./docs/books
+      - name: Build playground
+        working-directory: ./packages/playground
+        run: |
+          rustup target add wasm32-unknown-unknown
+          npx --yes pnpm@11.5.2 install --frozen-lockfile
+          npx --yes pnpm@11.5.2 wasm
+          npx --yes pnpm@11.5.2 build
       - name: Deploy
         uses: cloudflare/wrangler-action@v4.1.3
         with:
