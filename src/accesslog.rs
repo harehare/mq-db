@@ -3,9 +3,10 @@
 //!
 //! The SQL text and the client address are never logged.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use crate::metrics::AuthFailure;
+use crate::platform::{SystemTime, UNIX_EPOCH};
 
 /// The ids of a W3C `traceparent` header (`00-<trace-id>-<parent-id>-<flags>`).
 #[derive(Debug, Clone, PartialEq, Eq)]

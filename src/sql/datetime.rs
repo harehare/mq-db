@@ -1,9 +1,9 @@
 //! Date/time functions.
 
 use super::value::Value;
+use crate::platform::{SystemTime, UNIX_EPOCH};
 use sqlparser::ast::DateTimeField;
 use sqlparser::ast::{Expr, Interval, Value as SqlValue};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A unit of the date functions, `INTERVAL` and `generate_series`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

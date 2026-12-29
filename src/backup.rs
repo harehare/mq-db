@@ -30,14 +30,14 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    crate::platform::SystemTime::now()
+        .duration_since(crate::platform::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
 
 fn at(millis: u64) -> String {
-    format_timestamp(std::time::UNIX_EPOCH + std::time::Duration::from_millis(millis))
+    format_timestamp(crate::platform::UNIX_EPOCH + std::time::Duration::from_millis(millis))
 }
 
 fn sync_dir(dir: &Path) -> Result<(), MqdbError> {
@@ -347,7 +347,7 @@ pub fn archive_wal(db: &Path, dir: &Path) -> Result<Vec<ArchivedLog>, MqdbError>
 /// Waits for exclusive use of one archived log, across processes.
 fn lock_mirror(dir: &Path, timeline: wal::Timeline) -> Result<File, MqdbError> {
     let file = fsio::open_lock_file(&dir.join(format!(".{timeline}.lock")))?;
-    fs2::FileExt::lock_exclusive(&file)?;
+    crate::platform::FileLock::lock_exclusive(&file)?;
     Ok(file)
 }
 

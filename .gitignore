@@ -10,3 +10,6 @@ book
 
 # Stores written by past releases, for tests/released_formats.rs
 !/tests/fixtures/released/**
+
+# Built by packages/playground
+docs/playground/

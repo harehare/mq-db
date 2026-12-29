@@ -1,7 +1,8 @@
 //! Per-operator runtime stats collected for `EXPLAIN ANALYZE`.
 
+use crate::platform::Instant;
 use std::cell::RefCell;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub(super) struct OpStat {
     pub op: &'static str,

@@ -323,8 +323,8 @@ pub fn new_timeline_id() -> Timeline {
     static N: AtomicU64 = AtomicU64::new(0);
     let mut h = Sha256::new();
     h.update(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        crate::platform::SystemTime::now()
+            .duration_since(crate::platform::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos()
             .to_le_bytes(),

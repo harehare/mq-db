@@ -75,3 +75,39 @@ jobs:
       - name: Run lint
         run: cargo clippy -- -D warnings
 
+  wasm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@v2.0.2
+        with:
+          target: wasm32-unknown-unknown
+          components: clippy
+      - uses: Swatinem/rust-cache@v2.9.3
+      - name: Install tools
+        uses: taiki-e/install-action@v2.91.6
+        with:
+          tool: wasm-pack
+      - name: Lint and test the bindings
+        run: |
+          cargo clippy -p mq-db-wasm --all-targets -- -D warnings
+          cargo test -p mq-db-wasm
+      - name: Run the package on wasm
+        run: |
+          wasm-pack build crates/mq-db-wasm --dev --target nodejs --out-dir "$RUNNER_TEMP/wasm"
+          node crates/mq-db-wasm/tests/smoke.cjs "$RUNNER_TEMP/wasm/mq_db_wasm.js"
+      - name: Set up pnpm
+        uses: pnpm/setup@v3.2.0
+        with:
+          working-directory: packages/playground
+          runtime: node@24
+          require-lockfile: true
+      - name: Test and build the playground
+        working-directory: packages/playground
+        run: |
+          pnpm wasm
+          pnpm test
+          pnpm build

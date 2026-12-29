@@ -1,8 +1,9 @@
 use super::*;
+use crate::platform::Instant;
 use crate::source_changes::SourceChanges;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// How long a waiting change sleeps before it looks for an abandoned transaction.
 const BUSY_POLL: Duration = Duration::from_millis(20);
@@ -289,6 +290,11 @@ impl DocumentStore {
 
         self.end_transaction();
         Ok(())
+    }
+
+    /// Whether `session` has a transaction open, `READ ONLY` ones included.
+    pub fn has_transaction(&self, session: u64) -> bool {
+        self.in_transaction_of(session) || self.read_version(session).is_some()
     }
 
     pub(crate) fn in_transaction_of(&self, session: u64) -> bool {

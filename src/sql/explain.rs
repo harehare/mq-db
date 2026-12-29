@@ -194,7 +194,7 @@ impl<'a> SqlEngine<'a> {
 
         if analyze {
             let session = profile::Session::start();
-            let start = std::time::Instant::now();
+            let start = crate::platform::Instant::now();
             let out = self.exec_query(query)?;
             let elapsed = start.elapsed();
             let stats = session.take();
