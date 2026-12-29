@@ -187,6 +187,65 @@ fn a_transaction_stages_markdown_until_it_commits() {
     assert_eq!(std::fs::read_to_string(&md).unwrap(), "# A\n\nnew\n");
 }
 
+#[rstest::rstest]
+#[case::one("INSERT", "One", Some(1))]
+#[case::two_paragraphs("INSERT", "One\n\nTwo", Some(2))]
+#[case::nothing("INSERT", "", Some(0))]
+#[case::same_as_another("INSERT", "body", Some(1))]
+#[case::swallows_the_next("INSERT", "```", None)]
+#[case::update("UPDATE", "One", Some(1))]
+#[case::update_to_the_same("UPDATE", "body", Some(1))]
+#[case::update_to_two("UPDATE", "One\n\nTwo", Some(2))]
+#[case::update_swallows_the_next("UPDATE", "```", None)]
+#[case::delete("DELETE", "body", Some(1))]
+fn expected_rows_count_the_blocks_that_change(
+    #[case] verb: &str,
+    #[case] content: &str,
+    #[case] changed: Option<usize>,
+) {
+    const TEXT: &str = "# A\n\nbody\n\nend\n";
+    let sql = match verb {
+        "INSERT" => {
+            "INSERT INTO blocks (document_id, block_type, content, after_pre) \
+             VALUES (0, 'paragraph', $1, 1)"
+        }
+        "UPDATE" => "UPDATE blocks SET content = $1 WHERE content = 'body'",
+        _ => "DELETE FROM blocks WHERE content = $1",
+    };
+
+    for expected in 0..4 {
+        let dir = tempfile::tempdir().unwrap();
+        let md = dir.path().join("a.md");
+        std::fs::write(&md, TEXT).unwrap();
+        let mut store = DocumentStore::new();
+        store.add_file(&md).unwrap();
+        let before = store.documents()[0].blocks.clone();
+        let stmt = ParsedStatement::parse(sql)
+            .and_then(|s| s.bind(&[content.into()]))
+            .and_then(|s| s.expect_rows(expected))
+            .unwrap();
+
+        // A mismatch is caught, so that the commit shows what it left behind.
+        let result = store
+            .transaction(|tx| Ok::<_, MqdbError>(tx.execute_parsed(&stmt)))
+            .unwrap();
+
+        if changed == Some(expected) {
+            result.unwrap();
+            continue;
+        }
+
+        match (result, changed) {
+            (Err(MqdbError::UnexpectedRows { actual, .. }), Some(n)) => assert_eq!(actual, n),
+            (Err(MqdbError::SqlExec(_)), None) => {}
+            (other, _) => panic!("{other:?}"),
+        }
+
+        assert_eq!(std::fs::read_to_string(&md).unwrap(), TEXT);
+        assert_eq!(store.documents()[0].blocks, before);
+    }
+}
+
 #[test]
 fn a_transaction_enforces_expected_rows() {
     let mut store = DocumentStore::new();

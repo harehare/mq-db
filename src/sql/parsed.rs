@@ -151,7 +151,12 @@ impl ParsedStatement {
     /// [`SqlTransaction::execute_parsed`](crate::SqlTransaction::execute_parsed) fail with
     /// [`MqdbError::UnexpectedRows`] unless the statement changes (`INSERT`,
     /// `UPDATE`, `DELETE`) or returns (`SELECT`) exactly `n` rows. Other
-    /// statements are refused. Running it outside a transaction checks nothing.
+    /// statements are refused. Running it outside a transaction does not check the
+    /// count.
+    ///
+    /// For `blocks`, the count is of the blocks that the new Markdown parses to: a
+    /// paragraph inserted with a blank line in its content is two. A change that also
+    /// alters blocks it does not name, such as an unclosed code fence, is refused.
     pub fn expect_rows(mut self, n: usize) -> Result<Self, MqdbError> {
         let counts_rows = matches!(&self.kind, Kind::Sql(stmt, _) if matches!(
             **stmt,

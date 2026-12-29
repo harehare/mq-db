@@ -108,6 +108,8 @@ store.transaction(|tx| {
 
 To fail unless a statement changes or returns a given number of rows, run it with `tx.execute_parsed` after `ParsedStatement::expect_rows`. On a mismatch it changes nothing and returns `MqdbError::UnexpectedRows`; pass the error on to roll back the rest.
 
+For `blocks`, the rows counted are the blocks that the new Markdown parses to, so inserting one paragraph whose content has a blank line in it counts as two. A guarded statement that would also change other blocks, say by opening a code fence it does not close, fails with `MqdbError::SqlExec`.
+
 ## Read-only stores
 
 `load`, `open_lazy` and `load_catalog_only` return a `ReadOnlyStore`. It can be queried like a `DocumentStore`, but methods that change documents do not compile on it, and SQL that would change it fails with `MqdbError::ReadOnly`.
