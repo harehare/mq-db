@@ -425,7 +425,7 @@ fn view_persists_across_save_and_load() {
     assert_eq!(out.text_rows(), vec![vec!["Hello".to_string()]]);
 
     // Still live after reload, not a frozen snapshot.
-    let mut reloaded = reloaded;
+    let mut reloaded = reloaded.into_in_memory().unwrap();
     reloaded
         .execute_sql_mut("UPDATE blocks SET content = 'Updated' WHERE content = 'Hello'")
         .unwrap();

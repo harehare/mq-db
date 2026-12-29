@@ -658,7 +658,7 @@ pub(crate) async fn serve_metrics(
 
     let facts = mq_db::metrics::StoreFacts {
         version: env!("CARGO_PKG_VERSION"),
-        store_format: mq_db::storage::page::FILE_VERSION,
+        store_format: mq_db::internal::page::FILE_VERSION,
         documents: h.store.read().await.len(),
         store_bytes: std::fs::metadata(&h.db).map(|m| m.len()).unwrap_or(0),
         writable: h.writable,
@@ -683,7 +683,7 @@ pub(crate) async fn serve_version(
 
     Ok(Json(serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
-        "store_format": mq_db::storage::page::FILE_VERSION,
+        "store_format": mq_db::internal::page::FILE_VERSION,
         "store_bytes": store_bytes,
         "documents": h.store.read().await.len(),
     })))
@@ -938,7 +938,7 @@ pub(crate) async fn serve_create_branch(
     let base = state.db.clone();
     let target = to.clone();
     let generation = tokio::task::spawn_blocking(move || {
-        mq_db::storage::Storage::create_branch(&base, &target).map(|s| s.generation())
+        mq_db::internal::Storage::create_branch(&base, &target).map(|s| s.generation())
     })
     .await
     .map_err(panicked)?
@@ -957,14 +957,14 @@ fn served_branch(
     name: &str,
 ) -> Result<PathBuf, (StatusCode, Json<serde_json::Value>)> {
     let file = branch_file(&state.db, name).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
-    let base = mq_db::storage::Storage::branch_base(&file).map_err(|e| match e {
+    let base = mq_db::internal::Storage::branch_base(&file).map_err(|e| match e {
         MqdbError::Io(ref io) if io.kind() == std::io::ErrorKind::NotFound => {
             err(StatusCode::NOT_FOUND, format!("no branch named {name}"))
         }
         e => err(StatusCode::INTERNAL_SERVER_ERROR, e),
     })?;
     match base {
-        Some(b) if mq_db::storage::same_file(&b, &state.db) => Ok(file),
+        Some(b) if mq_db::internal::same_file(&b, &state.db) => Ok(file),
         _ => Err(err(
             StatusCode::NOT_FOUND,
             format!("no branch of this store named {name}"),
@@ -991,9 +991,9 @@ pub(crate) async fn serve_reset_branch(
     let file = served_branch(&state, &name)?;
     let generation = tokio::task::spawn_blocking(move || {
         if req.to_fork {
-            mq_db::storage::Storage::reset_branch_to_fork(&file)
+            mq_db::internal::Storage::reset_branch_to_fork(&file)
         } else {
-            mq_db::storage::Storage::reset_branch_to_base(&file)
+            mq_db::internal::Storage::reset_branch_to_base(&file)
         }
         .map(|s| s.generation())
     })
@@ -1211,7 +1211,7 @@ mod tests {
         assert!(!guard.auto_vacuum_due());
         assert_eq!(guard.len(), 1);
         let pages =
-            std::fs::metadata(&path).unwrap().len() / mq_db::storage::page::PAGE_SIZE as u64;
+            std::fs::metadata(&path).unwrap().len() / mq_db::internal::page::PAGE_SIZE as u64;
         assert!(pages < 100, "{pages} pages");
     }
 
@@ -1443,7 +1443,7 @@ mod tests {
         let guard = store.exclusive().await;
         assert!(!guard.auto_vacuum_due());
         let pages =
-            std::fs::metadata(&path).unwrap().len() / mq_db::storage::page::PAGE_SIZE as u64;
+            std::fs::metadata(&path).unwrap().len() / mq_db::internal::page::PAGE_SIZE as u64;
         assert!(pages < 100, "{pages} pages");
     }
 

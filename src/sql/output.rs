@@ -138,6 +138,52 @@ impl<'a> FromValue<'a> for String {
     }
 }
 
+macro_rules! from_int_value {
+    ($($t:ty),*) => {$(
+        impl<'a> FromValue<'a> for $t {
+            fn from_value(value: &'a Value) -> Option<Self> {
+                i64::from_value(value).and_then(|n| n.try_into().ok())
+            }
+        }
+    )*};
+}
+
+from_int_value!(i32, u32, u64, usize);
+
+/// A type that [`QueryOutput::rows_as`] reads a row as: a tuple of
+/// [`FromValue`] types, one per column, or your own.
+pub trait FromRow<'a>: Sized {
+    /// Reads a row of `out`.
+    fn from_row(out: &'a QueryOutput, row: usize) -> Result<Self, MqdbError>;
+}
+
+macro_rules! from_row_tuple {
+    ($len:literal: $($t:ident $i:tt),+) => {
+        impl<'a, $($t: FromValue<'a>),+> FromRow<'a> for ($($t,)+) {
+            fn from_row(out: &'a QueryOutput, row: usize) -> Result<Self, MqdbError> {
+                if out.columns.len() != $len {
+                    return Err(MqdbError::SqlExec(format!(
+                        "the result has {} columns, not {}",
+                        out.columns.len(),
+                        $len
+                    )));
+                }
+
+                Ok(($(out.get_at::<$t>(row, $i)?,)+))
+            }
+        }
+    };
+}
+
+from_row_tuple!(1: A 0);
+from_row_tuple!(2: A 0, B 1);
+from_row_tuple!(3: A 0, B 1, C 2);
+from_row_tuple!(4: A 0, B 1, C 2, D 3);
+from_row_tuple!(5: A 0, B 1, C 2, D 3, E 4);
+from_row_tuple!(6: A 0, B 1, C 2, D 3, E 4, F 5);
+from_row_tuple!(7: A 0, B 1, C 2, D 3, E 4, F 5, G 6);
+from_row_tuple!(8: A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7);
+
 impl<'a, T: FromValue<'a>> FromValue<'a> for Option<T> {
     fn from_value(value: &'a Value) -> Option<Self> {
         match value {
@@ -164,17 +210,45 @@ impl QueryOutput {
             .iter()
             .position(|c| c.eq_ignore_ascii_case(column))
             .ok_or_else(|| MqdbError::SqlExec(format!("no column '{column}' in the result")))?;
+        self.get_at(row, at)
+    }
+
+    /// [`get`](Self::get) by the column's position, from 0.
+    pub fn get_at<'a, T: FromValue<'a>>(
+        &'a self,
+        row: usize,
+        column: usize,
+    ) -> Result<T, MqdbError> {
         let value = self
             .rows
             .get(row)
-            .and_then(|r| r.get(at))
-            .ok_or_else(|| MqdbError::SqlExec(format!("no row {row} in the result")))?;
+            .and_then(|r| r.get(column))
+            .ok_or_else(|| {
+                MqdbError::SqlExec(format!("no row {row}, column {column} in the result"))
+            })?;
 
         T::from_value(value).ok_or_else(|| {
+            let name = self.columns.get(column).map_or("?", String::as_str);
             MqdbError::SqlExec(format!(
-                "column '{column}' of row {row} is {value:?}, not the type asked for"
+                "column '{name}' of row {row} is {value:?}, not the type asked for"
             ))
         })
+    }
+
+    /// Every row as a `T`, failing on the first that is not one.
+    ///
+    /// ```
+    /// # use mq_db::{DocumentStore, SqlEngine};
+    /// # let store = DocumentStore::new();
+    /// let out = SqlEngine::new(&store)?.execute("SELECT 'a', 2")?;
+    /// let rows: Vec<(String, i64)> = out.rows_as()?;
+    /// assert_eq!(rows, [("a".to_string(), 2)]);
+    /// # Ok::<(), mq_db::MqdbError>(())
+    /// ```
+    pub fn rows_as<'a, T: FromRow<'a>>(&'a self) -> Result<Vec<T>, MqdbError> {
+        (0..self.rows.len())
+            .map(|row| T::from_row(self, row))
+            .collect()
     }
 
     /// Every cell as its display text (`NULL` for a null), as the table renderers show it.

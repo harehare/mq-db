@@ -5,7 +5,7 @@
 use std::sync::LazyLock;
 
 use libfuzzer_sys::fuzz_target;
-use mq_db::{DocumentStore, SqlEngine, backup, storage::page};
+use mq_db::{DocumentStore, SqlEngine, backup, internal::page};
 
 static BASE: LazyLock<Vec<u8>> = LazyLock::new(|| {
     let mut store = DocumentStore::new();

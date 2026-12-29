@@ -19,7 +19,7 @@ pub(crate) fn stats(args: StatsArgs) -> anyhow::Result<()> {
                 "documents": stats.documents,
                 "blocks": stats.blocks,
                 "store_bytes": std::fs::metadata(&db).map(|m| m.len()).unwrap_or(0),
-                "store_format": mq_db::storage::page::FILE_VERSION,
+                "store_format": mq_db::internal::page::FILE_VERSION,
                 "block_types": counts(
                     stats.block_type_counts.iter().map(|(t, n)| (t.as_str().to_string(), *n)).collect(),
                     "type"
@@ -142,7 +142,7 @@ const MERGE_CONFLICT_EXIT: i32 = 2;
 
 pub(crate) fn branch(args: BranchArgs) -> anyhow::Result<()> {
     use crate::cli::BranchAction;
-    use mq_db::storage::Storage;
+    use mq_db::internal::Storage;
     let BranchArgs {
         db,
         to,
@@ -328,7 +328,7 @@ pub(crate) fn vacuum(args: VacuumArgs) -> anyhow::Result<()> {
         ],
     );
 
-    let logged = mq_db::wal::path_for(&db).exists();
+    let logged = mq_db::internal::wal::path_for(&db).exists();
 
     match backup_to {
         Some(to) => {

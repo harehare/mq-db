@@ -7,7 +7,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use mq_db::DocumentStore;
-use mq_db::storage::page::{PAGE_HEADER_SIZE, PAGE_SIZE, compute_checksum};
+use mq_db::internal::page::{PAGE_HEADER_SIZE, PAGE_SIZE, compute_checksum};
 
 const BIN: &str = env!("CARGO_BIN_EXE_mq-db");
 

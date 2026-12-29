@@ -199,6 +199,12 @@ impl<'a> SqlEngine<'a> {
         docs: &'d PinnedDocuments,
         i: usize,
     ) -> Result<DocView<'d>, MqdbError> {
+        if docs.is_unloaded_doc(i) {
+            return Err(MqdbError::Storage(
+                "blocks are not loaded; call `DocumentStore::load_all_blocks` first".into(),
+            ));
+        }
+
         let doc = &docs.documents[i];
         let index = docs.indexes[i]
             .as_deref()

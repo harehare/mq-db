@@ -31,13 +31,17 @@ store.execute_sql_mut(
 // Persist / load
 store.save("store.mq-db")?;
 
-// Full load: all blocks read into memory, indexes built on first SqlEngine use
+// Open for reading and writing: changes are written as they are made
+let store = DocumentStore::open("store.mq-db")?;
+
+// The same, reading blocks only as queries need them
+let store = DocumentStore::open_deferred("store.mq-db")?;
+
+// Read-only, without the writer lock
 let store = DocumentStore::load("store.mq-db")?;
 
-// Lazy open: catalog only, call load_all_blocks() + load_all_indexes() before SQL
-let mut store = DocumentStore::open("store.mq-db")?;
-store.load_all_blocks()?;
-store.load_all_indexes()?;
+// A copy to change in memory: the file changes only on `save`
+let mut copy = store.into_in_memory()?;
 
 // Catalog-only: for metadata commands (list, stats) that don't need block data
 let store = DocumentStore::load_catalog_only("store.mq-db")?;
@@ -77,6 +81,43 @@ for depth in 1..=3 {
 }
 ```
 
+## Typed rows
+
+`rows_as` reads each row as a tuple, one type per column. `Option` reads `NULL`, and a value of another type is an error.
+
+```rust
+let out = engine.execute("SELECT content, depth FROM blocks WHERE block_type = 'heading'")?;
+let headings: Vec<(String, i64)> = out.rows_as()?;
+```
+
+Implement `FromRow` to read a row into your own struct. Parameters convert from Rust values with `Value::from`.
+
+## Transactions
+
+`transaction` commits when the closure returns `Ok`, and rolls back on `Err` or panic.
+
+```rust
+store.transaction(|tx| {
+    tx.execute("CREATE TABLE notes (body TEXT)")?;
+    tx.execute("INSERT INTO notes VALUES ('hello')")?;
+    Ok::<_, mq_db::MqdbError>(())
+})?;
+```
+
+## Read-only stores
+
+`load`, `open_lazy` and `load_catalog_only` return a `ReadOnlyStore`. It can be queried like a `DocumentStore`, but methods that change documents do not compile on it, and SQL that would change it fails with `MqdbError::ReadOnly`.
+
+## Errors and locking
+
+`MqdbError::Locked` means another process has the file open for writing, `MqdbError::Busy` that another session has a transaction open, and `MqdbError::Constraint` that `NOT NULL` or `UNIQUE` refused a change. To wait for a lock instead of failing:
+
+```rust
+let store = mq_db::OpenOptions::new()
+    .busy_timeout(std::time::Duration::from_secs(5))
+    .open("store.mq-db")?;
+```
+
 ## Your own functions
 
 ```rust
@@ -97,8 +138,7 @@ A `WHERE` that does much per row, such as `LIKE` or `match()`, is evaluated on s
 | Function | Loads | Use for |
 | --- | --- | --- |
 | `DocumentStore::new()` | Nothing (empty, in-memory) | Building a store from scratch |
-| `DocumentStore::load()` | Catalog + all blocks + indexes | One-shot CLI queries |
-| `DocumentStore::open()` | Catalog only, lazily | Long-lived processes that defer block/index loading |
+| `DocumentStore::open()` | Catalog + all blocks, holds the writer lock | Reading and writing |
+| `DocumentStore::open_deferred()` | Catalog, blocks on demand, holds the writer lock | Long-lived processes; call `make_resident()` before changing documents |
+| `DocumentStore::load()` | Catalog + all blocks, no lock | Read-only use |
 | `DocumentStore::load_catalog_only()` | Catalog only | `list` / `stats`-style metadata commands |
-
-When using `open()`, call `load_all_blocks()` and `load_all_indexes()` before running any `SqlEngine` query.

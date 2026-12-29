@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use mq_db::{
     DocumentStore, SqlEngine, backup,
-    storage::page::{PAGE_SIZE, compute_checksum},
+    internal::page::{PAGE_SIZE, compute_checksum},
 };
 
 fn store(dir: &Path) -> PathBuf {
@@ -172,7 +172,7 @@ fn a_log_from_another_store_is_a_problem() {
     s.upsert_document(Path::new("y.md"), "# Y\n").unwrap();
     drop(s);
     std::fs::copy(
-        mq_db::wal::path_for(&other),
+        mq_db::internal::wal::path_for(&other),
         format!("{}.wal", db.display()),
     )
     .unwrap();
@@ -192,12 +192,12 @@ fn pragma(store: &DocumentStore) -> Vec<Vec<String>> {
 fn pragma_reports_ok_however_the_store_was_opened() {
     let dir = tempfile::tempdir().unwrap();
     let db = store(dir.path());
-    for open in [
-        DocumentStore::open,
-        DocumentStore::open_lazy,
-        DocumentStore::load,
-    ] {
-        assert_eq!(pragma(&open(&db).unwrap()), [["ok", "ok"]]);
+    let open = |db: &Path| DocumentStore::open(db).unwrap();
+    let lazy = |db: &Path| DocumentStore::open_lazy(db).unwrap().into_unchanging();
+    let load = |db: &Path| DocumentStore::load(db).unwrap().into_unchanging();
+
+    for store in [open(&db), lazy(&db), load(&db)] {
+        assert_eq!(pragma(&store), [["ok", "ok"]]);
     }
 }
 

@@ -39,9 +39,15 @@ impl DocumentVersion {
         }
     }
 
+    /// Whether document `i` has blocks that were never read and cannot be.
+    pub fn is_unloaded_doc(&self, i: usize) -> bool {
+        let d = &self.documents[i];
+        self.lazy.is_none() && d.blocks.is_empty() && d.block_count > 0
+    }
+
     /// Block count of document `i` without loading it.
     pub fn block_len(&self, i: usize) -> usize {
-        if self.is_lazy_doc(i) {
+        if self.is_lazy_doc(i) || self.is_unloaded_doc(i) {
             self.documents[i].block_count as usize
         } else {
             self.documents[i].blocks.len()

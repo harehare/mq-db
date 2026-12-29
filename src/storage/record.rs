@@ -2,7 +2,8 @@
 //! into shared pages so that a small document doesn't take a page of its own.
 
 use crate::{
-    MqdbError, Storage,
+    MqdbError,
+    storage::Storage,
     storage::page::{
         PAGE_BODY_SIZE, PAGE_HEADER_SIZE, PageHeader, PageId, PageType, make_page,
         parse_page_header,

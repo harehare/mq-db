@@ -267,9 +267,9 @@ fn nulls_survive_saving_and_reopening() {
     );
     store.save(&path).unwrap();
     for reopened in [
-        DocumentStore::load(&path).unwrap(),
+        DocumentStore::load(&path).unwrap().into_unchanging(),
         DocumentStore::open(&path).unwrap(),
-        DocumentStore::open_lazy(&path).unwrap(),
+        DocumentStore::open_lazy(&path).unwrap().into_unchanging(),
     ] {
         assert_eq!(texts(&reopened, "SELECT id FROM t WHERE v IS NULL"), ["2"]);
         assert_eq!(texts(&reopened, "SELECT id FROM t WHERE v = 'NULL'"), ["3"]);

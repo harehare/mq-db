@@ -15,6 +15,8 @@ struct Replacement {
     sync_error: Option<MqdbError>,
 }
 
+use super::{Access, ReadOnlyStore};
+
 impl DocumentStore {
     /// Atomically persists all documents and indexes to `path` via `path.tmp`.
     /// Errors for the store's own backing file; use [`vacuum`](Self::vacuum).
@@ -446,10 +448,29 @@ impl DocumentStore {
         }
     }
 
-    /// Opens a `.mq-db` file reading only the catalog and zone maps. See
-    /// [`load_all_blocks`](DocumentStore::load_all_blocks) and
-    /// [`load_all_indexes`](DocumentStore::load_all_indexes).
+    /// Opens `path` for reading and writing, holding its writer lock, with every
+    /// block in memory. See [`open_deferred`](Self::open_deferred) to read blocks
+    /// on demand, and [`OpenOptions`] to wait for the lock.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, MqdbError> {
+        let mut store = Self::open_without_blocks(path)?;
+
+        // A document listed with no stored blocks still opens, so a write can repair it.
+        if store
+            .docs
+            .documents
+            .iter()
+            .all(|d| d.block_count == 0 || d.blocks_at.is_some())
+        {
+            store.load_all_blocks()?;
+        }
+
+        Ok(store)
+    }
+
+    /// [`open`](Self::open) reading the catalog only, for the `mq-db` program's
+    /// statements that need no block; queries that do fail.
+    #[doc(hidden)]
+    pub fn open_without_blocks(path: impl AsRef<Path>) -> Result<Self, MqdbError> {
         let storage = Storage::open(path.as_ref())?;
 
         if !storage.file_version().is_current() {
@@ -572,6 +593,7 @@ impl DocumentStore {
             write_session: DocumentStore::new_session_id(),
             write_roots: None,
             auto_vacuum,
+            access: Access::Write,
         })
     }
 
@@ -579,7 +601,7 @@ impl DocumentStore {
     /// demand through a second read handle until [`make_resident`](Self::make_resident),
     /// which a caller must run before changing the store.
     pub fn open_deferred(path: impl AsRef<Path>) -> Result<Self, MqdbError> {
-        let mut store = Self::open(path.as_ref())?;
+        let mut store = Self::open_without_blocks(path.as_ref())?;
 
         store.docs.lazy = Some(Arc::new(super::lazy::LazySource::new(
             Storage::open_read_only(path.as_ref())?,
@@ -587,10 +609,10 @@ impl DocumentStore {
         Ok(store)
     }
 
-    /// Loads all blocks of a `.mq-db` file. Indexes are built by
-    /// [`crate::SqlEngine`].
-    pub fn load(path: impl AsRef<Path>) -> Result<Self, MqdbError> {
-        Self::load_catalog_with(path.as_ref(), false)
+    /// Reads a `.mq-db` file into memory without locking it; see [`ReadOnlyStore`].
+    pub fn load(path: impl AsRef<Path>) -> Result<ReadOnlyStore, MqdbError> {
+        let store = Self::load_catalog_with(path.as_ref(), false)?;
+        Ok(ReadOnlyStore::new(store, Access::Snapshot))
     }
 
     /// Shared body of [`load`](Self::load) and [`open_lazy`](Self::open_lazy):
@@ -705,11 +727,12 @@ impl DocumentStore {
             write_session: DocumentStore::new_session_id(),
             write_roots: None,
             auto_vacuum: AutoVacuum::default(),
+            access: Access::Write,
         })
     }
 
     /// Loads catalog metadata only; `blocks` stays empty.
-    pub fn load_catalog_only(path: impl AsRef<Path>) -> Result<Self, MqdbError> {
+    pub fn load_catalog_only(path: impl AsRef<Path>) -> Result<ReadOnlyStore, MqdbError> {
         let mut storage = Storage::open_read_only(path.as_ref())?;
         let CatalogData {
             entries,
@@ -741,7 +764,7 @@ impl DocumentStore {
                 Some(max_doc_id.map_or(document_id, |cur: DocumentId| cur.max(document_id)));
         }
 
-        Ok(Self {
+        let store = Self {
             docs: Documents::new(DocumentVersion {
                 documents,
                 indexes: vec![None; cap],
@@ -766,7 +789,10 @@ impl DocumentStore {
             write_session: DocumentStore::new_session_id(),
             write_roots: None,
             auto_vacuum: AutoVacuum::default(),
-        })
+            access: Access::Write,
+        };
+
+        Ok(ReadOnlyStore::new(store, Access::Catalog))
     }
 
     /// The file-format version at `path`, to decide whether to

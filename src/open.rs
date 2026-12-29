@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use mq_db::{DatabaseAlias, DocumentStore};
+use mq_db::{DatabaseAlias, DocumentStore, ReadOnlyStore};
 
 /// What `maybe_migrate` does: 0 asks on a terminal, 1 never migrates, 2 always does.
 pub(crate) static MIGRATE_POLICY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -22,14 +22,14 @@ pub(crate) fn maybe_migrate(db: &Path) -> anyhow::Result<()> {
         Err(_) => return Ok(()), // let the real loader below surface the error
     };
     let policy = MIGRATE_POLICY.load(std::sync::atomic::Ordering::SeqCst);
-    if version == mq_db::storage::page::FILE_VERSION
+    if version == mq_db::internal::page::FILE_VERSION
         || policy == 1
         || (policy == 0 && !std::io::stdin().is_terminal())
     {
         return Ok(());
     }
 
-    let is_branch = mq_db::storage::Storage::branch_base(db)?.is_some();
+    let is_branch = mq_db::internal::Storage::branch_base(db)?.is_some();
     if is_branch {
         eprintln!(
             "'{}' is a branch: migrating makes it a standalone store that can no \
@@ -44,7 +44,7 @@ pub(crate) fn maybe_migrate(db: &Path) -> anyhow::Result<()> {
              Migrate it now? Secondary indexes will be rebuilt and the original \
              file backed up. [y/N] ",
             db.display(),
-            mq_db::storage::page::FILE_VERSION
+            mq_db::internal::page::FILE_VERSION
         );
         std::io::stderr().flush().ok();
         let mut answer = String::new();
@@ -66,7 +66,7 @@ pub(crate) fn maybe_migrate(db: &Path) -> anyhow::Result<()> {
 
     // A copy of a branch file alone is unreadable once its base is rewritten.
     if is_branch {
-        mq_db::storage::Storage::export_branch(db, &backup)?;
+        mq_db::internal::Storage::export_branch(db, &backup)?;
     } else {
         std::fs::copy(db, &backup)?;
     }
@@ -83,7 +83,7 @@ pub(crate) fn maybe_migrate(db: &Path) -> anyhow::Result<()> {
             eprintln!(
                 "Migrated '{}' to v{}. Backup kept at '{}'.",
                 db.display(),
-                mq_db::storage::page::FILE_VERSION,
+                mq_db::internal::page::FILE_VERSION,
                 backup.display()
             );
             if is_branch {
@@ -97,7 +97,7 @@ pub(crate) fn maybe_migrate(db: &Path) -> anyhow::Result<()> {
         Err(e) => {
             let _ = std::fs::remove_file(&backup);
 
-            if !replay && mq_db::wal::path_for(db).exists() {
+            if !replay && mq_db::internal::wal::path_for(db).exists() {
                 anyhow::bail!(
                     "Migration failed: {e}\nIf the log belongs to this store, rerun with --replay-legacy-wal to apply it (--yes alone does not)."
                 );
@@ -131,7 +131,9 @@ pub(crate) fn load_store(db: &Path) -> anyhow::Result<DocumentStore> {
     }
 
     maybe_migrate(db)?;
-    DocumentStore::load(db).map_err(|e| anyhow::anyhow!("Failed to load store: {}", e))
+    DocumentStore::load(db)
+        .map(ReadOnlyStore::into_unchanging)
+        .map_err(|e| anyhow::anyhow!("Failed to load store: {}", e))
 }
 
 pub(crate) const DEFAULT_DB: &str = "store.mq-db";
@@ -187,7 +189,9 @@ pub(crate) fn open_store_lazy(db: &Path) -> anyhow::Result<DocumentStore> {
     }
 
     maybe_migrate(db)?;
-    DocumentStore::open_lazy(db).map_err(|e| anyhow::anyhow!("Failed to open store: {}", e))
+    DocumentStore::open_lazy(db)
+        .map(ReadOnlyStore::into_unchanging)
+        .map_err(|e| anyhow::anyhow!("Failed to open store: {}", e))
 }
 
 /// Opens the store for writes without reading its documents (see
@@ -215,8 +219,8 @@ pub(crate) fn open_store(db: &Path, with_blocks: bool) -> anyhow::Result<Documen
     }
 
     maybe_migrate(db)?;
-    let mut store =
-        DocumentStore::open(db).map_err(|e| anyhow::anyhow!("Failed to open store: {}", e))?;
+    let mut store = DocumentStore::open_without_blocks(db)
+        .map_err(|e| anyhow::anyhow!("Failed to open store: {}", e))?;
     if !with_blocks {
         return Ok(store);
     }
@@ -256,5 +260,7 @@ pub(crate) fn load_catalog_store(db: &Path) -> anyhow::Result<DocumentStore> {
     }
 
     maybe_migrate(db)?;
-    DocumentStore::load_catalog_only(db).map_err(|e| anyhow::anyhow!("Failed to load store: {}", e))
+    DocumentStore::load_catalog_only(db)
+        .map(ReadOnlyStore::into_unchanging)
+        .map_err(|e| anyhow::anyhow!("Failed to load store: {}", e))
 }

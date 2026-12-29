@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use mq_db::storage::page::{PAGE_HEADER_SIZE, PAGE_SIZE, compute_checksum};
+use mq_db::internal::page::{PAGE_HEADER_SIZE, PAGE_SIZE, compute_checksum};
 use mq_db::{DocumentStore, SqlEngine};
 
 fn bin() -> Command {
@@ -28,7 +28,7 @@ fn build(text: &str) -> DocumentStore {
 }
 
 fn body(db: &Path) -> String {
-    let mut s = DocumentStore::load(db).unwrap();
+    let mut s = DocumentStore::load(db).unwrap().into_in_memory().unwrap();
     s.load_all_blocks().unwrap();
     s.load_all_indexes().unwrap();
     let e = SqlEngine::new(&s).unwrap();
@@ -54,7 +54,7 @@ fn yes_alone_does_not_replay_an_unproven_v8_log() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("store.mq-db");
     unproven_log_store(&db);
-    let wal = mq_db::wal::path_for(&db);
+    let wal = mq_db::internal::wal::path_for(&db);
     let log = std::fs::read(&wal).unwrap();
 
     let out = bin()
@@ -74,7 +74,7 @@ fn no_migrate_conflicts_with_migrating_flags_on_either_side_of_the_subcommand() 
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("store.mq-db");
     unproven_log_store(&db);
-    let wal = mq_db::wal::path_for(&db);
+    let wal = mq_db::internal::wal::path_for(&db);
     let log = std::fs::read(&wal).unwrap();
 
     let cases: [&[&str]; 6] = [
@@ -113,7 +113,7 @@ fn replay_flag_migrates_and_applies_the_pending_commit() {
     );
     assert_eq!(
         DocumentStore::file_version(&db).unwrap(),
-        mq_db::storage::page::FILE_VERSION
+        mq_db::internal::page::FILE_VERSION
     );
     assert_eq!(body(&db), "tan");
 }

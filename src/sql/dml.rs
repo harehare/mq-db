@@ -482,7 +482,7 @@ fn check_rows(
 
         for &idx in &state.not_null {
             if cell_is_missing(rows[at].get(idx)) {
-                return Err(MqdbError::SqlExec(format!(
+                return Err(MqdbError::Constraint(format!(
                     "NOT NULL constraint failed: {}.{}",
                     table, state.columns[idx]
                 )));
@@ -510,7 +510,7 @@ fn check_rows(
 
 pub(super) fn unique_failed(table: &str, columns: &[String], group: &[usize]) -> MqdbError {
     let names: Vec<&str> = group.iter().map(|&i| columns[i].as_str()).collect();
-    MqdbError::SqlExec(format!(
+    MqdbError::Constraint(format!(
         "UNIQUE constraint failed: {table}.{}",
         names.join(", ")
     ))

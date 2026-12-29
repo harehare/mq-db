@@ -334,7 +334,7 @@ pub(crate) fn repl(args: ReplArgs) -> anyhow::Result<()> {
 pub(crate) fn export(args: ExportArgs) -> anyhow::Result<()> {
     let ExportArgs { doc_id, db, output } = args;
     if let Some(p) = &output
-        && mq_db::storage::same_file(&db, p)
+        && mq_db::internal::same_file(&db, p)
     {
         anyhow::bail!("--output must not be the input database: {}", db.display());
     }

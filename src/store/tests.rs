@@ -3,6 +3,7 @@ mod busy;
 mod containing_dir;
 mod document_ids;
 mod lazy;
+mod library_api;
 mod memory_only;
 mod reindex;
 mod rollback;

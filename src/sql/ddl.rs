@@ -702,7 +702,7 @@ impl<'a> SqlEngine<'a> {
 
             for &idx in &state.not_null {
                 if cell_is_missing(row.get(idx)) {
-                    return Err(MqdbError::SqlExec(format!(
+                    return Err(MqdbError::Constraint(format!(
                         "NOT NULL constraint failed: {}.{}",
                         table_name, state.columns[idx]
                     )));

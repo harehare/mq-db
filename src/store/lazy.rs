@@ -244,10 +244,10 @@ impl DocumentStore {
     /// by zone maps are never read.
     ///
     /// [`documents`](Self::documents) have empty `blocks`; read through
-    /// [`SqlEngine`](crate::SqlEngine), and call
-    /// [`make_resident`](Self::make_resident) before mutating.
-    pub fn open_lazy(path: impl AsRef<Path>) -> Result<Self, MqdbError> {
-        Self::load_catalog_with(path.as_ref(), true)
+    /// [`SqlEngine`](crate::SqlEngine).
+    pub fn open_lazy(path: impl AsRef<Path>) -> Result<ReadOnlyStore, MqdbError> {
+        let store = Self::load_catalog_with(path.as_ref(), true)?;
+        Ok(ReadOnlyStore::new(store, Access::Snapshot))
     }
 
     /// Whether documents are still loaded on demand.

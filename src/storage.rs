@@ -265,12 +265,11 @@ fn open_and_lock(lock_path: &Path) -> Result<LockFile, MqdbError> {
         // Never erase the lock file while merely trying to lock it.
         .truncate(false)
         .open(lock_path)?;
-    file.try_lock_exclusive().map_err(|err| {
-        MqdbError::Storage(format!(
-            "database is already open for writing (lock: {}): {err}",
-            lock_path.display()
-        ))
-    })?;
+    file.try_lock_exclusive()
+        .map_err(|source| MqdbError::Locked {
+            path: lock_path.to_path_buf(),
+            source,
+        })?;
     Ok(LockFile(file))
 }
 
@@ -282,7 +281,7 @@ fn open_and_lock_settling(lock_path: &Path) -> Result<LockFile, MqdbError> {
 
     loop {
         match open_and_lock(lock_path) {
-            Err(MqdbError::Storage(_)) if attempt < ATTEMPTS => {
+            Err(MqdbError::Locked { .. }) if attempt < ATTEMPTS => {
                 attempt += 1;
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }

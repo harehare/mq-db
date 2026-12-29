@@ -161,7 +161,7 @@ fn old_logs(path: &Path) -> Vec<String> {
 }
 
 fn note_body(path: &Path) -> String {
-    let mut s = DocumentStore::load(path).unwrap();
+    let mut s = DocumentStore::load(path).unwrap().into_in_memory().unwrap();
     s.load_all_blocks().unwrap();
     s.load_all_indexes().unwrap();
     let e = crate::SqlEngine::new(&s).unwrap();
