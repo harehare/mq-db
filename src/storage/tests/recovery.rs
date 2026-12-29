@@ -301,3 +301,39 @@ fn a_branch_whose_path_would_split_its_list_entry_is_refused() {
     assert!(Storage::create_branch(&base, &branch).is_err());
     assert!(!branch.exists());
 }
+
+#[test]
+fn a_wait_cut_short_by_the_deadline_is_followed_by_one_more_attempt() {
+    let poll = Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_millis(5);
+
+    assert!(sleep_before(Some(deadline), poll));
+    assert!(Instant::now() >= deadline);
+    assert!(!sleep_before(Some(deadline), poll));
+}
+
+#[test]
+fn an_inode_lock_released_during_a_short_wait_is_taken() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.mq-db");
+    let alias = dir.path().join("alias.mq-db");
+    drop(Storage::create(&path).unwrap());
+    std::fs::hard_link(&path, &alias).unwrap();
+
+    // Several rounds, as a busy machine may release the lock too late.
+    let taken = (0..20).any(|_| {
+        let holder = DatabaseLock::acquire(&path).unwrap();
+        // Shorter than the wait between two attempts.
+        let deadline = Instant::now() + Duration::from_millis(8);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(3));
+            drop(holder);
+        });
+        let result = DatabaseLock::acquire_within(&alias, Some(deadline));
+
+        release.join().unwrap();
+        result.is_ok()
+    });
+
+    assert!(taken);
+}

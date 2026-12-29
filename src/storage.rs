@@ -276,7 +276,7 @@ fn open_and_lock(lock_path: &Path) -> Result<LockFile, MqdbError> {
 
 /// Retries briefly: an inode number freed by a rename can be reused while its
 /// previous owner still holds the key, until that owner adopts its replacement.
-/// Gives up at `deadline` if that comes first.
+/// Gives up after a last attempt at `deadline` if that comes first.
 fn open_and_lock_settling(
     lock_path: &Path,
     deadline: Option<Instant>,
@@ -299,16 +299,23 @@ fn open_and_lock_settling(
     }
 }
 
-/// Sleeps for `poll`, or until `deadline` if that is sooner. Returns whether time
-/// is left for another attempt.
+/// Sleeps for `poll`, or until `deadline` if that is sooner. Returns whether to try
+/// again: `false` only if `deadline` had already passed, so that a lock released
+/// during the last sleep is still taken.
 pub(crate) fn sleep_before(deadline: Option<Instant>, poll: Duration) -> bool {
     let Some(deadline) = deadline else {
         std::thread::sleep(poll);
         return true;
     };
 
-    std::thread::sleep(poll.min(deadline.saturating_duration_since(Instant::now())));
-    Instant::now() < deadline
+    let left = deadline.saturating_duration_since(Instant::now());
+
+    if left.is_zero() {
+        return false;
+    }
+
+    std::thread::sleep(poll.min(left));
+    true
 }
 
 /// Directory for inode lock sidecars, independent of any hard link's parent.
