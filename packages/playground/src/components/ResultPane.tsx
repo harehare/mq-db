@@ -14,11 +14,16 @@ export function ResultPane({ result, error, running }: Props) {
   );
 }
 
-function Rows({ table, millis }: Result) {
+function Rows({ table, millis, stale }: Result) {
   const shown = table.rows.slice(0, MAX_SHOWN_ROWS);
 
   return (
     <>
+      {stale && (
+        <p className="error">
+          Document edits are waiting for the transaction to end. Run again after COMMIT or ROLLBACK.
+        </p>
+      )}
       <p className="summary">
         {table.rows.length} row(s) in {millis.toFixed(1)} ms
         {shown.length < table.rows.length && `, showing the first ${shown.length}`}

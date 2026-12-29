@@ -13,10 +13,16 @@ export function Playground() {
   const [initial] = useState<State>(() => fromHash(location.hash) ?? { docs: DOCS, sql: CATEGORIES[0].examples[0].sql });
   const [docs, setDocs] = useState(initial.docs);
   const [sql, setSql] = useState(initial.sql);
-  const { result, error, running, run, stop } = useQuery(docs, sql);
+  const { result, schema, error, running, run, stop } = useQuery(docs, sql);
   const [browsing, setBrowsing] = useState(false);
 
+  const [notice, setNotice] = useState("");
+
   function share() {
+    const local = schema.filter((r) => r.kind !== "built-in").map((r) => r.name);
+    setNotice(
+      local.length ? `The link holds the documents and query only, not: ${local.join(", ")}` : "",
+    );
     history.replaceState(null, "", `#${toHash({ docs, sql })}`);
     navigator.clipboard?.writeText(location.href);
   }
@@ -29,6 +35,7 @@ export function Playground() {
         onRun={run}
         onStop={stop}
         onShare={share}
+        notice={notice}
       />
       {browsing && <ExamplesDialog onSelect={setSql} onClose={() => setBrowsing(false)} />}
       <DocumentsPane docs={docs} onChange={setDocs} />

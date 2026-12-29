@@ -8,6 +8,8 @@ export function useQuery(docs: Doc[], sql: string) {
   const [client] = useState(() => new Client());
   const [result, setResult] = useState<Result | null>(null);
   const [error, setError] = useState("");
+  // Outlives a failed run, unlike `result`.
+  const [schema, setRelations] = useState<Result["schema"]>([]);
   const [running, setRunning] = useState(false);
   // The editor keeps the first `run` it is given, so it must read the latest text.
   const input = useRef({ docs, sql });
@@ -23,6 +25,7 @@ export function useQuery(docs: Doc[], sql: string) {
     try {
       const next = await client.run(input.current.docs, input.current.sql);
       setSchema(next.schema);
+      setRelations(next.schema);
       setResult(next);
     } catch (e) {
       setResult(null);
@@ -40,5 +43,5 @@ export function useQuery(docs: Doc[], sql: string) {
     run();
   });
 
-  return { result, error, running, run, stop: () => client.stop() };
+  return { result, schema, error, running, run, stop: () => client.stop() };
 }

@@ -292,6 +292,11 @@ impl DocumentStore {
         Ok(())
     }
 
+    /// Whether `session` has a transaction open, `READ ONLY` ones included.
+    pub fn has_transaction(&self, session: u64) -> bool {
+        self.in_transaction_of(session) || self.read_version(session).is_some()
+    }
+
     pub(crate) fn in_transaction_of(&self, session: u64) -> bool {
         matches!(
             self.transaction.lock().unwrap().as_ref(),

@@ -26,6 +26,20 @@ assert.throws(() => db.addMarkdown("b.md", "# B\n"));
 rows("COMMIT");
 assert.deepEqual(rows("SELECT id FROM t"), [["2"]]);
 
+rows("BEGIN READ ONLY");
+assert.equal(db.inTransaction, true);
+assert.throws(() => db.addMarkdown("b.md", "# B\n"));
+assert.throws(() => db.removeMarkdown("a.md"));
+rows("ROLLBACK");
+assert.equal(db.inTransaction, false);
+
+assert.throws(() => rows("INSERT INTO t VALUES (3); INSERT INTO t VALUES (4)"), /single statement/);
+db.addMarkdown("a.md", "# Changed\n");
+assert.deepEqual(rows("SELECT content FROM blocks"), [["Changed"]]);
+db.removeMarkdown("a.md");
+assert.deepEqual(rows("SELECT count(*) FROM blocks"), [["0"]]);
+assert.deepEqual(rows("SELECT id FROM t"), [["2"]]);
+
 assert.deepEqual(rows("SELECT mq('to_text()', '# hi')"), [["hi"]]);
 
 assert.throws(() => rows("SELECT * FROM read_csv('x.csv')"), /not supported/);
