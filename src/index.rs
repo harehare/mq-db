@@ -1,4 +1,4 @@
-use mq_markdown::{Markdown, Node, Title, Url};
+use mq_markdown::{Link, Markdown, Node, Point, Position, Text, Title, Url};
 use rustc_hash::FxHashMap;
 use saphyr::{LoadableYamlNode, ScalarOwned, YamlOwned};
 use saphyr_parser::{Event, Parser};
@@ -105,6 +105,39 @@ fn encode_char_refs(s: &str) -> Option<String> {
     (out != s).then_some(out)
 }
 
+// Asks the renderer, which picks the syntax by comparing the URL with the label.
+fn is_autolink(link: &Link) -> bool {
+    Node::Link(Box::new(link.clone()))
+        .to_string()
+        .starts_with('<')
+}
+
+// `[a][b](url)` reads `[b]` as the label of `[a]`, so a shortcut reference is written `[a][]`.
+fn separate_shortcut_refs(nodes: &mut Vec<Node>) {
+    for i in (1..nodes.len()).rev() {
+        if matches!(nodes[i - 1], Node::LinkRef(_) | Node::ImageRef(_))
+            && matches!(nodes[i], Node::Link(_))
+            && nodes[i].to_string().starts_with('[')
+            && !nodes[i - 1].to_string().contains("][")
+        {
+            // The renderer breaks the line before a node that does not start after the previous one.
+            let position = nodes[i - 1].position().map(|p| Position {
+                start: Point {
+                    column: p.end.column.saturating_sub(1),
+                    ..p.end.clone()
+                },
+                end: p.end,
+            });
+            let brackets = Text {
+                value: "[]".to_string(),
+                escaped: true,
+                position,
+            };
+            nodes.insert(i, Node::Text(brackets));
+        }
+    }
+}
+
 // mq-markdown writes URLs and titles decoded: a blank line would end the link or
 // definition, and a literal `&#10;` would read back as a line ending.
 fn encode_link_char_refs(node: &mut Node) {
@@ -136,8 +169,16 @@ fn encode_link_char_refs(node: &mut Node) {
             return;
         }
         Node::Link(l) => {
-            encode_url(&mut l.url);
-            encode_title(&mut l.title);
+            // An autolink is read as it is, so encoding it would change its destination.
+            if !is_autolink(l) {
+                encode_url(&mut l.url);
+                encode_title(&mut l.title);
+
+                // The encoded URL may match the label; a second child keeps the link explicit.
+                if is_autolink(l) {
+                    l.values.push(String::new().into());
+                }
+            }
             &mut l.values
         }
         Node::LinkRef(l) => &mut l.values,
@@ -155,6 +196,7 @@ fn encode_link_char_refs(node: &mut Node) {
     };
 
     children.iter_mut().for_each(encode_link_char_refs);
+    separate_shortcut_refs(children);
 }
 
 // The block's inline Markdown, without its heading, list or quote marker.
@@ -172,6 +214,7 @@ fn inline_markdown(nodes: &[Node]) -> Option<String> {
     };
     let mut inner = inner.to_vec();
     inner.iter_mut().for_each(encode_link_char_refs);
+    separate_shortcut_refs(&mut inner);
     let text = Markdown::new(inner).to_string();
 
     Some(text.trim_end_matches('\n').to_string())

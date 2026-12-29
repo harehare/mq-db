@@ -357,6 +357,48 @@ mod tests {
         assert_eq!(md, src);
     }
 
+    #[rstest::rstest]
+    #[case::autolink_after_reference(
+        "[docs]<https://example.com/?x=1&amp;y=2>\n\n[docs]: docs.md\n"
+    )]
+    #[case::plain_autolink_after_reference("[docs]<https://example.com>\n\n[docs]: docs.md\n")]
+    #[case::email_after_reference("[docs]<a@example.com>\n\n[docs]: docs.md\n")]
+    #[case::literal_after_reference("[docs]www.example.com\n\n[docs]: docs.md\n")]
+    #[case::after_image_reference("![docs]<https://example.com>\n\n[docs]: docs.png\n")]
+    #[case::after_full_reference("[a][docs]<https://example.com>\n\n[docs]: docs.md\n")]
+    #[case::after_footnote("[^1]<https://example.com>\n\n[^1]: note\n")]
+    #[case::nested("# **[docs]<https://example.com>**\n\n[docs]: docs.md\n")]
+    #[case::autolink("<https://example.com/a_b?x=1&amp;y=2>\n")]
+    #[case::label_like_encoded_url(
+        "[https://example.com/#&amp;amp;D;x](https://example.com/#&D;x)\n"
+    )]
+    #[case::label_like_encoded_url_at_end(
+        "[https://example.com/#R&amp;amp;D;](https://example.com/#R&D;)\n"
+    )]
+    fn character_references_keep_link_targets(#[case] src: &str) {
+        let mut s = DocumentStore::new();
+        let id = s.add_str(src).unwrap();
+        let md = document_to_markdown(s.get_document(id).unwrap());
+        assert_eq!(link_targets(&md), link_targets(src), "{md}");
+        assert_eq!(mq_markdown::to_html(&md), mq_markdown::to_html(src), "{md}");
+
+        let id = s.add_str(&md).unwrap();
+        assert_eq!(document_to_markdown(s.get_document(id).unwrap()), md);
+    }
+
+    fn link_targets(src: &str) -> Vec<(String, String)> {
+        src.parse::<mq_markdown::Markdown>()
+            .unwrap()
+            .nodes
+            .iter()
+            .filter_map(|node| match node {
+                mq_markdown::Node::Link(l) => Some(("link".into(), l.url.as_str().into())),
+                mq_markdown::Node::LinkRef(l) => Some(("ref".into(), l.ident.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
     fn fences_outgrow_content() {
         let src = "````md\n```rust\nfn x() {}\n```\n````\n\nafter\n";
