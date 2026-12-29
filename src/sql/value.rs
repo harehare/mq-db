@@ -350,6 +350,11 @@ pub(crate) fn hash_key_value(v: &Value, state: &mut impl Hasher) -> bool {
 }
 
 fn int_join_key(i: i64) -> JoinKey {
+    // A float holds every integer up to here exactly.
+    if i.unsigned_abs() <= 1 << 53 {
+        return JoinKey::Int(i);
+    }
+
     let f = i as f64;
 
     // Only an integer that a float holds exactly can equal that float.
@@ -376,6 +381,14 @@ pub(super) struct Row {
 }
 
 impl Row {
+    /// A row to be filled again and again, without values yet.
+    pub(super) fn with_columns(columns: Columns) -> Self {
+        Self {
+            values: Vec::with_capacity(columns.len()),
+            columns,
+        }
+    }
+
     pub(super) fn get(&self, column: ColumnRef) -> Option<&Value> {
         column.find(&self.columns).and_then(|i| self.values.get(i))
     }

@@ -9,7 +9,8 @@ use super::limits;
 use super::plan::{ZoneFilter, candidate_hints_for_where, flatten_and_conjuncts};
 use super::query::int_expr;
 use super::rewrite::fold_constants;
-use super::rows::{DOCUMENT_COLUMNS, LINK_COLUMNS, block_columns, document_value, document_values};
+use super::rows::{DocumentColumn, LINK_COLUMNS, ReadColumns, block_columns};
+use super::scan::referenced_mask;
 use super::value::{Row, Value};
 use crate::MqdbError;
 use crate::document::Document;
@@ -531,7 +532,7 @@ impl SqlEngine<'_> {
             }
 
             for &at in &read {
-                row.values[at] = document_value(doc, at);
+                row.values[at] = DocumentColumn::ALL[at].value(doc);
             }
 
             if predicate.is_truthy(&row) && sink(doc).is_break() {
@@ -567,7 +568,7 @@ impl SqlEngine<'_> {
         }
         match name {
             "blocks" => Some(block_columns(alias)),
-            "documents" => Some(qualified_columns(alias, DOCUMENT_COLUMNS)),
+            "documents" => Some(qualified_columns(alias, DocumentColumn::names())),
             "links" => Some(qualified_columns(alias, LINK_COLUMNS)),
             _ if self.catalog().views.contains_key(name) => None,
             _ => {
@@ -613,10 +614,13 @@ impl SqlEngine<'_> {
         let mut rows = Vec::new();
 
         if table.name == "documents" {
+            let read = ReadColumns::new(referenced_mask(&table.columns));
             self.matching_documents(table, filter, &mut |doc| {
+                let mut values = Vec::with_capacity(table.columns.len());
+                read.fill_document(&mut values, doc);
                 rows.push(Row {
                     columns: Arc::clone(&table.columns),
-                    values: document_values(doc),
+                    values,
                 });
                 ControlFlow::Continue(())
             });

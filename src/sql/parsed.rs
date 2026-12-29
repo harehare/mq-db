@@ -584,6 +584,7 @@ impl FactsVisitor {
             "section_path" => self.needs.section_path = true,
             "depth" => self.needs.depth = true,
             "lang" => self.needs.lang = true,
+            "block_type" => self.needs.block_type = true,
             _ => {}
         }
 

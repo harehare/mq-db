@@ -5,12 +5,12 @@ use super::compiled::{CompiledExpr, columns_read};
 use super::limits;
 use super::output::QueryOutput;
 use super::plan::equi_join_keys;
-use super::value::{Row, Value, value_join_key};
+use super::value::{Row, Value, hash_key_value};
 use crate::MqdbError;
 use rustc_hash::{FxHashMap, FxHasher};
 use sqlparser::ast::{BinaryOperator, Expr};
 use std::cell::RefCell;
-use std::hash::{Hash, Hasher};
+use std::hash::Hasher;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -227,7 +227,9 @@ fn hash_keys(keys: &[CompiledExpr], row: &Row) -> Option<u64> {
     let mut hasher = FxHasher::default();
 
     for key in keys {
-        value_join_key(&key.eval(row))?.hash(&mut hasher);
+        if !hash_key_value(&key.eval_ref(row), &mut hasher) {
+            return None;
+        }
     }
 
     Some(hasher.finish())

@@ -40,6 +40,7 @@ mod scalar_robustness;
 mod section_path;
 mod select;
 mod streaming_join;
+mod streaming_table;
 mod subquery;
 mod subquery_scopes;
 mod syntax;

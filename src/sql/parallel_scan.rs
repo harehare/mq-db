@@ -2,12 +2,11 @@
 //! runs on them: the rows that pass reach the sink on the calling thread, in the
 //! order of a serial scan.
 
-use super::cancel::{self, CancelScope};
 use super::column::Columns;
 use super::compiled::CompiledExpr;
 use super::context::{self, ContextScope};
 use super::engine::SqlEngine;
-use super::limits::{self, LimitScope};
+use super::limits::{self, StatementBounds};
 use super::plan::ZoneFilter;
 use super::profile;
 use super::rows::{BlockPaths, BlockRowBuilder};
@@ -69,11 +68,16 @@ impl<'a> SqlEngine<'a> {
         })
     }
 
+    /// Most threads one statement may use.
+    pub(super) fn max_threads(&self) -> usize {
+        self.threads.unwrap_or_else(|| {
+            std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
+        })
+    }
+
     /// How many threads to filter with; `None` to scan on this one.
     fn scan_threads(&self, filter: &CompiledExpr<'_>) -> Option<usize> {
-        let threads = self.threads.unwrap_or_else(|| {
-            std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
-        });
+        let threads = self.max_threads();
         let docs = self.docs();
         let worth_it = || {
             let mut blocks = 0;
@@ -179,14 +183,13 @@ fn filter_parts(
     sink: &mut dyn FnMut(&Row) -> ControlFlow<()>,
 ) -> Result<ControlFlow<()>, MqdbError> {
     // What the filter and the rows read from the statement's thread.
-    let (limits, cancel) = (limits::current(), cancel::current_flag());
+    let bounds = StatementBounds::current();
     let (tokenizer, table_tokenizers) =
         context::with(|c| (c.tokenizer, c.table_tokenizers.clone()));
 
     let template = builder.clone();
     let results = parallel::map(parts, parts.len().div_ceil(threads), |part| {
-        let _limits = LimitScope::enter(limits);
-        let _cancel = cancel.clone().map(CancelScope::enter);
+        let _bounds = bounds.enter();
         let _context = ContextScope::enter(|c| {
             c.tokenizer = tokenizer;
             c.table_tokenizers = table_tokenizers.clone();
@@ -195,9 +198,7 @@ fn filter_parts(
     });
 
     if results.iter().any(|r| r.stopped) {
-        limits::check()?;
-        // The flag was lowered again after a thread had seen it.
-        return Err(MqdbError::SqlExec("query cancelled".into()));
+        return Err(limits::stopped());
     }
 
     limits::check()?;

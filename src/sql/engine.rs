@@ -252,7 +252,7 @@ impl<'a> SqlEngine<'a> {
         self.store.store_catalog(self.session_id, next)
     }
 
-    /// Most threads one statement may filter blocks with; `1` keeps it on the
+    /// Most threads one statement may filter blocks or compare vectors with; `1` keeps it on the
     /// calling thread. The default is one per core.
     pub fn with_threads(mut self, threads: usize) -> Self {
         self.threads = Some(threads.max(1));

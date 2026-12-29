@@ -1,10 +1,14 @@
 //! Deadline, cancellation and intermediate-row cap for one statement.
 
-use super::cancel::{cancelled, committed, seen_cancelled, set_committed};
+use super::cancel::{
+    CancelScope, cancelled, committed, current_flag, seen_cancelled, set_committed,
+};
 use crate::MqdbError;
 use crate::error::TIME_LIMIT_EXCEEDED;
 use crate::platform::Instant;
 use std::cell::Cell;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 /// Bounds on the work a statement may do; the default is unbounded.
 #[derive(Debug, Clone, Copy, Default)]
@@ -44,9 +48,36 @@ impl Drop for LimitScope {
     }
 }
 
-/// The limits of the running statement, to carry to a thread working for it.
-pub(super) fn current() -> QueryLimits {
-    LIMITS.get()
+/// What bounds the running statement, to carry to the threads working for it.
+#[derive(Clone)]
+pub(super) struct StatementBounds {
+    limits: QueryLimits,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+impl StatementBounds {
+    pub(super) fn current() -> Self {
+        Self {
+            limits: LIMITS.get(),
+            cancel: current_flag(),
+        }
+    }
+
+    /// Applies them to this thread until the scopes are dropped.
+    pub(super) fn enter(&self) -> (LimitScope, Option<CancelScope>) {
+        (
+            LimitScope::enter(self.limits),
+            self.cancel.clone().map(CancelScope::enter),
+        )
+    }
+}
+
+/// The error for work that a thread gave up.
+pub(super) fn stopped() -> MqdbError {
+    // Without one, the flag was lowered again after the thread had seen it.
+    check()
+        .err()
+        .unwrap_or_else(|| MqdbError::SqlExec("query cancelled".into()))
 }
 
 fn expired_now() -> bool {
@@ -141,10 +172,8 @@ pub(super) fn join_within_limit(
 
 #[cfg(test)]
 mod tests {
-    use super::super::cancel::CancelScope;
     use super::*;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn an_observed_cancel_stays_observed() {

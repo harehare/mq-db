@@ -12,6 +12,7 @@
 
 use std::{cmp::Ordering, ops::Range};
 
+use memchr::memmem;
 use rustc_hash::FxHashMap;
 
 use crate::{
@@ -401,6 +402,102 @@ pub fn for_each_token(text: &str, kind: TokenizerKind, mut f: impl FnMut(&str)) 
             }
         }
     }
+}
+
+/// The tokens of a query, ready to be counted in many texts.
+pub(crate) struct QueryTerms {
+    kind: TokenizerKind,
+    terms: Vec<QueryTerm>,
+}
+
+struct QueryTerm {
+    text: String,
+    finder: memmem::Finder<'static>,
+}
+
+/// How often each of the [`QueryTerms`] is in a text.
+pub(crate) struct TermCounts {
+    /// In the order of the query.
+    pub(crate) hits: Vec<u32>,
+    /// Tokens of the text, whether in the query or not.
+    pub(crate) tokens: u32,
+}
+
+impl QueryTerms {
+    pub(crate) fn new(query: &str, kind: TokenizerKind) -> Self {
+        let terms = tokenize(query, kind)
+            .into_iter()
+            .map(|text| QueryTerm {
+                finder: memmem::Finder::new(&text).into_owned(),
+                text,
+            })
+            .collect();
+
+        Self { kind, terms }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.terms.is_empty()
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &str> {
+        self.terms.iter().map(|term| term.text.as_str())
+    }
+
+    pub(crate) fn count_in(&self, text: &str) -> TermCounts {
+        if text.is_ascii() {
+            return self.count_in_ascii(&text.to_ascii_lowercase());
+        }
+
+        let mut counts = TermCounts {
+            hits: vec![0; self.terms.len()],
+            tokens: 0,
+        };
+        for_each_token(text, self.kind, |token| {
+            counts.tokens += 1;
+
+            for (hits, term) in counts.hits.iter_mut().zip(&self.terms) {
+                *hits += u32::from(term.text == token);
+            }
+        });
+
+        counts
+    }
+
+    /// Every [`TokenizerKind`] splits ASCII at what is not alphanumeric, so terms
+    /// can be searched for without splitting. `lower` is in lowercase.
+    fn count_in_ascii(&self, lower: &str) -> TermCounts {
+        let bytes = lower.as_bytes();
+        let in_token = |byte: Option<&u8>| byte.is_some_and(u8::is_ascii_alphanumeric);
+        let is_token = |start: usize, len: usize| {
+            let before = start.checked_sub(1).and_then(|at| bytes.get(at));
+
+            !in_token(before) && !in_token(bytes.get(start + len))
+        };
+        let hits = self.terms.iter().map(|term| {
+            term.finder
+                .find_iter(bytes)
+                .filter(|&start| is_token(start, term.text.len()))
+                .count() as u32
+        });
+
+        TermCounts {
+            hits: hits.collect(),
+            tokens: count_ascii_tokens(bytes),
+        }
+    }
+}
+
+/// The number of alphanumeric runs in `bytes`.
+fn count_ascii_tokens(bytes: &[u8]) -> u32 {
+    let first = bytes.first().is_some_and(u8::is_ascii_alphanumeric);
+    let later: usize = bytes
+        .iter()
+        .zip(bytes.iter().skip(1))
+        .map(|(a, b)| usize::from(!a.is_ascii_alphanumeric() & b.is_ascii_alphanumeric()))
+        .sum();
+
+    u32::from(first) + later as u32
 }
 
 /// Char ranges of `text` whose tokens are in `terms`, sorted and merged.
@@ -883,6 +980,33 @@ mod tests {
     use rstest::rstest;
 
     use crate::index::build_blocks;
+
+    #[rstest]
+    fn query_terms_are_counted_as_tokens(
+        #[values(TokenizerKind::Word, TokenizerKind::Bigram)] kind: TokenizerKind,
+        #[values(
+            "",
+            " ",
+            "aa",
+            "aaa aa AA-aa",
+            "xaa aax,aa",
+            "--Index_9--\tindex\n",
+            "日本語 aa 日本",
+            "É aa é"
+        )]
+        text: &str,
+        #[values("", "aa", "index 9 aa", "aa aa", "日本 aa", "é")] query: &str,
+    ) {
+        let tokens = tokenize(text, kind);
+        let expected: Vec<u32> = tokenize(query, kind)
+            .iter()
+            .map(|term| tokens.iter().filter(|t| *t == term).count() as u32)
+            .collect();
+        let counts = QueryTerms::new(query, kind).count_in(text);
+
+        assert_eq!(counts.hits, expected);
+        assert_eq!(counts.tokens as usize, tokens.len());
+    }
 
     fn blocks_from(md: &str) -> Vec<Block> {
         let doc = md.parse::<Markdown>().unwrap();

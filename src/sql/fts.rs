@@ -4,7 +4,7 @@ use super::analysis::ident_value;
 use super::engine::SqlEngine;
 use super::external::{markdown_store, read_markdown_pattern};
 use super::limits;
-use crate::indexes::{CorpusStats, TokenizerKind, for_each_token, tokenize};
+use crate::indexes::{CorpusStats, QueryTerms, TokenizerKind};
 use crate::{DocumentStore, MqdbError};
 use rustc_hash::FxHashMap;
 use sqlparser::ast::TableFactor;
@@ -24,9 +24,9 @@ thread_local! {
 pub(super) struct Bm25Corpus {
     stats: Arc<CorpusStats>,
     pub(super) tokenizer: TokenizerKind,
-    /// Tokens of the last scored query; `score` runs once per row with the
+    /// Terms of the last scored query; `score` runs once per row with the
     /// same query.
-    last_query: std::cell::RefCell<Option<(String, std::rc::Rc<Vec<String>>)>>,
+    last_query: std::cell::RefCell<Option<(String, std::rc::Rc<QueryTerms>)>>,
 }
 
 /// Counts one document at a time, keeping one lazy document loaded.
@@ -61,15 +61,16 @@ impl Bm25Corpus {
         })
     }
 
-    fn query_tokens(&self, query: &str) -> std::rc::Rc<Vec<String>> {
-        if let Some((q, tokens)) = self.last_query.borrow().as_ref()
+    fn query_terms(&self, query: &str) -> std::rc::Rc<QueryTerms> {
+        if let Some((q, terms)) = self.last_query.borrow().as_ref()
             && q == query
         {
-            return tokens.clone();
+            return terms.clone();
         }
-        let tokens = std::rc::Rc::new(tokenize(query, self.tokenizer));
-        *self.last_query.borrow_mut() = Some((query.to_string(), tokens.clone()));
-        tokens
+
+        let terms = std::rc::Rc::new(QueryTerms::new(query, self.tokenizer));
+        *self.last_query.borrow_mut() = Some((query.to_string(), terms.clone()));
+        terms
     }
 
     pub(super) fn score(&self, content: &str, query: &str) -> f64 {
@@ -78,36 +79,25 @@ impl Bm25Corpus {
         }
 
         let avgdl = self.stats.tokens as f64 / self.stats.blocks as f64;
-        let query_tokens = self.query_tokens(query);
-        // Count only the query terms.
-        let mut counts = vec![0u32; query_tokens.len()];
-        let mut dl_tokens = 0u32;
-        for_each_token(content, self.tokenizer, |tok| {
-            dl_tokens += 1;
-
-            for (count, qt) in counts.iter_mut().zip(query_tokens.iter()) {
-                if qt == tok {
-                    *count += 1;
-                }
-            }
-        });
-        let dl = f64::from(dl_tokens);
+        let query_terms = self.query_terms(query);
+        let counts = query_terms.count_in(content);
+        let dl = f64::from(counts.tokens);
 
         if dl == 0.0 {
             return 0.0;
         }
 
-        query_tokens
+        query_terms
             .iter()
-            .zip(&counts)
-            .map(|(qt, &count)| {
+            .zip(&counts.hits)
+            .map(|(term, &count)| {
                 let f = f64::from(count);
 
                 if f == 0.0 {
                     return 0.0;
                 }
 
-                let df = f64::from(*self.stats.block_frequencies.get(qt.as_str()).unwrap_or(&0));
+                let df = f64::from(*self.stats.block_frequencies.get(term).unwrap_or(&0));
                 let idf = ((self.stats.blocks as f64 - df + 0.5) / (df + 0.5) + 1.0).ln();
                 let numer = f * (BM25_K1 + 1.0);
                 let denom = f + BM25_K1 * (1.0 - BM25_B + BM25_B * dl / avgdl);
