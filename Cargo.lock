@@ -1967,6 +1967,7 @@ dependencies = [
  "getrandom 0.4.4",
  "humantime",
  "md-5",
+ "memchr",
  "mimalloc",
  "mq-lang",
  "mq-markdown",

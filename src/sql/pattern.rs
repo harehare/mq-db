@@ -1,7 +1,9 @@
 //! Regex and `LIKE` matching.
 
+use memchr::memmem::Finder;
 use regex::Regex;
 use rustc_hash::FxHashMap;
+use std::cell::RefCell;
 
 thread_local! {
     static REGEX_CACHE: std::cell::RefCell<FxHashMap<String, Option<std::rc::Rc<Regex>>>> =
@@ -64,9 +66,27 @@ pub(super) fn similar_to_regex(pattern: &str, escape: Option<char>) -> String {
     out
 }
 
+/// Calls `f` with `s` in lower case, reusing one buffer per thread for ASCII.
+fn with_lowercase<R>(s: &str, f: impl FnOnce(&str) -> R) -> R {
+    thread_local! {
+        static BUFFER: RefCell<String> = const { RefCell::new(String::new()) };
+    }
+
+    if !s.is_ascii() {
+        return f(&s.to_lowercase());
+    }
+
+    BUFFER.with_borrow_mut(|buffer| {
+        buffer.clear();
+        buffer.push_str(s);
+        buffer.make_ascii_lowercase();
+        f(buffer)
+    })
+}
+
 /// The part of a `LIKE` pattern between two `%`.
 enum Segment {
-    Text(String),
+    Text(Box<Finder<'static>>),
     /// Holds a `_`, kept as `None`.
     Chars(Vec<Option<char>>),
 }
@@ -74,7 +94,7 @@ enum Segment {
 impl Segment {
     fn new(chars: Vec<Option<char>>) -> Self {
         match chars.iter().copied().collect::<Option<String>>() {
-            Some(text) => Self::Text(text),
+            Some(text) => Self::Text(Box::new(Finder::new(&text).into_owned())),
             None => Self::Chars(chars),
         }
     }
@@ -82,7 +102,10 @@ impl Segment {
     /// The bytes it matches at the start of `s`.
     fn match_start(&self, s: &str) -> Option<usize> {
         match self {
-            Self::Text(text) => s.starts_with(text.as_str()).then_some(text.len()),
+            Self::Text(text) => {
+                let text = text.needle();
+                s.as_bytes().starts_with(text).then_some(text.len())
+            }
             Self::Chars(chars) => {
                 let mut rest = s.chars();
 
@@ -102,7 +125,7 @@ impl Segment {
     /// Where its first match in `s` ends.
     fn find_end(&self, s: &str) -> Option<usize> {
         match self {
-            Self::Text(text) => s.find(text.as_str()).map(|at| at + text.len()),
+            Self::Text(text) => text.find(s.as_bytes()).map(|at| at + text.needle().len()),
             Self::Chars(_) => s
                 .char_indices()
                 .find_map(|(at, _)| Some(at + self.match_start(&s[at..])?)),
@@ -111,7 +134,7 @@ impl Segment {
 
     fn matches_end(&self, s: &str) -> bool {
         match self {
-            Self::Text(text) => s.ends_with(text.as_str()),
+            Self::Text(text) => s.as_bytes().ends_with(text.needle()),
             Self::Chars(chars) => s
                 .char_indices()
                 .nth_back(chars.len() - 1)
@@ -147,11 +170,14 @@ impl LikePattern {
 
     /// Takes the first match of each segment in turn, so it never backtracks.
     pub(super) fn matches(&self, s: &str) -> bool {
-        let s = s.to_lowercase();
+        with_lowercase(s, |s| self.matches_lowercase(s))
+    }
+
+    fn matches_lowercase(&self, s: &str) -> bool {
         let Some((first, rest)) = self.0.split_first() else {
             return false;
         };
-        let Some(mut at) = first.match_start(&s) else {
+        let Some(mut at) = first.match_start(s) else {
             return false;
         };
         let Some((last, middle)) = rest.split_last() else {
@@ -173,6 +199,23 @@ impl LikePattern {
 mod tests {
     use super::LikePattern;
     use proptest::prelude::*;
+    use rstest::rstest;
+
+    #[rstest]
+    #[case("%parser%index%", "The Parser builds an INDEX", true)]
+    #[case("%parser%index%", "index then parser", false)]
+    #[case("abc", "ABC", true)]
+    #[case("%é%", "CAFÉ", true)]
+    #[case("a_c%", "AbCdef", true)]
+    #[case("%abc", "ab", false)]
+    #[case("", "", true)]
+    fn matches_ignoring_case(#[case] pattern: &str, #[case] text: &str, #[case] expected: bool) {
+        let pattern = LikePattern::new(pattern, None);
+
+        // Twice, as the second call reuses the lowercase buffer.
+        assert_eq!(pattern.matches(text), expected);
+        assert_eq!(pattern.matches(text), expected);
+    }
 
     /// The definition of `LIKE`, by brute force.
     fn reference(s: &[char], p: &[char]) -> bool {

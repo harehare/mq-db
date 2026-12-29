@@ -90,6 +90,11 @@ impl BitmapIndex {
 
     /// Block indices of any of `types`.
     pub fn get_any(&self, types: &[BlockType]) -> Vec<u32> {
+        // One type's positions are already sorted and distinct.
+        if let [only] = types {
+            return self.get(only).to_vec();
+        }
+
         let mut result: Vec<u32> = types
             .iter()
             .flat_map(|t| self.get(t).iter().copied())
