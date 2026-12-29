@@ -12,6 +12,7 @@ pub(crate) mod testutil;
 pub(crate) mod wire;
 
 use self::rows::Rows;
+use crate::platform::FileLock;
 use crate::sql::write_roots::link_count;
 use crate::undo_journal::{CommitId, JournalNote, UndoJournal};
 use crate::{
@@ -33,7 +34,6 @@ use crate::{
         wire::{Decoder, PutBytes},
     },
 };
-use fs2::FileExt;
 use std::{
     collections::HashSet,
     fs::{File, OpenOptions},
@@ -253,7 +253,7 @@ impl std::ops::Deref for LockFile {
 
 impl Drop for LockFile {
     fn drop(&mut self) {
-        let _ = FileExt::unlock(&self.0);
+        let _ = FileLock::unlock(&self.0);
     }
 }
 

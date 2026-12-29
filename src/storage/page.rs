@@ -1153,8 +1153,8 @@ impl PageFile {
         }
 
         let root_digest = crate::storage::catalog::catalog_fingerprint(self, catalog_root)?;
-        let millis = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let millis = crate::platform::SystemTime::now()
+            .duration_since(crate::platform::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         Ok(Some(crate::wal::Commit {

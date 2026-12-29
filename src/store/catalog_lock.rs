@@ -26,11 +26,16 @@ impl CatalogLock {
 
     /// `None` if it is still held after `timeout`.
     pub(crate) fn lock_within(&self, timeout: Duration) -> Option<CatalogGuard<'_>> {
-        let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        let (mut held, _) = self
-            .released
-            .wait_timeout_while(held, timeout, |held| *held)
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+
+        // A timed wait reads the clock even when the lock is free, which panics on wasm.
+        if *held {
+            held = self
+                .released
+                .wait_timeout_while(held, timeout, |held| *held)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
 
         if *held {
             return None;

@@ -18,7 +18,7 @@ impl Timer {
     }
 
     pub(crate) fn time<T>(&self, f: impl FnOnce() -> T) -> T {
-        let started = std::time::Instant::now();
+        let started = crate::platform::Instant::now();
         let out = f();
         self.count.fetch_add(1, Relaxed);
         self.nanos

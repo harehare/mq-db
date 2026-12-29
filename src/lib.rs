@@ -48,6 +48,7 @@ pub mod index;
 pub mod indexes;
 pub mod metrics;
 mod parallel;
+mod platform;
 pub mod search;
 mod source_changes;
 pub mod sql;

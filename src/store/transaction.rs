@@ -1,8 +1,9 @@
 use super::*;
+use crate::platform::Instant;
 use crate::source_changes::SourceChanges;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// How long a waiting change sleeps before it looks for an abandoned transaction.
 const BUSY_POLL: Duration = Duration::from_millis(20);

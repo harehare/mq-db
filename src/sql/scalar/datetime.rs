@@ -1,5 +1,6 @@
 //! Date and time functions over [`crate::sql::datetime`].
 
+use crate::platform::SystemTime;
 use crate::sql::datetime::{
     DateUnit, current_datetime_utc, eval_date, eval_date_add, eval_date_diff, eval_date_trunc,
     eval_datetime, eval_dayname, eval_from_unixtime, eval_julianday, eval_last_day, eval_make_date,
@@ -7,7 +8,6 @@ use crate::sql::datetime::{
 };
 use crate::sql::value::Value;
 use sqlparser::ast::DateTimeField;
-use std::time::SystemTime;
 
 pub(super) fn now(_: &[Value]) -> Value {
     Value::str(current_datetime_utc(true, true))

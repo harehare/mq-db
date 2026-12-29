@@ -3,8 +3,8 @@
 use super::cancel::{cancelled, committed, seen_cancelled, set_committed};
 use crate::MqdbError;
 use crate::error::TIME_LIMIT_EXCEEDED;
+use crate::platform::Instant;
 use std::cell::Cell;
-use std::time::Instant;
 
 /// Bounds on the work a statement may do; the default is unbounded.
 #[derive(Debug, Clone, Copy, Default)]

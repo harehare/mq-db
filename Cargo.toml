@@ -6,6 +6,7 @@ description = "Markdown-specialized embedded database with interval-indexed bloc
 keywords = ["markdown", "jq", "query", "database"]
 readme = "README.md"
 categories = ["command-line-utilities", "text-processing", "database-implementations"]
+exclude = ["packages/"]
 repository = "https://github.com/harehare/mq-db"
 license = "MIT"
 
@@ -32,13 +33,18 @@ sha2 = "0.11"
 getrandom = "0.4"
 base64 = { version = "0.23", optional = true }
 regex = "1.13.1"
-fs2 = "0.4"
 saphyr = "0.4.1"
 saphyr-parser = "0.4.1"
 ureq = { version = "3", features = ["json"], optional = true }
 humantime = { version = "2", optional = true }
 notify = { version = "9", default-features = false, features = ["macos_fsevent"], optional = true }
 md5 = { package = "md-5", version = "0.11" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+fs2 = "0.4"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+web-time = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
@@ -131,3 +137,6 @@ watch = ["dep:notify"]
 
 [lints.clippy]
 mod_module_files = "deny"
+
+[workspace]
+members = ["crates/mq-db-wasm"]
