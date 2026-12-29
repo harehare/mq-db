@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::{DocumentStore, MqdbError, OpenOptions, ParsedStatement, SqlEngine, Value};
 
@@ -110,4 +110,160 @@ fn a_loaded_store_refuses_changes_until_copied() {
 
     let catalog = DocumentStore::load_catalog_only(&db).unwrap();
     assert!(catalog.into_in_memory().is_err());
+}
+
+fn rows(store: &DocumentStore, table: &str) -> usize {
+    let sql = format!("SELECT * FROM {table}");
+    SqlEngine::new(store)
+        .unwrap()
+        .execute(&sql)
+        .unwrap()
+        .rows
+        .len()
+}
+
+#[test]
+fn a_transaction_refuses_what_it_cannot_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = saved(&dir);
+    let csv = dir.path().join("report.csv");
+    std::fs::write(&csv, "old").unwrap();
+
+    let mut store = DocumentStore::new();
+    store
+        .execute_sql_mut(&format!("ATTACH DATABASE '{}' AS kept", db.display()))
+        .unwrap();
+
+    for sql in [
+        format!("COPY (SELECT 1 AS n) TO '{}'", csv.display()),
+        format!("ATTACH DATABASE '{}' AS other", db.display()),
+        "DETACH kept".to_string(),
+        "detach database kept".to_string(),
+    ] {
+        let refused = store.transaction(|tx| tx.execute(&sql));
+        assert!(
+            matches!(&refused, Err(MqdbError::SqlExec(m)) if m.contains("not allowed")),
+            "{sql}: {refused:?}"
+        );
+    }
+
+    assert_eq!(std::fs::read_to_string(&csv).unwrap(), "old");
+    assert_eq!(rows(&store, "kept.blocks"), 2);
+    assert!(store.execute_sql_mut("DETACH other").is_err());
+}
+
+#[test]
+fn a_transaction_stages_markdown_until_it_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let md = dir.path().join("a.md");
+    std::fs::write(&md, "# A\n\nbody\n").unwrap();
+    let mut store = DocumentStore::new();
+    store.add_file(&md).unwrap();
+    store.save(dir.path().join("s.mq-db")).unwrap();
+    let mut store = DocumentStore::open(dir.path().join("s.mq-db")).unwrap();
+    let update = "UPDATE blocks SET content = 'new' WHERE block_type = 'paragraph'";
+
+    let failed = store.transaction(|tx| {
+        tx.execute(update)?;
+        Err::<(), _>(MqdbError::SqlExec("stop".into()))
+    });
+    assert!(failed.is_err());
+    assert_eq!(std::fs::read_to_string(&md).unwrap(), "# A\n\nbody\n");
+
+    // A mismatch puts the documents back too.
+    let guarded = ParsedStatement::parse(update)
+        .unwrap()
+        .expect_rows(2)
+        .unwrap();
+    store
+        .transaction(|tx| {
+            assert!(tx.execute_parsed(&guarded).is_err());
+            Ok::<_, MqdbError>(())
+        })
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&md).unwrap(), "# A\n\nbody\n");
+
+    store.transaction(|tx| tx.execute(update)).unwrap();
+    assert_eq!(std::fs::read_to_string(&md).unwrap(), "# A\n\nnew\n");
+}
+
+#[test]
+fn a_transaction_enforces_expected_rows() {
+    let mut store = DocumentStore::new();
+    for sql in [
+        "CREATE TABLE audit (n INTEGER)",
+        "CREATE TABLE jobs (id INTEGER, status TEXT)",
+        "INSERT INTO jobs VALUES (1, 'open'), (2, 'open')",
+    ] {
+        store.execute_sql_mut(sql).unwrap();
+    }
+    let guarded = |filter: &str| {
+        ParsedStatement::parse(&format!("UPDATE jobs SET status = 'done' WHERE {filter}"))
+            .unwrap()
+            .expect_rows(1)
+            .unwrap()
+    };
+
+    for (filter, changed) in [("id = 42", 0), ("id > 0", 2)] {
+        let failed = store.transaction(|tx| {
+            tx.execute("INSERT INTO audit VALUES (1)")?;
+            tx.execute_parsed(&guarded(filter))
+        });
+        assert!(
+            matches!(failed, Err(MqdbError::UnexpectedRows { expected: 1, actual }) if actual == changed)
+        );
+        assert_eq!(rows(&store, "audit"), 0);
+    }
+
+    // A caught mismatch leaves only the other changes.
+    store
+        .transaction(|tx| {
+            tx.execute("INSERT INTO audit VALUES (1)")?;
+            assert!(tx.execute_parsed(&guarded("id > 0")).is_err());
+            tx.execute_parsed(&guarded("id = 1"))
+        })
+        .unwrap();
+    assert_eq!(rows(&store, "audit"), 1);
+    assert_eq!(rows(&store, "jobs WHERE status = 'done'"), 1);
+}
+
+#[test]
+fn a_lock_is_not_waited_for_past_the_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = saved(&dir);
+    let alias = dir.path().join("alias.mq-db");
+    std::fs::hard_link(&db, &alias).unwrap();
+    let _holder = DocumentStore::open(&db).unwrap();
+
+    // The alias has a path lock of its own, so only the inode lock is contended.
+    for path in [&db, &alias] {
+        for timeout in [Duration::ZERO, Duration::from_millis(30)] {
+            let options = OpenOptions::new().busy_timeout(timeout);
+            // The fastest of several, as a busy machine may delay any one.
+            let waited = (0..5)
+                .map(|_| {
+                    let start = Instant::now();
+                    assert!(matches!(options.open(path), Err(MqdbError::Locked { .. })));
+                    start.elapsed()
+                })
+                .min()
+                .unwrap();
+
+            assert!(waited >= timeout, "{path:?}: {waited:?}");
+            // Far less than the 190 ms an inode lock is otherwise given to settle.
+            assert!(
+                waited < timeout + Duration::from_millis(60),
+                "{path:?}: {waited:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_unbounded_timeout_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    OpenOptions::new()
+        .busy_timeout(Duration::MAX)
+        .open(saved(&dir))
+        .unwrap();
 }

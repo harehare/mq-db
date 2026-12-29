@@ -147,7 +147,8 @@ impl ParsedStatement {
         })
     }
 
-    /// Makes [`execute_transaction`](super::SqlEngine::execute_transaction) fail with
+    /// Makes [`execute_transaction`](super::SqlEngine::execute_transaction) and
+    /// [`SqlTransaction::execute_parsed`](crate::SqlTransaction::execute_parsed) fail with
     /// [`MqdbError::UnexpectedRows`] unless the statement changes (`INSERT`,
     /// `UPDATE`, `DELETE`) or returns (`SELECT`) exactly `n` rows. Other
     /// statements are refused. Running it outside a transaction checks nothing.
@@ -167,8 +168,12 @@ impl ParsedStatement {
         Ok(self)
     }
 
+    pub(crate) fn expects_rows(&self) -> bool {
+        self.expected_rows.is_some()
+    }
+
     /// Fails if `out`, its result, breaks [`expect_rows`](Self::expect_rows).
-    pub(super) fn check_expected_rows(&self, out: &QueryOutput) -> Result<(), MqdbError> {
+    pub(crate) fn check_expected_rows(&self, out: &QueryOutput) -> Result<(), MqdbError> {
         let (Some(expected), Kind::Sql(stmt, _)) = (self.expected_rows, &self.kind) else {
             return Ok(());
         };
@@ -314,19 +319,20 @@ impl ParsedStatement {
     /// Whether this may run in a transaction: it changes nothing but tables,
     /// views and vector indexes.
     pub fn can_roll_back(&self) -> bool {
-        if self.is_transaction_control() || self.needs_write_back() {
-            return false;
-        }
+        !self.is_transaction_control()
+            && !self.needs_write_back()
+            && !self.escapes_transaction()
+            && !matches!(&self.kind, Kind::Sql(stmt, _) if matches!(**stmt, Statement::Pragma { .. }))
+    }
 
+    /// Whether this has an effect that `ROLLBACK` does not undo: `ATTACH`, `DETACH`
+    /// and `COPY`. Changes to Markdown files wait for `COMMIT`, so they do not.
+    pub(crate) fn escapes_transaction(&self) -> bool {
         match &self.kind {
-            Kind::Meta(text) => !text
-                .get(..6)
-                .is_some_and(|h| h.eq_ignore_ascii_case("DETACH")),
-            Kind::Sql(stmt, _) => !matches!(
+            Kind::Meta(_) => self.class() == StatementClass::Schema,
+            Kind::Sql(stmt, _) => matches!(
                 **stmt,
-                Statement::AttachDatabase { .. }
-                    | Statement::Copy { .. }
-                    | Statement::Pragma { .. }
+                Statement::AttachDatabase { .. } | Statement::Copy { .. }
             ),
         }
     }

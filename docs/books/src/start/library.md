@@ -104,6 +104,10 @@ store.transaction(|tx| {
 })?;
 ```
 
+`ATTACH`, `DETACH` and `COPY` are refused in the closure, because a rollback could not undo them. Changes to Markdown files through `blocks` are allowed: they are written on commit.
+
+To fail unless a statement changes or returns a given number of rows, run it with `tx.execute_parsed` after `ParsedStatement::expect_rows`. On a mismatch it changes nothing and returns `MqdbError::UnexpectedRows`; pass the error on to roll back the rest.
+
 ## Read-only stores
 
 `load`, `open_lazy` and `load_catalog_only` return a `ReadOnlyStore`. It can be queried like a `DocumentStore`, but methods that change documents do not compile on it, and SQL that would change it fails with `MqdbError::ReadOnly`.

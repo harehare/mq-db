@@ -4,6 +4,7 @@ use crate::{
     fsio, parallel, storage, storage::codec::decode_blocks, storage::page::FormatVersion,
     storage::record::BlobRef, wal,
 };
+use std::time::Instant;
 
 /// A fully written replacement file, already renamed into place.
 struct Replacement {
@@ -452,7 +453,12 @@ impl DocumentStore {
     /// block in memory. See [`open_deferred`](Self::open_deferred) to read blocks
     /// on demand, and [`OpenOptions`] to wait for the lock.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, MqdbError> {
-        let mut store = Self::open_without_blocks(path)?;
+        Self::open_within(path.as_ref(), None)
+    }
+
+    /// [`open`](Self::open), waiting for no lock past `deadline`.
+    pub(super) fn open_within(path: &Path, deadline: Option<Instant>) -> Result<Self, MqdbError> {
+        let mut store = Self::open_without_blocks_within(path, deadline)?;
 
         // A document listed with no stored blocks still opens, so a write can repair it.
         if store
@@ -471,7 +477,14 @@ impl DocumentStore {
     /// statements that need no block; queries that do fail.
     #[doc(hidden)]
     pub fn open_without_blocks(path: impl AsRef<Path>) -> Result<Self, MqdbError> {
-        let storage = Storage::open(path.as_ref())?;
+        Self::open_without_blocks_within(path.as_ref(), None)
+    }
+
+    fn open_without_blocks_within(
+        path: &Path,
+        deadline: Option<Instant>,
+    ) -> Result<Self, MqdbError> {
+        let storage = Storage::open_within(path, deadline)?;
 
         if !storage.file_version().is_current() {
             return Err(MqdbError::Storage(format!(
@@ -481,7 +494,7 @@ impl DocumentStore {
             )));
         }
 
-        Self::from_storage(storage, path.as_ref())
+        Self::from_storage(storage, path)
     }
 
     /// [`open`](Self::open) for the base of a branch being merged or reverted,
@@ -601,10 +614,18 @@ impl DocumentStore {
     /// demand through a second read handle until [`make_resident`](Self::make_resident),
     /// which a caller must run before changing the store.
     pub fn open_deferred(path: impl AsRef<Path>) -> Result<Self, MqdbError> {
-        let mut store = Self::open_without_blocks(path.as_ref())?;
+        Self::open_deferred_within(path.as_ref(), None)
+    }
+
+    /// [`open_deferred`](Self::open_deferred), waiting for no lock past `deadline`.
+    pub(super) fn open_deferred_within(
+        path: &Path,
+        deadline: Option<Instant>,
+    ) -> Result<Self, MqdbError> {
+        let mut store = Self::open_without_blocks_within(path, deadline)?;
 
         store.docs.lazy = Some(Arc::new(super::lazy::LazySource::new(
-            Storage::open_read_only(path.as_ref())?,
+            Storage::open_read_only(path)?,
         )));
         Ok(store)
     }

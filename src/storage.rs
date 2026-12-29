@@ -42,6 +42,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 /// Usable bytes per table-row page, reserving 2 bytes for the page's real
@@ -275,19 +276,39 @@ fn open_and_lock(lock_path: &Path) -> Result<LockFile, MqdbError> {
 
 /// Retries briefly: an inode number freed by a rename can be reused while its
 /// previous owner still holds the key, until that owner adopts its replacement.
-fn open_and_lock_settling(lock_path: &Path) -> Result<LockFile, MqdbError> {
+/// Gives up at `deadline` if that comes first.
+fn open_and_lock_settling(
+    lock_path: &Path,
+    deadline: Option<Instant>,
+) -> Result<LockFile, MqdbError> {
     const ATTEMPTS: u32 = 20;
+    const POLL: Duration = Duration::from_millis(10);
     let mut attempt = 1;
 
     loop {
         match open_and_lock(lock_path) {
-            Err(MqdbError::Locked { .. }) if attempt < ATTEMPTS => {
+            Err(e @ MqdbError::Locked { .. }) if attempt < ATTEMPTS => {
                 attempt += 1;
-                std::thread::sleep(std::time::Duration::from_millis(10));
+
+                if !sleep_before(deadline, POLL) {
+                    return Err(e);
+                }
             }
             result => return result,
         }
     }
+}
+
+/// Sleeps for `poll`, or until `deadline` if that is sooner. Returns whether time
+/// is left for another attempt.
+pub(crate) fn sleep_before(deadline: Option<Instant>, poll: Duration) -> bool {
+    let Some(deadline) = deadline else {
+        std::thread::sleep(poll);
+        return true;
+    };
+
+    std::thread::sleep(poll.min(deadline.saturating_duration_since(Instant::now())));
+    Instant::now() < deadline
 }
 
 /// Directory for inode lock sidecars, independent of any hard link's parent.
@@ -301,6 +322,11 @@ fn inode_lock_path(key: &str) -> PathBuf {
 
 impl DatabaseLock {
     fn acquire(path: &Path) -> Result<Self, MqdbError> {
+        Self::acquire_within(path, None)
+    }
+
+    /// [`acquire`](Self::acquire), waiting for no lock past `deadline`.
+    fn acquire_within(path: &Path, deadline: Option<Instant>) -> Result<Self, MqdbError> {
         let path_identity = normalized_path_identity(path)?;
         let file = open_and_lock(&PathBuf::from(format!(
             "{}.lock",
@@ -311,14 +337,18 @@ impl DatabaseLock {
             _inode_file: None,
             inode_key: None,
         };
-        lock.acquire_inode_lock(path)?;
+        lock.acquire_inode_lock(path, deadline)?;
         Ok(lock)
     }
 
     /// Takes the inode lock too; a no-op if held or `path` doesn't exist. If the
     /// path is replaced while waiting, the stale lock is dropped and the new
     /// inode is locked instead.
-    fn acquire_inode_lock(&mut self, path: &Path) -> Result<(), MqdbError> {
+    fn acquire_inode_lock(
+        &mut self,
+        path: &Path,
+        deadline: Option<Instant>,
+    ) -> Result<(), MqdbError> {
         if self._inode_file.is_some() {
             return Ok(());
         }
@@ -329,7 +359,7 @@ impl DatabaseLock {
             let Some(key) = inode_key(path) else {
                 return Ok(());
             };
-            let file = open_and_lock_settling(&inode_lock_path(&key))?;
+            let file = open_and_lock_settling(&inode_lock_path(&key), deadline)?;
 
             if inode_key(path).as_deref() == Some(key.as_str()) {
                 self._inode_file = Some(file);
@@ -565,7 +595,7 @@ impl BranchRegistryLock {
     pub(crate) fn acquire(base: &Path) -> Result<Self, MqdbError> {
         let mut name = branch_registry(base).into_os_string();
         name.push(".lock");
-        open_and_lock_settling(Path::new(&name))
+        open_and_lock_settling(Path::new(&name), None)
             .map(Self)
             .map_err(|_| {
                 invalid_data(format!(
@@ -1137,7 +1167,7 @@ impl Storage {
     pub fn create(path: &Path) -> Result<Self, MqdbError> {
         let mut lock = DatabaseLock::acquire(path)?;
         let mut page_file = PageFile::create(path)?;
-        lock.acquire_inode_lock(path)?;
+        lock.acquire_inode_lock(path, None)?;
         // Reserve both superblock pages; zero-magic pages are never selected.
         for slot in Slot::BOTH {
             let page = make_page(PageType::Superblock, slot.page(), None, &[]);
@@ -1273,7 +1303,7 @@ impl Storage {
         let mut lock = DatabaseLock::acquire(path)?;
         let mut page_file = PageFile::create_branch(path, record, base_file)?;
         let init = (|| {
-            lock.acquire_inode_lock(path)?;
+            lock.acquire_inode_lock(path, None)?;
 
             for slot in Slot::BOTH {
                 let page = superblocks[slot.index()];
@@ -1670,10 +1700,15 @@ impl Storage {
 
     /// Opens an existing file, including legacy versions (see [`Storage::file_version`]).
     pub fn open(path: &Path) -> Result<Self, MqdbError> {
+        Self::open_within(path, None)
+    }
+
+    /// [`open`](Self::open), waiting for no lock past `deadline`.
+    pub(crate) fn open_within(path: &Path, deadline: Option<Instant>) -> Result<Self, MqdbError> {
         let mut attempt = 1;
 
         loop {
-            let lock = DatabaseLock::acquire(path)?;
+            let lock = DatabaseLock::acquire_within(path, deadline)?;
 
             match Self::open_with_lock(path, Some(lock)) {
                 Err(MqdbError::Storage(m)) if m == REPLACED_WHILE_OPENING && attempt < 20 => {

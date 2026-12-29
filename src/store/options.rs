@@ -3,9 +3,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{DocumentStore, MqdbError};
+use crate::{DocumentStore, MqdbError, storage::sleep_before};
 
-const LOCK_POLL: Duration = Duration::from_millis(20);
+/// The wait between attempts doubles from the first to the second, so that short
+/// timeouts get several attempts.
+const FIRST_POLL: Duration = Duration::from_millis(1);
+const LONGEST_POLL: Duration = Duration::from_millis(20);
 
 /// How to open a store file for writing.
 ///
@@ -36,24 +39,30 @@ impl OpenOptions {
 
     /// [`DocumentStore::open`] with these options.
     pub fn open(&self, path: impl AsRef<Path>) -> Result<DocumentStore, MqdbError> {
-        self.retry(|| DocumentStore::open(path.as_ref()))
+        self.retry(|deadline| DocumentStore::open_within(path.as_ref(), deadline))
     }
 
     /// [`DocumentStore::open_deferred`] with these options.
     pub fn open_deferred(&self, path: impl AsRef<Path>) -> Result<DocumentStore, MqdbError> {
-        self.retry(|| DocumentStore::open_deferred(path.as_ref()))
+        self.retry(|deadline| DocumentStore::open_deferred_within(path.as_ref(), deadline))
     }
 
     fn retry(
         &self,
-        open: impl Fn() -> Result<DocumentStore, MqdbError>,
+        open: impl Fn(Option<Instant>) -> Result<DocumentStore, MqdbError>,
     ) -> Result<DocumentStore, MqdbError> {
-        let start = Instant::now();
+        // `None` if too far away to represent, which waits for ever.
+        let deadline = Instant::now().checked_add(self.busy_timeout);
+        let mut poll = FIRST_POLL;
 
         loop {
-            match open() {
-                Err(MqdbError::Locked { .. }) if start.elapsed() < self.busy_timeout => {
-                    std::thread::sleep(LOCK_POLL);
+            match open(deadline) {
+                Err(e @ MqdbError::Locked { .. }) => {
+                    if !sleep_before(deadline, poll) {
+                        return Err(e);
+                    }
+
+                    poll = (poll * 2).min(LONGEST_POLL);
                 }
                 result => {
                     return result.map(|mut store| {
