@@ -1,0 +1,37 @@
+:root {
+  color-scheme: light dark;
+  font-family: system-ui, sans-serif;
+  --accent: light-dark(#c2410c, #fb923c);
+  --accent-dim: light-dark(#ffedd5, #431407);
+  --brand: #f97316;
+  --line: light-dark(#e4e4e7, #333338);
+  --paper: light-dark(#ffffff, #1e1e1e);
+}
+body { margin: 0; background: var(--paper); }
+main { display: grid; grid-template: "header header" auto "documents query" minmax(0, 1fr) "documents result" minmax(0, 1fr) / minmax(0, 1fr) minmax(0, 1fr); height: 100vh; }
+header { grid-area: header; display: flex; flex-wrap: wrap; gap: 12px; align-items: center; padding: 12px 20px; border-bottom: 3px solid var(--brand); }
+h1 { font-size: 1.1rem; margin: 0 auto 0 0; color: var(--accent); }
+button { font: inherit; font-size: 0.85rem; padding: 4px 10px; border: 1px solid var(--line); border-radius: 0; background: var(--paper); cursor: pointer; }
+button:hover:not(:disabled) { border-color: var(--brand); }
+button:disabled { opacity: 0.5; cursor: default; }
+:focus-visible { outline: 2px solid var(--brand); outline-offset: 1px; }
+button.primary { background: #c2410c; border-color: #c2410c; color: #fff; font-weight: 600; }
+button.primary:hover { background: #9a3412; }
+section { min-width: 0; min-height: 0; }
+.documents { grid-area: documents; display: flex; flex-direction: column; border-right: 1px solid var(--line); }
+.documents nav { display: flex; flex-wrap: wrap; padding: 0 12px; border-bottom: 1px solid var(--line); }
+.documents nav button { padding: 12px 16px; border: 0; border-bottom: 2px solid transparent; background: none; }
+.documents nav button[aria-pressed="true"] { border-bottom-color: var(--brand); color: var(--accent); }
+.documents nav button:hover:not(:disabled) { color: var(--accent); }
+.documents nav .actions { margin-left: auto; opacity: 0.75; }
+.documents > :last-child { flex: 1; min-height: 0; }
+.query { grid-area: query; border-bottom: 1px solid var(--line); }
+.result { grid-area: result; overflow: auto; padding: 4px 20px 20px; }
+.summary { color: var(--accent); font-size: 0.85rem; }
+.error { color: light-dark(#b00020, #ff8a8a); white-space: pre-wrap; }
+table { border-collapse: collapse; font-size: 0.85rem; }
+th, td { border: 1px solid var(--line); padding: 8px 14px; text-align: left; vertical-align: top; white-space: pre-wrap; }
+th { position: sticky; top: 0; background: var(--accent-dim); color: var(--accent); }
+@media (max-width: 800px) {
+  main { grid-template: "header" auto "documents" 40vh "query" 30vh "result" auto / minmax(0, 1fr); height: auto; }
+}
