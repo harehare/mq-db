@@ -38,7 +38,7 @@ fn observe(db: &Path) -> State {
 
 /// Reads everything, without the recovery a writable open performs.
 fn describe(db: &Path) -> Result<String, crate::MqdbError> {
-    let mut s = DocumentStore::load(db)?;
+    let mut s = DocumentStore::load(db)?.into_in_memory()?;
     s.load_all_blocks()?;
     let mut out = String::new();
 

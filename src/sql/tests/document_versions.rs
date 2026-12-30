@@ -95,7 +95,10 @@ fn changed_documents_are_seen_by_others_once_committed(
 #[test]
 fn rolling_back_to_a_savepoint_is_invisible_to_others() {
     let dir = tempfile::tempdir().unwrap();
-    let mut store = DocumentStore::load(two_files(&dir)).unwrap();
+    let mut store = DocumentStore::load(two_files(&dir))
+        .unwrap()
+        .into_in_memory()
+        .unwrap();
     let other = DocumentStore::new_session_id();
     let before = view(&store, other);
 
@@ -119,9 +122,12 @@ fn a_read_only_transaction_keeps_the_documents_it_began_with(#[case] lazy: bool)
     let dir = tempfile::tempdir().unwrap();
     let path = two_files(&dir);
     let mut store = if lazy {
-        DocumentStore::open_lazy(&path).unwrap()
+        DocumentStore::open_deferred(&path).unwrap()
     } else {
-        DocumentStore::load(&path).unwrap()
+        DocumentStore::load(&path)
+            .unwrap()
+            .into_in_memory()
+            .unwrap()
     };
     let reader = DocumentStore::new_session_id();
     let other = DocumentStore::new_session_id();
@@ -154,9 +160,12 @@ fn an_engine_reads_current_documents_once_its_transaction_has_ended(
     let dir = tempfile::tempdir().unwrap();
     let path = two_files(&dir);
     let mut store = if lazy {
-        DocumentStore::open_lazy(&path).unwrap()
+        DocumentStore::open_deferred(&path).unwrap()
     } else {
-        DocumentStore::load(&path).unwrap()
+        DocumentStore::load(&path)
+            .unwrap()
+            .into_in_memory()
+            .unwrap()
     };
     let reader = DocumentStore::new_session_id();
     rows(&store, reader, "BEGIN READ ONLY");
@@ -192,7 +201,10 @@ fn blocks_loaded_during_a_transaction_reach_every_version() {
 #[test]
 fn versions_share_documents_that_did_not_change() {
     let dir = tempfile::tempdir().unwrap();
-    let mut store = DocumentStore::load(two_files(&dir)).unwrap();
+    let mut store = DocumentStore::load(two_files(&dir))
+        .unwrap()
+        .into_in_memory()
+        .unwrap();
     store.execute_sql_mut("BEGIN").unwrap();
     store.execute_sql_mut(CHANGES[0]).unwrap();
 
@@ -205,7 +217,10 @@ fn versions_share_documents_that_did_not_change() {
 #[test]
 fn ranking_follows_the_documents() {
     let dir = tempfile::tempdir().unwrap();
-    let mut store = DocumentStore::load(two_files(&dir)).unwrap();
+    let mut store = DocumentStore::load(two_files(&dir))
+        .unwrap()
+        .into_in_memory()
+        .unwrap();
     let fresh = dir.path().join("fresh.mq-db");
     let check = |store: &DocumentStore, after: &str| {
         store.save(&fresh).unwrap();
@@ -236,7 +251,10 @@ const RANKED: &str = "SELECT content, bm25(content, 'old words') FROM blocks ORD
 #[test]
 fn ranking_counts_the_documents_once_per_version() {
     let dir = tempfile::tempdir().unwrap();
-    let mut store = DocumentStore::load(two_files(&dir)).unwrap();
+    let mut store = DocumentStore::load(two_files(&dir))
+        .unwrap()
+        .into_in_memory()
+        .unwrap();
     rows(&store, 0, RANKED);
     let counted = Arc::clone(store.docs.corpus.get().unwrap());
     rows(&store, 1, RANKED);

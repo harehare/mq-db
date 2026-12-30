@@ -2,7 +2,7 @@
 
 use mq_db::DocumentStore;
 use mq_db::backup::{self, Target};
-use mq_db::storage::page::Generation;
+use mq_db::internal::page::Generation;
 use std::path::{Path, PathBuf};
 use std::thread::sleep;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -317,7 +317,7 @@ fn check_passes_a_healthy_store_and_reports_a_damaged_one() {
     assert!(ok.ok, "{:?}", ok.problems);
     assert_eq!(
         (ok.documents, ok.store_format),
-        (Some(1), Some(mq_db::storage::page::FILE_VERSION))
+        (Some(1), Some(mq_db::internal::page::FILE_VERSION))
     );
     assert!(ok.readable_formats.contains(&8));
     assert!(ok.wal.is_none());

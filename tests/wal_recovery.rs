@@ -1,7 +1,7 @@
 //! Crash recovery and continuity of the write-ahead log.
 
-use mq_db::storage::page::Generation;
-use mq_db::{DocumentStore, wal};
+use mq_db::internal::page::Generation;
+use mq_db::{DocumentStore, internal::wal};
 use std::path::{Path, PathBuf};
 
 fn seed(dir: &Path) -> PathBuf {

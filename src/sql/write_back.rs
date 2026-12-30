@@ -541,11 +541,56 @@ fn read_source(store: &DocumentStore, path: &Path) -> Result<(PathBuf, String), 
     Ok((target, text))
 }
 
+/// How many blocks of `patched`, the new text of `doc_id`, are not among the old ones
+/// left alone, which are all but those whose `pre` is in `edited`. Fails if one of
+/// those left alone would change or disappear.
+fn count_new_blocks(
+    store: &DocumentStore,
+    doc_id: DocumentId,
+    edited: &FxHashSet<u32>,
+    patched: &str,
+) -> Result<usize, MqdbError> {
+    let doc = store
+        .get_document(doc_id)
+        .ok_or_else(|| MqdbError::SqlExec(format!("no such document: {doc_id}")))?;
+    let new_blocks = source_file::parse_blocks(doc, patched)?;
+    let mut kept = doc
+        .blocks
+        .iter()
+        .filter(|b| !edited.contains(&b.pre))
+        .peekable();
+    let mut added = 0;
+
+    for new in &new_blocks {
+        let is_kept = kept.next_if(|old| {
+            old.block_type == new.block_type
+                && old.content == new.content
+                && old.properties == new.properties
+        });
+
+        if is_kept.is_none() {
+            added += 1;
+        }
+    }
+
+    if kept.next().is_some() {
+        return Err(MqdbError::SqlExec(
+            "the number of changed rows cannot be checked: the new Markdown would also change \
+             other blocks"
+                .into(),
+        ));
+    }
+
+    Ok(added)
+}
+
 /// Patches each affected source file from its current content and re-parses it.
-/// Returns the number of blocks affected.
+/// Returns the number of blocks matched or, if `count_parsed`, of those that change
+/// once the new text is parsed.
 fn apply_matched_edits(
     store: &mut DocumentStore,
     edits: Vec<MatchedBlockEdit>,
+    count_parsed: bool,
 ) -> Result<usize, MqdbError> {
     let mut by_doc: FxHashMap<DocumentId, Vec<MatchedBlockEdit>> = FxHashMap::default();
 
@@ -594,13 +639,26 @@ fn apply_matched_edits(
             apply_action(&mut source.lines, action)?;
         }
 
-        affected += doc_edits.len();
+        let patched = source.join();
+        affected += if count_parsed {
+            let edited = doc_edits.iter().map(|e| e.pre).collect();
+            let added = count_new_blocks(store, doc_id, &edited, &patched)?;
+
+            // The first new blocks of an `UPDATE` are the matched ones, rewritten.
+            if doc_edits.iter().any(|e| e.new_content.is_some()) {
+                added.max(doc_edits.len())
+            } else {
+                added + doc_edits.len()
+            }
+        } else {
+            doc_edits.len()
+        };
         patches.push(Patch {
             doc_id,
             path,
             target,
             original,
-            patched: source.join(),
+            patched,
         });
     }
 
@@ -822,10 +880,11 @@ struct Insertion {
 }
 
 /// Splices rendered blocks into source files and re-parses them. Returns the
-/// number of blocks inserted.
+/// number of `specs` or, if `count_parsed`, of blocks they parse to.
 fn apply_new_blocks(
     store: &mut DocumentStore,
     specs: Vec<NewBlockSpec>,
+    count_parsed: bool,
 ) -> Result<usize, MqdbError> {
     let mut by_doc: FxHashMap<DocumentId, Vec<NewBlockSpec>> = FxHashMap::default();
 
@@ -967,13 +1026,18 @@ fn apply_new_blocks(
             lines.splice(at..at, new_lines);
         }
 
-        inserted += doc_specs.len();
+        let patched = source.join();
+        inserted += if count_parsed {
+            count_new_blocks(store, doc_id, &FxHashSet::default(), &patched)?
+        } else {
+            doc_specs.len()
+        };
         patches.push(Patch {
             doc_id,
             path,
             target,
             original,
-            patched: source.join(),
+            patched,
         });
     }
 
@@ -1087,7 +1151,7 @@ impl DocumentStore {
                     update.selection.as_ref(),
                     Some(&assignment.value),
                 )?;
-                let n = apply_matched_edits(self, edits)?;
+                let n = apply_matched_edits(self, edits, parsed.expects_rows())?;
                 Ok(QueryOutput {
                     columns: vec!["updated".to_string()],
                     rows: vec![vec![Value::Int(n as i64)]],
@@ -1113,7 +1177,7 @@ impl DocumentStore {
 
                 let edits =
                     collect_matched_edits(self, &tables[0], delete.selection.as_ref(), None)?;
-                let n = apply_matched_edits(self, edits)?;
+                let n = apply_matched_edits(self, edits, parsed.expects_rows())?;
                 Ok(QueryOutput {
                     columns: vec!["deleted".to_string()],
                     rows: vec![vec![Value::Int(n as i64)]],
@@ -1126,7 +1190,7 @@ impl DocumentStore {
                 };
                 if table_name == "blocks" {
                     let specs = collect_new_blocks(ins)?;
-                    let n = apply_new_blocks(self, specs)?;
+                    let n = apply_new_blocks(self, specs, parsed.expects_rows())?;
                     Ok(QueryOutput {
                         columns: vec!["inserted".to_string()],
                         rows: vec![vec![Value::Int(n as i64)]],

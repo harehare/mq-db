@@ -2,8 +2,8 @@
 
 use mq_db::DocumentStore;
 use mq_db::backup;
-use mq_db::storage::Storage;
-use mq_db::storage::page::PAGE_SIZE;
+use mq_db::internal::Storage;
+use mq_db::internal::page::PAGE_SIZE;
 use std::path::{Path, PathBuf};
 
 fn texts(db: &Path) -> Vec<String> {
@@ -926,7 +926,11 @@ fn merging_into_a_logged_v9_base_is_logged() {
         }
 
         // Replaying the log onto the copy from before the merge brings it back.
-        std::fs::copy(mq_db::wal::path_for(&db), mq_db::wal::path_for(&snapshot)).unwrap();
+        std::fs::copy(
+            mq_db::internal::wal::path_for(&db),
+            mq_db::internal::wal::path_for(&snapshot),
+        )
+        .unwrap();
         DocumentStore::migrate_replaying_legacy_log(&snapshot).unwrap();
         assert_eq!(texts(&snapshot), ["base.md:2", "branch.md:1"], "{diverged}");
     }
@@ -944,7 +948,7 @@ fn a_v9_base_whose_log_does_not_continue_it_is_left_alone() {
         .upsert_document(Path::new("main.md"), "# Main\n")
         .unwrap();
     // An interrupted write leaves part of a record at the end of the log.
-    let wal = mq_db::wal::path_for(&db);
+    let wal = mq_db::internal::wal::path_for(&db);
     let mut log = std::fs::read(&wal).unwrap();
     log.extend_from_slice(&[1, 0, 0]);
     std::fs::write(&wal, &log).unwrap();

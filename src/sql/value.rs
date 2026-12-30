@@ -15,6 +15,25 @@ pub enum Value {
     Null,
 }
 
+macro_rules! value_from {
+    ($($t:ty => $variant:ident),*) => {$(
+        impl From<$t> for Value {
+            fn from(v: $t) -> Self {
+                Value::$variant(v.into())
+            }
+        }
+    )*};
+}
+
+value_from!(&str => Str, String => Str, i32 => Int, u32 => Int, i64 => Int, f64 => Float, bool => Bool);
+
+/// `None` is `NULL`.
+impl<T: Into<Value>> From<Option<T>> for Value {
+    fn from(v: Option<T>) -> Self {
+        v.map_or(Value::Null, Into::into)
+    }
+}
+
 impl Value {
     pub fn str(s: impl Into<std::sync::Arc<str>>) -> Value {
         Value::Str(s.into())

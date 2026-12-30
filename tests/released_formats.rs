@@ -1,7 +1,7 @@
 //! Stores and backups written by past releases migrate with what those releases stored. See `fixtures/released/generate.sh`.
 
 use mq_db::backup::{self, Target};
-use mq_db::storage::page::{FILE_VERSION, FormatVersion};
+use mq_db::internal::page::{FILE_VERSION, FormatVersion};
 use mq_db::{DocumentStore, SqlEngine};
 use rstest::rstest;
 use std::path::{Path, PathBuf};

@@ -38,8 +38,15 @@ mod ingest;
 mod merge;
 pub use ingest::DocumentChange;
 pub use merge::{MergeReport, RevertReport};
+pub use options::OpenOptions;
+pub(crate) use read_only::Access;
+pub use read_only::ReadOnlyStore;
+pub use sql_transaction::SqlTransaction;
 pub(crate) mod lazy;
+mod options;
 mod persist;
+mod read_only;
+mod sql_transaction;
 mod transaction;
 pub(crate) use catalog::Catalog;
 pub(crate) use catalog_lock::{CatalogGuard, CatalogLock};
@@ -202,8 +209,9 @@ impl AutoVacuum {
 ///
 /// - [`DocumentStore::new`] / [`DocumentStore::add_str`]: in memory
 /// - [`DocumentStore::load`]: reads all blocks from a `.mq-db` file
-/// - [`DocumentStore::open`]: reads the catalog only; see
-///   [`load_all_blocks`](DocumentStore::load_all_blocks)
+///   Changes are kept in memory until [`save`](DocumentStore::save)
+/// - [`DocumentStore::open`]: reads and writes a `.mq-db` file
+/// - [`DocumentStore::open_deferred`]: the same, reading blocks on demand
 ///
 /// Call [`load_all_indexes`](DocumentStore::load_all_indexes) to cache
 /// secondary indexes across [`crate::SqlEngine`] constructions.
@@ -250,6 +258,7 @@ pub struct DocumentStore {
     /// Directories SQL may write files under; `None` = anywhere.
     pub(crate) write_roots: Option<Vec<PathBuf>>,
     pub(crate) auto_vacuum: AutoVacuum,
+    access: Access,
 }
 
 static NEXT_SESSION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -274,6 +283,7 @@ impl Default for DocumentStore {
             write_session: DocumentStore::new_session_id(),
             write_roots: None,
             auto_vacuum: AutoVacuum::default(),
+            access: Access::Write,
         }
     }
 }
@@ -409,6 +419,7 @@ impl DocumentStore {
             write_session: self.write_session,
             write_roots: self.write_roots.clone(),
             auto_vacuum: self.auto_vacuum,
+            access: self.access,
         }
     }
 
@@ -423,6 +434,7 @@ impl DocumentStore {
 
         let mut other = DocumentStore::load(path)?;
         other.load_all_indexes()?;
+        let other = other.into_unchanging();
         self.attached.write().unwrap().insert(alias, other);
         Ok(())
     }

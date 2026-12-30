@@ -122,7 +122,7 @@ pub use analysis::statement_needs_blocks;
 pub use engine::SqlEngine;
 pub use group::GroupedChange;
 pub use limits::QueryLimits;
-pub use output::{FromValue, QueryOutput, html_escape};
+pub use output::{FromRow, FromValue, QueryOutput, html_escape};
 pub use parsed::{ParsedStatement, StatementClass};
 pub use pragma::integrity_check;
 pub use transaction::TransactionError;

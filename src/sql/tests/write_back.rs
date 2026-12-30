@@ -79,7 +79,7 @@ fn write_back_commit_writes_every_change_of_the_transaction() {
         ("# A3\n\nEnd\n".into(), "# B2\n".into())
     );
     drop(store);
-    let mut store = DocumentStore::load(&db).unwrap();
+    let mut store = DocumentStore::load(&db).unwrap().into_in_memory().unwrap();
     assert_eq!(headings(&store), ["A3", "B2"]);
     let report = store.reindex_paths(&[a, b], false).unwrap();
     assert_eq!(report.unchanged, 2);
@@ -1701,7 +1701,10 @@ fn write_back_transaction_without_commit_leaves_store_file_unchanged() {
     drop(store);
     assert_eq!(read(&md), "# Old Title\n\nBody text\n");
 
-    let mut reopened = DocumentStore::load(&path).unwrap();
+    let mut reopened = DocumentStore::load(&path)
+        .unwrap()
+        .into_in_memory()
+        .unwrap();
     reopened.load_all_blocks().unwrap();
     assert!(
         reopened.documents()[0]

@@ -74,7 +74,10 @@ fn the_cache_never_holds_more_than_its_capacity() {
 fn make_resident_loads_everything_for_mutation() {
     let dir = tempfile::tempdir().unwrap();
     let path = saved_store(&dir, 4);
-    let mut lazy = DocumentStore::open_lazy(&path).unwrap();
+    let mut lazy = DocumentStore::open_lazy(&path)
+        .unwrap()
+        .into_in_memory()
+        .unwrap();
     lazy.make_resident().unwrap();
     assert!(lazy.documents().iter().all(|d| !d.blocks.is_empty()));
     assert_eq!(rows(&lazy, "SELECT id FROM blocks").len(), 12);

@@ -53,23 +53,34 @@ pub mod search;
 mod source_changes;
 pub mod sql;
 mod stats;
-pub mod storage;
+mod storage;
 pub mod store;
 #[cfg(feature = "tui")]
 pub mod tui;
 mod undo_journal;
 pub mod vector;
-pub mod wal;
+mod wal;
 #[cfg(feature = "watch")]
 pub mod watch;
 
 pub use block::DocumentId;
 pub use document::Document;
 pub use error::MqdbError;
-pub use sql::{FromValue, ParsedStatement, QueryLimits, QueryOutput, SqlEngine, Value};
-pub use storage::Storage;
-pub use storage::catalog::CatalogEntry;
+pub use sql::{FromRow, FromValue, ParsedStatement, QueryLimits, QueryOutput, SqlEngine, Value};
+pub use storage::page::Generation;
 pub use store::{
     AutoVacuum, DatabaseAlias, DocumentChange, DocumentStore, MergeReport, ReindexReport,
     RevertReport, StoreStats,
 };
+pub use store::{OpenOptions, ReadOnlyStore, SqlTransaction};
+pub use wal::Header as WalHeader;
+
+/// For the `mq-db` program and this crate's tests; not a stable API.
+#[doc(hidden)]
+pub mod internal {
+    pub use crate::storage::{Storage, page, same_file};
+
+    pub mod wal {
+        pub use crate::wal::{Groups, path_for, read_header};
+    }
+}

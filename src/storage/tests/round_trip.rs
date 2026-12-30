@@ -96,7 +96,7 @@ fn persisted_index_round_trip() {
     store.save(&path).unwrap();
 
     // Open lazily: catalog + indexes only
-    let mut opened = DocumentStore::open(&path).unwrap();
+    let mut opened = DocumentStore::open_without_blocks(&path).unwrap();
     assert!(
         opened.documents()[0].blocks.is_empty(),
         "blocks not loaded yet"

@@ -3,6 +3,7 @@ use thiserror::Error;
 pub(crate) const TIME_LIMIT_EXCEEDED: &str = "query exceeded its time limit";
 
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum MqdbError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -27,6 +28,22 @@ pub enum MqdbError {
     /// has ended.
     #[error("the store is busy: another session has a transaction open")]
     Busy,
+
+    /// A change to a [`ReadOnlyStore`](crate::ReadOnlyStore).
+    #[error("the store was opened read-only; use `DocumentStore::open` to change it")]
+    ReadOnly,
+
+    /// Another process or store has the file open for writing. See
+    /// [`OpenOptions::busy_timeout`](crate::OpenOptions::busy_timeout) to wait.
+    #[error("database is already open for writing (lock: {}): {source}", path.display())]
+    Locked {
+        path: std::path::PathBuf,
+        source: std::io::Error,
+    },
+
+    /// A `NOT NULL`, `UNIQUE` or `PRIMARY KEY` constraint refused a change.
+    #[error("SQL execution error: {0}")]
+    Constraint(String),
 
     /// A statement given [`expect_rows`](crate::sql::ParsedStatement::expect_rows)
     /// changed or returned another number of rows.

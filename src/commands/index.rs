@@ -65,7 +65,7 @@ pub(crate) fn index(args: IndexArgs) -> anyhow::Result<()> {
         store
     } else {
         maybe_migrate(&output)?;
-        let store = DocumentStore::open(&output)
+        let store = DocumentStore::open_without_blocks(&output)
             .map_err(|e| anyhow::anyhow!("Failed to open store: {}", e))?;
         if let Some(arg) = tokenizer {
             let requested: TokenizerKind = arg.into();
@@ -137,8 +137,10 @@ fn watch_loop(
 ) -> anyhow::Result<()> {
     use mq_db::watch::{Poll, apply};
 
-    let open =
-        || DocumentStore::open(output).map_err(|e| anyhow::anyhow!("Failed to open store: {}", e));
+    let open = || {
+        DocumentStore::open_without_blocks(output)
+            .map_err(|e| anyhow::anyhow!("Failed to open store: {}", e))
+    };
     let mut store = open()?;
     eprintln!("watching for changes (Ctrl-C to stop)");
 

@@ -710,15 +710,6 @@ pub(crate) fn catalog_fingerprint(
     Ok(CatalogDigest::new(leading_u64(&d)))
 }
 
-/// Reads the catalog chain rooted at `start_page`.
-pub fn read_catalog_at(pf: &mut PageFile, start_page: PageId) -> Result<CatalogData, MqdbError> {
-    if start_page.get() == 0 || !start_page.is_within(pf.num_pages) {
-        return Err(invalid_data("catalog start page is missing"));
-    }
-
-    read_catalog_from(pf, start_page)
-}
-
 pub fn read_catalog(pf: &mut PageFile) -> Result<CatalogData, MqdbError> {
     if pf.num_pages < 2 {
         return Err(invalid_data("catalog start page is missing"));
@@ -771,7 +762,7 @@ fn read_catalog_from(pf: &mut PageFile, start_page: PageId) -> Result<CatalogDat
     read_catalog_segments(pf, start_page).map(|(data, _)| data)
 }
 
-/// Like [`read_catalog_at`], also returning the document segments the root
+/// Reads the catalog chain rooted at `start_page`, also returning the document segments the root
 /// references so the writer can reuse them.
 pub fn read_catalog_segments(
     pf: &mut PageFile,

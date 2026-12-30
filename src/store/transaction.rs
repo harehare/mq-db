@@ -77,6 +77,10 @@ impl DocumentStore {
     /// its changes and this one could not both be kept. Also fails in a `READ ONLY`
     /// transaction of `session`.
     pub(crate) fn check_not_busy(&self, session: u64) -> Result<(), MqdbError> {
+        if self.access != Access::Write {
+            return Err(MqdbError::ReadOnly);
+        }
+
         self.discard_abandoned();
         self.check_not_read_only(session, "change data")?;
 

@@ -1,6 +1,6 @@
 //! Safe write-back to Markdown source files.
 
-use crate::{Document, MqdbError, fsio, index};
+use crate::{Document, MqdbError, block::Block, fsio, index};
 use mq_markdown::Markdown;
 use std::path::Path;
 
@@ -58,18 +58,24 @@ impl SourceLines {
     }
 }
 
+/// The blocks `text` would give `doc`.
+pub(super) fn parse_blocks(doc: &Document, text: &str) -> Result<Vec<Block>, MqdbError> {
+    let md = Markdown::from_markdown_str(text)
+        .map_err(|e| err(format!("cannot parse {}: {e}", describe(doc))))?;
+    Ok(index::build_blocks(doc.id, &md.nodes))
+}
+
+fn describe(doc: &Document) -> String {
+    doc.path.as_ref().map_or_else(
+        || format!("document {}", doc.id),
+        |p| p.display().to_string(),
+    )
+}
+
 /// Errors unless `current` still parses to the indexed blocks; stale positions
 /// would edit the wrong text.
 pub(super) fn ensure_fresh(doc: &Document, current: &str) -> Result<(), MqdbError> {
-    let describe = || {
-        doc.path.as_ref().map_or_else(
-            || format!("document {}", doc.id),
-            |p| p.display().to_string(),
-        )
-    };
-    let md = Markdown::from_markdown_str(current)
-        .map_err(|e| err(format!("cannot parse {}: {e}", describe())))?;
-    let mut fresh = index::build_blocks(doc.id, &md.nodes);
+    let mut fresh = parse_blocks(doc, current)?;
 
     if doc.blocks.iter().all(|b| b.span.is_none()) {
         for block in &mut fresh {
@@ -80,7 +86,7 @@ pub(super) fn ensure_fresh(doc: &Document, current: &str) -> Result<(), MqdbErro
     if fresh != doc.blocks {
         return Err(err(format!(
             "{} changed since it was indexed; run `mq-db index` again before writing back",
-            describe()
+            describe(doc)
         )));
     }
 

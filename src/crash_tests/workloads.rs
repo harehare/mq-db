@@ -377,7 +377,10 @@ fn source(name: &str, title: &str) -> String {
 
 /// Every source file holds the text the store was committed with.
 fn sources_match_the_store(root: &Path) -> Result<(), String> {
-    let mut s = DocumentStore::load(root.join(DB)).map_err(|e| e.to_string())?;
+    let mut s = DocumentStore::load(root.join(DB))
+        .map_err(|e| e.to_string())?
+        .into_in_memory()
+        .map_err(|e| e.to_string())?;
     s.load_all_blocks().map_err(|e| e.to_string())?;
     let headings: Vec<_> = s
         .documents()

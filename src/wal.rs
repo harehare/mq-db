@@ -162,7 +162,7 @@ impl std::fmt::Display for Timeline {
 pub struct Header {
     pub timeline: Timeline,
     pub base_generation: Generation,
-    /// Catalog root [`digest`] of the base file, binding the log to it.
+    /// Catalog root digest of the base file, binding the log to it.
     pub base_digest: CatalogDigest,
 }
 
@@ -646,6 +646,7 @@ impl Writer {
     }
 
     /// Drops buffered page records that were never committed.
+    #[cfg(test)]
     pub fn discard_pending(&mut self) {
         self.buf.clear();
     }
