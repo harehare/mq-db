@@ -28,7 +28,7 @@ axum-server = { version = "0.9", features = ["tls-rustls"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws-lc-rs"], optional = true }
 rustls-pki-types = { version = "1", features = ["std"], optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync"], optional = true }
-mimalloc = {version = "0.1.48", optional = true}
+mimalloc = {version = "3.7.3", optional = true}
 rustc-hash = "2"
 sha2 = "0.11"
 getrandom = "0.4"
