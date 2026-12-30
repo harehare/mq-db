@@ -507,6 +507,34 @@ fn capped_derived_from(
     Some(twj)
 }
 
+/// Projects `top`'s rows without sorting again: a volatile key such as
+/// `random()` would rank them differently.
+fn project_ranked(
+    select: &Select,
+    top: TopK,
+    limit: Option<&Expr>,
+    offset: Option<&Expr>,
+    known_columns: &[Column],
+) -> QueryOutput {
+    let rows = top.finish();
+    let first = rows.first().map(|row| Arc::clone(&row.columns));
+    let columns = projection_columns(
+        &select.projection,
+        first.as_deref().unwrap_or(known_columns),
+    );
+    let rows = first.map_or_else(Vec::new, |first| {
+        let projector = Projector::new(&select.projection, &first);
+
+        apply_limit_offset(rows, limit, offset)
+            .iter()
+            .take_while(|_| !limits::stop())
+            .map(|row| projector.project(row))
+            .collect()
+    });
+
+    QueryOutput { columns, rows }
+}
+
 /// Where the rows of a streamed join go.
 enum Sink<'p> {
     Groups(Aggregator<'p>),
@@ -1581,9 +1609,13 @@ impl<'a> SqlEngine<'a> {
 
                 ControlFlow::Continue(())
             })?;
-            return self
-                .project_and_aggregate(select, top.finish(), order_by, limit, offset, known_columns)
-                .map(Some);
+            return Ok(Some(project_ranked(
+                select,
+                top,
+                limit,
+                offset,
+                known_columns,
+            )));
         }
         let mut rows = Vec::new();
         self.scan_blocks_filtered(&columns, hint, zone_filter, filter.as_ref(), &mut |row| {
@@ -1917,9 +1949,7 @@ impl<'a> SqlEngine<'a> {
         let timer = profile::Timer::start();
         let out = match sink {
             Sink::Groups(agg) => agg.finish(limit, offset),
-            Sink::Best(top) => {
-                self.project_and_aggregate(select, top.finish(), order_by, limit, offset, &columns)
-            }
+            Sink::Best(top) => Ok(project_ranked(select, top, limit, offset, &columns)),
             Sink::Rows { out, .. } => Ok(QueryOutput {
                 columns: projection_columns(&select.projection, &columns),
                 rows: out,

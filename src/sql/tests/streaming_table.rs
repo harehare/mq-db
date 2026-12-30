@@ -76,6 +76,28 @@ fn a_cte_hides_a_table_of_its_name() {
     assert_eq!(out.text_rows(), [["1"]]);
 }
 
+// 'a' sorts first or last, so a single ranking never puts it second.
+#[rstest]
+#[case::table("t")]
+#[case::blocks("blocks")]
+fn a_volatile_sort_key_ranks_rows_once(#[case] table: &str) {
+    let mut store = DocumentStore::new();
+    store.add_str("a\n\nb\n\nc\n").unwrap();
+    let engine = SqlEngine::new(&store).unwrap();
+    engine.execute("CREATE TABLE t (content TEXT)").unwrap();
+    engine
+        .execute("INSERT INTO t VALUES ('a'), ('b'), ('c')")
+        .unwrap();
+    let sql = format!(
+        "SELECT content FROM {table} \
+         ORDER BY CASE WHEN content = 'a' THEN random() ELSE 0.5 END, content LIMIT 1 OFFSET 1"
+    );
+
+    for _ in 0..100 {
+        assert_ne!(engine.execute(&sql).unwrap().text_rows(), [["a"]]);
+    }
+}
+
 #[test]
 fn a_streamed_table_minds_the_deadline() {
     let store = fixture();
