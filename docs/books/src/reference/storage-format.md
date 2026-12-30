@@ -147,7 +147,7 @@ The catalog holds document entries, custom tables, content hashes, view definiti
 | Tokenizer        | `tokenizer: u8` (`0=Word`, `1=Bigram`, `2=Trigram`)                                               |
 | Vector indexes   | `num_indexes: u32`, then per index: `name`, `table`, `column` (each `len: u16` + bytes), `first_page: u32`, `table_rows: u32`. Only written when at least one index or constraint exists. |
 | Constraints      | `num_tables: u32`, then per table: `name` (`len: u16` + bytes), the `NOT NULL` columns, `num_unique_groups: u16` and each group's columns. A column list is `len: u16` + `u16` positions. Only written when a table has a constraint, type, default or index. |
-| Column types     | `num_tables: u32`, then per table: `name`, `num_columns: u16`, and a `u8` per column (`0` text, `1` integer, `2` real). Only written when a table has a type, default or index. |
+| Column types     | `num_tables: u32`, then per table: `name`, `num_columns: u16`, and a `u8` per column (`0` text, `1` integer, `2` real, `3` inferred integer, `4` inferred real). Only written when a table has a type, default or index. |
 | Defaults         | `num_tables: u32`, then per table: `name`, `num_defaults: u16`, and per default the column's position (`u16`) and its SQL text (`len: u16` + bytes). Only written when a table has a default or index. |
 | Table indexes    | `num_tables: u32`, then per table: `name`, `num_indexes: u16`, and per index its name (`len: u16` + bytes) and columns (`len: u16` + `u16` positions). Only written when a table has an index. |
 

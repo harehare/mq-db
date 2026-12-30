@@ -9,7 +9,7 @@ use super::limits;
 use super::named_view;
 use super::output::ok_result;
 use super::output::{QueryOutput, text_cells};
-use super::rows::{Cell, cell_is_missing, cell_text, typed_cell};
+use super::rows::{Cell, cell_is_missing, typed_cell};
 use super::upsert::{self, OnClash};
 use super::value::{Value, canonical_float, canonical_int};
 use super::wildcard::Wildcard;
@@ -128,9 +128,9 @@ fn result_types(copied: &[Option<ColumnType>], rows: &[Vec<Value>]) -> Vec<Colum
         if !values().any(numeric) || !values().all(|v| numeric(v) || is_kept_number(v)) {
             ColumnType::Text
         } else if values().any(|v| matches!(v, Value::Float(_))) {
-            ColumnType::Real
+            ColumnType::InferredReal
         } else {
-            ColumnType::Integer
+            ColumnType::InferredInteger
         }
     });
 
@@ -311,8 +311,8 @@ impl<'a> SqlEngine<'a> {
                     let default = state.defaults.iter().find(|(at, _)| *at == i);
                     let ty = match state.types.get(i).copied().unwrap_or_default() {
                         ColumnType::Text => "text",
-                        ColumnType::Integer => "integer",
-                        ColumnType::Real => "real",
+                        ColumnType::Integer | ColumnType::InferredInteger => "integer",
+                        ColumnType::Real | ColumnType::InferredReal => "real",
                     };
                     let mut row = vec![Value::str(c.as_str()), Value::str(ty)];
 
@@ -407,11 +407,7 @@ impl<'a> SqlEngine<'a> {
                 .map(|r| {
                     r.iter()
                         .enumerate()
-                        .map(|(i, v)| match v {
-                            // Normalizing would turn `002` into `2`.
-                            Value::Str(_) => cell_text(v),
-                            _ => typed_cell(v, types.get(i).copied().unwrap_or_default()),
-                        })
+                        .map(|(i, v)| typed_cell(v, types.get(i).copied().unwrap_or_default()))
                         .collect()
                 })
                 .collect();

@@ -569,3 +569,67 @@ fn create_table_from_csv_keeps_text_and_numbers_apart(#[case] kept: &str) {
         assert_eq!(out.rows, vec![vec![Value::str(kept)]]);
     }
 }
+
+#[rstest]
+#[case("1000000000000000100")]
+#[case("9007199254740993")]
+#[case("9223372036854775807")]
+fn create_table_from_csv_keeps_large_integers_beside_decimals(#[case] large: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_md(&dir, "amounts.csv", &format!("amount\n{large}\n0.5\n002\n"));
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    engine
+        .execute(&format!(
+            "CREATE TABLE amounts AS SELECT * FROM read_csv('{}')",
+            path.display()
+        ))
+        .unwrap();
+
+    let out = engine
+        .execute("SELECT CAST(amount AS BIGINT) FROM amounts LIMIT 1")
+        .unwrap();
+    assert_eq!(out.rows, vec![vec![Value::Int(large.parse().unwrap())]]);
+
+    let out = engine
+        .execute("SELECT amount FROM amounts LIMIT 2 OFFSET 1")
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        vec![vec![Value::Float(0.5)], vec![Value::str("002")]]
+    );
+}
+
+#[rstest]
+#[case("16\n002")]
+#[case("0.5\n002")]
+#[case("16")]
+fn appending_csv_keeps_leading_zeros(#[case] first: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let first = write_md(&dir, "first.csv", &format!("code\n{first}\n"));
+    let second = write_md(&dir, "second.csv", "code\n003\n17\n");
+    let db = dir.path().join("t.mq-db");
+    DocumentStore::new().save(&db).unwrap();
+    let mut store = DocumentStore::open(&db).unwrap();
+    store
+        .execute_sql_mut(&format!(
+            "CREATE TABLE codes AS SELECT * FROM read_csv('{}')",
+            first.display()
+        ))
+        .unwrap();
+    drop(store);
+
+    // The policy has to survive reopening.
+    let mut store = DocumentStore::open(&db).unwrap();
+    store
+        .execute_sql_mut(&format!(
+            "INSERT INTO codes SELECT * FROM read_csv('{}')",
+            second.display()
+        ))
+        .unwrap();
+    let out = store
+        .execute_sql_mut("SELECT code FROM codes WHERE code = '003' OR code = 17")
+        .unwrap();
+
+    assert_eq!(out.text_rows(), [["003"], ["17"]]);
+}

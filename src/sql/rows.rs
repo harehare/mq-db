@@ -3,7 +3,7 @@
 use super::column::{Column, Columns, qualified_columns};
 use super::context;
 use super::output::json_string;
-use super::value::{Row, Value, canonical_float, canonical_int};
+use super::value::{Row, Value, canonical_float, canonical_int, exact_int};
 use crate::block::{Block, BlockType, DocumentId, Properties, PropertyValue};
 use crate::document::Document;
 use crate::storage::catalog::ColumnType;
@@ -521,10 +521,14 @@ pub(super) fn typed_value(cell: &Cell, ty: ColumnType) -> Value {
     };
     let number = match ty {
         ColumnType::Text => None,
-        ColumnType::Integer => canonical_int(text)
+        ColumnType::Integer | ColumnType::InferredInteger => canonical_int(text)
             .map(Value::Int)
             .or_else(|| canonical_float(text).map(Value::Float)),
         ColumnType::Real => canonical_float(text).map(Value::Float),
+        ColumnType::InferredReal => canonical_int(text)
+            .filter(|int| exact_int(*int as f64) != Some(*int))
+            .map(Value::Int)
+            .or_else(|| canonical_float(text).map(Value::Float)),
     };
 
     number.unwrap_or_else(|| Value::Str(Arc::clone(text)))
@@ -540,13 +544,19 @@ pub(super) fn row_values(cells: &[Cell], types: &[ColumnType]) -> Vec<Value> {
 }
 
 /// The cell a column of type `ty` stores for `value`. A numeric column rewrites
-/// a number to one spelling (`01` to `1`), so that `UNIQUE` sees equal numbers.
+/// a number to one spelling (`01` to `1`), so that `UNIQUE` sees equal numbers;
+/// an inferred one keeps text as written.
 pub(super) fn typed_cell(value: &Value, ty: ColumnType) -> Cell {
     let text = cell_text(value)?;
 
     Some(match ty {
         ColumnType::Text => text,
-        ColumnType::Integer | ColumnType::Real => normalize_number(&text).map_or(text, Arc::from),
+        ColumnType::InferredInteger | ColumnType::InferredReal
+            if matches!(value, Value::Str(_)) =>
+        {
+            text
+        }
+        _ => normalize_number(&text).map_or(text, Arc::from),
     })
 }
 

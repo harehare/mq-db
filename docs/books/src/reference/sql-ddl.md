@@ -41,7 +41,7 @@ A column declared as an integer (`INTEGER`, `BIGINT`, …) or a real number (`RE
 - A value that is not a number is kept as text, as in SQLite.
 - A number is stored in one spelling (`007` becomes `7`), so `UNIQUE` sees equal numbers as equal. More than 15 significant digits that don't fit an integer are kept as written and read as text.
 - `REAL` and `DECIMAL` values are floating point, not exact decimals.
-- `CREATE TABLE … AS SELECT` from one table keeps the types of the columns it copies; any other column is numeric when all of its values are numbers.
+- `CREATE TABLE … AS SELECT` from one table keeps the types of the columns it copies; any other column is numeric when all of its values are numbers or text such as `002`. Text written to such a column, then or later, keeps its spelling (`002` stays `002`).
 - Tables created by earlier versions have no types; all their columns are text. Writing to a store with an earlier version drops the types.
 
 In arithmetic a text cell holding a number counts as that number.

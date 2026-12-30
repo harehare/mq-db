@@ -287,7 +287,7 @@ pub(super) fn whole_number(f: f64) -> Value {
 }
 
 /// `f` as an integer, if it is one exactly.
-fn exact_int(f: f64) -> Option<i64> {
+pub(super) fn exact_int(f: f64) -> Option<i64> {
     // `i64::MAX as f64` rounds up to 2^63, which is out of range.
     (f.fract() == 0.0 && f >= i64::MIN as f64 && f < i64::MAX as f64).then_some(f as i64)
 }

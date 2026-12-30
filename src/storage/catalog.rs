@@ -131,6 +131,10 @@ pub enum ColumnType {
     Text,
     Integer,
     Real,
+    /// `Integer` inferred from values by `CREATE TABLE AS`; text is stored as written.
+    InferredInteger,
+    /// `Real`, inferred likewise; an integer that a float would round stays one.
+    InferredReal,
 }
 
 /// A persisted `CREATE VIEW`.
@@ -437,6 +441,8 @@ fn serialize_tail(out: &mut Vec<u8>, catalog: &CatalogRef) {
                     ColumnType::Text => 0,
                     ColumnType::Integer => 1,
                     ColumnType::Real => 2,
+                    ColumnType::InferredInteger => 3,
+                    ColumnType::InferredReal => 4,
                 });
             }
         }
@@ -931,6 +937,8 @@ pub fn read_catalog_segments(
                     0 => ColumnType::Text,
                     1 => ColumnType::Integer,
                     2 => ColumnType::Real,
+                    3 => ColumnType::InferredInteger,
+                    4 => ColumnType::InferredReal,
                     _ => return Err(invalid_data("unknown column type")),
                 });
             }
