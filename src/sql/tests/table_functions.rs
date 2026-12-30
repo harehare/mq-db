@@ -54,6 +54,10 @@ fn read_csv_supports_numeric_where_and_arithmetic() {
 #[case("1.50", "1.5")]
 #[case("0.5", "0.5")]
 #[case("-3", "-3")]
+#[case("0.1234567890123456789", "0.1234567890123456789")]
+#[case("1e-999", "1e-999")]
+#[case("3.14159265358979", "3.14159265358979")]
+#[case("0.0", "0")]
 fn read_csv_keeps_text_a_number_would_change(#[case] field: &str, #[case] shown: &str) {
     let dir = tempfile::tempdir().unwrap();
     let path = write_md(&dir, "codes.csv", &format!("code\n{field}\n"));

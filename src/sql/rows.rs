@@ -550,6 +550,18 @@ pub(super) fn typed_cell(value: &Value, ty: ColumnType) -> Cell {
     })
 }
 
+/// A float holds this many significant digits exactly.
+pub(super) const FLOAT_DIGITS: usize = 15;
+
+/// The digits of the mantissa of `text`, from the first non-zero one.
+pub(super) fn significant_digits(text: &str) -> usize {
+    text.chars()
+        .take_while(|c| !matches!(c, 'e' | 'E'))
+        .filter(char::is_ascii_digit)
+        .skip_while(|c| *c == '0')
+        .count()
+}
+
 /// `text` as a number is displayed, or `None` if it is not one or rewriting it
 /// could lose digits.
 fn normalize_number(text: &str) -> Option<String> {
@@ -559,15 +571,9 @@ fn normalize_number(text: &str) -> Option<String> {
         return Some(int.to_string());
     }
 
-    // A float holds 15 significant digits exactly.
-    let mantissa = trimmed.split(['e', 'E']).next()?;
-    let digits = mantissa
-        .chars()
-        .filter(char::is_ascii_digit)
-        .skip_while(|c| *c == '0')
-        .count();
+    let digits = significant_digits(trimmed);
     let float: f64 = trimmed.parse().ok()?;
 
     // Adding zero turns -0.0 into 0.
-    (float.is_finite() && digits <= 15).then(|| (float + 0.0).to_string())
+    (float.is_finite() && digits <= FLOAT_DIGITS).then(|| (float + 0.0).to_string())
 }

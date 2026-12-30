@@ -6,6 +6,7 @@ use super::join::into_rows;
 use super::output::QueryOutput;
 use super::plan::expr_str_val;
 use super::rows::BLOCK_COLUMNS;
+use super::rows::{FLOAT_DIGITS, significant_digits};
 use super::table_function::TableFunction;
 use super::value::{Row, Value};
 use crate::store::read_files_parallel;
@@ -306,10 +307,11 @@ fn csv_value(field: &str) -> Value {
         return Value::Int(int);
     }
 
-    let overflows = !unsigned.is_empty() && unsigned.bytes().all(|b| b.is_ascii_digit());
+    let digits = significant_digits(field);
+    let kept = |float: f64| digits <= FLOAT_DIGITS && (float != 0.0 || digits == 0);
 
     match field.parse::<f64>() {
-        Ok(float) if float.is_finite() && !overflows => Value::Float(float),
+        Ok(float) if float.is_finite() && kept(float) => Value::Float(float),
         _ => Value::str(field),
     }
 }
