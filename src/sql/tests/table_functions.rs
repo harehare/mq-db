@@ -536,3 +536,36 @@ fn read_csv_reads_a_pipe_only_once(#[case] sql: &str) {
 
     assert_eq!(out.rows, vec![vec![Value::str("From pipe")]]);
 }
+
+#[rstest]
+#[case("002")]
+#[case("nan")]
+#[case("123456789012345678901234567890")]
+#[case("0.1234567890123456789")]
+fn create_table_from_csv_keeps_text_and_numbers_apart(#[case] kept: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_md(&dir, "amounts.csv", &format!("amount\n-16\n{kept}\n"));
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    engine
+        .execute(&format!(
+            "CREATE TABLE amounts AS SELECT * FROM read_csv('{}')",
+            path.display()
+        ))
+        .unwrap();
+    engine
+        .execute("CREATE TABLE copied AS SELECT amount FROM amounts")
+        .unwrap();
+
+    for table in ["amounts", "copied"] {
+        let out = engine
+            .execute(&format!("SELECT amount, ABS(amount) FROM {table} LIMIT 1"))
+            .unwrap();
+        assert_eq!(out.rows, vec![vec![Value::Int(-16), Value::Int(16)]]);
+
+        let out = engine
+            .execute(&format!("SELECT amount FROM {table} LIMIT 1 OFFSET 1"))
+            .unwrap();
+        assert_eq!(out.rows, vec![vec![Value::str(kept)]]);
+    }
+}
