@@ -73,7 +73,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2.9.3
       - name: Run lint
-        run: cargo clippy -- -D warnings
+        run: cargo clippy --all-targets --all-features -- -D warnings
 
   wasm:
     runs-on: ubuntu-latest
