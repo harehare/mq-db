@@ -76,9 +76,7 @@ impl BitmapIndex {
         let mut map: FxHashMap<BlockType, Vec<u32>> = FxHashMap::default();
 
         for (idx, block) in blocks.iter().enumerate() {
-            map.entry(block.block_type.clone())
-                .or_default()
-                .push(idx as u32);
+            map.entry(block.block_type).or_default().push(idx as u32);
         }
 
         Self { map }

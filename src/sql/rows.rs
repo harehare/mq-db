@@ -290,7 +290,7 @@ impl BlockRowBuilder {
     ) {
         let needs = self.needs;
         let block_type = if needs.block_type {
-            let text = self.types[block.block_type.clone() as usize]
+            let text = self.types[block.block_type as usize]
                 .get_or_insert_with(|| Arc::from(block.block_type.as_str()));
 
             Value::Str(Arc::clone(text))

@@ -61,7 +61,7 @@ pub struct Span {
 }
 
 /// Strongly-typed block categories mapping directly to Markdown constructs.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BlockType {
     /// Heading (H1–H6). The `depth` property carries the level (1–6).
     Heading,

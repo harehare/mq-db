@@ -486,7 +486,7 @@ impl DocumentStore {
             total_blocks += doc.blocks.len();
 
             for block in &doc.blocks {
-                *type_counts.entry(block.block_type.clone()).or_insert(0) += 1;
+                *type_counts.entry(block.block_type).or_insert(0) += 1;
                 if block.block_type == BlockType::Code
                     && let Some(lang) = block.code_lang()
                 {
