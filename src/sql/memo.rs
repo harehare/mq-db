@@ -2,14 +2,13 @@
 
 use super::analysis::collect_subqueries;
 use super::engine::SqlEngine;
-use super::function::function_name;
 use super::output::QueryOutput;
 use super::value::Value;
+use super::volatile::calls_random;
 use crate::MqdbError;
 use rustc_hash::FxHashMap;
-use sqlparser::ast::{Expr, Query, visit_expressions};
+use sqlparser::ast::{Expr, Query};
 use std::fmt::Write;
-use std::ops::ControlFlow;
 use std::rc::Rc;
 
 /// Bounds the approximate bytes of the queries and results a loop keeps.
@@ -99,15 +98,7 @@ fn is_volatile(expr: &Expr) -> bool {
     let mut subqueries = Vec::new();
     collect_subqueries(expr, &mut subqueries);
 
-    subqueries.into_iter().any(|q| {
-        visit_expressions(q, |e| match e {
-            Expr::Function(f) if function_name(f).eq_ignore_ascii_case("random") => {
-                ControlFlow::Break(())
-            }
-            _ => ControlFlow::Continue(()),
-        })
-        .is_break()
-    })
+    subqueries.into_iter().any(calls_random)
 }
 
 #[cfg(test)]

@@ -11,11 +11,12 @@ use super::limits;
 use super::median::Median;
 use super::output::QueryOutput;
 use super::result_ops::{
-    SortDir, apply_limit_offset, apply_order_by_exprs, limit_offset_counts, sorted_order,
+    SortDir, apply_limit_offset, apply_order_by_exprs, limit_offset_counts, reorder, sorted_order,
 };
 use super::value::eval_sql_value;
 use super::value::numeric;
 use super::value::{Row, Value, ValueKey, row_key, value_key};
+use super::volatile::{bind_outputs, sorts_by_volatile_output, volatile_output};
 use super::wildcard::Wildcard;
 use crate::MqdbError;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -978,7 +979,7 @@ pub(super) struct AggPlan {
     projection: Vec<Option<Expr>>,
     group_by: Vec<Expr>,
     having: Option<Expr>,
-    order_by: Vec<(Expr, SortDir)>,
+    order_by: Vec<(Expr, SortDir, Option<usize>)>,
     specs: Vec<Function>,
 }
 
@@ -1034,7 +1035,8 @@ impl AggPlan {
                     } else {
                         canonical(&expr, columns)
                     };
-                    Ok((expr, SortDir::new(oe)))
+                    let output = volatile_output(&oe.expr, &select.projection);
+                    Ok((expr, SortDir::new(oe), output))
                 })
                 .collect::<Result<Vec<_>, MqdbError>>()?,
             _ => Vec::new(),
@@ -1042,7 +1044,7 @@ impl AggPlan {
         let mut specs: Vec<Function> = Vec::new();
         let exprs = projection.iter().flatten().chain(&having);
 
-        for e in exprs.chain(order_by.iter().map(|(e, _)| e)) {
+        for e in exprs.chain(order_by.iter().map(|(e, ..)| e)) {
             collect_aggregates(e, &mut specs);
         }
 
@@ -1272,7 +1274,7 @@ impl<'p> Aggregator<'p> {
                 .position(|s| s == f)
                 .map_or(Value::Null, |i| g.accs[i].value())
         };
-        let mut kept: Vec<&Group> = self
+        let kept: Vec<&Group> = self
             .groups
             .iter()
             .take_while(|_| !limits::stop())
@@ -1282,21 +1284,29 @@ impl<'p> Aggregator<'p> {
                 })
             })
             .collect();
+        let mut out_rows: Vec<Vec<Value>> = kept
+            .iter()
+            .take_while(|_| !limits::stop())
+            .map(|g| eval_agg_row(&plan.projection, group_by, &g.key, &|f| agg_value(g, f)))
+            .collect();
+
         if !plan.order_by.is_empty() {
             let keys: Vec<Vec<Value>> = kept
                 .iter()
-                .map(|g| {
+                .zip(&out_rows)
+                .map(|(g, row)| {
                     plan.order_by
                         .iter()
-                        .map(|(e, _)| {
-                            eval_agg_expr_value(e, group_by, &g.key, &|f| agg_value(g, f))
+                        .map(|(e, _, output)| match output {
+                            Some(i) => row[*i].clone(),
+                            None => eval_agg_expr_value(e, group_by, &g.key, &|f| agg_value(g, f)),
                         })
                         .collect()
                 })
                 .collect();
-            let mut order: Vec<usize> = (0..kept.len()).collect();
+            let mut order: Vec<usize> = (0..out_rows.len()).collect();
             order.sort_by(|&a, &b| {
-                for (i, (_, dir)) in plan.order_by.iter().enumerate() {
+                for (i, (_, dir, _)) in plan.order_by.iter().enumerate() {
                     let ord = dir.cmp(&keys[a][i], &keys[b][i]);
 
                     if ord.is_ne() {
@@ -1306,14 +1316,9 @@ impl<'p> Aggregator<'p> {
 
                 std::cmp::Ordering::Equal
             });
-            kept = order.into_iter().map(|i| kept[i]).collect();
+            reorder(&mut out_rows, order);
         }
 
-        let out_rows: Vec<Vec<Value>> = kept
-            .iter()
-            .take_while(|_| !limits::stop())
-            .map(|g| eval_agg_row(&plan.projection, group_by, &g.key, &|f| agg_value(g, f)))
-            .collect();
         Ok(QueryOutput {
             columns: plan.names.clone(),
             rows: apply_limit_offset(out_rows, limit, offset),
@@ -1421,6 +1426,19 @@ impl<'a> SqlEngine<'a> {
                 offset,
                 &group_by_exprs,
                 known_columns,
+            );
+        }
+
+        if sorts_by_volatile_output(select, order_by) {
+            let bound = bind_outputs(select, order_by, rows, known_columns)?;
+
+            return self.project_and_aggregate(
+                &bound.select,
+                bound.rows,
+                &bound.order_by,
+                limit,
+                offset,
+                &bound.known_columns,
             );
         }
 

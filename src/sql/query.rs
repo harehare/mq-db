@@ -37,6 +37,7 @@ use super::rewrite::{fold_constants, substitute_outer_refs_query};
 use super::rows::{BLOCK_COLUMNS, DocumentColumn, LINK_COLUMNS, block_columns};
 use super::table_function::TableFunction;
 use super::value::{Row, Value, ValueKey, row_key};
+use super::volatile::sorts_by_volatile_output;
 use super::window;
 use super::window::HIDDEN_PREFIX;
 use crate::MqdbError;
@@ -507,8 +508,6 @@ fn capped_derived_from(
     Some(twj)
 }
 
-/// Projects `top`'s rows without sorting again: a volatile key such as
-/// `random()` would rank them differently.
 fn project_ranked(
     select: &Select,
     top: TopK,
@@ -1586,6 +1585,7 @@ impl<'a> SqlEngine<'a> {
 
         // ORDER BY with a literal LIMIT: keep only the best rows while scanning.
         if select.distinct.is_none()
+            && !sorts_by_volatile_output(select, order_by)
             && let Some(ob) = order_by
             && let OrderByKind::Expressions(exprs) = &ob.kind
             && let Some(keep) = take.map(|t| t.saturating_add(skip)).filter(|&k| k > 0)
@@ -1662,7 +1662,10 @@ impl<'a> SqlEngine<'a> {
         let grouped = !group_by_of(select).is_empty() || has_aggregate(&select.projection);
         // Sorting every row needs them all.
         let sorts_all = order_by.is_some() && !grouped;
-        let best_only = sorts_all && keep.is_some() && select.distinct.is_none();
+        let best_only = sorts_all
+            && keep.is_some()
+            && select.distinct.is_none()
+            && !sorts_by_volatile_output(select, order_by);
         // Alone, only a custom table gains from streaming more than a `LIMIT`.
         if twj.joins.is_empty()
             && (order_by.is_some() || grouped || keep.is_none())

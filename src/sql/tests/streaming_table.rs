@@ -76,7 +76,6 @@ fn a_cte_hides_a_table_of_its_name() {
     assert_eq!(out.text_rows(), [["1"]]);
 }
 
-// 'a' sorts first or last, so a single ranking never puts it second.
 #[rstest]
 #[case::table("t")]
 #[case::blocks("blocks")]
@@ -96,6 +95,40 @@ fn a_volatile_sort_key_ranks_rows_once(#[case] table: &str) {
     for _ in 0..100 {
         assert_ne!(engine.execute(&sql).unwrap().text_rows(), [["a"]]);
     }
+}
+
+#[rstest]
+#[case::alias("SELECT random() AS r FROM t ORDER BY r", false)]
+#[case::ordinal("SELECT random() FROM t ORDER BY 1 DESC", true)]
+#[case::limit("SELECT random() AS r FROM t ORDER BY r LIMIT 20", false)]
+#[case::blocks("SELECT random() AS r FROM blocks ORDER BY r LIMIT 20", false)]
+#[case::distinct("SELECT DISTINCT random() AS r FROM t ORDER BY r", false)]
+#[case::distinct_on("SELECT DISTINCT ON (r) random() AS r FROM t ORDER BY r", false)]
+#[case::grouped("SELECT random() AS r, id FROM t GROUP BY id ORDER BY r", false)]
+#[case::aggregate("SELECT count(*) + random() AS r FROM t GROUP BY id ORDER BY r", false)]
+#[case::window("SELECT random() AS r, row_number() OVER () FROM t ORDER BY r", false)]
+fn rows_are_sorted_by_the_volatile_value_shown(#[case] sql: &str, #[case] descending: bool) {
+    let mut store = DocumentStore::new();
+    store.add_str(&"x\n\n".repeat(50)).unwrap();
+    let engine = SqlEngine::new(&store).unwrap();
+    engine.execute("CREATE TABLE t (id INT)").unwrap();
+    engine
+        .execute("INSERT INTO t SELECT value FROM generate_series(1, 50)")
+        .unwrap();
+    let out = engine.execute(sql).unwrap();
+    let mut shown: Vec<f64> = out
+        .text_rows()
+        .iter()
+        .map(|row| row[0].parse().unwrap())
+        .collect();
+
+    assert!(shown.len() >= 20);
+
+    if descending {
+        shown.reverse();
+    }
+
+    assert!(shown.is_sorted(), "{shown:?}");
 }
 
 #[test]
