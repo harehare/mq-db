@@ -1,3 +1,5 @@
+# Run from the repository root after `cargo build --release`:
+#   vhs assets/demo.tape && cp assets/demo.gif docs/assets/demo.gif
 Output "assets/demo.gif"
 
 Require echo
@@ -13,9 +15,9 @@ Set WindowBar Colorful
 Set Framerate 20
 
 Hide
-Type "export PATH=$PATH:/Users/harehare/git/mq-db/target/release"
+Type `export PATH="$PWD/target/release:$PATH"`
 Enter
-Type "cd /Users/harehare/git/mq-db"
+Type "rm -f /tmp/demo.mq-db /tmp/demo.mq-db.wal"
 Enter
 Type "clear"
 Enter
@@ -57,14 +59,33 @@ Sleep 500ms
 Enter
 Sleep 2s
 
-# Focus query input and run a SQL query
-Type "i"
-Sleep 0.8s
-Type `SELECT d.path, b.content FROM blocks b JOIN documents d ON d.id = b.document_id WHERE b.block_type = 'heading' AND b.depth = 1`
+# Browse documents
+Type "j"
 Sleep 1s
+Type "j"
+Sleep 1s
+
+# Full-text search
+Tab
+Sleep 500ms
+Type "i"
+Sleep 500ms
+Type "interval index"
+Sleep 500ms
 Enter
-Sleep 2s
+Sleep 2.5s
+
+# Switch to SQL
+Tab
+Backspace@20ms 14
+Sleep 500ms
+Type "SELECT block_type, count(*) AS n FROM blocks GROUP BY block_type ORDER BY n DESC"
+Sleep 500ms
+Enter
+Sleep 3s
 
 # Quit
+Escape
+Sleep 500ms
 Type "q"
 Sleep 1s
