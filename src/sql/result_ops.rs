@@ -10,7 +10,6 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use sqlparser::ast::{
     Expr, LimitClause, OrderByExpr, OrderBySort, Query, SetOperator, SetQuantifier,
 };
-use std::sync::Arc;
 
 /// One `ORDER BY` key's direction and `NULL` placement.
 #[derive(Clone, Copy)]
@@ -56,26 +55,34 @@ impl SortDir {
     }
 }
 
-/// Sorts `rows` by `exprs` (stable), keeping only the first `keep` rows when given.
-pub(super) fn apply_order_by_exprs(
+/// What a row is sorted or told apart by.
+pub(super) enum RowKey<'e> {
+    Expr(CompiledExpr<'e>),
+    /// A value the row already holds, at this position.
+    Value(usize),
+}
+
+impl RowKey<'_> {
+    pub(super) fn eval(&self, row: &Row) -> Value {
+        match self {
+            Self::Expr(e) => e.eval(row),
+            Self::Value(i) => row.values.get(*i).cloned().unwrap_or(Value::Null),
+        }
+    }
+}
+
+/// Sorts `rows` by `keys` (stable), keeping only the first `keep` rows when given.
+pub(super) fn apply_order_by(
     rows: &mut Vec<Row>,
-    exprs: &[OrderByExpr],
+    keys: &[RowKey],
+    dirs: &[SortDir],
     keep: Option<usize>,
 ) {
-    let Some(first) = rows.first() else {
-        return;
-    };
-    let columns = Arc::clone(&first.columns);
-    let compiled: Vec<CompiledExpr> = exprs
+    let values: Vec<Value> = rows
         .iter()
-        .map(|ob| CompiledExpr::new(&ob.expr, &columns))
+        .flat_map(|row| keys.iter().map(|k| k.eval(row)))
         .collect();
-    let dirs: Vec<SortDir> = exprs.iter().map(SortDir::new).collect();
-    let keys: Vec<Value> = rows
-        .iter()
-        .flat_map(|row| compiled.iter().map(|c| c.eval(row)))
-        .collect();
-    let order = sorted_order(&keys, &dirs, rows.len(), keep);
+    let order = sorted_order(&values, dirs, rows.len(), keep);
     reorder(rows, order);
 }
 

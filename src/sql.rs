@@ -113,6 +113,7 @@ mod upsert;
 mod user_function;
 mod value;
 mod vector_index;
+mod volatile;
 mod wildcard;
 mod window;
 mod write_back;

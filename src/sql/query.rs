@@ -34,9 +34,10 @@ use super::result_ops::{
     offset_expr_of, reorder, sorted_order, unwrap_nested, validate_limit_offset,
 };
 use super::rewrite::{fold_constants, substitute_outer_refs_query};
-use super::rows::{BLOCK_COLUMNS, DOCUMENT_COLUMNS, LINK_COLUMNS, block_columns};
+use super::rows::{BLOCK_COLUMNS, DocumentColumn, LINK_COLUMNS, block_columns};
 use super::table_function::TableFunction;
 use super::value::{Row, Value, ValueKey, row_key};
+use super::volatile::sorts_by_volatile_output;
 use super::window;
 use super::window::HIDDEN_PREFIX;
 use crate::MqdbError;
@@ -505,6 +506,32 @@ fn capped_derived_from(
     };
     **subquery = with_limit(subquery, cap)?;
     Some(twj)
+}
+
+fn project_ranked(
+    select: &Select,
+    top: TopK,
+    limit: Option<&Expr>,
+    offset: Option<&Expr>,
+    known_columns: &[Column],
+) -> QueryOutput {
+    let rows = top.finish();
+    let first = rows.first().map(|row| Arc::clone(&row.columns));
+    let columns = projection_columns(
+        &select.projection,
+        first.as_deref().unwrap_or(known_columns),
+    );
+    let rows = first.map_or_else(Vec::new, |first| {
+        let projector = Projector::new(&select.projection, &first);
+
+        apply_limit_offset(rows, limit, offset)
+            .iter()
+            .take_while(|_| !limits::stop())
+            .map(|row| projector.project(row))
+            .collect()
+    });
+
+    QueryOutput { columns, rows }
 }
 
 /// Where the rows of a streamed join go.
@@ -1374,7 +1401,7 @@ impl<'a> SqlEngine<'a> {
                         names
                     }),
                     "links" => owned(&LINK_COLUMNS),
-                    "documents" => owned(&DOCUMENT_COLUMNS),
+                    "documents" => owned(&DocumentColumn::names()),
                     _ => {
                         if let Some(sql) = self.catalog().views.get(&table) {
                             let statements = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
@@ -1558,6 +1585,7 @@ impl<'a> SqlEngine<'a> {
 
         // ORDER BY with a literal LIMIT: keep only the best rows while scanning.
         if select.distinct.is_none()
+            && !sorts_by_volatile_output(select, order_by)
             && let Some(ob) = order_by
             && let OrderByKind::Expressions(exprs) = &ob.kind
             && let Some(keep) = take.map(|t| t.saturating_add(skip)).filter(|&k| k > 0)
@@ -1581,9 +1609,13 @@ impl<'a> SqlEngine<'a> {
 
                 ControlFlow::Continue(())
             })?;
-            return self
-                .project_and_aggregate(select, top.finish(), order_by, limit, offset, known_columns)
-                .map(Some);
+            return Ok(Some(project_ranked(
+                select,
+                top,
+                limit,
+                offset,
+                known_columns,
+            )));
         }
         let mut rows = Vec::new();
         self.scan_blocks_filtered(&columns, hint, zone_filter, filter.as_ref(), &mut |row| {
@@ -1596,8 +1628,8 @@ impl<'a> SqlEngine<'a> {
     }
 
     /// Runs equi-joins without holding the joined rows: each goes on to the
-    /// aggregate, the best rows or the output as it is made. Also runs a `LIMIT`
-    /// of one table. `None` falls back to materialising.
+    /// aggregate, the best rows or the output as it is made. Also runs a query of
+    /// one custom table, and a `LIMIT` of any. `None` falls back to materialising.
     fn select_streaming(
         &self,
         select: &Select,
@@ -1628,10 +1660,17 @@ impl<'a> SqlEngine<'a> {
         };
         let table = ident_value(ident).to_lowercase();
         let grouped = !group_by_of(select).is_empty() || has_aggregate(&select.projection);
-        // Sorting every joined row needs them all, and one table has its own paths.
+        // Sorting every row needs them all.
         let sorts_all = order_by.is_some() && !grouped;
-        let best_only = sorts_all && keep.is_some() && select.distinct.is_none();
-        if twj.joins.is_empty() && (order_by.is_some() || grouped || keep.is_none()) {
+        let best_only = sorts_all
+            && keep.is_some()
+            && select.distinct.is_none()
+            && !sorts_by_volatile_output(select, order_by);
+        // Alone, only a custom table gains from streaming more than a `LIMIT`.
+        if twj.joins.is_empty()
+            && (order_by.is_some() || grouped || keep.is_none())
+            && !self.catalog().tables.contains_key(&table)
+        {
             return Ok(None);
         }
         let shadowed = self
@@ -1913,9 +1952,7 @@ impl<'a> SqlEngine<'a> {
         let timer = profile::Timer::start();
         let out = match sink {
             Sink::Groups(agg) => agg.finish(limit, offset),
-            Sink::Best(top) => {
-                self.project_and_aggregate(select, top.finish(), order_by, limit, offset, &columns)
-            }
+            Sink::Best(top) => Ok(project_ranked(select, top, limit, offset, &columns)),
             Sink::Rows { out, .. } => Ok(QueryOutput {
                 columns: projection_columns(&select.projection, &columns),
                 rows: out,

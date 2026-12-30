@@ -4,18 +4,19 @@
 use super::column::{Columns, qualified_columns};
 use super::ddl::require_unqualified;
 use super::engine::SqlEngine;
-use super::limits;
+use super::limits::{self, StatementBounds};
 use super::output::{QueryOutput, text_cells};
 use super::plan::{expr_int_val, expr_str_val};
-use super::rows::row_values;
+use super::rows::{Cell, row_values};
 use super::value::{Row, Value};
-use crate::MqdbError;
 use crate::storage::rows::Rows;
-use crate::vector::{HnswParams, normalized, parse_vector_text};
+use crate::vector::{HnswParams, dot, normalized, parse_vector_text};
+use crate::{MqdbError, parallel};
 use sqlparser::ast::{
     BinaryOperator, CreateIndex, Expr, FunctionArg, FunctionArgExpr, IndexType, ObjectName,
     TableFunctionArgs,
 };
+use std::sync::Arc;
 
 /// Most rows `vector_search` will return.
 const MAX_K: i64 = 100_000;
@@ -269,7 +270,7 @@ impl SqlEngine<'_> {
             Some(name) => self
                 .store
                 .search_vector_index(&catalog, name, query, k, ef)?,
-            None => exact_search(&state.rows, col, query, k),
+            None => exact_search(&state.rows, col, query, k, self.max_threads())?,
         };
 
         let score = "score".to_string();
@@ -314,29 +315,64 @@ fn ident_value_of(id: &sqlparser::ast::Ident) -> String {
     id.value.clone()
 }
 
-/// Brute-force top-`k` by cosine similarity; rows whose value is not a
-/// vector of the query's length are skipped.
-fn exact_search(rows: &Rows, col: usize, query: &[f32], k: usize) -> Vec<(usize, f32)> {
-    let Some(q) = normalized(query) else {
-        return Vec::new();
+/// Rows whose vectors a thread parses before it is worth starting another.
+const ROWS_PER_THREAD: usize = 1_024;
+
+/// Brute-force top-`k` by cosine similarity on up to `threads` threads; rows whose
+/// value is not a vector of the query's length are skipped.
+fn exact_search(
+    rows: &Rows,
+    col: usize,
+    query: &[f32],
+    k: usize,
+    threads: usize,
+) -> Result<Vec<(usize, f32)>, MqdbError> {
+    let Some(query) = normalized(query) else {
+        return Ok(Vec::new());
     };
-    let mut scored: Vec<(usize, f32)> = rows
-        .iter()
-        .enumerate()
-        .take_while(|_| !limits::stop())
-        .filter_map(|(i, row)| {
-            let v = normalized(&parse_vector_text(row.get(col)?.as_deref()?)?)?;
-            (v.len() == q.len()).then(|| (i, crate::vector::dot(&v, &q)))
-        })
+    let similarity = |row: &[Cell]| {
+        let vector = parse_vector_text(row.get(col)?.as_deref()?)?;
+
+        if vector.len() != query.len() {
+            return None;
+        }
+
+        Some(dot(&normalized(&vector)?, &query))
+    };
+
+    let rows: Vec<(usize, &Arc<Vec<Cell>>)> = rows.iter().enumerate().collect();
+    let parts: Vec<_> = rows
+        .chunks(rows.len().div_ceil(threads).max(ROWS_PER_THREAD))
         .collect();
+    let bounds = StatementBounds::current();
+
+    // `None` for a part cut short.
+    let scored = parallel::map(&parts, 1, |part| {
+        let _bounds = bounds.enter();
+        let mut scored = Vec::with_capacity(part.len());
+
+        for (at, row) in part.iter() {
+            if limits::stop() {
+                return None;
+            }
+
+            scored.extend(similarity(row).map(|score| (*at, score)));
+        }
+
+        Some(scored)
+    });
+
+    let scored: Option<Vec<_>> = scored.into_iter().collect();
+    let mut scored = scored.ok_or_else(limits::stopped)?.concat();
     scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     scored.truncate(k);
-    scored
+
+    Ok(scored)
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::{DocumentStore, SqlEngine};
+    use crate::{DocumentStore, QueryLimits, SqlEngine};
 
     fn vec_text(i: usize) -> String {
         let a = i as f32 * 0.37;
@@ -371,6 +407,35 @@ mod tests {
         .into_iter()
         .map(|r| r[0].clone())
         .collect()
+    }
+
+    #[test]
+    fn exact_search_gives_the_same_on_any_number_of_threads() {
+        let store = store_with_vectors(super::ROWS_PER_THREAD * 2 + 5);
+        let on = |threads| {
+            search(
+                &SqlEngine::new(&store).unwrap().with_threads(threads),
+                3,
+                20,
+            )
+        };
+
+        assert_eq!(on(4), on(1));
+    }
+
+    #[test]
+    fn exact_search_minds_the_deadline() {
+        let store = store_with_vectors(super::ROWS_PER_THREAD * 2);
+        let engine = SqlEngine::new(&store).unwrap().with_limits(QueryLimits {
+            deadline: Some(std::time::Instant::now()),
+            ..Default::default()
+        });
+        let sql = format!(
+            "SELECT id FROM vector_search('emb', 'v', '{}', 1)",
+            vec_text(0)
+        );
+
+        assert!(engine.execute(&sql).is_err());
     }
 
     fn indexes(e: &SqlEngine) -> Vec<Vec<String>> {

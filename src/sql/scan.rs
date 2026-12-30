@@ -19,8 +19,7 @@ use super::plan::ZoneFilter;
 use super::profile;
 use super::pushdown::Pushdown;
 use super::rows::{
-    BlockRowBuilder, Cell, DOCUMENT_COLUMNS, LINK_COLUMNS, block_columns, block_links,
-    document_values, row_values, row_values_where,
+    BlockRowBuilder, Cell, DocumentColumn, LINK_COLUMNS, ReadColumns, block_columns, block_links,
 };
 use super::table_function::TableFunction;
 use super::value::{Row, Value};
@@ -33,6 +32,14 @@ use sqlparser::parser::Parser;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
+
+/// What one scan of `blocks` did, for `EXPLAIN ANALYZE`.
+#[derive(Default)]
+struct ScanCounts {
+    visited: u64,
+    pruned: u64,
+    emitted: u64,
+}
 
 impl<'a> SqlEngine<'a> {
     pub(super) fn materialise_from_with_hint(
@@ -394,21 +401,15 @@ impl<'a> SqlEngine<'a> {
         } else {
             profile::Timer::disabled()
         };
-        let (mut docs, mut pruned, mut emitted) = (0u64, 0u64, 0u64);
-        let result = self.scan_blocks_inner(
-            columns,
-            hint,
-            zone_filter,
-            count,
-            sink,
-            (&mut docs, &mut pruned, &mut emitted),
-        );
-        timer.finish("scan", emitted, || {
+        let mut counts = ScanCounts::default();
+        let result = self.scan_blocks_inner(columns, hint, zone_filter, count, sink, &mut counts);
+        timer.finish("scan", counts.emitted, || {
             let mut d = super::explain::describe_hint(hint);
 
             if zone_filter.is_some() {
                 d.push_str(&format!(
-                    "; {pruned}/{docs} document(s) skipped by zone map"
+                    "; {}/{} document(s) skipped by zone map",
+                    counts.pruned, counts.visited
                 ));
             }
 
@@ -424,9 +425,8 @@ impl<'a> SqlEngine<'a> {
         zone_filter: Option<&Expr>,
         count: bool,
         sink: &mut dyn FnMut(&Row) -> ControlFlow<()>,
-        counts: (&mut u64, &mut u64, &mut u64),
+        counts: &mut ScanCounts,
     ) -> Result<(), MqdbError> {
-        let (visited, pruned, emitted) = counts;
         let docs = self.docs();
         let mut builder = BlockRowBuilder::new(Arc::clone(columns));
         let mut row = builder.scratch();
@@ -434,7 +434,7 @@ impl<'a> SqlEngine<'a> {
         let zone = ZoneFilter::new(zone_filter, "document_id");
 
         for i in 0..docs.documents.len() {
-            *visited += 1;
+            counts.visited += 1;
             let doc_len = docs.block_len(i) as u32;
             // Checked before `doc_view`, so a skipped document is never read.
             if zone_filter.is_some() {
@@ -446,7 +446,7 @@ impl<'a> SqlEngine<'a> {
                 }
 
                 if skip {
-                    *pruned += 1;
+                    counts.pruned += 1;
                     global_idx += doc_len;
                     continue;
                 }
@@ -478,7 +478,7 @@ impl<'a> SqlEngine<'a> {
                     &paths,
                     local_i as usize,
                 );
-                *emitted += 1;
+                counts.emitted += 1;
                 sink(&row)
             };
             let flow = match picked {
@@ -605,18 +605,17 @@ impl<'a> SqlEngine<'a> {
                 }
             }
             "documents" => {
-                let columns = qualified_columns(prefix, DOCUMENT_COLUMNS);
+                let columns = qualified_columns(prefix, DocumentColumn::names());
                 let zone = ZoneFilter::new(zone_filter, "id");
+                let read = ReadColumns::new(referenced_mask(&columns));
+                let mut row = Row::with_columns(columns);
 
                 for doc in self.docs().documents.iter() {
                     if zone.skips_id(doc) {
                         continue;
                     }
 
-                    let row = Row {
-                        columns: Arc::clone(&columns),
-                        values: document_values(doc),
-                    };
+                    read.fill_document(&mut row.values, doc);
 
                     if limits::stop() || sink(&row).is_break() {
                         break;
@@ -634,21 +633,15 @@ impl<'a> SqlEngine<'a> {
                     return Ok(false);
                 };
                 let columns = qualified_columns(prefix, &state.columns);
-                let keep = referenced_mask(&columns);
+                let read = ReadColumns::new(referenced_mask(&columns));
+                let mut row = Row::with_columns(Arc::clone(&columns));
 
                 let mut emit = |cells: &Arc<Vec<Cell>>| {
-                    let row = Row {
-                        columns: Arc::clone(&columns),
-                        values: match &keep {
-                            Some(keep) => row_values_where(cells, &state.types, keep),
-                            None => row_values(cells, &state.types),
-                        },
-                    };
-
                     if limits::stop() {
                         return ControlFlow::Break(());
                     }
 
+                    read.fill_cells(&mut row.values, cells, &state.types);
                     sink(&row)
                 };
                 let _ = match KeyLookup::plan(state, &columns, zone_filter) {
@@ -716,7 +709,7 @@ impl<'a> SqlEngine<'a> {
 }
 
 /// Which of `columns` the statement mentions; `None` if it may read any.
-fn referenced_mask(columns: &Columns) -> Option<Vec<bool>> {
+pub(super) fn referenced_mask(columns: &Columns) -> Option<Vec<bool>> {
     #[cfg(test)]
     if super::rows::PRUNING_OFF.with(std::cell::Cell::get) {
         return None;

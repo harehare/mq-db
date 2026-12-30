@@ -1,6 +1,6 @@
 //! Full-text and vector functions.
 
-use crate::indexes::{TokenizerKind, for_each_token, match_ranges, tokenize};
+use crate::indexes::{QueryTerms, TokenizerKind, match_ranges, tokenize};
 use crate::search::window_around;
 use crate::sql::context;
 use crate::sql::limits::MAX_BUILT_LEN;
@@ -18,7 +18,7 @@ pub(super) fn l2_distance(args: &[Value]) -> Value {
     vector_metric(args, euclidean)
 }
 
-type CachedTerms = (String, TokenizerKind, std::rc::Rc<[String]>);
+type CachedTerms = (String, TokenizerKind, std::rc::Rc<QueryTerms>);
 
 thread_local! {
     /// The last query's terms, so a constant query isn't tokenized per row.
@@ -26,7 +26,7 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-fn cached_query_terms(query: &str) -> std::rc::Rc<[String]> {
+fn cached_query_terms(query: &str) -> std::rc::Rc<QueryTerms> {
     let kind = context::tokenizer();
 
     RECENT_TERMS.with(|c| {
@@ -39,7 +39,7 @@ fn cached_query_terms(query: &str) -> std::rc::Rc<[String]> {
             return terms.clone();
         }
 
-        let terms: std::rc::Rc<[String]> = tokenize(query, kind).into();
+        let terms = std::rc::Rc::new(QueryTerms::new(query, kind));
         *recent = Some((query.to_string(), kind, terms.clone()));
         terms
     })
@@ -58,15 +58,8 @@ pub(super) fn matches(args: &[Value]) -> Value {
         return Value::Bool(false);
     }
 
-    let mut found = vec![false; query_terms.len()];
-    for_each_token(&content, context::tokenizer(), |tok| {
-        for (hit, q) in found.iter_mut().zip(query_terms.iter()) {
-            if q == tok {
-                *hit = true;
-            }
-        }
-    });
-    Value::Bool(found.iter().all(|&h| h))
+    let counts = query_terms.count_in(&content);
+    Value::Bool(counts.hits.iter().all(|&hits| hits > 0))
 }
 
 pub(super) fn score(args: &[Value]) -> Value {
@@ -83,23 +76,14 @@ pub(super) fn score(args: &[Value]) -> Value {
     }
 
     // Term frequency over content length, not BM25: one row has no corpus stats.
-    let mut counts = vec![0u32; query_terms.len()];
-    let mut total = 0u32;
-    for_each_token(&content, context::tokenizer(), |tok| {
-        total += 1;
+    let counts = query_terms.count_in(&content);
 
-        for (count, q) in counts.iter_mut().zip(query_terms.iter()) {
-            if q == tok {
-                *count += 1;
-            }
-        }
-    });
-    if total == 0 {
+    if counts.tokens == 0 {
         return Value::Float(0.0);
     }
 
-    let hits: f64 = counts.iter().map(|&c| f64::from(c)).sum();
-    Value::Float(hits / f64::from(total))
+    let hits: f64 = counts.hits.iter().map(|&hits| f64::from(hits)).sum();
+    Value::Float(hits / f64::from(counts.tokens))
 }
 
 pub(super) fn bm25(args: &[Value]) -> Value {

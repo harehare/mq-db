@@ -39,7 +39,7 @@ fn pairs_to_json<'a>(pairs: impl Iterator<Item = (&'a String, &'a PropertyValue)
     format!("{{{}}}", pairs.join(","))
 }
 
-/// Which expensive `blocks` columns the running query may read. A column the
+/// Which `blocks` columns that cost something to build the running query may read. A column the
 /// query never mentions is filled with `NULL` instead of being computed for
 /// every block.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -51,6 +51,7 @@ pub(super) struct ColumnNeeds {
     pub(super) section_path: bool,
     pub(super) depth: bool,
     pub(super) lang: bool,
+    pub(super) block_type: bool,
 }
 
 impl ColumnNeeds {
@@ -62,6 +63,7 @@ impl ColumnNeeds {
         section_path: false,
         depth: false,
         lang: false,
+        block_type: false,
     };
     pub(super) const ALL: ColumnNeeds = ColumnNeeds {
         content: true,
@@ -71,6 +73,7 @@ impl ColumnNeeds {
         section_path: true,
         depth: true,
         lang: true,
+        block_type: true,
     };
 
     pub(super) fn merge(self, other: ColumnNeeds) -> ColumnNeeds {
@@ -82,6 +85,7 @@ impl ColumnNeeds {
             section_path: self.section_path || other.section_path,
             depth: self.depth || other.depth,
             lang: self.lang || other.lang,
+            block_type: self.block_type || other.block_type,
         }
     }
 }
@@ -271,10 +275,7 @@ impl BlockRowBuilder {
 
     /// An empty row with this scan's columns, for [`fill`](Self::fill) to reuse.
     pub(super) fn scratch(&self) -> Row {
-        Row {
-            columns: Arc::clone(&self.columns),
-            values: Vec::with_capacity(self.columns.len()),
-        }
+        Row::with_columns(Arc::clone(&self.columns))
     }
 
     /// Overwrites `row`'s values with `block`'s, keeping its allocation.
@@ -288,9 +289,14 @@ impl BlockRowBuilder {
         local: usize,
     ) {
         let needs = self.needs;
-        let block_type = self.types[block.block_type.clone() as usize]
-            .get_or_insert_with(|| Arc::from(block.block_type.as_str()))
-            .clone();
+        let block_type = if needs.block_type {
+            let text = self.types[block.block_type.clone() as usize]
+                .get_or_insert_with(|| Arc::from(block.block_type.as_str()));
+
+            Value::Str(Arc::clone(text))
+        } else {
+            Value::Null
+        };
         let lang = if needs.lang {
             let lang = block.code_lang().unwrap_or("");
 
@@ -312,7 +318,7 @@ impl BlockRowBuilder {
         values.reserve(BLOCK_COLUMNS.len() + 1);
         values.push(Value::Int(block_idx as i64));
         values.push(Value::Int(i64::from(doc_id.get())));
-        values.push(Value::Str(block_type));
+        values.push(block_type);
         values.push(if needs.content {
             Value::Str(Arc::clone(&block.content))
         } else {
@@ -381,50 +387,112 @@ fn json_string_array_sorted<'a>(items: impl Iterator<Item = &'a String>) -> Stri
     json_string_array(sorted.into_iter())
 }
 
-pub(super) const DOCUMENT_COLUMNS: [&str; 9] = [
-    "id",
-    "path",
-    "title",
-    "tags",
-    "block_count",
-    "max_heading_depth",
-    "code_languages",
-    "frontmatter_keys",
-    "properties",
-];
-
-/// The [`DOCUMENT_COLUMNS`] of `doc`.
-pub(super) fn document_values(doc: &Document) -> Vec<Value> {
-    (0..DOCUMENT_COLUMNS.len())
-        .map(|at| document_value(doc, at))
-        .collect()
+/// A column of `documents`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DocumentColumn {
+    Id,
+    Path,
+    Title,
+    Tags,
+    BlockCount,
+    MaxHeadingDepth,
+    CodeLanguages,
+    FrontmatterKeys,
+    Properties,
 }
 
-/// The value of one of [`DOCUMENT_COLUMNS`].
-pub(super) fn document_value(doc: &Document, at: usize) -> Value {
-    let zone_maps = &doc.zone_maps;
+impl DocumentColumn {
+    /// Every column, in the order of `*`.
+    pub(super) const ALL: [Self; 9] = [
+        Self::Id,
+        Self::Path,
+        Self::Title,
+        Self::Tags,
+        Self::BlockCount,
+        Self::MaxHeadingDepth,
+        Self::CodeLanguages,
+        Self::FrontmatterKeys,
+        Self::Properties,
+    ];
 
-    match DOCUMENT_COLUMNS[at] {
-        "id" => Value::Int(i64::from(doc.id.get())),
-        "path" => Value::str(
-            doc.path
-                .as_ref()
-                .and_then(|p| p.to_str())
-                .unwrap_or("")
-                .to_string(),
-        ),
-        "title" => Value::str(zone_maps.title.clone().unwrap_or_default()),
-        "tags" => Value::str(json_string_array(zone_maps.tags.iter())),
-        "block_count" => Value::Int(doc.block_count as i64),
-        "max_heading_depth" => Value::Int(zone_maps.max_heading_depth as i64),
-        "code_languages" => Value::str(json_string_array_sorted(zone_maps.code_languages.iter())),
-        "frontmatter_keys" => {
-            Value::str(json_string_array_sorted(zone_maps.frontmatter_keys.iter()))
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Id => "id",
+            Self::Path => "path",
+            Self::Title => "title",
+            Self::Tags => "tags",
+            Self::BlockCount => "block_count",
+            Self::MaxHeadingDepth => "max_heading_depth",
+            Self::CodeLanguages => "code_languages",
+            Self::FrontmatterKeys => "frontmatter_keys",
+            Self::Properties => "properties",
         }
-        "properties" => Value::str(pairs_to_json(
-            zone_maps.frontmatter.iter().map(|(k, v)| (k, v)),
-        )),
-        other => unreachable!("no such column of documents: {other}"),
+    }
+
+    pub(super) fn names() -> [&'static str; 9] {
+        Self::ALL.map(Self::name)
+    }
+
+    pub(super) fn value(self, doc: &Document) -> Value {
+        let zone_maps = &doc.zone_maps;
+
+        match self {
+            Self::Id => Value::Int(i64::from(doc.id.get())),
+            Self::Path => Value::str(doc.path.as_ref().and_then(|p| p.to_str()).unwrap_or("")),
+            Self::Title => Value::str(zone_maps.title.as_deref().unwrap_or("")),
+            Self::Tags => Value::str(json_string_array(zone_maps.tags.iter())),
+            Self::BlockCount => Value::Int(doc.block_count as i64),
+            Self::MaxHeadingDepth => Value::Int(zone_maps.max_heading_depth as i64),
+            Self::CodeLanguages => {
+                Value::str(json_string_array_sorted(zone_maps.code_languages.iter()))
+            }
+            Self::FrontmatterKeys => {
+                Value::str(json_string_array_sorted(zone_maps.frontmatter_keys.iter()))
+            }
+            Self::Properties => Value::str(pairs_to_json(
+                zone_maps.frontmatter.iter().map(|(k, v)| (k, v)),
+            )),
+        }
+    }
+}
+
+/// The columns of a relation that the statement may read; the others are `NULL`.
+pub(super) struct ReadColumns(Option<Vec<bool>>);
+
+impl ReadColumns {
+    /// `None` reads every column.
+    pub(super) fn new(mask: Option<Vec<bool>>) -> Self {
+        Self(mask)
+    }
+
+    fn contains(&self, at: usize) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|mask| mask.get(at).copied().unwrap_or(true))
+    }
+
+    /// Overwrites `values` with those of `doc`, keeping the allocation.
+    pub(super) fn fill_document(&self, values: &mut Vec<Value>, doc: &Document) {
+        values.clear();
+        values.extend(DocumentColumn::ALL.iter().enumerate().map(|(at, column)| {
+            if self.contains(at) {
+                column.value(doc)
+            } else {
+                Value::Null
+            }
+        }));
+    }
+
+    /// Overwrites `values` with those of a stored row, keeping the allocation.
+    pub(super) fn fill_cells(&self, values: &mut Vec<Value>, cells: &[Cell], types: &[ColumnType]) {
+        values.clear();
+        values.extend(cells.iter().enumerate().map(|(at, cell)| {
+            if self.contains(at) {
+                typed_value(cell, types.get(at).copied().unwrap_or_default())
+            } else {
+                Value::Null
+            }
+        }));
     }
 }
 
@@ -468,18 +536,6 @@ pub(super) fn row_values(cells: &[Cell], types: &[ColumnType]) -> Vec<Value> {
         .iter()
         .enumerate()
         .map(|(i, cell)| typed_value(cell, types.get(i).copied().unwrap_or_default()))
-        .collect()
-}
-
-/// [`row_values`] with `NULL` for the cells `keep` leaves out, which are not read.
-pub(super) fn row_values_where(cells: &[Cell], types: &[ColumnType], keep: &[bool]) -> Vec<Value> {
-    cells
-        .iter()
-        .enumerate()
-        .map(|(i, cell)| match keep.get(i) {
-            Some(false) => Value::Null,
-            _ => typed_value(cell, types.get(i).copied().unwrap_or_default()),
-        })
         .collect()
 }
 

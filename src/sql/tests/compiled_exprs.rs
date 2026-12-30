@@ -65,6 +65,36 @@ const CASES: &[(&str, &[&str])] = &[
         &["1|2024|3|10", "2|2023|12|0", "3|NULL|NULL|NULL"],
     ),
     ("SELECT id FROM t WHERE EXTRACT(YEAR FROM d) = 2023", &["2"]),
+    (
+        "SELECT id, (s ~ 'WORLD$'), (s !~ 'WORLD$'), (s ~* 'WORLD$'), (s !~* 'WORLD$'), \
+         (s RLIKE 'x'), (s NOT RLIKE 'x') FROM t ORDER BY id",
+        &[
+            "1|false|true|false|true|true|false",
+            "2|false|true|true|false|false|true",
+            "3|NULL|NULL|NULL|NULL|NULL|NULL",
+        ],
+    ),
+    // A pattern may be a number, NULL, broken, or differ by row.
+    (
+        "SELECT id, (id ~ 1), (s ~ NULL), (s ~ '('), (s !~ '('), (s ~ s) FROM t ORDER BY id",
+        &[
+            "1|true|NULL|false|true|true",
+            "2|false|NULL|false|true|true",
+            "3|false|NULL|NULL|NULL|NULL",
+        ],
+    ),
+    (
+        "SELECT id, id + 1, id - 3, id * n, '4' + id, s * 2, id + NULL FROM t ORDER BY id",
+        &[
+            "1|2|-2|2.5|5|NULL|NULL",
+            "2|3|-1|-5|6|NULL|NULL",
+            "3|4|0|NULL|7|NULL|NULL",
+        ],
+    ),
+    (
+        "SELECT 9223372036854775807 + id, -9223372036854775807 - id * 2 FROM t WHERE id = 1",
+        &["9223372036854776000|-9223372036854776000"],
+    ),
     // A missing source is NULL before the optional arguments are evaluated.
     (
         "SELECT SUBSTRING(s FROM INSTR('a', 'ab')) FROM t WHERE id = 3",

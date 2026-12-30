@@ -11,11 +11,12 @@ use super::limits;
 use super::median::Median;
 use super::output::QueryOutput;
 use super::result_ops::{
-    SortDir, apply_limit_offset, apply_order_by_exprs, limit_offset_counts, sorted_order,
+    RowKey, SortDir, apply_limit_offset, apply_order_by, limit_offset_counts, reorder, sorted_order,
 };
 use super::value::eval_sql_value;
 use super::value::numeric;
 use super::value::{Row, Value, ValueKey, row_key, value_key};
+use super::volatile::{OutputValues, volatile_output};
 use super::wildcard::Wildcard;
 use crate::MqdbError;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -25,7 +26,6 @@ use sqlparser::ast::{
     Select, SelectItem, Visit, VisitMut, Visitor, VisitorMut,
 };
 use std::ops::ControlFlow;
-use std::sync::Arc;
 
 /// The names of the output columns of `projection` over rows of `columns`,
 /// which are empty when unknown.
@@ -77,9 +77,18 @@ pub(super) struct Projector<'e> {
 
 impl<'e> Projector<'e> {
     pub(super) fn new(projection: &'e [SelectItem], columns: &Columns) -> Self {
+        Self::with_values(projection, columns, &OutputValues::default())
+    }
+
+    fn with_values(projection: &'e [SelectItem], columns: &Columns, values: &OutputValues) -> Self {
         let mut items = Vec::with_capacity(projection.len());
 
-        for item in projection {
+        for (i, item) in projection.iter().enumerate() {
+            if let Some(at) = values.position(i) {
+                items.push(ProjItem::Column(at));
+                continue;
+            }
+
             match item {
                 SelectItem::UnnamedExpr(e)
                 | SelectItem::ExprWithAlias { expr: e, .. }
@@ -172,7 +181,7 @@ fn unnested(expr: &Expr) -> &Expr {
 }
 
 /// The SELECT item an integer literal `n` names (1-based), as in `ORDER BY 2`.
-fn projection_ordinal(expr: &Expr, projection: &[SelectItem]) -> Option<Expr> {
+fn ordinal_item(expr: &Expr, projection: &[SelectItem]) -> Option<usize> {
     let Expr::Value(v) = expr else {
         return None;
     };
@@ -181,10 +190,38 @@ fn projection_ordinal(expr: &Expr, projection: &[SelectItem]) -> Option<Expr> {
     };
     let idx = n.parse::<usize>().ok()?.checked_sub(1)?;
 
-    match projection.get(idx)? {
-        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e.clone()),
+    matches!(
+        projection.get(idx)?,
+        SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. }
+    )
+    .then_some(idx)
+}
+
+/// The SELECT item that `expr` names by position or alias.
+pub(super) fn order_item(expr: &Expr, projection: &[SelectItem]) -> Option<usize> {
+    if let Some(i) = ordinal_item(expr, projection) {
+        return Some(i);
+    }
+
+    let Expr::Identifier(id) = expr else {
+        return None;
+    };
+
+    projection.iter().position(|item| {
+        matches!(item, SelectItem::ExprWithAlias { alias, .. }
+            if alias.value.eq_ignore_ascii_case(&id.value))
+    })
+}
+
+fn item_expr(item: &SelectItem) -> Option<&Expr> {
+    match item {
+        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e),
         _ => None,
     }
+}
+
+fn projection_ordinal(expr: &Expr, projection: &[SelectItem]) -> Option<Expr> {
+    item_expr(&projection[ordinal_item(expr, projection)?]).cloned()
 }
 
 pub(super) fn has_aggregate(projection: &[SelectItem]) -> bool {
@@ -978,7 +1015,7 @@ pub(super) struct AggPlan {
     projection: Vec<Option<Expr>>,
     group_by: Vec<Expr>,
     having: Option<Expr>,
-    order_by: Vec<(Expr, SortDir)>,
+    order_by: Vec<(Expr, SortDir, Option<usize>)>,
     specs: Vec<Function>,
 }
 
@@ -1034,7 +1071,8 @@ impl AggPlan {
                     } else {
                         canonical(&expr, columns)
                     };
-                    Ok((expr, SortDir::new(oe)))
+                    let output = volatile_output(&oe.expr, &select.projection);
+                    Ok((expr, SortDir::new(oe), output))
                 })
                 .collect::<Result<Vec<_>, MqdbError>>()?,
             _ => Vec::new(),
@@ -1042,7 +1080,7 @@ impl AggPlan {
         let mut specs: Vec<Function> = Vec::new();
         let exprs = projection.iter().flatten().chain(&having);
 
-        for e in exprs.chain(order_by.iter().map(|(e, _)| e)) {
+        for e in exprs.chain(order_by.iter().map(|(e, ..)| e)) {
             collect_aggregates(e, &mut specs);
         }
 
@@ -1272,7 +1310,7 @@ impl<'p> Aggregator<'p> {
                 .position(|s| s == f)
                 .map_or(Value::Null, |i| g.accs[i].value())
         };
-        let mut kept: Vec<&Group> = self
+        let kept: Vec<&Group> = self
             .groups
             .iter()
             .take_while(|_| !limits::stop())
@@ -1282,21 +1320,29 @@ impl<'p> Aggregator<'p> {
                 })
             })
             .collect();
+        let mut out_rows: Vec<Vec<Value>> = kept
+            .iter()
+            .take_while(|_| !limits::stop())
+            .map(|g| eval_agg_row(&plan.projection, group_by, &g.key, &|f| agg_value(g, f)))
+            .collect();
+
         if !plan.order_by.is_empty() {
             let keys: Vec<Vec<Value>> = kept
                 .iter()
-                .map(|g| {
+                .zip(&out_rows)
+                .map(|(g, row)| {
                     plan.order_by
                         .iter()
-                        .map(|(e, _)| {
-                            eval_agg_expr_value(e, group_by, &g.key, &|f| agg_value(g, f))
+                        .map(|(e, _, output)| match output {
+                            Some(i) => row[*i].clone(),
+                            None => eval_agg_expr_value(e, group_by, &g.key, &|f| agg_value(g, f)),
                         })
                         .collect()
                 })
                 .collect();
-            let mut order: Vec<usize> = (0..kept.len()).collect();
+            let mut order: Vec<usize> = (0..out_rows.len()).collect();
             order.sort_by(|&a, &b| {
-                for (i, (_, dir)) in plan.order_by.iter().enumerate() {
+                for (i, (_, dir, _)) in plan.order_by.iter().enumerate() {
                     let ord = dir.cmp(&keys[a][i], &keys[b][i]);
 
                     if ord.is_ne() {
@@ -1306,14 +1352,9 @@ impl<'p> Aggregator<'p> {
 
                 std::cmp::Ordering::Equal
             });
-            kept = order.into_iter().map(|i| kept[i]).collect();
+            reorder(&mut out_rows, order);
         }
 
-        let out_rows: Vec<Vec<Value>> = kept
-            .iter()
-            .take_while(|_| !limits::stop())
-            .map(|g| eval_agg_row(&plan.projection, group_by, &g.key, &|f| agg_value(g, f)))
-            .collect();
         Ok(QueryOutput {
             columns: plan.names.clone(),
             rows: apply_limit_offset(out_rows, limit, offset),
@@ -1323,36 +1364,47 @@ impl<'p> Aggregator<'p> {
 
 /// Resolves an `ORDER BY` name referring to a `SELECT ... AS` alias.
 pub(super) fn resolve_order_expr_alias(expr: &Expr, projection: &[SelectItem]) -> Expr {
-    if let Some(e) = projection_ordinal(expr, projection) {
-        return e;
+    order_item(expr, projection)
+        .and_then(|i| item_expr(&projection[i]))
+        .unwrap_or(expr)
+        .clone()
+}
+
+/// The bound value `key` reads, or the expression it stands for.
+fn resolve_row_key(
+    key: &Expr,
+    projection: &[SelectItem],
+    values: &OutputValues,
+    known_columns: &[Column],
+) -> Result<Result<usize, Expr>, MqdbError> {
+    if let Some(at) = volatile_output(key, projection).and_then(|i| values.position(i)) {
+        return Ok(Ok(at));
     }
 
-    if let Expr::Identifier(id) = expr {
-        for item in projection {
-            if let SelectItem::ExprWithAlias { expr: inner, alias } = item
-                && alias.value.eq_ignore_ascii_case(&id.value)
-            {
-                return inner.clone();
-            }
-        }
+    let expr = resolve_order_expr_alias(key, projection);
+
+    if !known_columns.is_empty() {
+        validate_expr_columns(&expr, known_columns)?;
     }
 
-    expr.clone()
+    Ok(Err(expr))
+}
+
+fn row_keys<'e>(resolved: &'e [Result<usize, Expr>], columns: &Columns) -> Vec<RowKey<'e>> {
+    resolved
+        .iter()
+        .map(|key| match key {
+            Ok(at) => RowKey::Value(*at),
+            Err(e) => RowKey::Expr(CompiledExpr::new(e, columns)),
+        })
+        .collect()
 }
 
 /// `DISTINCT ON`: the first row, in the current order, of each value of `exprs`.
-fn keep_first_per_key(rows: &mut Vec<Row>, exprs: &[Expr]) {
-    let Some(first) = rows.first() else {
-        return;
-    };
-    let columns = Arc::clone(&first.columns);
-    let compiled: Vec<CompiledExpr> = exprs
-        .iter()
-        .map(|e| CompiledExpr::new(e, &columns))
-        .collect();
+fn keep_first_per_key(rows: &mut Vec<Row>, keys: &[RowKey]) {
     let mut seen = std::collections::HashSet::new();
     rows.retain(|row| {
-        let key: Vec<Value> = compiled.iter().map(|c| c.eval(row)).collect();
+        let key: Vec<Value> = keys.iter().map(|k| k.eval(row)).collect();
         seen.insert(row_key(&key))
     });
 }
@@ -1426,6 +1478,7 @@ impl<'a> SqlEngine<'a> {
 
         let columns = projection_columns(&select.projection, columns);
         let mut rows = rows;
+        let values = OutputValues::bind(select, order_by, &mut rows, known_columns)?;
         let distinct_on = match &select.distinct {
             Some(Distinct::On(exprs)) => exprs.as_slice(),
             _ => &[],
@@ -1437,45 +1490,40 @@ impl<'a> SqlEngine<'a> {
         if let Some(ob) = order_by
             && let OrderByKind::Expressions(exprs) = &ob.kind
         {
-            let resolved: Vec<OrderByExpr> = exprs
+            let resolved = exprs
                 .iter()
-                .map(|oe| OrderByExpr {
-                    expr: resolve_order_expr_alias(&oe.expr, &select.projection),
-                    ..oe.clone()
-                })
-                .collect();
-            if !known_columns.is_empty() {
-                for oe in &resolved {
-                    validate_expr_columns(&oe.expr, known_columns)?;
-                }
-            }
+                .map(|oe| resolve_row_key(&oe.expr, &select.projection, &values, known_columns))
+                .collect::<Result<Vec<_>, _>>()?;
+            let dirs: Vec<SortDir> = exprs.iter().map(SortDir::new).collect();
 
             // Rows that `DISTINCT` will drop must not count towards the limit.
             let keep = take
                 .filter(|_| select.distinct.is_none())
                 .map(|t| t.saturating_add(skip));
-            apply_order_by_exprs(&mut rows, &resolved, keep);
+
+            if let Some(first) = rows.first() {
+                let keys = row_keys(&resolved, &first.columns);
+                apply_order_by(&mut rows, &keys, &dirs, keep);
+            }
         }
 
         if !distinct_on.is_empty() {
-            let resolved: Vec<Expr> = distinct_on
+            let resolved = distinct_on
                 .iter()
-                .map(|e| resolve_order_expr_alias(e, &select.projection))
-                .collect();
-            if !known_columns.is_empty() {
-                for e in &resolved {
-                    validate_expr_columns(e, known_columns)?;
-                }
-            }
+                .map(|e| resolve_row_key(e, &select.projection, &values, known_columns))
+                .collect::<Result<Vec<_>, _>>()?;
 
-            keep_first_per_key(&mut rows, &resolved);
+            if let Some(first) = rows.first() {
+                let keys = row_keys(&resolved, &first.columns);
+                keep_first_per_key(&mut rows, &keys);
+            }
         }
 
         let project = |rows: Vec<Row>| -> Vec<Vec<Value>> {
             let Some(first) = rows.first() else {
                 return Vec::new();
             };
-            let projector = Projector::new(&select.projection, &first.columns);
+            let projector = Projector::with_values(&select.projection, &first.columns, &values);
             rows.iter()
                 .take_while(|_| !limits::stop())
                 .map(|row| projector.project(row))

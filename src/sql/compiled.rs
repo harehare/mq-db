@@ -16,6 +16,7 @@ use super::user_function::Body;
 use super::value::{JoinKey, Row, Value, numeric, value_join_key};
 use super::value::{cast_decimal, eval_sql_value, float_to_i64};
 use super::window::visit_own_expressions;
+use regex::Regex;
 use rustc_hash::FxHashMap;
 use sqlparser::ast::{
     BinaryOperator, CeilFloorKind, DataType, DateTimeField, ExactNumberInfo, Expr, Function,
@@ -42,6 +43,15 @@ impl<'e> CompiledExpr<'e> {
             same: OnceLock::new(),
             root: compile(ast, columns),
             ast,
+        }
+    }
+
+    /// [`eval`](Self::eval) without cloning a column or literal.
+    pub(super) fn eval_ref<'a>(&'a self, row: &'a Row) -> Cow<'a, Value> {
+        if self.fits(&row.columns) {
+            self.root.eval_ref(row)
+        } else {
+            Cow::Owned(self.eval(row))
         }
     }
 
@@ -180,6 +190,7 @@ enum Node<'e> {
     Or(Box<Node<'e>>, Box<Node<'e>>),
     Binary(&'e BinaryOperator, Box<Node<'e>>, Box<Node<'e>>),
     Compare(Cmp, Box<Node<'e>>, Box<Node<'e>>),
+    Arith(Arith, Box<Node<'e>>, Box<Node<'e>>),
     IsNull(Box<Node<'e>>, bool),
     InList(Box<Node<'e>>, Vec<Node<'e>>, bool),
     InSet(Box<Node<'e>>, InItems, bool),
@@ -189,6 +200,8 @@ enum Node<'e> {
     /// `LIKE` a constant pattern.
     LikeConst(Box<Node<'e>>, LikePattern, bool),
     RLike(Box<Node<'e>>, Box<Node<'e>>, bool),
+    /// `RLIKE` or `~` with a constant pattern.
+    RLikeConst(Box<Node<'e>>, Regex, bool),
     Similar(Box<Node<'e>>, Box<Node<'e>>, bool, Option<Box<Node<'e>>>),
     BitNot(Box<Node<'e>>),
     /// The text, what replaces part of it, from where and for how long.
@@ -261,6 +274,58 @@ impl Cmp {
     }
 }
 
+/// The operators whose integer result becomes a float if it does not fit.
+#[derive(Clone, Copy)]
+enum Arith {
+    Add,
+    Subtract,
+    Multiply,
+}
+
+impl Arith {
+    fn of(op: &BinaryOperator) -> Option<Self> {
+        Some(match op {
+            BinaryOperator::Plus => Self::Add,
+            BinaryOperator::Minus => Self::Subtract,
+            BinaryOperator::Multiply => Self::Multiply,
+            _ => return None,
+        })
+    }
+
+    fn apply(self, l: &Value, r: &Value) -> Value {
+        if let (Value::Int(a), Value::Int(b)) = (l, r) {
+            return self.integers(*a, *b);
+        }
+
+        match (numeric(l.clone()), numeric(r.clone())) {
+            (Value::Int(a), Value::Int(b)) => self.integers(a, b),
+            (l, r) => match (l.as_f64(), r.as_f64()) {
+                (Some(a), Some(b)) => Value::Float(self.floats(a, b)),
+                _ => Value::Null,
+            },
+        }
+    }
+
+    /// As in SQLite, a result too big for an integer becomes a float.
+    fn integers(self, a: i64, b: i64) -> Value {
+        let exact = match self {
+            Self::Add => a.checked_add(b),
+            Self::Subtract => a.checked_sub(b),
+            Self::Multiply => a.checked_mul(b),
+        };
+
+        exact.map_or_else(|| Value::Float(self.floats(a as f64, b as f64)), Value::Int)
+    }
+
+    fn floats(self, a: f64, b: f64) -> f64 {
+        match self {
+            Self::Add => a + b,
+            Self::Subtract => a - b,
+            Self::Multiply => a * b,
+        }
+    }
+}
+
 const MIN_SET_SIZE: usize = 32;
 
 /// The date and signed span of `date ± INTERVAL` or `INTERVAL + date`.
@@ -316,6 +381,40 @@ pub(super) fn column_index(expr: &Expr, columns: &[Column]) -> Option<usize> {
     ColumnRef::of(expr)?.find(columns)
 }
 
+/// What one of `~`, `!~`, `~*` and `!~*` means.
+struct RegexOperator {
+    ignore_case: bool,
+    negated: bool,
+}
+
+impl RegexOperator {
+    fn of(op: &BinaryOperator) -> Option<Self> {
+        let (ignore_case, negated) = match op {
+            BinaryOperator::PGRegexMatch => (false, false),
+            BinaryOperator::PGRegexNotMatch => (false, true),
+            BinaryOperator::PGRegexIMatch => (true, false),
+            BinaryOperator::PGRegexNotIMatch => (true, true),
+            _ => return None,
+        };
+
+        Some(Self {
+            ignore_case,
+            negated,
+        })
+    }
+}
+
+/// The regex of a constant `pattern`, if it is a valid one.
+fn constant_regex(pattern: &Node, ignore_case: bool) -> Option<Regex> {
+    let Node::Lit(pattern) = pattern else {
+        return None;
+    };
+    let pattern = pattern.as_text()?;
+    let flags = if ignore_case { "(?i)" } else { "" };
+
+    compile_regex(&format!("{flags}{pattern}")).map(|regex| Regex::clone(&regex))
+}
+
 fn compile<'e>(expr: &'e Expr, columns: &[Column]) -> Node<'e> {
     let sub = |e: &'e Expr| Box::new(compile(e, columns));
     let col = |found: Option<usize>| found.map_or(Node::Lit(Value::Null), Node::Col);
@@ -333,10 +432,25 @@ fn compile<'e>(expr: &'e Expr, columns: &[Column]) -> Node<'e> {
         Expr::BinaryOp { left, op, right } => match op {
             BinaryOperator::And => Node::And(sub(left), sub(right)),
             BinaryOperator::Or => Node::Or(sub(left), sub(right)),
-            _ => match Cmp::of(op) {
-                Some(cmp) => Node::Compare(cmp, sub(left), sub(right)),
-                None => Node::Binary(op, sub(left), sub(right)),
-            },
+            _ => {
+                if let Some(cmp) = Cmp::of(op) {
+                    return Node::Compare(cmp, sub(left), sub(right));
+                }
+
+                if let Some(arith) = Arith::of(op) {
+                    return Node::Arith(arith, sub(left), sub(right));
+                }
+
+                let right = sub(right);
+
+                if let Some(regex_op) = RegexOperator::of(op)
+                    && let Some(regex) = constant_regex(&right, regex_op.ignore_case)
+                {
+                    return Node::RLikeConst(sub(left), regex, regex_op.negated);
+                }
+
+                Node::Binary(op, sub(left), right)
+            }
         },
         Expr::UnaryOp {
             op: UnaryOperator::Not,
@@ -478,7 +592,14 @@ fn compile<'e>(expr: &'e Expr, columns: &[Column]) -> Node<'e> {
             negated,
             pattern,
             ..
-        } => Node::RLike(sub(expr), sub(pattern), *negated),
+        } => {
+            let pattern = sub(pattern);
+
+            match constant_regex(&pattern, false) {
+                Some(regex) => Node::RLikeConst(sub(expr), regex, *negated),
+                None => Node::RLike(sub(expr), pattern, *negated),
+            }
+        }
         Expr::Function(f) => {
             let name = function_name(f).to_ascii_lowercase();
 
@@ -548,6 +669,7 @@ impl Node<'_> {
             Node::And(l, r) => and_values(&l.eval_ref(row), || r.eval(row)),
             Node::Or(l, r) => or_values(&l.eval_ref(row), || r.eval(row)),
             Node::Compare(cmp, l, r) => cmp.apply(&l.eval_ref(row), &r.eval_ref(row)),
+            Node::Arith(op, l, r) => op.apply(&l.eval_ref(row), &r.eval_ref(row)),
             Node::Binary(op, l, r) => binary_values(op, l.eval(row), r.eval(row)),
             Node::IsNull(e, negated) => Value::Bool(e.eval_ref(row).is_null() != *negated),
             Node::InList(e, list, negated) => {
@@ -584,6 +706,15 @@ impl Node<'_> {
 
                 match value.as_text() {
                     Some(s) => Value::Bool(pattern.matches(&s) != *negated),
+                    None if value.is_null() => Value::Null,
+                    None => Value::Bool(false),
+                }
+            }
+            Node::RLikeConst(e, regex, negated) => {
+                let value = e.eval_ref(row);
+
+                match value.as_text() {
+                    Some(s) => Value::Bool(regex.is_match(&s) != *negated),
                     None if value.is_null() => Value::Null,
                     None => Value::Bool(false),
                 }
@@ -895,9 +1026,6 @@ fn ceil_floor_value(v: &Value, field: &CeilFloorKind, is_ceil: bool) -> Value {
 /// A non-short-circuiting binary operator applied to evaluated operands.
 fn binary_values(op: &BinaryOperator, l: Value, r: Value) -> Value {
     match op {
-        BinaryOperator::Plus => arith_op(l, r, i64::checked_add, |a, b| a + b),
-        BinaryOperator::Minus => arith_op(l, r, i64::checked_sub, |a, b| a - b),
-        BinaryOperator::Multiply => arith_op(l, r, i64::checked_mul, |a, b| a * b),
         BinaryOperator::Modulo => match (numeric(l), numeric(r)) {
             (Value::Int(a), Value::Int(b)) if b != 0 => Value::Int(a.wrapping_rem(b)),
             (l, r) => match (l.as_f64(), r.as_f64()) {
@@ -1055,26 +1183,6 @@ fn int_cast_operand(v: Value) -> Value {
 fn is_integer_text(s: &str) -> bool {
     let d = s.strip_prefix(['+', '-']).unwrap_or(s);
     !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
-}
-
-fn arith_op(
-    lv: Value,
-    rv: Value,
-    int_f: impl Fn(i64, i64) -> Option<i64>,
-    flt_f: impl Fn(f64, f64) -> f64,
-) -> Value {
-    let (lv, rv) = (numeric(lv), numeric(rv));
-
-    match (&lv, &rv) {
-        // A result too big for an integer becomes a float, as in SQLite.
-        (Value::Int(a), Value::Int(b)) => {
-            int_f(*a, *b).map_or_else(|| Value::Float(flt_f(*a as f64, *b as f64)), Value::Int)
-        }
-        _ => match (lv.as_f64(), rv.as_f64()) {
-            (Some(a), Some(b)) => Value::Float(flt_f(a, b)),
-            _ => Value::Null,
-        },
-    }
 }
 
 /// Qualifier of the first argument, e.g. `o` in `match(o.content, …)`; `None`
