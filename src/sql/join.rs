@@ -14,16 +14,6 @@ use std::hash::Hasher;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-pub(super) fn parse_display_value(s: &str) -> Value {
-    if let Ok(n) = s.parse::<i64>() {
-        Value::Int(n)
-    } else if let Ok(f) = s.parse::<f64>() {
-        Value::Float(f)
-    } else {
-        Value::str(s.to_string())
-    }
-}
-
 /// The rows of `out` as a `FROM` item called `prefix`.
 pub(super) fn output_to_rows(out: &QueryOutput, prefix: &str) -> Vec<Row> {
     rows_of(&out.columns, out.rows.iter().cloned(), prefix)

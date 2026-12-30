@@ -45,6 +45,26 @@ fn read_csv_supports_numeric_where_and_arithmetic() {
     );
 }
 
+#[rstest]
+#[case("007", "007")]
+#[case("-012", "-012")]
+#[case("nan", "nan")]
+#[case("Inf", "Inf")]
+#[case("123456789012345678901234567890", "123456789012345678901234567890")]
+#[case("1.50", "1.5")]
+#[case("0.5", "0.5")]
+#[case("-3", "-3")]
+fn read_csv_keeps_text_a_number_would_change(#[case] field: &str, #[case] shown: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_md(&dir, "codes.csv", &format!("code\n{field}\n"));
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    let out = engine
+        .execute(&format!("SELECT code FROM read_csv('{}')", path.display()))
+        .unwrap();
+    assert_eq!(out.text_rows(), vec![vec![shown.to_string()]]);
+}
+
 #[test]
 fn read_csv_pads_ragged_rows_with_null() {
     let dir = tempfile::tempdir().unwrap();

@@ -43,7 +43,7 @@ SELECT name FROM read_json('people.jsonl') WHERE active = true;
 CREATE TABLE people AS SELECT * FROM read_csv('people.csv');
 ```
 
-`read_csv` parses RFC 4180 (quoted fields, embedded commas/quotes/newlines); the first row is the header. `read_json` expects one JSON object per line (JSON Lines): the column set is the union of every line's keys, in first-seen order. In both, integers, decimals and booleans are typed as such, and a short or missing cell becomes `NULL`. Parquet is not supported; an unknown table function (including `read_parquet`) is rejected with an error.
+`read_csv` parses RFC 4180 (quoted fields, embedded commas/quotes/newlines); the first row is the header. `read_json` expects one JSON object per line (JSON Lines): the column set is the union of every line's keys, in first-seen order. In both, integers and decimals are typed as such, and a short or missing cell becomes `NULL`. A CSV field stays text if a number would change it (`007`, `nan`, or an integer too large for 64 bits); JSON booleans stay booleans. Parquet is not supported; an unknown table function (including `read_parquet`) is rejected with an error.
 
 ## Restricting Writes
 

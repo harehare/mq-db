@@ -2,7 +2,7 @@
 
 use super::analysis::ident_value;
 use super::engine::SqlEngine;
-use super::join::{into_rows, parse_display_value};
+use super::join::into_rows;
 use super::output::QueryOutput;
 use super::plan::expr_str_val;
 use super::rows::BLOCK_COLUMNS;
@@ -294,6 +294,26 @@ pub(super) fn csv_columns(args: &TableFunctionArgs) -> Option<Vec<String>> {
     header
 }
 
+/// Text that a number would not give back (`007`, `nan`, too many digits) stays text.
+fn csv_value(field: &str) -> Value {
+    let unsigned = field.strip_prefix(['-', '+']).unwrap_or(field);
+
+    if matches!(unsigned.as_bytes(), [b'0', b'0'..=b'9', ..]) {
+        return Value::str(field);
+    }
+
+    if let Ok(int) = field.parse::<i64>() {
+        return Value::Int(int);
+    }
+
+    let overflows = !unsigned.is_empty() && unsigned.bytes().all(|b| b.is_ascii_digit());
+
+    match field.parse::<f64>() {
+        Ok(float) if float.is_finite() && !overflows => Value::Float(float),
+        _ => Value::str(field),
+    }
+}
+
 fn read_csv_rows(path: &str, prefix: &str) -> Result<Vec<Row>, MqdbError> {
     let text =
         read_text(path).map_err(|e| MqdbError::SqlExec(format!("read_csv('{path}'): {e}")))?;
@@ -301,7 +321,7 @@ fn read_csv_rows(path: &str, prefix: &str) -> Result<Vec<Row>, MqdbError> {
     let header = records.next().unwrap_or_default();
     let rows = records
         .map(|record| {
-            let fields = record.iter().map(|v| parse_display_value(v));
+            let fields = record.iter().map(|v| csv_value(v));
             fields
                 .chain(std::iter::repeat(Value::Null))
                 .take(header.len())
