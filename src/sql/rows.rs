@@ -525,10 +525,11 @@ pub(super) fn typed_value(cell: &Cell, ty: ColumnType) -> Value {
             .map(Value::Int)
             .or_else(|| canonical_float(text).map(Value::Float)),
         ColumnType::Real => canonical_float(text).map(Value::Float),
-        ColumnType::InferredReal => canonical_int(text)
-            .filter(|int| exact_int(*int as f64) != Some(*int))
-            .map(Value::Int)
-            .or_else(|| canonical_float(text).map(Value::Float)),
+        ColumnType::InferredReal => match (canonical_int(text), canonical_float(text)) {
+            // A float can hold an integer such as 2^60 yet display it rounded.
+            (Some(int), float) if float.and_then(exact_int) != Some(int) => Some(Value::Int(int)),
+            (_, float) => float.map(Value::Float),
+        },
     };
 
     number.unwrap_or_else(|| Value::Str(Arc::clone(text)))

@@ -574,6 +574,7 @@ fn create_table_from_csv_keeps_text_and_numbers_apart(#[case] kept: &str) {
 #[case("1000000000000000100")]
 #[case("9007199254740993")]
 #[case("9223372036854775807")]
+#[case("1152921504606846976")]
 fn create_table_from_csv_keeps_large_integers_beside_decimals(#[case] large: &str) {
     let dir = tempfile::tempdir().unwrap();
     let path = write_md(&dir, "amounts.csv", &format!("amount\n{large}\n0.5\n002\n"));
@@ -587,9 +588,10 @@ fn create_table_from_csv_keeps_large_integers_beside_decimals(#[case] large: &st
         .unwrap();
 
     let out = engine
-        .execute("SELECT CAST(amount AS BIGINT) FROM amounts LIMIT 1")
+        .execute("SELECT amount, CAST(amount AS BIGINT) FROM amounts LIMIT 1")
         .unwrap();
-    assert_eq!(out.rows, vec![vec![Value::Int(large.parse().unwrap())]]);
+    let large = Value::Int(large.parse().unwrap());
+    assert_eq!(out.rows, vec![vec![large.clone(), large]]);
 
     let out = engine
         .execute("SELECT amount FROM amounts LIMIT 2 OFFSET 1")
