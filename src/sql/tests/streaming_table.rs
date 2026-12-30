@@ -131,6 +131,50 @@ fn rows_are_sorted_by_the_volatile_value_shown(#[case] sql: &str, #[case] descen
     assert!(shown.is_sorted(), "{shown:?}");
 }
 
+#[rstest]
+#[case::alias("SELECT random() AS a, random() AS b FROM t ORDER BY b LIMIT 20")]
+#[case::ordinal("SELECT random(), random() FROM t ORDER BY 2 LIMIT 20")]
+#[case::grouped("SELECT random() AS a, random() AS b FROM t GROUP BY id ORDER BY b")]
+#[case::without_from("SELECT 0, random() AS r ORDER BY r")]
+fn the_named_volatile_item_is_the_sort_key(#[case] sql: &str) {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    engine.execute("CREATE TABLE t (id INT)").unwrap();
+    engine
+        .execute("INSERT INTO t SELECT value FROM generate_series(1, 50)")
+        .unwrap();
+    let out = engine.execute(sql).unwrap();
+    let shown: Vec<f64> = out
+        .text_rows()
+        .iter()
+        .map(|row| row[1].parse().unwrap())
+        .collect();
+
+    assert!(!shown.is_empty() && shown.is_sorted(), "{shown:?}");
+}
+
+#[rstest]
+#[case::hidden_name("SELECT __output0, random() AS r FROM t ORDER BY r", "42")]
+#[case::display_name(
+    "SELECT DISTINCT ON (col0) random() + 1, col0 FROM t ORDER BY col0, 1",
+    "7"
+)]
+fn a_volatile_sort_key_takes_no_column_name(#[case] sql: &str, #[case] expected: &str) {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    engine
+        .execute("CREATE TABLE t (__output0 INT, col0 INT)")
+        .unwrap();
+    engine
+        .execute("INSERT INTO t VALUES (42, 7), (42, 7)")
+        .unwrap();
+    let out = engine.execute(sql).unwrap();
+    let column = usize::from(sql.contains("DISTINCT"));
+
+    assert!(out.text_rows().iter().all(|row| row[column] == expected));
+    assert_eq!(out.text_rows().len(), if column == 1 { 1 } else { 2 });
+}
+
 #[test]
 fn a_streamed_table_minds_the_deadline() {
     let store = fixture();

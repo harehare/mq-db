@@ -1,20 +1,17 @@
 //! Expressions that give another value each time they run.
 
-use super::aggregate::{projection_col_name, resolve_order_expr_alias};
+use super::aggregate::order_item;
 use super::analysis::validate_expr_columns;
-use super::column::{Column, Columns};
+use super::column::Column;
 use super::compiled::CompiledExpr;
 use super::function::function_name;
 use super::limits;
-use super::value::Row;
+use super::value::{Row, Value};
 use crate::MqdbError;
 use sqlparser::ast::{
-    Distinct, Expr, Ident, OrderBy, OrderByKind, Select, SelectItem, Visit, visit_expressions,
+    Distinct, Expr, OrderBy, OrderByKind, Select, SelectItem, Visit, visit_expressions,
 };
 use std::ops::ControlFlow;
-use std::sync::Arc;
-
-const HIDDEN_PREFIX: &str = "__output";
 
 pub(super) fn calls_random(node: &impl Visit) -> bool {
     visit_expressions(node, |e| match e {
@@ -28,16 +25,7 @@ pub(super) fn calls_random(node: &impl Visit) -> bool {
 
 /// The volatile SELECT item that `key` names by alias or position.
 pub(super) fn volatile_output(key: &Expr, projection: &[SelectItem]) -> Option<usize> {
-    let target = resolve_order_expr_alias(key, projection);
-
-    if target == *key || !calls_random(&target) {
-        return None;
-    }
-
-    projection.iter().position(|item| {
-        matches!(item, SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }
-            if *e == target)
-    })
+    order_item(key, projection).filter(|&i| calls_random(&projection[i]))
 }
 
 /// Whether `ORDER BY` or `DISTINCT ON` sorts by a volatile SELECT item.
@@ -58,100 +46,76 @@ pub(super) fn sorts_by_volatile_output(select: &Select, order_by: &Option<OrderB
         .any(|key| volatile_output(key, &select.projection).is_some())
 }
 
-pub(super) struct Bound {
-    pub(super) select: Select,
-    pub(super) order_by: Option<OrderBy>,
-    pub(super) rows: Vec<Row>,
-    pub(super) known_columns: Vec<Column>,
+/// The volatile SELECT items that are sorted by, each evaluated once per row
+/// into a value past the row's columns, where no name can reach it.
+#[derive(Default)]
+pub(super) struct OutputValues {
+    items: Vec<usize>,
+    width: usize,
 }
 
-/// Evaluates each volatile item that is sorted by into a hidden column, which
-/// both the sort and the output then read.
-pub(super) fn bind_outputs(
-    select: &Select,
-    order_by: &Option<OrderBy>,
-    mut rows: Vec<Row>,
-    known_columns: &[Column],
-) -> Result<Bound, MqdbError> {
-    let mut select = select.clone();
-    let mut order_by = order_by.clone();
-    let projection = select.projection.clone();
-    let mut items: Vec<usize> = Vec::new();
-    let mut bind = |key: &mut Expr| {
-        if let Some(item) = volatile_output(key, &projection) {
-            let slot = items.iter().position(|&i| i == item).unwrap_or_else(|| {
-                items.push(item);
-                items.len() - 1
-            });
-            *key = hidden_ident(slot);
-        }
-    };
-
-    if let Some(OrderByKind::Expressions(exprs)) = order_by.as_mut().map(|o| &mut o.kind) {
-        exprs.iter_mut().for_each(|oe| bind(&mut oe.expr));
-    }
-
-    if let Some(Distinct::On(exprs)) = &mut select.distinct {
-        exprs.iter_mut().for_each(&mut bind);
-    }
-
-    let mut exprs = Vec::with_capacity(items.len());
-
-    for (slot, &i) in items.iter().enumerate() {
-        let alias = match &select.projection[i] {
-            SelectItem::ExprWithAlias { alias, .. } => alias.clone(),
-            item => Ident::new(projection_col_name(item, i)),
+impl OutputValues {
+    pub(super) fn bind(
+        select: &Select,
+        order_by: &Option<OrderBy>,
+        rows: &mut [Row],
+        known_columns: &[Column],
+    ) -> Result<Self, MqdbError> {
+        let order_keys = match order_by.as_ref().map(|o| &o.kind) {
+            Some(OrderByKind::Expressions(exprs)) => exprs.as_slice(),
+            _ => &[],
         };
-        let item = SelectItem::ExprWithAlias {
-            expr: hidden_ident(slot),
-            alias,
+        let distinct_keys = match &select.distinct {
+            Some(Distinct::On(exprs)) => exprs.as_slice(),
+            _ => &[],
         };
+        let mut items = Vec::new();
+        let mut exprs = Vec::new();
 
-        if let SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } =
-            std::mem::replace(&mut select.projection[i], item)
-        {
-            exprs.push(e);
+        for key in order_keys.iter().map(|oe| &oe.expr).chain(distinct_keys) {
+            if let Some(i) = volatile_output(key, &select.projection)
+                && !items.contains(&i)
+                && let SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } =
+                    &select.projection[i]
+            {
+                items.push(i);
+                exprs.push(e);
+            }
         }
-    }
 
-    let mut known_columns = known_columns.to_vec();
-    let base = rows.first().map(|r| Arc::clone(&r.columns));
-    let mut schema = base
-        .as_ref()
-        .map_or_else(|| known_columns.clone(), |c| c.to_vec());
+        let columns = rows.first().map(|r| r.columns.clone());
+        let schema = columns.as_deref().unwrap_or(known_columns);
 
-    if !schema.is_empty() {
-        validate_expr_columns(&exprs, &schema)?;
-        schema.extend((0..exprs.len()).map(|i| Column::internal(&hidden_name(i))));
-        known_columns = schema.clone();
-    }
+        if !schema.is_empty() {
+            for &e in &exprs {
+                validate_expr_columns(e, schema)?;
+            }
+        }
 
-    if let Some(base) = base {
-        let columns: Columns = schema.into();
-        let compiled: Vec<CompiledExpr> =
-            exprs.iter().map(|e| CompiledExpr::new(e, &base)).collect();
+        let Some(columns) = columns.filter(|_| !items.is_empty()) else {
+            return Ok(Self { items, width: 0 });
+        };
+        let compiled: Vec<CompiledExpr> = exprs
+            .into_iter()
+            .map(|e| CompiledExpr::new(e, &columns))
+            .collect();
+        let width = columns.len();
 
         for row in rows.iter_mut().take_while(|_| !limits::stop()) {
             let values: Vec<_> = compiled.iter().map(|c| c.eval(row)).collect();
+            row.values.resize(width, Value::Null);
             row.values.extend(values);
-            row.columns = Arc::clone(&columns);
         }
 
         limits::check()?;
+
+        Ok(Self { items, width })
     }
 
-    Ok(Bound {
-        select,
-        order_by,
-        rows,
-        known_columns,
-    })
-}
+    /// Where a row holds the value of SELECT item `item`, if it was bound.
+    pub(super) fn position(&self, item: usize) -> Option<usize> {
+        let slot = self.items.iter().position(|&i| i == item)?;
 
-fn hidden_name(slot: usize) -> String {
-    format!("{HIDDEN_PREFIX}{slot}")
-}
-
-fn hidden_ident(slot: usize) -> Expr {
-    Expr::Identifier(Ident::new(hidden_name(slot)))
+        Some(self.width + slot)
+    }
 }
