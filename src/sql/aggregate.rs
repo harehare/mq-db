@@ -383,22 +383,6 @@ fn output_expr(name: &str, projection: &[SelectItem]) -> Option<Expr> {
         })
 }
 
-fn eval_agg_row(
-    projection: &[Option<Expr>],
-    group_by_exprs: &[Expr],
-    key_vals: &[Value],
-    agg_value: &dyn Fn(&Function) -> Value,
-) -> Vec<Value> {
-    projection
-        .iter()
-        .map(|item| {
-            item.as_ref().map_or(Value::Null, |e| {
-                eval_agg_expr_value(e, group_by_exprs, key_vals, agg_value)
-            })
-        })
-        .collect()
-}
-
 enum AggArg<'e> {
     Expr(CompiledExpr<'e>),
     Pair(CompiledExpr<'e>, CompiledExpr<'e>),
@@ -987,23 +971,50 @@ fn collect_aggregates(expr: &Expr, out: &mut Vec<Function>) {
     let _ = expr.visit(&mut Collect(out, 0));
 }
 
-fn eval_agg_expr_value(
-    expr: &Expr,
-    group_by_exprs: &[Expr],
-    key_vals: &[Value],
-    agg_value: &dyn Fn(&Function) -> Value,
-) -> Value {
-    // The common items need no rewriting.
-    if let Expr::Function(f) = expr
-        && is_agg_expr(expr)
-    {
-        return agg_value(f);
+/// How one expression of an aggregate query gets its value from a group, told
+/// apart once rather than for every group.
+enum Output<'p> {
+    Null,
+    Call(usize),
+    Key(usize),
+    Computed(&'p Expr),
+}
+
+impl<'p> Output<'p> {
+    fn new(expr: &'p Expr, plan: &AggPlan) -> Self {
+        // The common items need no rewriting.
+        if let Expr::Function(f) = expr
+            && is_agg_expr(expr)
+        {
+            return plan.call_index(f).map_or(Self::Null, Self::Call);
+        }
+
+        match plan.group_by.iter().position(|g| g == expr) {
+            Some(i) => Self::Key(i),
+            None => Self::Computed(expr),
+        }
     }
-    if let Some(i) = group_by_exprs.iter().position(|g| g == expr) {
-        return key_vals.get(i).cloned().unwrap_or(Value::Null);
+
+    fn eval(&self, plan: &AggPlan, group: &Group) -> Value {
+        match *self {
+            Self::Null => Value::Null,
+            Self::Call(i) => group.accs[i].value(),
+            Self::Key(i) => group.key.get(i).cloned().unwrap_or(Value::Null),
+            Self::Computed(expr) => {
+                let agg_value = |f: &Function| {
+                    plan.call_index(f)
+                        .map_or(Value::Null, |i| group.accs[i].value())
+                };
+
+                eval_const(&substitute_grouped(
+                    expr,
+                    &plan.group_by,
+                    &group.key,
+                    &agg_value,
+                ))
+            }
+        }
     }
-    let substituted = substitute_grouped(expr, group_by_exprs, key_vals, agg_value);
-    eval_const(&substituted)
 }
 
 /// What a `GROUP BY` / aggregate query computes, resolved once before any row is read.
@@ -1110,6 +1121,7 @@ impl AggPlan {
             groups: Vec::new(),
             single: FxHashMap::default(),
             multi: FxHashMap::default(),
+            empty: self.specs.iter().map(Acc::new).collect(),
             key_buf: Vec::new(),
             val_buf: Vec::new(),
         };
@@ -1118,6 +1130,10 @@ impl AggPlan {
         }
 
         agg
+    }
+
+    fn call_index(&self, f: &Function) -> Option<usize> {
+        self.specs.iter().position(|s| s == f)
     }
 }
 
@@ -1211,6 +1227,8 @@ pub(super) struct Aggregator<'p> {
     groups: Vec<Group>,
     single: FxHashMap<ValueKey, usize>,
     multi: FxHashMap<Vec<ValueKey>, usize>,
+    /// The accumulators every group starts from.
+    empty: Vec<Acc>,
     /// Reused by each row's `GROUP BY` of several keys.
     key_buf: Vec<ValueKey>,
     val_buf: Vec<Value>,
@@ -1220,7 +1238,7 @@ impl<'p> Aggregator<'p> {
     fn new_group(&self, key: Vec<Value>) -> Group {
         Group {
             key,
-            accs: self.plan.specs.iter().map(Acc::new).collect(),
+            accs: self.empty.clone(),
         }
     }
 
@@ -1303,39 +1321,40 @@ impl<'p> Aggregator<'p> {
         offset: Option<&Expr>,
     ) -> Result<QueryOutput, MqdbError> {
         let plan = self.plan;
-        let group_by = &plan.group_by;
-        let agg_value = |g: &Group, f: &Function| {
-            plan.specs
-                .iter()
-                .position(|s| s == f)
-                .map_or(Value::Null, |i| g.accs[i].value())
-        };
+        let having = plan.having.as_ref().map(|h| Output::new(h, plan));
         let kept: Vec<&Group> = self
             .groups
             .iter()
             .take_while(|_| !limits::stop())
-            .filter(|g| {
-                plan.having.as_ref().is_none_or(|h| {
-                    eval_agg_expr_value(h, group_by, &g.key, &|f| agg_value(g, f)).is_truthy()
-                })
-            })
+            .filter(|g| having.as_ref().is_none_or(|h| h.eval(plan, g).is_truthy()))
+            .collect();
+        let projection: Vec<Output> = plan
+            .projection
+            .iter()
+            .map(|item| item.as_ref().map_or(Output::Null, |e| Output::new(e, plan)))
             .collect();
         let mut out_rows: Vec<Vec<Value>> = kept
             .iter()
             .take_while(|_| !limits::stop())
-            .map(|g| eval_agg_row(&plan.projection, group_by, &g.key, &|f| agg_value(g, f)))
+            .map(|g| projection.iter().map(|o| o.eval(plan, g)).collect())
             .collect();
 
         if !plan.order_by.is_empty() {
+            let sort_keys: Vec<Output> = plan
+                .order_by
+                .iter()
+                .map(|(e, ..)| Output::new(e, plan))
+                .collect();
             let keys: Vec<Vec<Value>> = kept
                 .iter()
                 .zip(&out_rows)
                 .map(|(g, row)| {
                     plan.order_by
                         .iter()
-                        .map(|(e, _, output)| match output {
+                        .zip(&sort_keys)
+                        .map(|((_, _, output), key)| match output {
                             Some(i) => row[*i].clone(),
-                            None => eval_agg_expr_value(e, group_by, &g.key, &|f| agg_value(g, f)),
+                            None => key.eval(plan, g),
                         })
                         .collect()
                 })
