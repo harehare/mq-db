@@ -5,6 +5,7 @@ use super::analysis::ident_value;
 use super::column::{Column, ColumnRef, Columns, qualified_columns};
 use super::compiled::{CompiledExpr, columns_read};
 use super::engine::SqlEngine;
+use super::equality::{Equalities, OnConjunct, Operand};
 use super::limits;
 use super::plan::{ZoneFilter, candidate_hints_for_where, flatten_and_conjuncts};
 use super::query::int_expr;
@@ -182,6 +183,77 @@ fn pushable_function<'e>(f: &'e Function, out: &mut Vec<ColumnRef<'e>>) -> bool 
         })
 }
 
+struct Factor<'q> {
+    relation: &'q TableFactor,
+    /// Whether a `LEFT JOIN` may NULL-extend it.
+    nullable: bool,
+}
+
+struct JoinOn<'q> {
+    /// The index of the factor the join adds.
+    table: usize,
+    on: &'q Expr,
+    inner: bool,
+}
+
+/// The tables of a `FROM` and the conditions that join them.
+struct Factors<'q> {
+    factors: Vec<Factor<'q>>,
+    ons: Vec<JoinOn<'q>>,
+}
+
+impl<'q> Factors<'q> {
+    /// `None` for a join no filter can be moved through.
+    fn of(first: &'q TableWithJoins, rest: &'q [TableWithJoins]) -> Option<Self> {
+        let plain = |relation| Factor {
+            relation,
+            nullable: false,
+        };
+        let mut factors = vec![plain(&first.relation)];
+        let mut ons = Vec::new();
+
+        for join in &first.joins {
+            let table = factors.len();
+            let nullable = match &join.join_operator {
+                JoinOperator::Inner(JoinConstraint::On(on))
+                | JoinOperator::Join(JoinConstraint::On(on)) => {
+                    ons.push(JoinOn {
+                        table,
+                        on,
+                        inner: true,
+                    });
+                    false
+                }
+                JoinOperator::CrossJoin(JoinConstraint::None) => false,
+                JoinOperator::Left(JoinConstraint::On(on))
+                | JoinOperator::LeftOuter(JoinConstraint::On(on)) => {
+                    ons.push(JoinOn {
+                        table,
+                        on,
+                        inner: false,
+                    });
+                    true
+                }
+                _ => return None,
+            };
+            factors.push(Factor {
+                relation: &join.relation,
+                nullable,
+            });
+        }
+
+        for twj in rest {
+            if !twj.joins.is_empty() {
+                return None;
+            }
+
+            factors.push(plain(&twj.relation));
+        }
+
+        Some(Self { factors, ons })
+    }
+}
+
 impl SqlEngine<'_> {
     /// `None` unless every table has a schema known before scanning and
     /// something can be pushed.
@@ -196,42 +268,12 @@ impl SqlEngine<'_> {
             return None;
         }
 
-        // (factor, whether a LEFT JOIN may NULL-extend it)
-        let mut factors = vec![(&first.relation, false)];
-        // (table index of the join, its `ON`, whether it is an inner join)
-        let mut ons: Vec<(usize, &Expr, bool)> = Vec::new();
-
-        for join in &first.joins {
-            let index = factors.len();
-            let nullable = match &join.join_operator {
-                JoinOperator::Inner(JoinConstraint::On(on))
-                | JoinOperator::Join(JoinConstraint::On(on)) => {
-                    ons.push((index, on, true));
-                    false
-                }
-                JoinOperator::CrossJoin(JoinConstraint::None) => false,
-                JoinOperator::Left(JoinConstraint::On(on))
-                | JoinOperator::LeftOuter(JoinConstraint::On(on)) => {
-                    ons.push((index, on, false));
-                    true
-                }
-                _ => return None,
-            };
-            factors.push((&join.relation, nullable));
-        }
-
-        for twj in rest {
-            if !twj.joins.is_empty() {
-                return None;
-            }
-
-            factors.push((&twj.relation, false));
-        }
+        let Factors { factors, ons } = Factors::of(first, rest)?;
 
         let mut tables: Vec<PushedTable> = Vec::with_capacity(factors.len());
 
-        for (factor, _) in &factors {
-            let (name, alias) = plain_table(factor)?;
+        for Factor { relation, .. } in &factors {
+            let (name, alias) = plain_table(relation)?;
 
             if tables.iter().any(|t| t.alias.eq_ignore_ascii_case(&alias)) {
                 return None;
@@ -285,7 +327,7 @@ impl SqlEngine<'_> {
             .unwrap_or_default();
         for conjunct in &where_conjuncts {
             if let Some(owner) = sole_owner(conjunct)
-                && !factors[owner].1
+                && !factors[owner].nullable
             {
                 push(owner, conjunct);
             }
@@ -294,136 +336,40 @@ impl SqlEngine<'_> {
         // An `ON` conjunct only decides which rows pair up, so it may drop rows
         // of its own table; for an inner join, of any earlier table that is
         // not NULL-extended too.
-        let mut on_conjuncts: Vec<(usize, bool, Expr)> = Vec::new();
+        let mut on_conjuncts = Vec::new();
 
-        for &(index, on, inner) in &ons {
+        for &JoinOn { table, on, inner } in &ons {
             for conjunct in flatten_and_conjuncts(on) {
                 let conjunct = fold_constants(conjunct);
                 if let Some(owner) = sole_owner(&conjunct)
-                    && (owner == index || (inner && owner < index && !factors[owner].1))
+                    && (owner == table || (inner && owner < table && !factors[owner].nullable))
                 {
                     push(owner, &conjunct);
                 }
-                on_conjuncts.push((index, inner, conjunct));
+                on_conjuncts.push(OnConjunct {
+                    table,
+                    inner,
+                    expr: conjunct,
+                });
             }
         }
 
-        // `x = 1` with `x = y` gives `y = 1`, for integer columns only, where
-        // equality is transitive.
-        let int_column = |expr: &Expr| -> Option<(usize, Expr)> {
+        // `x = 1` with `x = y` gives `y = 1`, for integer columns only.
+        let int_column = |expr: &Expr| {
             let at = ColumnRef::of(expr)?.find(&columns)?;
             let owner = owner_of(at)?;
             let name = columns[at].name();
             INT_COLUMNS
                 .iter()
                 .any(|(t, c)| *t == tables[owner].name && *c == name)
-                .then(|| (at, expr.clone()))
+                .then(|| Operand {
+                    at,
+                    expr: expr.clone(),
+                })
         };
-        let int_literal = |expr: &Expr| match expr {
-            Expr::Value(v) if matches!(&v.value, sqlparser::ast::Value::Number(n, _) if n.parse::<i64>().is_ok()) => {
-                Some(expr.clone())
-            }
-            _ => None,
-        };
-        let mut known: Vec<(usize, Expr)> = Vec::new();
-        // Equalities that hold on every result row, usable both ways.
-        let mut equalities: Vec<((usize, Expr), (usize, Expr))> = Vec::new();
-        // `LEFT JOIN` equalities, kept side by side: (preserved, optional).
-        let mut outer_edges: Vec<((usize, Expr), (usize, Expr))> = Vec::new();
+        let mut equalities = Equalities::new(&where_conjuncts, &on_conjuncts, int_column, owner_of);
 
-        for conjunct in &where_conjuncts {
-            let Expr::BinaryOp {
-                left,
-                op: BinaryOperator::Eq,
-                right,
-            } = conjunct
-            else {
-                continue;
-            };
-            match (int_column(left), int_column(right)) {
-                (Some(l), Some(r)) => equalities.push((l, r)),
-                (Some(c), None) => known.extend(int_literal(right).map(|v| (c.0, v))),
-                (None, Some(c)) => known.extend(int_literal(left).map(|v| (c.0, v))),
-                (None, None) => {}
-            }
-        }
-
-        for (index, inner, conjunct) in &on_conjuncts {
-            if let Expr::BinaryOp {
-                left,
-                op: BinaryOperator::Eq,
-                right,
-            } = conjunct
-                && let (Some(l), Some(r)) = (int_column(left), int_column(right))
-            {
-                if *inner {
-                    equalities.push((l, r));
-                    continue;
-                }
-
-                // Only matched pairs satisfy a `LEFT JOIN` equality.
-                match (owner_of(l.0), owner_of(r.0)) {
-                    (Some(lo), Some(ro)) if ro == *index && lo < *index => outer_edges.push((l, r)),
-                    (Some(lo), Some(ro)) if lo == *index && ro < *index => outer_edges.push((r, l)),
-                    _ => {}
-                }
-            }
-        }
-
-        // Constants only come from the `WHERE`, which every result row satisfies.
-        // Directed edges `from -> to`. A value known for an optional column holds
-        // for its partner too: the row matched, or the `WHERE` would drop it.
-        let mut edges: Vec<((usize, Expr), (usize, Expr))> = Vec::new();
-
-        for (a, b) in &equalities {
-            edges.push((a.clone(), b.clone()));
-            edges.push((b.clone(), a.clone()));
-        }
-
-        for (p, o) in &outer_edges {
-            edges.push((o.clone(), p.clone()));
-        }
-
-        let eq = |to_expr: &Expr, value: Expr| Expr::BinaryOp {
-            left: Box::new(to_expr.clone()),
-            op: BinaryOperator::Eq,
-            right: Box::new(value),
-        };
-        let mut derived = Vec::new();
-
-        for _ in 0..=edges.len() {
-            let mut changed = false;
-
-            for ((from, _), (to, to_expr)) in &edges {
-                let Some((_, value)) = known.iter().find(|(c, _)| c == from).cloned() else {
-                    continue;
-                };
-                if known.iter().any(|(c, _)| c == to) {
-                    continue;
-                }
-
-                known.push((*to, value.clone()));
-                derived.push((*to, eq(to_expr, value)));
-                changed = true;
-            }
-
-            if !changed {
-                break;
-            }
-        }
-
-        // The other way only filters the optional table: its rows can match
-        // just the preserved rows that survive, but the value is not a fact
-        // about the output rows.
-        for ((from, _), (to, to_expr)) in &outer_edges {
-            if let Some((_, value)) = known.iter().find(|(c, _)| c == from)
-                && !known.iter().any(|(c, _)| c == to)
-            {
-                derived.push((*to, eq(to_expr, value.clone())));
-            }
-        }
-
-        for (at, filter) in derived {
+        for (at, filter) in equalities.propagate_constants() {
             if let Some(owner) = owner_of(at) {
                 push(owner, &filter);
             }
@@ -443,39 +389,14 @@ impl SqlEngine<'_> {
                 continue;
             };
 
-            if table.name != "documents"
-                || filters[owner].is_none()
-                || known.iter().any(|(c, _)| *c == id)
-            {
+            if table.name != "documents" || filters[owner].is_none() || equalities.is_known(id) {
                 continue;
             }
 
-            let mut equal = vec![id];
-            let mut targets = Vec::new();
-            let mut next = 0;
-
-            while let Some(&at) = equal.get(next) {
-                // Not `edges`: a row whose optional document did not match stays.
-                for (l, r) in &equalities {
-                    for ((from, _), (to, to_expr)) in [(l, r), (r, l)] {
-                        if *from == at && !equal.contains(to) {
-                            equal.push(*to);
-                            targets.push((*to, to_expr.clone()));
-                        }
-                    }
-                }
-                next += 1;
-            }
-
-            for ((from, _), (to, to_expr)) in &outer_edges {
-                if equal.contains(from) && !equal.contains(to) {
-                    targets.push((*to, to_expr.clone()));
-                }
-            }
-
-            let targets: Vec<_> = targets
+            let targets: Vec<_> = equalities
+                .equal_to(id)
                 .into_iter()
-                .filter_map(|(at, expr)| Some((owner_of(at)?, expr)))
+                .filter_map(|to| Some((owner_of(to.at)?, to.expr.clone())))
                 .filter(|(t, _)| matches!(tables[*t].name.as_str(), "blocks" | "links"))
                 .collect();
 
