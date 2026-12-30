@@ -973,6 +973,9 @@ pub fn read_catalog_segments(
                     0 => ColumnType::Text,
                     1 => ColumnType::Integer,
                     2 => ColumnType::Real,
+                    // Only written by development builds before the inferred types section.
+                    3 => ColumnType::InferredInteger,
+                    4 => ColumnType::InferredReal,
                     _ => return Err(invalid_data("unknown column type")),
                 });
             }
@@ -1515,6 +1518,32 @@ mod golden {
         assert_eq!(
             inferred.strip_prefix(&declared),
             Some("01000000010074020000000100")
+        );
+    }
+
+    /// Some development builds wrote inferred types as column type tags 3 and 4.
+    #[test]
+    fn reads_inferred_type_tags() {
+        let mut data = fixed_catalog();
+        data.custom_tables[0].types = vec![ColumnType::Integer, ColumnType::Real];
+        let mut bytes = serialize_catalog(&borrowed(&data));
+        let section = [1, 0, b't', 2, 0, 1, 2];
+        let at = bytes
+            .windows(section.len())
+            .position(|w| w == section)
+            .unwrap();
+        bytes[at + 5..at + 7].copy_from_slice(&[3, 4]);
+
+        let path = test_file_path("golden-inferred-tags");
+        cleanup(&path);
+        let mut pf = PageFile::create(&path).unwrap();
+        let root = append_chain(&mut pf, &bytes).unwrap();
+        let read = read_catalog_from(&mut pf, root).unwrap();
+        cleanup(&path);
+
+        assert_eq!(
+            read.custom_tables[0].types,
+            [ColumnType::InferredInteger, ColumnType::InferredReal]
         );
     }
 
