@@ -39,6 +39,7 @@ mq-db serve --db store.mq-db --host 0.0.0.0 \
 | `--attach <PATH:ALIAS>` | Mount another `.mq-db` store as `alias.<table>` at startup (repeatable; env `MQ_DB_ATTACH`, comma-separated) |
 | `--doc-cache <N>` | Most documents a read-only server keeps in memory (env `MQ_DB_DOC_CACHE`, default `4096`). Documents are read from the store file when a query first needs them, so do not overwrite the file in place while serving. If the store holds more documents than this, every full scan reads from the file again; raise it to trade memory for speed |
 | `--writable` | Allow `CREATE`/`DROP TABLE`, `INSERT`, `UPDATE`, `DELETE` on your own tables and keep the changes across restarts (env `MQ_DB_WRITABLE`). Without it the server is read-only and refuses these with `403`. A writable server holds the store's write lock, so no other process can write the same file |
+| `--auto-vacuum` | Compact the store file after a write once it has doubled in size and is over 8 MiB (env `MQ_DB_AUTO_VACUUM`). Without it the file grows with every change until [`vacuum`](cli.md#vacuum) rewrites it. Skipped when a write-ahead log is enabled. Queries wait while it runs |
 | `--watch <PATH>` | Keep the store in step with the Markdown files at `PATH` (a file or directory, repeatable), written the way it was given to `index`. Needs `--writable` |
 | `--watch-recursive` | Also watch the subdirectories of `--watch` directories |
 | `--watch-debounce-ms <MS>` | Quiet time after the last change before the store is updated (default `300`) |
