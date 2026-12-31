@@ -39,7 +39,7 @@ use crate::MqdbError;
 use crate::indexes::IndexHint;
 use rustc_hash::FxHashMap;
 use sqlparser::ast::{
-    CaseWhen, Distinct, Expr, FunctionArg, FunctionArgExpr, FunctionArgumentClause,
+    CaseWhen, Distinct, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause,
     FunctionArguments, Ident, InTarget, LimitClause, OrderByExpr, OrderByKind, Query, Select,
     SelectItem, SetExpr, SetOperator, SetQuantifier, Statement, TableFactor, TableWithJoins,
     Value as SqlValue, Values, Visit, VisitMut, Visitor, VisitorMut, WindowType, visit_expressions,
@@ -808,43 +808,13 @@ impl<'a> SqlEngine<'a> {
             return self.exec_select_inner(&select, &order_by, limit, offset);
         }
 
-        // FROM's tokenizer is the default; aliases of other tables override it.
-        let tokenizer = self.tokenizer_for_from(&select.from);
-        let table_tokenizers = Arc::new(self.tokenizer_map_for_from(&select.from));
-        let _tokenizer_scope = ContextScope::enter(|c| {
-            c.tokenizer = tokenizer;
-            c.table_tokenizers = table_tokenizers;
-        });
-
-        // Likewise for the `bm25()` corpus, built only if the statement uses it.
-        let (bm25, table_bm25) = if context::with(|c| c.has_bm25) {
-            (
-                Some(self.bm25_corpus_for_from(&select.from)?),
-                self.bm25_corpus_map_for_from(&select.from)?,
-            )
-        } else {
-            (None, FxHashMap::default())
-        };
-        let _bm25_scope = ContextScope::enter(|c| {
-            c.bm25 = bm25;
-            c.table_bm25 = std::rc::Rc::new(table_bm25);
-        });
+        let _tokenizer_scope = self.enter_tokenizer_scope(&select.from);
+        let _bm25_scope = self.enter_bm25_scope(&select.from)?;
 
         // 1. Materialise FROM, with cost-based index pushdown
         let where_expr = select.selection.as_ref();
-        // Only for an un-joined FROM: a JOIN's WHERE may name another table's
-        // same-named column, and pre-filtering by it would drop rows.
         let single_unjoined_from = select.from.len() == 1 && select.from[0].joins.is_empty();
-        // A skip is never rechecked, so the same restriction applies.
-        let zone_filter = where_expr.filter(|_| single_unjoined_from);
-        let hint = if single_unjoined_from {
-            match where_expr {
-                Some(we) => self.choose_best_hint(candidate_hints_for_where(we), zone_filter)?,
-                None => IndexHint::FullScan,
-            }
-        } else {
-            IndexHint::FullScan
-        };
+        let (zone_filter, hint) = self.access_path(where_expr, single_unjoined_from)?;
         let pushdown = self.plan_pushdown(&select.from, where_expr);
         let windowed = window::has_window_or_qualify(select, order_by);
         let correlated = sorts_by_subquery(order_by)
@@ -942,64 +912,12 @@ impl<'a> SqlEngine<'a> {
             && single_unjoined_from
             && matches!(where_expr.map(unwrap_nested), Some(Expr::Function(_)))
             && from_names_unshadowed_blocks(&select.from[0], &self.cte_scopes.borrow());
-        let filter_timer = profile::Timer::start();
-        let rows_before_filter = rows.len();
 
         if !where_fully_indexed && let Some(where_expr) = &select.selection {
-            let schema_sample;
-            let sample = match rows.first() {
-                Some(r) => Some(r),
-                None if !known_columns.is_empty() => {
-                    schema_sample = Row {
-                        columns: known_columns.clone().into(),
-                        values: vec![Value::Null; known_columns.len()],
-                    };
-                    Some(&schema_sample)
-                }
-                None => None,
-            };
-            if expr_has_subquery(where_expr)
-                && (sample.is_none() || self.where_is_correlated(where_expr, sample))
-            {
-                if rows.is_empty() {
-                    // No row will execute the subquery, so an unknown table
-                    // in it would otherwise go unreported.
-                    let mut subqueries = Vec::new();
-                    collect_subqueries(where_expr, &mut subqueries);
-                    let mut ctes = Vec::new();
-
-                    for q in subqueries {
-                        self.check_query_relations(q, &mut ctes)?;
-                    }
-                }
-
-                // May be correlated, so resolve per row.
-                let _memo = self.memoize_subqueries([where_expr]);
-                let mut err = None;
-                rows.retain(|row| {
-                    if err.is_some() || limits::stop() {
-                        return false;
-                    }
-
-                    match self.resolve_subqueries(where_expr, Some(row)) {
-                        Ok(resolved) => eval_once(&fold_constants(&resolved), row).is_truthy(),
-                        Err(e) => {
-                            err = Some(e);
-                            false
-                        }
-                    }
-                });
-                if let Some(e) = err {
-                    return Err(e);
-                }
-            } else {
-                let resolved = fold_constants(&self.resolve_subqueries(where_expr, None)?);
-                retain_matching(&mut rows, &resolved);
-            }
-        }
-
-        if !where_fully_indexed && select.selection.is_some() {
-            filter_timer.finish("filter", rows.len() as u64, || {
+            let timer = profile::Timer::start();
+            let rows_before_filter = rows.len();
+            self.apply_where(where_expr, &mut rows, &known_columns)?;
+            timer.finish("filter", rows.len() as u64, || {
                 format!("{rows_before_filter} in")
             });
         }
@@ -1029,6 +947,112 @@ impl<'a> SqlEngine<'a> {
         }
 
         self.timed_project(select, rows, order_by, limit, offset, &known_columns)
+    }
+
+    fn enter_tokenizer_scope(&self, from: &[TableWithJoins]) -> ContextScope {
+        // FROM's tokenizer is the default; aliases of other tables override it.
+        let tokenizer = self.tokenizer_for_from(from);
+        let table_tokenizers = Arc::new(self.tokenizer_map_for_from(from));
+
+        ContextScope::enter(|c| {
+            c.tokenizer = tokenizer;
+            c.table_tokenizers = table_tokenizers;
+        })
+    }
+
+    fn enter_bm25_scope(&self, from: &[TableWithJoins]) -> Result<ContextScope, MqdbError> {
+        // The `bm25()` corpus is built only if the statement uses it.
+        let (bm25, table_bm25) = if context::with(|c| c.has_bm25) {
+            (
+                Some(self.bm25_corpus_for_from(from)?),
+                self.bm25_corpus_map_for_from(from)?,
+            )
+        } else {
+            (None, FxHashMap::default())
+        };
+
+        Ok(ContextScope::enter(|c| {
+            c.bm25 = bm25;
+            c.table_bm25 = std::rc::Rc::new(table_bm25);
+        }))
+    }
+
+    /// The filter that may skip documents, and the index to read `FROM` with.
+    fn access_path<'e>(
+        &self,
+        where_expr: Option<&'e Expr>,
+        single_unjoined_from: bool,
+    ) -> Result<(Option<&'e Expr>, IndexHint), MqdbError> {
+        // Only for an un-joined FROM: a JOIN's WHERE may name another table's
+        // same-named column, and pre-filtering by it would drop rows.
+        // A skip is never rechecked, so the same restriction applies.
+        let zone_filter = where_expr.filter(|_| single_unjoined_from);
+        let hint = match zone_filter {
+            Some(we) => self.choose_best_hint(candidate_hints_for_where(we), zone_filter)?,
+            None => IndexHint::FullScan,
+        };
+
+        Ok((zone_filter, hint))
+    }
+
+    fn apply_where(
+        &self,
+        where_expr: &Expr,
+        rows: &mut Vec<Row>,
+        known_columns: &[Column],
+    ) -> Result<(), MqdbError> {
+        let schema_sample;
+        let sample = match rows.first() {
+            Some(r) => Some(r),
+            None if !known_columns.is_empty() => {
+                schema_sample = Row {
+                    columns: known_columns.to_vec().into(),
+                    values: vec![Value::Null; known_columns.len()],
+                };
+                Some(&schema_sample)
+            }
+            None => None,
+        };
+        if expr_has_subquery(where_expr)
+            && (sample.is_none() || self.where_is_correlated(where_expr, sample))
+        {
+            if rows.is_empty() {
+                // No row will execute the subquery, so an unknown table
+                // in it would otherwise go unreported.
+                let mut subqueries = Vec::new();
+                collect_subqueries(where_expr, &mut subqueries);
+                let mut ctes = Vec::new();
+
+                for q in subqueries {
+                    self.check_query_relations(q, &mut ctes)?;
+                }
+            }
+
+            // May be correlated, so resolve per row.
+            let _memo = self.memoize_subqueries([where_expr]);
+            let mut err = None;
+            rows.retain(|row| {
+                if err.is_some() || limits::stop() {
+                    return false;
+                }
+
+                match self.resolve_subqueries(where_expr, Some(row)) {
+                    Ok(resolved) => eval_once(&fold_constants(&resolved), row).is_truthy(),
+                    Err(e) => {
+                        err = Some(e);
+                        false
+                    }
+                }
+            });
+            if let Some(e) = err {
+                return Err(e);
+            }
+        } else {
+            let resolved = fold_constants(&self.resolve_subqueries(where_expr, None)?);
+            retain_matching(rows, &resolved);
+        }
+
+        Ok(())
     }
 
     /// [`project_and_aggregate`](Self::project_and_aggregate), profiled as `project`.
@@ -1745,117 +1769,20 @@ impl<'a> SqlEngine<'a> {
                 low: Box::new(self.resolve_subqueries(low, outer_row)?),
                 high: Box::new(self.resolve_subqueries(high, outer_row)?),
             }),
-            Expr::Subquery(q) => {
-                let out = self.exec_subquery(self.correlate_subquery(q, outer_row), outer_row)?;
-
-                if out.columns.len() != 1 {
-                    return Err(MqdbError::SqlExec(format!(
-                        "scalar subquery must return one column, got {}",
-                        out.columns.len()
-                    )));
-                }
-
-                if out.rows.len() > 1 {
-                    return Err(MqdbError::SqlExec(format!(
-                        "scalar subquery returned {} rows, expected at most one",
-                        out.rows.len()
-                    )));
-                }
-
-                Ok(out
-                    .rows
-                    .first()
-                    .and_then(|r| r.first())
-                    .map_or(Expr::Value(SqlValue::Null.with_empty_span()), value_to_expr))
-            }
+            Expr::Subquery(q) => self.scalar_subquery(q, outer_row),
             Expr::In {
                 expr: e,
                 target: InTarget::Subquery(subquery),
                 negated,
                 global,
-            } => {
-                let q = self.correlate_subquery(subquery, outer_row);
-                let out = self.exec_subquery(q, outer_row)?;
-
-                if out.columns.len() != 1 {
-                    return Err(MqdbError::SqlExec(format!(
-                        "IN subquery must return one column, got {}",
-                        out.columns.len()
-                    )));
-                }
-
-                let needle_expr = self.resolve_subqueries(e, outer_row)?;
-                let Some(row) = outer_row else {
-                    // Uncorrelated: expand into a literal list.
-                    let list = out
-                        .rows
-                        .iter()
-                        .filter_map(|r| r.first())
-                        .map(value_to_expr)
-                        .collect();
-                    return Ok(Expr::In {
-                        expr: Box::new(needle_expr),
-                        target: InTarget::List(list),
-                        negated: *negated,
-                        global: *global,
-                    });
-                };
-                let needle_val = eval_once(&needle_expr, row);
-                let result = in_values(
-                    &needle_val,
-                    out.rows.iter().filter_map(|r| r.first().cloned()),
-                    *negated,
-                );
-                Ok(super::analysis::value_to_expr(&result))
-            }
+            } => self.in_subquery(e, subquery, *negated, *global, outer_row),
             Expr::Exists { subquery, negated } => {
-                let mut q = self.correlate_subquery(subquery, outer_row);
-                // One row settles it.
-                if let Some(limited) = with_limit(&q, 1) {
-                    q = limited;
-                }
-
-                let out = self.exec_subquery(q, outer_row)?;
-                let exists = !out.rows.is_empty();
-                let result = if *negated { !exists } else { exists };
-                Ok(Expr::Value(SqlValue::Boolean(result).with_empty_span()))
+                self.exists_subquery(subquery, *negated, outer_row)
             }
             Expr::Nested(inner) => Ok(Expr::Nested(Box::new(
                 self.resolve_subqueries(inner, outer_row)?,
             ))),
-            Expr::Function(f) => {
-                let mut out = f.clone();
-                if let FunctionArguments::List(al) = &mut out.args {
-                    for arg in &mut al.args {
-                        if let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) = arg {
-                            *e = self.resolve_subqueries(e, outer_row)?;
-                        }
-                    }
-                    for clause in &mut al.clauses {
-                        if let FunctionArgumentClause::OrderBy(exprs) = clause {
-                            for o in exprs {
-                                o.expr = self.resolve_subqueries(&o.expr, outer_row)?;
-                            }
-                        }
-                    }
-                }
-                if let Some(WindowType::WindowSpec(spec)) = &mut out.over {
-                    let order = spec.order_by.iter_mut().map(|o| &mut o.expr);
-
-                    for e in spec.partition_by.iter_mut().chain(order) {
-                        *e = self.resolve_subqueries(e, outer_row)?;
-                    }
-                }
-
-                let out = Expr::Function(out);
-                // A subquery left behind would be rewritten again forever.
-                if expr_has_subquery(&out) {
-                    return Err(MqdbError::SqlExec(format!(
-                        "unsupported: subquery inside {out}"
-                    )));
-                }
-                Ok(out)
-            }
+            Expr::Function(f) => self.resolve_call_subqueries(f, outer_row),
             Expr::Cast {
                 kind,
                 expr: e,
@@ -1917,6 +1844,129 @@ impl<'a> SqlEngine<'a> {
             ))),
             other => Ok(other.clone()),
         }
+    }
+
+    fn scalar_subquery(&self, q: &Query, outer_row: Option<&Row>) -> Result<Expr, MqdbError> {
+        let out = self.exec_subquery(self.correlate_subquery(q, outer_row), outer_row)?;
+
+        if out.columns.len() != 1 {
+            return Err(MqdbError::SqlExec(format!(
+                "scalar subquery must return one column, got {}",
+                out.columns.len()
+            )));
+        }
+
+        if out.rows.len() > 1 {
+            return Err(MqdbError::SqlExec(format!(
+                "scalar subquery returned {} rows, expected at most one",
+                out.rows.len()
+            )));
+        }
+
+        Ok(out
+            .rows
+            .first()
+            .and_then(|r| r.first())
+            .map_or(Expr::Value(SqlValue::Null.with_empty_span()), value_to_expr))
+    }
+
+    fn in_subquery(
+        &self,
+        needle: &Expr,
+        subquery: &Query,
+        negated: bool,
+        global: bool,
+        outer_row: Option<&Row>,
+    ) -> Result<Expr, MqdbError> {
+        let q = self.correlate_subquery(subquery, outer_row);
+        let out = self.exec_subquery(q, outer_row)?;
+
+        if out.columns.len() != 1 {
+            return Err(MqdbError::SqlExec(format!(
+                "IN subquery must return one column, got {}",
+                out.columns.len()
+            )));
+        }
+
+        let needle_expr = self.resolve_subqueries(needle, outer_row)?;
+        let Some(row) = outer_row else {
+            // Uncorrelated: expand into a literal list.
+            let list = out
+                .rows
+                .iter()
+                .filter_map(|r| r.first())
+                .map(value_to_expr)
+                .collect();
+            return Ok(Expr::In {
+                expr: Box::new(needle_expr),
+                target: InTarget::List(list),
+                negated,
+                global,
+            });
+        };
+        let needle_val = eval_once(&needle_expr, row);
+        let result = in_values(
+            &needle_val,
+            out.rows.iter().filter_map(|r| r.first().cloned()),
+            negated,
+        );
+        Ok(super::analysis::value_to_expr(&result))
+    }
+
+    fn exists_subquery(
+        &self,
+        subquery: &Query,
+        negated: bool,
+        outer_row: Option<&Row>,
+    ) -> Result<Expr, MqdbError> {
+        let mut q = self.correlate_subquery(subquery, outer_row);
+        // One row settles it.
+        if let Some(limited) = with_limit(&q, 1) {
+            q = limited;
+        }
+
+        let out = self.exec_subquery(q, outer_row)?;
+        let exists = !out.rows.is_empty();
+        let result = if negated { !exists } else { exists };
+        Ok(Expr::Value(SqlValue::Boolean(result).with_empty_span()))
+    }
+
+    fn resolve_call_subqueries(
+        &self,
+        f: &Function,
+        outer_row: Option<&Row>,
+    ) -> Result<Expr, MqdbError> {
+        let mut out = f.clone();
+        if let FunctionArguments::List(al) = &mut out.args {
+            for arg in &mut al.args {
+                if let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) = arg {
+                    *e = self.resolve_subqueries(e, outer_row)?;
+                }
+            }
+            for clause in &mut al.clauses {
+                if let FunctionArgumentClause::OrderBy(exprs) = clause {
+                    for o in exprs {
+                        o.expr = self.resolve_subqueries(&o.expr, outer_row)?;
+                    }
+                }
+            }
+        }
+        if let Some(WindowType::WindowSpec(spec)) = &mut out.over {
+            let order = spec.order_by.iter_mut().map(|o| &mut o.expr);
+
+            for e in spec.partition_by.iter_mut().chain(order) {
+                *e = self.resolve_subqueries(e, outer_row)?;
+            }
+        }
+
+        let out = Expr::Function(out);
+        // A subquery left behind would be rewritten again forever.
+        if expr_has_subquery(&out) {
+            return Err(MqdbError::SqlExec(format!(
+                "unsupported: subquery inside {out}"
+            )));
+        }
+        Ok(out)
     }
 
     /// Runs a subquery already bound to `outer_row`, if any.
