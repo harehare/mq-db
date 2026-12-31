@@ -69,6 +69,7 @@ mod defaults;
 mod desugar;
 mod dml;
 mod engine;
+mod equality;
 mod expand;
 mod explain;
 mod external;
