@@ -206,6 +206,23 @@ impl SqlEngine<'_> {
             }
             false => None,
         };
+
+        // Without WHERE a table's length answers `count(*)` unread.
+        if let Some(plan) = &plan
+            && select.selection.is_none()
+            && shape.joins.is_empty()
+            && let Some(state) = self.catalog().tables.get(&shape.table)
+        {
+            let mut agg = plan.aggregator();
+            let timer = profile::Timer::start();
+            let rows = state.rows.len();
+
+            if agg.count_rows(rows) {
+                timer.finish("scan", rows as u64, || "row count only".to_string());
+                return agg.finish(limit, offset).map(Some);
+            }
+        }
+
         let resolved_order: Vec<OrderByExpr> = match order_by.as_ref().map(|o| &o.kind) {
             Some(OrderByKind::Expressions(exprs)) if shape.best_only => exprs
                 .iter()
