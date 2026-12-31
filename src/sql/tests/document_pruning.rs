@@ -29,6 +29,12 @@ fn store() -> DocumentStore {
 #[case("blocks", "document_id", "= 1 OR document_id = 2")]
 #[case("links", "document_id", "= 3")]
 #[case("documents", "id", "IN (1, 3)")]
+#[case("blocks", "id", "= 3")]
+#[case("blocks", "id", "IN (14, 0, 7, 7)")]
+#[case("blocks", "id", "IN (-1, 15, 4294967299)")]
+#[case("blocks", "id", "= '3'")]
+#[case("blocks", "id", "= 3.0")]
+#[case("blocks", "id", "NOT IN (1, 3)")]
 fn pruning_by_document_id_keeps_every_match(
     #[case] table: &str,
     #[case] column: &str,
@@ -48,6 +54,21 @@ fn pruning_by_document_id_keeps_every_match(
     }
 
     assert_eq!(rows(&plain), rows(&hidden));
+}
+
+#[rstest]
+#[case("id = 3 AND document_id = 1", "(id + 0) = 3 AND (document_id + 0) = 1")]
+#[case("id = 3 AND document_id = 2", "(id + 0) = 3 AND (document_id + 0) = 2")]
+#[case("id = 3 OR id = 9", "(id + 0) = 3 OR (id + 0) = 9")]
+fn pruning_by_both_ids_keeps_every_match(#[case] plain: &str, #[case] hidden: &str) {
+    let store = store();
+    let engine = SqlEngine::new(&store).unwrap();
+    let rows = |condition: &str| {
+        let sql = format!("SELECT * FROM blocks WHERE {condition}");
+        engine.execute(&sql).unwrap().text_rows()
+    };
+
+    assert_eq!(rows(plain), rows(hidden));
 }
 
 #[test]
@@ -120,4 +141,44 @@ fn a_nested_correlated_subquery_uses_its_own_rows() {
     let counts: Vec<_> = rows.iter().map(|r| r[1].as_str()).collect();
 
     assert_eq!(counts, ["0", "1", "2", "3", "4"]);
+}
+
+#[test]
+fn a_block_id_is_found_past_empty_documents() {
+    let mut store = DocumentStore::new();
+
+    for text in ["", "# a", "", "", "# b\n\ntext", ""] {
+        store.add_str(text).unwrap();
+    }
+
+    let engine = SqlEngine::new(&store).unwrap();
+    let content = |id: u32| {
+        let sql = format!("SELECT content FROM blocks WHERE id = {id}");
+        engine.execute(&sql).unwrap().text_rows()
+    };
+
+    assert_eq!(content(0), [["a"]]);
+    assert_eq!(content(1), [["b"]]);
+    assert_eq!(content(2), [["text"]]);
+    assert!(content(3).is_empty());
+}
+
+#[rstest]
+#[case(
+    "SELECT d.id, (SELECT count(*) FROM blocks i WHERE d.id = 1) FROM documents d WHERE d.id = 1",
+    "15"
+)]
+#[case(
+    "SELECT b.id, d.title FROM blocks b JOIN documents d ON d.id = b.document_id WHERE d.id = 4",
+    "12"
+)]
+fn another_tables_id_does_not_place_a_block(#[case] sql: &str, #[case] expected: &str) {
+    let store = store();
+    let engine = SqlEngine::new(&store).unwrap();
+    let rows = engine.execute(sql).unwrap().text_rows();
+
+    assert!(
+        rows.iter().flatten().any(|cell| cell == expected),
+        "{rows:?}"
+    );
 }

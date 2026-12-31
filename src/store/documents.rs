@@ -26,7 +26,12 @@ pub(crate) struct DocumentVersion {
     pub positions: OnceLock<Arc<Positions>>,
 }
 
-pub(crate) type Positions = FxHashMap<DocumentId, BlockSlot>;
+#[derive(Default)]
+pub(crate) struct Positions {
+    by_id: FxHashMap<DocumentId, BlockSlot>,
+    /// In scan order, so sorted by `first_block` too.
+    slots: Vec<BlockSlot>,
+}
 
 /// Where a document is in its version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,18 +64,42 @@ impl DocumentVersion {
 
     /// The slots of the documents `ids` names, in scan order.
     pub fn slots_of(&self, ids: &FxHashSet<i64>) -> Vec<BlockSlot> {
-        let positions = self.positions.get_or_init(|| {
-            let slots = self.slots();
-            Arc::new(slots.map(|s| (self.documents[s.position].id, s)).collect())
-        });
+        let by_id = &self.positions().by_id;
         let mut slots: Vec<BlockSlot> = ids
             .iter()
             .filter_map(|&id| u32::try_from(id).ok())
-            .filter_map(|id| positions.get(&DocumentId::new(id)).copied())
+            .filter_map(|id| by_id.get(&DocumentId::new(id)).copied())
             .collect();
 
         slots.sort_unstable_by_key(|s| s.position);
         slots
+    }
+
+    /// The slots that can hold a block `ids` names, in scan order.
+    pub fn slots_holding(&self, ids: &FxHashSet<i64>) -> Vec<BlockSlot> {
+        let all = &self.positions().slots;
+        let mut slots: Vec<BlockSlot> = ids
+            .iter()
+            .filter_map(|&id| u32::try_from(id).ok())
+            // The last to start at or before `id`: empty documents share a start.
+            .filter_map(|id| all.partition_point(|s| s.first_block <= id).checked_sub(1))
+            .map(|i| all[i])
+            .collect();
+
+        slots.sort_unstable_by_key(|s| s.position);
+        slots.dedup();
+        slots
+    }
+
+    fn positions(&self) -> &Positions {
+        self.positions.get_or_init(|| {
+            let slots: Vec<BlockSlot> = self.slots().collect();
+            let by_id = slots
+                .iter()
+                .map(|s| (self.documents[s.position].id, *s))
+                .collect();
+            Arc::new(Positions { by_id, slots })
+        })
     }
 
     /// Whether document `i` has no blocks in memory and must be read on demand.

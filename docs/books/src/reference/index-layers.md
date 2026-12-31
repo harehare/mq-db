@@ -29,6 +29,7 @@ Built once per document and stored in the `.mq-db` file. Checked before any bloc
 | --- | --- |
 | `lang = 'X'` | `code_languages` doesn't contain `X` |
 | `depth = N` (`N > 0`) | `N` exceeds `max_heading_depth` |
+| `id = N` or `id IN (...)` on `blocks` | The document's blocks don't include that `id` |
 | `block_type = 'heading' AND content = 'X'` | `heading_contents` has no case-insensitive match for `X` |
 
 ## Layer 2: Interval Index (section hierarchy)

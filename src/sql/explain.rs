@@ -60,6 +60,11 @@ fn zone_map_candidate_fields(where_expr: &Expr) -> Vec<&'static str> {
             continue;
         }
 
+        if document_ids(conjunct, "id").is_some() {
+            fields.push("id");
+            continue;
+        }
+
         let Expr::BinaryOp {
             left,
             op: BinaryOperator::Eq,
@@ -381,7 +386,7 @@ impl<'a> SqlEngine<'a> {
                             if fields.is_empty() {
                                 out.push((
                                     format!("{label}:zone-map"),
-                                    "not eligible (no document_id=/lang=/depth=/heading-content= conjunct)"
+                                    "not eligible (no id=/document_id=/lang=/depth=/heading-content= conjunct)"
                                         .to_string(),
                                 ));
                             } else {

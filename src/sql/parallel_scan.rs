@@ -109,7 +109,7 @@ impl<'a> SqlEngine<'a> {
         let timer = profile::Timer::start();
         let docs = self.docs();
         let mut builder = BlockRowBuilder::new(columns.clone());
-        let zone = ZoneFilter::new(zone_filter, "document_id");
+        let zone = ZoneFilter::for_blocks(zone_filter);
         let (mut counts, mut scanned) = (ScanCounts::default(), 0u64);
         let (mut parts, mut pending) = (Vec::new(), 0);
         let batch = threads * BLOCKS_PER_THREAD.min(self.parallel_min_blocks);

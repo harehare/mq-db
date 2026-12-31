@@ -446,7 +446,7 @@ impl<'a> SqlEngine<'a> {
         let docs = self.docs();
         let mut builder = BlockRowBuilder::new(Arc::clone(columns));
         let mut row = builder.scratch();
-        let zone = ZoneFilter::new(zone_filter, "document_id");
+        let zone = ZoneFilter::for_blocks(zone_filter);
 
         for slot in zone.slots(&docs) {
             let i = slot.position;

@@ -121,6 +121,8 @@ pub(super) struct ZoneFilter {
     lang: Option<String>,
     depth: Option<u8>,
     ids: Option<FxHashSet<i64>>,
+    /// Values of `blocks.id`.
+    block_ids: Option<FxHashSet<i64>>,
 }
 
 impl ZoneFilter {
@@ -177,14 +179,39 @@ impl ZoneFilter {
         filter
     }
 
+    /// [`new`](Self::new) for a scan of `blocks`, whose `id` also places a document.
+    pub(super) fn for_blocks(where_expr: Option<&Expr>) -> Self {
+        let mut filter = Self::new(where_expr, "document_id");
+
+        for conjunct in where_expr.map(flatten_and_conjuncts).unwrap_or_default() {
+            if let Some(ids) = document_ids(conjunct, "id") {
+                filter.block_ids = Some(match filter.block_ids.take() {
+                    Some(held) => held.intersection(&ids).copied().collect(),
+                    None => ids,
+                });
+            }
+        }
+
+        filter
+    }
+
     /// The documents of `docs` that the ids leave to be checked, in scan order.
     pub(super) fn slots<'d>(
         &self,
         docs: &'d DocumentVersion,
     ) -> Box<dyn Iterator<Item = BlockSlot> + 'd> {
-        match &self.ids {
-            Some(ids) => Box::new(docs.slots_of(ids).into_iter()),
-            None => Box::new(docs.slots()),
+        match (&self.ids, &self.block_ids) {
+            (ids, Some(block_ids)) => {
+                let mut slots = docs.slots_holding(block_ids);
+                slots.retain(|s| {
+                    ids.as_ref().is_none_or(|ids| {
+                        ids.contains(&i64::from(docs.documents[s.position].id.get()))
+                    })
+                });
+                Box::new(slots.into_iter())
+            }
+            (Some(ids), None) => Box::new(docs.slots_of(ids).into_iter()),
+            (None, None) => Box::new(docs.slots()),
         }
     }
 
@@ -481,10 +508,11 @@ impl<'a> SqlEngine<'a> {
     ) -> Result<Vec<u64>, MqdbError> {
         let mut totals = vec![0; hints.len()];
         let docs = self.docs();
-        let zone = ZoneFilter::new(zone_filter, "document_id");
+        let zone = ZoneFilter::for_blocks(zone_filter);
         // Documents outside, hints inside: a lazy store reads each one once.
-        for (i, doc) in docs.documents.iter().enumerate() {
-            if zone.skips(doc) {
+        for slot in zone.slots(&docs) {
+            let i = slot.position;
+            if zone.skips(&docs.documents[i]) {
                 continue;
             }
             limits::check()?;
