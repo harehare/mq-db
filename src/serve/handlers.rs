@@ -172,7 +172,7 @@ fn require_for_statement(access: &Access, parsed: &ParsedStatement) -> Result<()
 fn failure_status(e: &MqdbError) -> StatusCode {
     match e {
         MqdbError::CommitUncertain(_) | MqdbError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
-        MqdbError::ReopenRequired => StatusCode::SERVICE_UNAVAILABLE,
+        MqdbError::ReopenRequired | MqdbError::Busy => StatusCode::SERVICE_UNAVAILABLE,
         MqdbError::UnexpectedRows { .. } => StatusCode::CONFLICT,
         _ => StatusCode::BAD_REQUEST,
     }

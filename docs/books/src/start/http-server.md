@@ -184,6 +184,8 @@ A statement that matches no rows is not a failure, so the ones after it still ru
 ]}
 ```
 
+A statement that finds another session's transaction open is answered `503`, and can be sent again later.
+
 Each array entry must be a single statement. If the commit fails after it may have reached the disk, the answer is `500` with "commit outcome unknown". The server then reopens the store before running any later statement, which settles whether it applied, so read the data back before retrying. Reopening also rewrites and syncs the commit it finds, so what you read back survives a power loss. If reopening fails, SQL is refused with `503`, readiness fails, and the server keeps retrying. A request holds 1 to 100 statements, and other changes wait while it runs; queries do not, and see its changes only once all are published. `ATTACH`, `DETACH`, `COPY`, `PRAGMA`, file functions and `PUT /documents` cannot be part of a transaction.
 
 If every statement only reads, they all see the same version of the documents and tables. Such a request also works without `--writable`, and neither waits for changes nor holds them up.
