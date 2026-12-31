@@ -301,7 +301,7 @@ fn dependents(catalog: &Catalog, table: &str) -> Vec<String> {
 impl SqlEngine<'_> {
     fn try_view(&self, catalog: &Arc<Catalog>, name: &str, sql: &str) -> Result<(), MqdbError> {
         let pinned = self.pinned.replace(Some(Arc::clone(catalog)));
-        let result = self.exec_view_query(name, sql);
+        let result = self.exec_view_query(name, sql, None);
         *self.pinned.borrow_mut() = pinned;
         result.map(|_| ())
     }

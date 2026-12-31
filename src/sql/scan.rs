@@ -518,7 +518,7 @@ impl<'a> SqlEngine<'a> {
 
         if let Some(sql_text) = self.catalog().views.get(table_name).cloned() {
             let prefix = alias.unwrap_or(table_name).to_string();
-            return self.resolve_view(table_name, &sql_text, &prefix);
+            return self.resolve_view(table_name, &sql_text, &prefix, zone_filter);
         }
 
         Err(MqdbError::SqlExec(format!("unknown table: {table_name}")))
@@ -658,6 +658,7 @@ impl<'a> SqlEngine<'a> {
         &self,
         name: &str,
         sql_text: &str,
+        filter: Option<(&str, &Expr)>,
     ) -> Result<QueryOutput, MqdbError> {
         if self.view_stack.borrow().iter().any(|n| n == name) {
             let mut cycle = self.view_stack.borrow().clone();
@@ -689,7 +690,9 @@ impl<'a> SqlEngine<'a> {
                 c.needs = c.needs.merge(facts.needs);
                 c.has_bm25 |= facts.uses_bm25;
             });
-            self.exec_query(query)
+            let narrowed =
+                filter.and_then(|(prefix, filter)| self.narrowed_view(query, prefix, filter));
+            self.exec_query(narrowed.as_ref().unwrap_or(query))
         })();
         self.view_stack.borrow_mut().pop();
         result
@@ -700,8 +703,14 @@ impl<'a> SqlEngine<'a> {
         name: &str,
         sql_text: &str,
         prefix: &str,
+        filter: Option<&Expr>,
     ) -> Result<Vec<Row>, MqdbError> {
-        Ok(into_rows(self.exec_view_query(name, sql_text)?, prefix))
+        let filter = filter.map(|f| (prefix, f));
+
+        Ok(into_rows(
+            self.exec_view_query(name, sql_text, filter)?,
+            prefix,
+        ))
     }
 }
 

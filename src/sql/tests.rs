@@ -54,6 +54,7 @@ mod update_from;
 mod upsert;
 mod user_function;
 mod value_fixes;
+mod view_filter;
 mod window;
 mod write_back;
 
