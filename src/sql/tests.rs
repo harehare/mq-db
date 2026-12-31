@@ -21,6 +21,7 @@ mod hybrid;
 mod interval;
 mod join;
 mod join_kinds;
+mod join_limit;
 mod key_lookup;
 mod links;
 mod more_functions;

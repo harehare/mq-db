@@ -4,9 +4,11 @@ use super::aggregate::{
     AggPlan, Aggregator, Projector, group_by_of, group_keys, has_aggregate, projection_columns,
     resolve_order_expr_alias,
 };
+use super::analysis::value_to_expr;
 use super::analysis::{
     expr_has_subquery, ident_value, validate_expr_columns, validate_projection_columns,
 };
+use super::column::ColumnRef;
 use super::column::Columns;
 use super::compiled::CompiledExpr;
 use super::engine::SqlEngine;
@@ -17,7 +19,7 @@ use super::limits;
 use super::output::QueryOutput;
 use super::plan::{equi_join_keys, flatten_and_conjuncts};
 use super::profile;
-use super::pushdown::Pushdown;
+use super::pushdown::{Pushdown, plain_table};
 use super::query::project_ranked;
 use super::result_ops::{TopK, limit_offset_counts};
 use super::rewrite::fold_constants;
@@ -27,11 +29,23 @@ use super::volatile::sorts_by_volatile_output;
 use crate::MqdbError;
 use crate::indexes::IndexHint;
 use sqlparser::ast::{
-    BinaryOperator, Expr, JoinConstraint, JoinOperator, OrderBy, OrderByExpr, OrderByKind, Select,
-    TableFactor, TableWithJoins,
+    BinaryOperator, Expr, Ident, JoinConstraint, JoinOperator, OrderBy, OrderByExpr, OrderByKind,
+    Select, TableFactor, TableWithJoins,
 };
 use std::ops::ControlFlow;
 use std::sync::Arc;
+
+/// The columns [`prune_to_referenced`] leaves of `columns`.
+fn pruned(columns: Columns) -> Columns {
+    let mut sample = [Row {
+        values: vec![Value::Null; columns.len()],
+        columns,
+    }];
+    prune_to_referenced(&mut sample);
+    let [row] = sample;
+
+    row.columns
+}
 
 struct StreamedJoin<'q> {
     relation: &'q TableFactor,
@@ -49,8 +63,52 @@ struct Shape<'q> {
     best_only: bool,
 }
 
+/// Reads the right side of a join with `blocks` a document at a time, so that a
+/// `LIMIT` leaves the other documents unread.
+struct BlockLookup {
+    alias: String,
+    /// Where the left row holds the document id.
+    at: usize,
+    loaded: rustc_hash::FxHashSet<i64>,
+}
+
+impl BlockLookup {
+    /// The blocks of the document `row` joins to, unless already given.
+    fn fetch(&mut self, engine: &SqlEngine, row: &Row) -> Result<Vec<Row>, MqdbError> {
+        let Some(&Value::Int(id)) = row.values.get(self.at) else {
+            return Ok(Vec::new());
+        };
+
+        if !self.loaded.insert(id) {
+            return Ok(Vec::new());
+        }
+
+        let one_document = Expr::BinaryOp {
+            left: Box::new(Expr::Identifier(Ident::new("document_id"))),
+            op: BinaryOperator::Eq,
+            right: Box::new(value_to_expr(&Value::Int(id))),
+        };
+        let mut rows = Vec::new();
+        engine.scan_table_counted(
+            "blocks",
+            Some(&self.alias),
+            &IndexHint::FullScan,
+            Some(&one_document),
+            false,
+            &mut |row| {
+                rows.push(row.clone());
+                ControlFlow::Continue(())
+            },
+        )?;
+        prune_to_referenced(&mut rows);
+
+        Ok(rows)
+    }
+}
+
 struct Stage<'e> {
     probe: HashProbe<'e>,
+    lookup: Option<BlockLookup>,
     /// Rows it has made.
     produced: usize,
 }
@@ -58,14 +116,31 @@ struct Stage<'e> {
 /// Feeds `row` through each join in turn, ending at `emit`. If `limited`, stops
 /// once a join has made more rows than allowed, which its `produced` then tells.
 fn probe_chain(
+    engine: &SqlEngine,
     stages: &mut [Stage],
     row: &Row,
     limited: bool,
+    failed: &mut Option<MqdbError>,
     emit: &mut dyn FnMut(&Row) -> ControlFlow<()>,
 ) -> ControlFlow<()> {
-    let Some((Stage { probe, produced }, rest)) = stages.split_first_mut() else {
+    let Some((stage, rest)) = stages.split_first_mut() else {
         return emit(row);
     };
+    let Stage {
+        probe,
+        lookup,
+        produced,
+    } = stage;
+
+    if let Some(lookup) = lookup {
+        match lookup.fetch(engine, row) {
+            Ok(rows) => probe.extend(rows),
+            Err(e) => {
+                *failed = Some(e);
+                return ControlFlow::Break(());
+            }
+        }
+    }
 
     probe.probe(row, &mut |joined| {
         *produced += 1;
@@ -74,7 +149,7 @@ fn probe_chain(
             return ControlFlow::Break(());
         }
 
-        probe_chain(rest, joined, limited, emit)
+        probe_chain(engine, rest, joined, limited, failed, emit)
     })
 }
 
@@ -176,7 +251,10 @@ impl SqlEngine<'_> {
             Some(t) => t.filter.as_ref(),
             None => select.selection.as_ref().filter(|_| shape.joins.is_empty()),
         };
-        let Some((mut stages, columns)) = self.join_stages(&shape.joins, base_columns, pushdown)?
+        let reads_all = shape.grouped || shape.best_only || range.keep.is_none();
+        let lookup_base = (!reads_all).then_some(shape.table.as_str());
+        let Some((mut stages, columns)) =
+            self.join_stages(&shape.joins, base_columns, pushdown, lookup_base)?
         else {
             return Ok(None);
         };
@@ -279,7 +357,7 @@ impl SqlEngine<'_> {
                     ControlFlow::Break(())
                 })
         };
-        let reads_all = shape.grouped || shape.best_only || range.keep.is_none();
+        let mut lookup_failed = None;
         // Joined rows count against the limit, held or not. A `LIMIT` alone holds
         // only what it returns.
         let mut drive = |row: &Row| {
@@ -287,7 +365,14 @@ impl SqlEngine<'_> {
                 return ControlFlow::Break(());
             }
 
-            probe_chain(&mut stages, row, reads_all, &mut emit)
+            probe_chain(
+                self,
+                &mut stages,
+                row,
+                reads_all,
+                &mut lookup_failed,
+                &mut emit,
+            )
         };
         // Reading every row anyway, so read only those the pushed filter keeps.
         match base.and_then(|t| Some((t, t.filter.as_ref()?))) {
@@ -307,7 +392,7 @@ impl SqlEngine<'_> {
                 )?;
             }
         }
-        if let Some(e) = invalid {
+        if let Some(e) = invalid.or(lookup_failed) {
             return Err(e);
         }
 
@@ -478,6 +563,7 @@ impl SqlEngine<'_> {
         joins: &'e [StreamedJoin],
         mut columns: Columns,
         pushdown: Option<&Pushdown>,
+        lookup_base: Option<&str>,
     ) -> Result<Option<(Vec<Stage<'e>>, Columns)>, MqdbError> {
         let mut stages = Vec::with_capacity(joins.len());
 
@@ -495,8 +581,16 @@ impl SqlEngine<'_> {
                 return Ok(None);
             }
             let pushed = pushdown.and_then(|p| p.tables.get(i + 1));
-            let mut right = match pushed.and_then(|t| Some((t, t.filter.as_ref()?))) {
+            let filtered = pushed.and_then(|t| Some((t, t.filter.as_ref()?)));
+            let lookup = match lookup_base {
+                Some(base) if joins.len() == 1 && filtered.is_none() => {
+                    self.block_lookup(base, relation, on, &columns)
+                }
+                _ => None,
+            };
+            let mut right = match filtered {
                 Some((table, filter)) => self.pushed_rows(table, filter)?,
+                None if lookup.is_some() => Vec::new(),
                 None => self.materialise_from_with_hint(
                     &[TableWithJoins {
                         relation: (*relation).clone(),
@@ -512,11 +606,18 @@ impl SqlEngine<'_> {
                 .first()
                 .map(|r| Arc::clone(&r.columns))
                 .or_else(|| pushed.map(|t| t.columns.clone()))
+                .or_else(|| {
+                    let lookup = lookup.as_ref()?;
+                    self.static_columns("blocks", &lookup.alias)
+                })
             else {
                 return Ok(None);
             };
             prune_to_referenced(&mut right);
-            let right_cols = right.first().map_or(right_cols, |r| Arc::clone(&r.columns));
+            let right_cols = match &lookup {
+                Some(_) => pruned(right_cols),
+                None => right.first().map_or(right_cols, |r| Arc::clone(&r.columns)),
+            };
             let keys = equi_join_keys(on, &columns, &right_cols);
 
             if keys.is_empty() {
@@ -526,10 +627,52 @@ impl SqlEngine<'_> {
             let probe = HashProbe::new(&columns, right, &right_cols, &keys, on, *outer);
             columns = Arc::clone(probe.columns());
             validate_expr_columns(on, &columns)?;
-            stages.push(Stage { probe, produced: 0 });
+            stages.push(Stage {
+                probe,
+                lookup,
+                produced: 0,
+            });
         }
 
         Ok(Some((stages, columns)))
+    }
+
+    /// `Some` if `on` joins `blocks` to the document id of the `base` table.
+    fn block_lookup(
+        &self,
+        base: &str,
+        relation: &TableFactor,
+        on: &Expr,
+        left: &Columns,
+    ) -> Option<BlockLookup> {
+        let (table, alias) = plain_table(relation)?;
+        let id = match base {
+            "documents" => "id",
+            "blocks" | "links" => "document_id",
+            _ => return None,
+        };
+
+        if table != "blocks" {
+            return None;
+        }
+
+        let right = self.static_columns(&table, &alias)?;
+        let at = equi_join_keys(on, left, &right)
+            .into_iter()
+            .find_map(|(l, r)| {
+                let at = ColumnRef::of(l)?.find(left)?;
+                let joins_document = ColumnRef::of(r)?
+                    .find(&right)
+                    .is_some_and(|i| right[i].is_named("document_id"));
+
+                (joins_document && left[at].is_named(id)).then_some(at)
+            })?;
+
+        Some(BlockLookup {
+            alias,
+            at,
+            loaded: Default::default(),
+        })
     }
 
     fn names_cte(&self, name: &str) -> bool {

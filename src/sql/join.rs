@@ -113,6 +113,7 @@ pub(super) fn cross_join(left: Vec<Row>, right: Vec<Row>) -> Result<Vec<Row>, Mq
 /// still checked per pair, so buckets may share a hash; `outer` emits unmatched left rows NULL-extended.
 pub(super) struct HashProbe<'e> {
     left_keys: Vec<CompiledExpr<'e>>,
+    right_keys: Vec<CompiledExpr<'e>>,
     predicate: CompiledExpr<'e>,
     predicate_columns: Vec<usize>,
     right: Vec<Row>,
@@ -145,6 +146,7 @@ impl<'e> HashProbe<'e> {
 
         let columns = combined_columns(left_cols, right_cols);
         Self {
+            right_keys,
             left_keys: keys.iter().map(|(l, _)| compile(l, left_cols)).collect(),
             predicate: CompiledExpr::new(full_predicate, &columns),
             predicate_columns: columns_read(full_predicate, &columns)
@@ -160,6 +162,18 @@ impl<'e> HashProbe<'e> {
                 values: Vec::new(),
             },
             outer,
+        }
+    }
+
+    /// Adds right rows of the schema given to [`Self::new`].
+    pub(super) fn extend(&mut self, rows: Vec<Row>) {
+        for row in rows {
+            if let Some(key) = hash_keys(&self.right_keys, &row) {
+                self.buckets.entry(key).or_default().push(self.right.len());
+            }
+
+            self.matched_right.push(false);
+            self.right.push(row);
         }
     }
 
