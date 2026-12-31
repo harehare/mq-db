@@ -152,7 +152,7 @@ impl ColumnType {
         match self {
             Self::Integer => Some(Self::InferredInteger),
             Self::Real => Some(Self::InferredReal),
-            _ => None,
+            Self::Text | Self::InferredInteger | Self::InferredReal => None,
         }
     }
 }

@@ -557,7 +557,10 @@ pub(super) fn typed_cell(value: &Value, ty: ColumnType) -> Cell {
         {
             text
         }
-        _ => normalize_number(&text).map_or(text, Arc::from),
+        ColumnType::Integer
+        | ColumnType::Real
+        | ColumnType::InferredInteger
+        | ColumnType::InferredReal => normalize_number(&text).map_or(text, Arc::from),
     })
 }
 

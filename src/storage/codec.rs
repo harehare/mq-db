@@ -46,7 +46,11 @@ fn check_property_value_at(value: &PropertyValue, depth: usize) -> Result<(), Mq
                 .iter()
                 .try_for_each(|v| check_property_value_at(v, depth + 1))
         }
-        _ => Ok(()),
+        PropertyValue::String(_)
+        | PropertyValue::Int(_)
+        | PropertyValue::Float(_)
+        | PropertyValue::Bool(_)
+        | PropertyValue::Null => Ok(()),
     }
 }
 

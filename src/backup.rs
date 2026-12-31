@@ -545,7 +545,7 @@ fn unreachable_logs(listing: &Listing, target: Target) -> Vec<String> {
                 l.timeline,
                 at(t),
             ),
-            _ => format!(
+            Target::Latest | Target::Generation(_) => format!(
                 "log {} holds {} commit(s) (generations {} to {}, up to {}) that no base backup \
                  continues, so they are not in the restored store; a vacuum or migration starts \
                  a new log, and a base backup taken afterwards would cover it",
@@ -610,7 +610,7 @@ fn plan(dir: &Path, target: Target) -> Result<Plan, MqdbError> {
         // target; otherwise latest time wins, then newer base.
         let score = |p: &Plan| match target {
             Target::Generation(_) => (p.generation.get(), p.base.taken_unix_millis),
-            _ => (p.reached_millis, p.base.taken_unix_millis),
+            Target::Latest | Target::Time(_) => (p.reached_millis, p.base.taken_unix_millis),
         };
         if best.as_ref().is_none_or(|b| score(&p) >= score(b)) {
             best = Some(p);
@@ -619,7 +619,9 @@ fn plan(dir: &Path, target: Target) -> Result<Plan, MqdbError> {
 
     best.ok_or_else(|| match target {
         Target::Latest => err("the backup directory has no base backup"),
-        _ => err("no base backup was taken before that point; the oldest one is newer"),
+        Target::Time(_) | Target::Generation(_) => {
+            err("no base backup was taken before that point; the oldest one is newer")
+        }
     })
 }
 
