@@ -1,7 +1,7 @@
 //! The HTTP handlers of `mq-db serve`.
 
 use mq_db::metrics::AuthFailure;
-use mq_db::{QueryLimits, sql::TransactionError};
+use mq_db::sql::TransactionError;
 use std::{
     convert::Infallible,
     path::PathBuf,
@@ -28,6 +28,7 @@ use mq_db::{
 };
 use serde::{Deserialize, Serialize};
 
+use super::deadline::Deadline;
 use super::group::ChangeQueue;
 use super::keys::{Access, Scope};
 use super::preconditions::{Preconditions, Version};
@@ -91,20 +92,15 @@ pub(crate) async fn retry_recovery(store: SharedStore, recovering: Arc<AtomicBoo
     }
 }
 
-/// `None` if `deadline` passes before `future` finishes.
-pub(crate) async fn before<F: Future>(deadline: Option<Instant>, future: F) -> Option<F::Output> {
-    match deadline {
-        Some(d) => tokio::time::timeout_at(d.into(), future).await.ok(),
-        None => Some(future.await),
-    }
-}
-
 /// The response to a task that panicked. The message stays in the server log.
-fn panicked(_: tokio::task::JoinError) -> (StatusCode, Json<serde_json::Value>) {
+fn panicked(_: tokio::task::JoinError) -> Refusal {
     err(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
 }
 
-pub(crate) type ApiResult = Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)>;
+/// The response to a request that is not carried out.
+pub(crate) type Refusal = (StatusCode, Json<serde_json::Value>);
+
+pub(crate) type ApiResult = Result<Json<serde_json::Value>, Refusal>;
 
 const NDJSON: &str = "application/x-ndjson";
 const NDJSON_ROWS_PER_CHUNK: usize = 256;
@@ -155,10 +151,7 @@ pub(crate) enum TransactionStatement {
     Bound(BoundStatement),
 }
 
-fn require_for_statement(
-    access: &Access,
-    parsed: &ParsedStatement,
-) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+fn require_for_statement(access: &Access, parsed: &ParsedStatement) -> Result<(), Refusal> {
     require(
         access,
         match parsed.class() {
@@ -189,7 +182,7 @@ fn statement_err(
     status: StatusCode,
     statement: Option<usize>,
     e: impl std::fmt::Display,
-) -> (StatusCode, Json<serde_json::Value>) {
+) -> Refusal {
     let (status, Json(mut body)) = err(status, e);
 
     if let Some(i) = statement {
@@ -246,12 +239,8 @@ pub(crate) async fn serve_transaction(
         require_writable(&state)?;
     }
 
-    let deadline = timeout.map(|d| Instant::now() + d);
-    let timed_out = || err(StatusCode::REQUEST_TIMEOUT, "Request timed out");
-    let limits = QueryLimits {
-        deadline,
-        max_intermediate_rows: state.max_intermediate_rows,
-    };
+    let deadline = Deadline::after(timeout);
+    let limits = deadline.limits(state.max_intermediate_rows);
     let cancel = CancelOnDrop::default();
     let flag = Arc::clone(&cancel.0);
     let metrics = Arc::clone(&state.metrics);
@@ -278,16 +267,9 @@ pub(crate) async fn serve_transaction(
     }
 
     // Before the slot, so changes waiting for each other leave slots to reads.
-    let turn = before(deadline, state.store.turn())
-        .await
-        .ok_or_else(timed_out)?;
-    let permit = before(deadline, state.sql_slots.acquire_owned())
-        .await
-        .ok_or_else(timed_out)?
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let guard = before(deadline, state.store.for_tables(turn))
-        .await
-        .ok_or_else(timed_out)?;
+    let turn = deadline.wait(state.store.turn()).await?;
+    let permit = deadline.slot(&state.sql_slots).await?;
+    let guard = deadline.wait(state.store.for_tables(turn)).await?;
     let out = state
         .store
         .change_tables(guard, state.recovering, move |store| run(store, permit))
@@ -301,35 +283,24 @@ pub(crate) async fn serve_transaction(
 /// Runs it again if it fails with an error `lost` says a reopen will settle.
 async fn read_shared<T: Send + 'static, E: Send + 'static>(
     state: &ServeState,
-    deadline: Option<Instant>,
+    deadline: Deadline,
     run: impl Fn(&DocumentStore, OwnedSemaphorePermit) -> Result<T, E> + Send + Sync + 'static,
     lost: impl Fn(&E) -> bool,
 ) -> Result<Result<T, E>, Refusal> {
-    let timed_out = || err(StatusCode::REQUEST_TIMEOUT, "Request timed out");
     let run = Arc::new(run);
     let read = || async {
-        let permit = before(deadline, Arc::clone(&state.sql_slots).acquire_owned())
-            .await
-            .ok_or_else(timed_out)?
-            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        let guard = before(deadline, state.store.read())
-            .await
-            .ok_or_else(timed_out)?;
+        let permit = deadline.slot(&state.sql_slots).await?;
+        let guard = deadline.wait(state.store.read()).await?;
         let run = Arc::clone(&run);
         let task = tokio::task::spawn_blocking(move || run(&guard, permit));
 
-        before(deadline, task)
-            .await
-            .ok_or_else(timed_out)?
-            .map_err(panicked)
+        deadline.wait(task).await?.map_err(panicked)
     };
     let out = read().await?;
 
     // A commit has just failed: read again once the store is reopened.
     if out.as_ref().is_err_and(lost) {
-        before(deadline, state.store.turn())
-            .await
-            .ok_or_else(timed_out)?;
+        deadline.wait(state.store.turn()).await?;
         return read().await;
     }
 
@@ -387,7 +358,7 @@ pub(crate) async fn serve_sql(
     Extension(RequestTimeout(timeout)): Extension<RequestTimeout>,
     headers: HeaderMap,
     Json(req): Json<SqlRequest>,
-) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
+) -> Result<Response, Refusal> {
     let parsed = ParsedStatement::parse(&req.query)
         .and_then(|p| p.bind(&req.params))
         .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
@@ -412,36 +383,23 @@ pub(crate) async fn serve_sql(
         return Err(err(StatusCode::FORBIDDEN, FILES_REFUSED));
     }
 
-    let deadline = timeout.map(|d| Instant::now() + d);
-    let timed_out = || err(StatusCode::REQUEST_TIMEOUT, "Request timed out");
-    let limits = QueryLimits {
-        deadline,
-        max_intermediate_rows: state.max_intermediate_rows,
-    };
+    let deadline = Deadline::after(timeout);
+    let limits = deadline.limits(state.max_intermediate_rows);
     // Dropped with this future: on client disconnect, or at a read's deadline.
     let cancel = CancelOnDrop::default();
     let flag = Arc::clone(&cancel.0);
     let metrics = Arc::clone(&state.metrics);
-    let slot = || async {
-        before(deadline, Arc::clone(&state.sql_slots).acquire_owned())
-            .await
-            .ok_or_else(timed_out)?
-            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))
-    };
-
     if parsed.is_integrity_check() {
         require(&access, Scope::Metrics)?;
         static SLOT: Semaphore = Semaphore::const_new(1);
 
-        let permit = before(deadline, SLOT.acquire())
-            .await
-            .ok_or_else(timed_out)?;
+        let permit = deadline.wait(SLOT.acquire()).await?;
 
         let check_permit = permit.map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        let permit = slot().await?;
-        let db = before(deadline, state.store.read())
-            .await
-            .ok_or_else(timed_out)?
+        let permit = deadline.slot(&state.sql_slots).await?;
+        let db = deadline
+            .wait(state.store.read())
+            .await?
             .backing_path()
             .map(std::path::Path::to_path_buf)
             .ok_or_else(|| err(StatusCode::BAD_REQUEST, "the server has no store file"))?;
@@ -453,7 +411,7 @@ pub(crate) async fn serve_sql(
             metrics.observe_query(parsed.type_label(), started.elapsed());
             out
         });
-        let joined = before(deadline, task).await.ok_or_else(timed_out)?;
+        let joined = deadline.wait(task).await?;
 
         return respond(joined.map_err(panicked)?, &headers).await;
     }
@@ -491,17 +449,17 @@ pub(crate) async fn serve_sql(
     // Before the slot, so changes waiting for each other leave slots to reads.
     // Nothing has started while waiting, so a change may give up here too.
     let store = state.store;
-    let turn = before(deadline, store.turn()).await.ok_or_else(timed_out)?;
-    let permit = slot().await?;
-    let guard = before(deadline, async {
-        if can_share {
-            store.for_tables(turn).await
-        } else {
-            ChangeGuard::Exclusive(store.exclusive_in(turn).await)
-        }
-    })
-    .await
-    .ok_or_else(timed_out)?;
+    let turn = deadline.wait(store.turn()).await?;
+    let permit = deadline.slot(&state.sql_slots).await?;
+    let guard = deadline
+        .wait(async {
+            if can_share {
+                store.for_tables(turn).await
+            } else {
+                ChangeGuard::Exclusive(store.exclusive_in(turn).await)
+            }
+        })
+        .await?;
     // Awaited past the deadline, as only the engine knows whether it committed.
     let out = store
         .change_tables(guard, state.recovering, move |s| run(s, permit))
@@ -515,17 +473,16 @@ pub(crate) async fn serve_sql(
 /// before that as part of such a group.
 async fn change_in_group(
     state: ServeState,
-    deadline: Option<Instant>,
+    deadline: Deadline,
     change: GroupedChange,
 ) -> Result<Result<QueryOutput, MqdbError>, Refusal> {
-    let timed_out = || err(StatusCode::REQUEST_TIMEOUT, "Request timed out");
     let lost = |_| err(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
     let store = state.store;
     let mut ticket = state.changes.join(change);
     let turn = tokio::select! {
         biased;
         outcome = &mut ticket.outcome => return outcome.map_err(lost),
-        turn = before(deadline, store.turn()) => turn,
+        turn = deadline.wait(store.turn()) => turn,
     };
     // Awaited past the deadline once it runs, as only the engine knows whether it
     // committed.
@@ -533,14 +490,9 @@ async fn change_in_group(
         drop(turn);
         return (&mut ticket.outcome).await.map_err(lost);
     };
-    let turn = turn.ok_or_else(timed_out)?;
-    let permit = before(deadline, state.sql_slots.acquire_owned())
-        .await
-        .ok_or_else(timed_out)?
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let guard = before(deadline, store.for_tables(turn))
-        .await
-        .ok_or_else(timed_out)?;
+    let turn = turn?;
+    let permit = deadline.slot(&state.sql_slots).await?;
+    let guard = deadline.wait(store.for_tables(turn)).await?;
 
     state
         .changes
@@ -551,7 +503,7 @@ async fn change_in_group(
 async fn respond(
     out: Result<mq_db::QueryOutput, mq_db::MqdbError>,
     headers: &HeaderMap,
-) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
+) -> Result<Response, Refusal> {
     let out = out.map_err(|e| {
         if e.is_timeout() {
             err(StatusCode::REQUEST_TIMEOUT, "Request timed out")
@@ -601,9 +553,7 @@ pub(crate) async fn serve_live() -> Json<serde_json::Value> {
 
 /// Readiness: the store is loaded and usable, and we are not shutting down. No
 /// authentication.
-pub(crate) async fn serve_ready(
-    State(h): State<HealthState>,
-) -> (StatusCode, Json<serde_json::Value>) {
+pub(crate) async fn serve_ready(State(h): State<HealthState>) -> Refusal {
     let (code, status) = if h.draining.load(Ordering::SeqCst) {
         (StatusCode::SERVICE_UNAVAILABLE, "draining")
     } else if !h.ready.load(Ordering::SeqCst) {
@@ -705,7 +655,7 @@ pub(crate) async fn serve_metrics(
 pub(crate) async fn serve_version(
     State(h): State<HealthState>,
     Extension(access): Extension<Access>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+) -> Result<Json<serde_json::Value>, Refusal> {
     require(&access, Scope::Metrics)?;
 
     let store_bytes = std::fs::metadata(&h.db).map(|m| m.len()).unwrap_or(0);
@@ -751,9 +701,7 @@ pub(crate) fn valid_document_path(path: &str) -> Result<PathBuf, String> {
     Ok(PathBuf::from(path))
 }
 
-pub(crate) fn require_writable(
-    state: &ServeState,
-) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+pub(crate) fn require_writable(state: &ServeState) -> Result<(), Refusal> {
     if state.writable {
         Ok(())
     } else {
@@ -765,10 +713,7 @@ pub(crate) fn require_writable(
 }
 
 /// Refuses a request whose key does not grant `scope`.
-pub(crate) fn require(
-    access: &Access,
-    scope: Scope,
-) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+pub(crate) fn require(access: &Access, scope: Scope) -> Result<(), Refusal> {
     if access.has(scope) {
         Ok(())
     } else {
@@ -786,22 +731,17 @@ async fn change_within<T: Send + 'static>(
     state: ServeState,
     RequestTimeout(timeout): RequestTimeout,
     change: impl FnOnce(&mut DocumentStore) -> Result<T, MqdbError> + Send + 'static,
-) -> Result<Result<T, MqdbError>, (StatusCode, Json<serde_json::Value>)> {
-    let deadline = timeout.map(|d| Instant::now() + d);
+) -> Result<Result<T, MqdbError>, Refusal> {
     let store = state.store;
-    let guard = before(deadline, async {
-        store.for_documents(store.turn().await).await
-    })
-    .await
-    .ok_or_else(|| err(StatusCode::REQUEST_TIMEOUT, "Request timed out"))?;
+    let guard = Deadline::after(timeout)
+        .wait(async { store.for_documents(store.turn().await).await })
+        .await?;
 
     store
         .change(guard, state.recovering, change)
         .await
         .map_err(panicked)
 }
-
-type Refusal = (StatusCode, Json<serde_json::Value>);
 
 fn precondition_failed() -> Refusal {
     err(
@@ -981,10 +921,7 @@ pub(crate) async fn serve_create_branch(
 }
 
 /// An existing branch of the served store, by name.
-fn served_branch(
-    state: &ServeState,
-    name: &str,
-) -> Result<PathBuf, (StatusCode, Json<serde_json::Value>)> {
+fn served_branch(state: &ServeState, name: &str) -> Result<PathBuf, Refusal> {
     let file = branch_file(&state.db, name).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     let base = mq_db::internal::Storage::branch_base(&file).map_err(|e| match e {
         MqdbError::Io(ref io) if io.kind() == std::io::ErrorKind::NotFound => {
@@ -1070,10 +1007,7 @@ pub(crate) async fn serve_merge_branch(
     })))
 }
 
-pub(crate) fn err(
-    status: StatusCode,
-    e: impl std::fmt::Display,
-) -> (StatusCode, Json<serde_json::Value>) {
+pub(crate) fn err(status: StatusCode, e: impl std::fmt::Display) -> Refusal {
     (status, Json(serde_json::json!({ "error": e.to_string() })))
 }
 
