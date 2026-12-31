@@ -429,29 +429,7 @@ fn compile<'e>(expr: &'e Expr, columns: &[Column]) -> Node<'e> {
                 _ => Node::Lit(Value::Null),
             }
         }
-        Expr::BinaryOp { left, op, right } => match op {
-            BinaryOperator::And => Node::And(sub(left), sub(right)),
-            BinaryOperator::Or => Node::Or(sub(left), sub(right)),
-            _ => {
-                if let Some(cmp) = Cmp::of(op) {
-                    return Node::Compare(cmp, sub(left), sub(right));
-                }
-
-                if let Some(arith) = Arith::of(op) {
-                    return Node::Arith(arith, sub(left), sub(right));
-                }
-
-                let right = sub(right);
-
-                if let Some(regex_op) = RegexOperator::of(op)
-                    && let Some(regex) = constant_regex(&right, regex_op.ignore_case)
-                {
-                    return Node::RLikeConst(sub(left), regex, regex_op.negated);
-                }
-
-                Node::Binary(op, sub(left), right)
-            }
-        },
+        Expr::BinaryOp { left, op, right } => compile_binary(left, op, right, columns),
         Expr::UnaryOp {
             op: UnaryOperator::Not,
             expr,
@@ -534,21 +512,7 @@ fn compile<'e>(expr: &'e Expr, columns: &[Column]) -> Node<'e> {
             target: InTarget::List(list),
             negated,
             ..
-        } => {
-            if list.len() >= MIN_SET_SIZE && list.iter().all(|e| matches!(e, Expr::Value(_))) {
-                let mut items = InItems::default();
-
-                for e in list {
-                    if let Expr::Value(v) = e {
-                        items.insert(eval_sql_value(&v.value));
-                    }
-                }
-
-                return Node::InSet(sub(expr), items, *negated);
-            }
-            let list = list.iter().map(|e| compile(e, columns)).collect();
-            Node::InList(sub(expr), list, *negated)
-        }
+        } => compile_in(expr, list, *negated, columns),
         Expr::Between {
             expr,
             negated,
@@ -569,24 +533,7 @@ fn compile<'e>(expr: &'e Expr, columns: &[Column]) -> Node<'e> {
             pattern,
             escape_char: esc,
             ..
-        } => {
-            let escape = esc.as_deref().map(sub);
-            let pattern = sub(pattern);
-            let constant_escape = match escape.as_deref() {
-                None => Some(None),
-                Some(Node::Lit(v)) if !v.is_null() => Some(escape_char(v)),
-                Some(_) => None,
-            };
-            let constant = match (&*pattern, constant_escape) {
-                (Node::Lit(v), Some(escape)) => v.as_text().map(|p| LikePattern::new(&p, escape)),
-                _ => None,
-            };
-
-            match constant {
-                Some(constant) => Node::LikeConst(sub(expr), constant, *negated),
-                None => Node::Like(sub(expr), pattern, *negated, escape),
-            }
-        }
+        } => compile_like(expr, pattern, esc.as_deref(), *negated, columns),
         Expr::RLike {
             expr,
             negated,
@@ -600,32 +547,7 @@ fn compile<'e>(expr: &'e Expr, columns: &[Column]) -> Node<'e> {
                 None => Node::RLike(sub(expr), pattern, *negated),
             }
         }
-        Expr::Function(f) => {
-            let name = function_name(f).to_ascii_lowercase();
-
-            if is_aggregate_name(&name) {
-                return Node::Lit(Value::Int(1));
-            }
-
-            let Some(function) = scalar_function(&name) else {
-                // Else only a view saved by an older version names an unknown one.
-                let user = context::with(|c| c.functions.get(&name).map(|f| f.body.clone()));
-
-                return user.map_or(Node::Lit(Value::Null), |body| {
-                    let args = function_arg_exprs(f).map(|e| compile(e, columns)).collect();
-                    Node::UserFunc(body, args)
-                });
-            };
-            let scope = match name.as_str() {
-                "match" | "score" | "highlight" | "snippet" => {
-                    first_arg_alias(f).map_or(FuncScope::None, FuncScope::Tokenizer)
-                }
-                "bm25" => first_arg_alias(f).map_or(FuncScope::None, FuncScope::Bm25),
-                _ => FuncScope::None,
-            };
-            let args = function_arg_exprs(f).map(|e| compile(e, columns)).collect();
-            Node::Func(function, scope, args)
-        }
+        Expr::Function(f) => compile_call(f, columns),
         Expr::Cast {
             expr, data_type, ..
         } => Node::Cast(sub(expr), data_type),
@@ -645,6 +567,109 @@ fn compile<'e>(expr: &'e Expr, columns: &[Column]) -> Node<'e> {
         // Subqueries are pre-resolved by resolve_subqueries before eval.
         _ => Node::Lit(Value::Null),
     }
+}
+
+fn compile_binary<'e>(
+    left: &'e Expr,
+    op: &'e BinaryOperator,
+    right: &'e Expr,
+    columns: &[Column],
+) -> Node<'e> {
+    let sub = |e: &'e Expr| Box::new(compile(e, columns));
+
+    match op {
+        BinaryOperator::And => Node::And(sub(left), sub(right)),
+        BinaryOperator::Or => Node::Or(sub(left), sub(right)),
+        _ => {
+            if let Some(cmp) = Cmp::of(op) {
+                return Node::Compare(cmp, sub(left), sub(right));
+            }
+
+            if let Some(arith) = Arith::of(op) {
+                return Node::Arith(arith, sub(left), sub(right));
+            }
+
+            let right = sub(right);
+
+            if let Some(regex_op) = RegexOperator::of(op)
+                && let Some(regex) = constant_regex(&right, regex_op.ignore_case)
+            {
+                return Node::RLikeConst(sub(left), regex, regex_op.negated);
+            }
+
+            Node::Binary(op, sub(left), right)
+        }
+    }
+}
+
+fn compile_in<'e>(expr: &'e Expr, list: &'e [Expr], negated: bool, columns: &[Column]) -> Node<'e> {
+    let expr = Box::new(compile(expr, columns));
+
+    if list.len() >= MIN_SET_SIZE && list.iter().all(|e| matches!(e, Expr::Value(_))) {
+        let mut items = InItems::default();
+
+        for e in list {
+            if let Expr::Value(v) = e {
+                items.insert(eval_sql_value(&v.value));
+            }
+        }
+
+        return Node::InSet(expr, items, negated);
+    }
+
+    let list = list.iter().map(|e| compile(e, columns)).collect();
+    Node::InList(expr, list, negated)
+}
+
+fn compile_like<'e>(
+    expr: &'e Expr,
+    pattern: &'e Expr,
+    escape: Option<&'e Expr>,
+    negated: bool,
+    columns: &[Column],
+) -> Node<'e> {
+    let sub = |e: &'e Expr| Box::new(compile(e, columns));
+    let escape = escape.map(sub);
+    let pattern = sub(pattern);
+    let constant_escape = match escape.as_deref() {
+        None => Some(None),
+        Some(Node::Lit(v)) if !v.is_null() => Some(escape_char(v)),
+        Some(_) => None,
+    };
+    let constant = match (&*pattern, constant_escape) {
+        (Node::Lit(v), Some(escape)) => v.as_text().map(|p| LikePattern::new(&p, escape)),
+        _ => None,
+    };
+
+    match constant {
+        Some(constant) => Node::LikeConst(sub(expr), constant, negated),
+        None => Node::Like(sub(expr), pattern, negated, escape),
+    }
+}
+
+fn compile_call<'e>(f: &'e Function, columns: &[Column]) -> Node<'e> {
+    let name = function_name(f).to_ascii_lowercase();
+
+    if is_aggregate_name(&name) {
+        return Node::Lit(Value::Int(1));
+    }
+
+    let args = || function_arg_exprs(f).map(|e| compile(e, columns)).collect();
+    let Some(function) = scalar_function(&name) else {
+        // Else only a view saved by an older version names an unknown one.
+        let user = context::with(|c| c.functions.get(&name).map(|f| f.body.clone()));
+
+        return user.map_or(Node::Lit(Value::Null), |body| Node::UserFunc(body, args()));
+    };
+    let scope = match name.as_str() {
+        "match" | "score" | "highlight" | "snippet" => {
+            first_arg_alias(f).map_or(FuncScope::None, FuncScope::Tokenizer)
+        }
+        "bm25" => first_arg_alias(f).map_or(FuncScope::None, FuncScope::Bm25),
+        _ => FuncScope::None,
+    };
+
+    Node::Func(function, scope, args())
 }
 
 impl Node<'_> {

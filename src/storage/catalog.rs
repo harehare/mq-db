@@ -813,52 +813,103 @@ pub fn read_catalog_segments(
     let packed = pf.version.has_packed_records();
     let bytes = read_chain(pf, start_page)?;
     let mut decoder = Decoder::new(&bytes);
-    let entry_count = decoder.read_u32()?;
-    let mut segments = Vec::new();
-    let mut entries = Vec::new();
-    let mut seg_hashes: Vec<(DocumentId, u64)> = Vec::new();
+    let documents = decode_documents(pf, &mut decoder, packed)?;
+    let mut custom_tables = decode_custom_tables(&mut decoder)?;
+    let content_hashes = decode_content_hashes(&mut decoder, documents.hashes)?;
+    let views = decode_views(&mut decoder)?;
+    let tokenizer = TokenizerKind::from_u8(decoder.read_u8()?)?;
+    let vector_indexes = decode_vector_indexes(&mut decoder)?;
 
-    if entry_count == SEGMENTED_MARKER {
-        let seg_count = decoder.read_count_u32("catalog segment count")?;
-        let mut pages = Vec::new();
-
-        for _ in 0..seg_count {
-            pages.push(decoder.read_page()?);
-        }
-
-        for first_page in pages {
-            let seg_bytes = read_chain(pf, first_page)?;
-            let mut seg = Decoder::new(&seg_bytes);
-            let count = seg.read_u32()?;
-
-            for _ in 0..count {
-                entries.push(decode_entry(&mut seg, packed)?);
-            }
-
-            let hash_count = seg.read_u32()?;
-
-            for _ in 0..hash_count {
-                seg_hashes.push((DocumentId::new(seg.read_u32()?), seg.read_u64()?));
-            }
-
-            let used = seg.position();
-            segments.push(CatalogSegment {
-                first_page,
-                bytes: seg_bytes[..used].to_vec(),
-            });
-        }
+    // Absent sections read as zero from the page padding.
+    decode_constraints(&mut decoder, &mut custom_tables)?;
+    decode_column_types(&mut decoder, &mut custom_tables)?;
+    decode_defaults(&mut decoder, &mut custom_tables)?;
+    decode_indexes(&mut decoder, &mut custom_tables)?;
+    let next_document_id = DocumentId::new(if decoder.remaining() >= 4 {
+        decoder.read_u32()?
     } else {
+        0
+    });
+    decode_unique_indexes(&mut decoder, &mut custom_tables)?;
+    decode_inferred_types(&mut decoder, &mut custom_tables)?;
+
+    Ok((
+        CatalogData {
+            entries: documents.entries,
+            custom_tables,
+            content_hashes,
+            views,
+            tokenizer,
+            vector_indexes,
+            next_document_id,
+        },
+        documents.segments,
+    ))
+}
+
+#[derive(Default)]
+struct DecodedDocuments {
+    entries: Vec<CatalogEntry>,
+    hashes: Vec<(DocumentId, u64)>,
+    segments: Vec<CatalogSegment>,
+}
+
+fn decode_documents(
+    pf: &mut PageFile,
+    decoder: &mut Decoder<'_>,
+    packed: bool,
+) -> Result<DecodedDocuments, MqdbError> {
+    let entry_count = decoder.read_u32()?;
+    let mut out = DecodedDocuments::default();
+
+    if entry_count != SEGMENTED_MARKER {
         let entry_count = usize::try_from(entry_count)
             .map_err(|_| invalid_data("catalog entry count exceeds usize range"))?;
-        entries.reserve(entry_count.min(decoder.remaining()));
+        out.entries.reserve(entry_count.min(decoder.remaining()));
 
         for _ in 0..entry_count {
-            entries.push(decode_entry(&mut decoder, packed)?);
+            out.entries.push(decode_entry(decoder, packed)?);
         }
+
+        return Ok(out);
     }
 
+    let seg_count = decoder.read_count_u32("catalog segment count")?;
+    let mut pages = Vec::new();
+
+    for _ in 0..seg_count {
+        pages.push(decoder.read_page()?);
+    }
+
+    for first_page in pages {
+        let seg_bytes = read_chain(pf, first_page)?;
+        let mut seg = Decoder::new(&seg_bytes);
+        let count = seg.read_u32()?;
+
+        for _ in 0..count {
+            out.entries.push(decode_entry(&mut seg, packed)?);
+        }
+
+        let hash_count = seg.read_u32()?;
+
+        for _ in 0..hash_count {
+            out.hashes
+                .push((DocumentId::new(seg.read_u32()?), seg.read_u64()?));
+        }
+
+        let used = seg.position();
+        out.segments.push(CatalogSegment {
+            first_page,
+            bytes: seg_bytes[..used].to_vec(),
+        });
+    }
+
+    Ok(out)
+}
+
+fn decode_custom_tables(decoder: &mut Decoder<'_>) -> Result<Vec<CustomTableEntry>, MqdbError> {
     let count = decoder.read_count_u32("custom table count")?;
-    let mut custom_tables = Vec::with_capacity(count.min(decoder.remaining()));
+    let mut tables = Vec::with_capacity(count.min(decoder.remaining()));
 
     for _ in 0..count {
         let name = decoder.read_str_u16()?;
@@ -872,7 +923,7 @@ pub fn read_catalog_segments(
         let first_row_page = decoder.read_page_link()?;
         let last_row_page = decoder.read_page_link()?;
         let num_rows = decoder.read_u32()?;
-        custom_tables.push(CustomTableEntry {
+        tables.push(CustomTableEntry {
             name,
             columns,
             first_row_page,
@@ -886,21 +937,31 @@ pub fn read_catalog_segments(
         });
     }
 
+    Ok(tables)
+}
+
+fn decode_content_hashes(
+    decoder: &mut Decoder<'_>,
+    mut from_segments: Vec<(DocumentId, u64)>,
+) -> Result<Vec<(DocumentId, u64)>, MqdbError> {
     let count = decoder.read_count_u32("content hash count")?;
-    let mut content_hashes = Vec::with_capacity(count.min(decoder.remaining()));
+    let mut hashes = Vec::with_capacity(count.min(decoder.remaining()));
 
     for _ in 0..count {
         let document_id = DocumentId::new(decoder.read_u32()?);
         let hash = decoder.read_u64()?;
-        content_hashes.push((document_id, hash));
+        hashes.push((document_id, hash));
     }
-    let content_hashes = if seg_hashes.is_empty() {
-        content_hashes
-    } else {
-        seg_hashes.extend(content_hashes);
-        seg_hashes
-    };
 
+    if from_segments.is_empty() {
+        return Ok(hashes);
+    }
+
+    from_segments.extend(hashes);
+    Ok(from_segments)
+}
+
+fn decode_views(decoder: &mut Decoder<'_>) -> Result<Vec<ViewEntry>, MqdbError> {
     let count = decoder.read_count_u32("view count")?;
     let mut views = Vec::with_capacity(count.min(decoder.remaining()));
 
@@ -910,9 +971,11 @@ pub fn read_catalog_segments(
         views.push(ViewEntry { name, sql });
     }
 
-    let tokenizer = TokenizerKind::from_u8(decoder.read_u8()?)?;
+    Ok(views)
+}
 
-    let mut vector_indexes = Vec::new();
+fn decode_vector_indexes(decoder: &mut Decoder<'_>) -> Result<Vec<VectorIndexEntry>, MqdbError> {
+    let mut indexes = Vec::new();
 
     if decoder.remaining() >= 4 {
         let count = decoder.read_count_u32("vector index count")?;
@@ -923,7 +986,7 @@ pub fn read_catalog_segments(
             let column = decoder.read_str_u16()?;
             let first_page = decoder.read_page()?;
             let table_rows = decoder.read_u32()?;
-            vector_indexes.push(VectorIndexEntry {
+            indexes.push(VectorIndexEntry {
                 name,
                 table,
                 column,
@@ -933,166 +996,163 @@ pub fn read_catalog_segments(
         }
     }
 
-    // Absent sections read as zero from the page padding.
-    if decoder.remaining() >= 4 {
-        let count = decoder.read_u32()?;
+    Ok(indexes)
+}
 
-        for _ in 0..count {
-            let name = decoder.read_str_u16()?;
-            let table = custom_tables
-                .iter_mut()
-                .find(|t| t.name == name)
-                .ok_or_else(|| invalid_data("constraints name an unknown table"))?;
-            let width = table.columns.len();
-            table.not_null = decode_columns(&mut decoder, width)?;
-            let groups = decoder.read_u16()?;
-
-            for _ in 0..groups {
-                let group = decode_columns(&mut decoder, width)?;
-                table.unique.push(group);
-            }
-        }
+fn decode_per_table(
+    decoder: &mut Decoder<'_>,
+    tables: &mut [CustomTableEntry],
+    unknown_table: &str,
+    mut read: impl FnMut(&mut Decoder<'_>, &mut CustomTableEntry) -> Result<(), MqdbError>,
+) -> Result<(), MqdbError> {
+    if decoder.remaining() < 4 {
+        return Ok(());
     }
 
-    if decoder.remaining() >= 4 {
-        let count = decoder.read_u32()?;
-
-        for _ in 0..count {
-            let name = decoder.read_str_u16()?;
-            let table = custom_tables
-                .iter_mut()
-                .find(|t| t.name == name)
-                .ok_or_else(|| invalid_data("column types name an unknown table"))?;
-
-            if usize::from(decoder.read_u16()?) != table.columns.len() {
-                return Err(invalid_data("column type count differs from the columns"));
-            }
-
-            for _ in 0..table.columns.len() {
-                table.types.push(match decoder.read_u8()? {
-                    0 => ColumnType::Text,
-                    1 => ColumnType::Integer,
-                    2 => ColumnType::Real,
-                    // Only written by development builds before the inferred types section.
-                    3 => ColumnType::InferredInteger,
-                    4 => ColumnType::InferredReal,
-                    _ => return Err(invalid_data("unknown column type")),
-                });
-            }
-        }
+    for _ in 0..decoder.read_u32()? {
+        let name = decoder.read_str_u16()?;
+        let table = tables
+            .iter_mut()
+            .find(|t| t.name == name)
+            .ok_or_else(|| invalid_data(unknown_table))?;
+        read(decoder, table)?;
     }
 
-    if decoder.remaining() >= 4 {
-        let count = decoder.read_u32()?;
+    Ok(())
+}
 
-        for _ in 0..count {
-            let name = decoder.read_str_u16()?;
-            let table = custom_tables
-                .iter_mut()
-                .find(|t| t.name == name)
-                .ok_or_else(|| invalid_data("defaults name an unknown table"))?;
+fn decode_constraints(
+    decoder: &mut Decoder<'_>,
+    tables: &mut [CustomTableEntry],
+) -> Result<(), MqdbError> {
+    let unknown = "constraints name an unknown table";
 
-            for _ in 0..decoder.read_u16()? {
-                let column = usize::from(decoder.read_u16()?);
+    decode_per_table(decoder, tables, unknown, |decoder, table| {
+        let width = table.columns.len();
+        table.not_null = decode_columns(decoder, width)?;
 
-                if column >= table.columns.len() {
-                    return Err(invalid_data("default column out of range"));
-                }
-
-                table.defaults.push((column, decoder.read_str_u16()?));
-            }
+        for _ in 0..decoder.read_u16()? {
+            table.unique.push(decode_columns(decoder, width)?);
         }
-    }
 
-    if decoder.remaining() >= 4 {
-        let count = decoder.read_u32()?;
+        Ok(())
+    })
+}
 
-        for _ in 0..count {
-            let name = decoder.read_str_u16()?;
-            let table = custom_tables
-                .iter_mut()
-                .find(|t| t.name == name)
-                .ok_or_else(|| invalid_data("indexes name an unknown table"))?;
+fn decode_column_types(
+    decoder: &mut Decoder<'_>,
+    tables: &mut [CustomTableEntry],
+) -> Result<(), MqdbError> {
+    let unknown = "column types name an unknown table";
 
-            for _ in 0..decoder.read_u16()? {
-                let name = decoder.read_str_u16()?;
-                let columns = decode_columns(&mut decoder, table.columns.len())?;
-
-                if columns.is_empty() {
-                    return Err(invalid_data("an index has no columns"));
-                }
-
-                table.indexes.push(TableIndex {
-                    name,
-                    columns,
-                    unique: false,
-                });
-            }
+    decode_per_table(decoder, tables, unknown, |decoder, table| {
+        if usize::from(decoder.read_u16()?) != table.columns.len() {
+            return Err(invalid_data("column type count differs from the columns"));
         }
-    }
 
-    let next_document_id = DocumentId::new(if decoder.remaining() >= 4 {
-        decoder.read_u32()?
-    } else {
-        0
-    });
-
-    if decoder.remaining() >= 4 {
-        let count = decoder.read_u32()?;
-
-        for _ in 0..count {
-            let name = decoder.read_str_u16()?;
-            let table = custom_tables
-                .iter_mut()
-                .find(|t| t.name == name)
-                .ok_or_else(|| invalid_data("unique indexes name an unknown table"))?;
-
-            for _ in 0..decoder.read_u16()? {
-                let name = decoder.read_str_u16()?;
-                let index = table
-                    .indexes
-                    .iter_mut()
-                    .find(|i| i.name == name)
-                    .ok_or_else(|| invalid_data("an unknown index is unique"))?;
-                index.unique = true;
-            }
+        for _ in 0..table.columns.len() {
+            table.types.push(match decoder.read_u8()? {
+                0 => ColumnType::Text,
+                1 => ColumnType::Integer,
+                2 => ColumnType::Real,
+                // Only written by development builds before the inferred types section.
+                3 => ColumnType::InferredInteger,
+                4 => ColumnType::InferredReal,
+                _ => return Err(invalid_data("unknown column type")),
+            });
         }
-    }
 
-    if decoder.remaining() >= 4 {
-        let count = decoder.read_u32()?;
+        Ok(())
+    })
+}
 
-        for _ in 0..count {
-            let name = decoder.read_str_u16()?;
-            let table = custom_tables
-                .iter_mut()
-                .find(|t| t.name == name)
-                .ok_or_else(|| invalid_data("inferred types name an unknown table"))?;
+fn decode_defaults(
+    decoder: &mut Decoder<'_>,
+    tables: &mut [CustomTableEntry],
+) -> Result<(), MqdbError> {
+    let unknown = "defaults name an unknown table";
 
-            for column in decode_columns(&mut decoder, table.columns.len())? {
-                let ty = table
-                    .types
-                    .get_mut(column)
-                    .ok_or_else(|| invalid_data("an inferred column has no type"))?;
-                *ty = ty
-                    .inferred()
-                    .ok_or_else(|| invalid_data("an inferred column is not numeric"))?;
+    decode_per_table(decoder, tables, unknown, |decoder, table| {
+        for _ in 0..decoder.read_u16()? {
+            let column = usize::from(decoder.read_u16()?);
+
+            if column >= table.columns.len() {
+                return Err(invalid_data("default column out of range"));
             }
-        }
-    }
 
-    Ok((
-        CatalogData {
-            entries,
-            custom_tables,
-            content_hashes,
-            views,
-            tokenizer,
-            vector_indexes,
-            next_document_id,
-        },
-        segments,
-    ))
+            table.defaults.push((column, decoder.read_str_u16()?));
+        }
+
+        Ok(())
+    })
+}
+
+fn decode_indexes(
+    decoder: &mut Decoder<'_>,
+    tables: &mut [CustomTableEntry],
+) -> Result<(), MqdbError> {
+    let unknown = "indexes name an unknown table";
+
+    decode_per_table(decoder, tables, unknown, |decoder, table| {
+        for _ in 0..decoder.read_u16()? {
+            let name = decoder.read_str_u16()?;
+            let columns = decode_columns(decoder, table.columns.len())?;
+
+            if columns.is_empty() {
+                return Err(invalid_data("an index has no columns"));
+            }
+
+            table.indexes.push(TableIndex {
+                name,
+                columns,
+                unique: false,
+            });
+        }
+
+        Ok(())
+    })
+}
+
+fn decode_unique_indexes(
+    decoder: &mut Decoder<'_>,
+    tables: &mut [CustomTableEntry],
+) -> Result<(), MqdbError> {
+    let unknown = "unique indexes name an unknown table";
+
+    decode_per_table(decoder, tables, unknown, |decoder, table| {
+        for _ in 0..decoder.read_u16()? {
+            let name = decoder.read_str_u16()?;
+            let index = table
+                .indexes
+                .iter_mut()
+                .find(|i| i.name == name)
+                .ok_or_else(|| invalid_data("an unknown index is unique"))?;
+            index.unique = true;
+        }
+
+        Ok(())
+    })
+}
+
+fn decode_inferred_types(
+    decoder: &mut Decoder<'_>,
+    tables: &mut [CustomTableEntry],
+) -> Result<(), MqdbError> {
+    let unknown = "inferred types name an unknown table";
+
+    decode_per_table(decoder, tables, unknown, |decoder, table| {
+        for column in decode_columns(decoder, table.columns.len())? {
+            let ty = table
+                .types
+                .get_mut(column)
+                .ok_or_else(|| invalid_data("an inferred column has no type"))?;
+            *ty = ty
+                .inferred()
+                .ok_or_else(|| invalid_data("an inferred column is not numeric"))?;
+        }
+
+        Ok(())
+    })
 }
 
 #[cfg(test)]
