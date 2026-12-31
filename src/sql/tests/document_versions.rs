@@ -256,12 +256,15 @@ fn ranking_counts_the_documents_once_per_version() {
         .into_in_memory()
         .unwrap();
     rows(&store, 0, RANKED);
-    let counted = Arc::clone(store.docs.corpus.get().unwrap());
+    let counted = Arc::clone(store.docs.derived.corpus.get().unwrap());
     rows(&store, 1, RANKED);
-    assert!(Arc::ptr_eq(&counted, store.docs.corpus.get().unwrap()));
+    assert!(Arc::ptr_eq(
+        &counted,
+        store.docs.derived.corpus.get().unwrap()
+    ));
 
     store.execute_sql_mut(CHANGES[0]).unwrap();
-    assert!(store.docs.corpus.get().is_none());
+    assert!(store.docs.derived.corpus.get().is_none());
 }
 
 #[test]

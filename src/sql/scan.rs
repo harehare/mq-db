@@ -558,7 +558,7 @@ impl<'a> SqlEngine<'a> {
             "links" => {
                 let docs = self.docs();
                 let columns = qualified_columns(prefix, LINK_COLUMNS);
-                let mut resolver = LinkResolver::new(self);
+                let mut resolver = LinkResolver::default();
                 let zone = ZoneFilter::new(zone_filter, "document_id");
 
                 for slot in zone.slots(&docs) {

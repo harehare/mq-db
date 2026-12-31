@@ -583,8 +583,7 @@ impl DocumentStore {
                 indexes: vec![None; cap],
                 content_hashes: content_hashes.into_iter().collect(),
                 lazy: None,
-                corpus: Default::default(),
-                positions: Default::default(),
+                derived: Default::default(),
             }),
             next_doc_id: next_document_id
                 .max(max_doc_id.map_or(DocumentId::new(0), DocumentId::next)),
@@ -726,8 +725,7 @@ impl DocumentStore {
                 indexes: vec![None; cap],
                 content_hashes: content_hashes.into_iter().collect(),
                 lazy: lazy.then(|| Arc::new(super::lazy::LazySource::new(storage))),
-                corpus: Default::default(),
-                positions: Default::default(),
+                derived: Default::default(),
             }),
             next_doc_id: next_document_id
                 .max(max_doc_id.map_or(DocumentId::new(0), DocumentId::next)),
@@ -793,8 +791,7 @@ impl DocumentStore {
                 indexes: vec![None; cap],
                 content_hashes: content_hashes.into_iter().collect(),
                 lazy: None,
-                corpus: Default::default(),
-                positions: Default::default(),
+                derived: Default::default(),
             }),
             next_doc_id: next_document_id
                 .max(max_doc_id.map_or(DocumentId::new(0), DocumentId::next)),

@@ -5,34 +5,20 @@ use super::rows::block_anchors;
 use super::value::Value;
 use crate::MqdbError;
 use crate::block::{Block, BlockType, PropertyValue};
+use crate::store::DocumentVersion;
 use rustc_hash::FxHashMap;
 use std::collections::hash_map::Entry;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 /// Lookup state shared by the rows of one `links` scan.
+#[derive(Default)]
 pub(super) struct LinkResolver {
-    /// Normalized path to position in `documents()`.
-    paths: FxHashMap<PathBuf, usize>,
     /// Fragment to anchor, per target document that a fragment pointed at.
     fragments: FxHashMap<usize, FxHashMap<String, String>>,
 }
 
 impl LinkResolver {
-    pub(super) fn new(engine: &SqlEngine) -> Self {
-        let paths = engine
-            .docs()
-            .documents
-            .iter()
-            .enumerate()
-            .filter_map(|(i, doc)| Some((normalize(doc.path.as_deref()?), i)))
-            .collect();
-
-        Self {
-            paths,
-            fragments: FxHashMap::default(),
-        }
-    }
-
     /// `(target_document_id, target_anchor)` of `url` written in document `source`.
     pub(super) fn resolve(
         &mut self,
@@ -56,8 +42,10 @@ impl LinkResolver {
                 .path
                 .as_deref()
                 .and_then(Path::parent);
-            base.map(|base| normalize(&base.join(path)))
-                .and_then(|p| self.paths.get(&p).copied())
+            base.map(|base| normalize(&base.join(path))).and_then(|p| {
+                let paths = docs.derived.link_paths.get_or_init(|| link_paths(&docs));
+                paths.get(&p).copied()
+            })
         };
         let Some(target) = target else {
             return Ok(unresolved);
@@ -80,6 +68,16 @@ impl LinkResolver {
 
         Ok((id, anchor))
     }
+}
+
+fn link_paths(docs: &DocumentVersion) -> Arc<FxHashMap<PathBuf, usize>> {
+    let paths = docs
+        .documents
+        .iter()
+        .enumerate()
+        .filter_map(|(i, doc)| Some((normalize(doc.path.as_deref()?), i)));
+
+    Arc::new(paths.collect())
 }
 
 /// The `[label]: url` definitions of one document, keyed by lowercase label.

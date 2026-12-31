@@ -62,3 +62,19 @@ fn links_of_an_in_memory_document_resolve_only_within_it() {
 
     assert_eq!(targets(&store), ["#title 0 title", "other.md NULL NULL"]);
 }
+
+#[test]
+fn a_document_added_later_is_linked_to() {
+    let mut store = DocumentStore::new();
+    store
+        .add_str_with_path("[next](b.md)", Some("docs/a.md".into()))
+        .unwrap();
+
+    assert_eq!(targets(&store), ["b.md NULL NULL"]);
+
+    store
+        .add_str_with_path("# b", Some("docs/b.md".into()))
+        .unwrap();
+
+    assert_eq!(targets(&store), ["b.md 1 NULL"]);
+}

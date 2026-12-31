@@ -6,6 +6,7 @@ use super::*;
 use crate::indexes::CorpusStats;
 use rustc_hash::FxHashSet;
 use std::ops::{Deref, DerefMut};
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
 /// One version. Cloning is cheap: documents and indexes are shared.
@@ -20,14 +21,21 @@ pub(crate) struct DocumentVersion {
     /// Set by [`DocumentStore::open_lazy`]: documents with no blocks in memory are
     /// read from here on demand.
     pub lazy: Option<Arc<LazySource>>,
-    /// Counted by the first query that ranks with BM25.
+    pub derived: Derived,
+}
+
+/// What queries work out from a version's documents, each on first use.
+#[derive(Clone, Default)]
+pub(crate) struct Derived {
+    /// For ranking with BM25.
     pub corpus: OnceLock<Arc<CorpusStats>>,
-    /// Located by the first scan that names documents.
-    pub positions: OnceLock<Arc<Positions>>,
+    /// Normalized path to position, for resolving relative links.
+    pub link_paths: OnceLock<Arc<FxHashMap<PathBuf, usize>>>,
+    positions: OnceLock<Arc<Positions>>,
 }
 
 #[derive(Default)]
-pub(crate) struct Positions {
+struct Positions {
     by_id: FxHashMap<DocumentId, BlockSlot>,
     /// In scan order, so sorted by `first_block` too.
     slots: Vec<BlockSlot>,
@@ -45,8 +53,7 @@ impl DocumentVersion {
     /// `version` to change, copied first if it is shared.
     pub fn edit(version: &mut Arc<Self>) -> &mut Self {
         let version = Arc::make_mut(version);
-        version.corpus = OnceLock::new();
-        version.positions = OnceLock::new();
+        version.derived = Derived::default();
         version
     }
 
@@ -92,7 +99,7 @@ impl DocumentVersion {
     }
 
     fn positions(&self) -> &Positions {
-        self.positions.get_or_init(|| {
+        self.derived.positions.get_or_init(|| {
             let slots: Vec<BlockSlot> = self.slots().collect();
             let by_id = slots
                 .iter()
