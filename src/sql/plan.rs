@@ -14,6 +14,7 @@ use crate::MqdbError;
 use crate::block::BlockType;
 use crate::document::Document;
 use crate::indexes::{IndexHint, tokenize};
+use crate::store::{BlockSlot, DocumentVersion};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sqlparser::ast::{
     BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, InTarget, TableFactor,
@@ -174,6 +175,17 @@ impl ZoneFilter {
         }
 
         filter
+    }
+
+    /// The documents of `docs` that the ids leave to be checked, in scan order.
+    pub(super) fn slots<'d>(
+        &self,
+        docs: &'d DocumentVersion,
+    ) -> Box<dyn Iterator<Item = BlockSlot> + 'd> {
+        match &self.ids {
+            Some(ids) => Box::new(docs.slots_of(ids).into_iter()),
+            None => Box::new(docs.slots()),
+        }
     }
 
     /// Whether the document id alone rules `doc` out.

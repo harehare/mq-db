@@ -71,6 +71,30 @@ fn the_cache_never_holds_more_than_its_capacity() {
 }
 
 #[test]
+fn a_document_read_again_outlives_one_read_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = saved_store(&dir, 4);
+    let lazy = DocumentStore::open_lazy(&path).unwrap();
+    lazy.set_doc_cache_capacity(2);
+    let read = |id: u32| {
+        rows(
+            &lazy,
+            &format!("SELECT content FROM blocks WHERE document_id = {id}"),
+        )
+    };
+
+    for id in [1, 2, 1, 3] {
+        read(id);
+    }
+
+    assert_eq!(lazy.lazy_load_total(), 3);
+    read(1);
+    assert_eq!(lazy.lazy_load_total(), 3);
+    read(2);
+    assert_eq!(lazy.lazy_load_total(), 4);
+}
+
+#[test]
 fn make_resident_loads_everything_for_mutation() {
     let dir = tempfile::tempdir().unwrap();
     let path = saved_store(&dir, 4);

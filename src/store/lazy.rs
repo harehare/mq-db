@@ -1,9 +1,12 @@
-//! On-demand loading of per-document blocks and indexes, bounded by an LRU.
+//! On-demand loading of per-document blocks and indexes, bounded in number.
 
 use std::{
-    collections::BTreeMap,
+    collections::VecDeque,
     path::Path,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock, RwLock,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
 };
 
 use rustc_hash::FxHashMap;
@@ -21,53 +24,57 @@ pub(crate) struct LoadedDoc {
 
 struct DocCache {
     capacity: usize,
-    tick: u64,
-    entries: FxHashMap<DocumentId, (u64, Arc<LoadedDoc>)>,
-    /// `tick -> id`, oldest first, so eviction is `O(log n)`.
-    by_age: BTreeMap<u64, DocumentId>,
+    entries: FxHashMap<DocumentId, CacheSlot>,
+    ring: VecDeque<DocumentId>,
     #[cfg(test)]
     loads: usize,
 }
 
+struct CacheSlot {
+    doc: Arc<LoadedDoc>,
+    used: AtomicBool,
+}
+
 impl DocCache {
-    fn get(&mut self, id: DocumentId) -> Option<Arc<LoadedDoc>> {
-        self.tick += 1;
+    fn get(&self, id: DocumentId) -> Option<Arc<LoadedDoc>> {
+        let slot = self.entries.get(&id)?;
 
-        let tick = self.tick;
-        let (old, doc) = self.entries.get_mut(&id)?;
+        if !slot.used.load(Relaxed) {
+            slot.used.store(true, Relaxed);
+        }
 
-        self.by_age.remove(old);
-        *old = tick;
-        self.by_age.insert(tick, id);
-
-        Some(Arc::clone(doc))
+        Some(Arc::clone(&slot.doc))
     }
 
     fn take(&mut self, id: DocumentId) -> Option<Arc<LoadedDoc>> {
-        let (tick, doc) = self.entries.remove(&id)?;
-        self.by_age.remove(&tick);
-        Some(doc)
+        self.entries.remove(&id).map(|slot| slot.doc)
     }
 
     fn insert(&mut self, id: DocumentId, doc: Arc<LoadedDoc>) {
-        if let Some((old, _)) = self.entries.remove(&id) {
-            self.by_age.remove(&old);
-        }
-
-        while self.entries.len() >= self.capacity
-            && let Some((_, oldest)) = self.by_age.pop_first()
-        {
-            self.entries.remove(&oldest);
-        }
+        self.shrink_to(self.capacity - 1);
 
         #[cfg(test)]
         {
             self.loads += 1;
         }
 
-        self.tick += 1;
-        self.by_age.insert(self.tick, id);
-        self.entries.insert(id, (self.tick, doc));
+        let used = AtomicBool::new(false);
+        self.entries.insert(id, CacheSlot { doc, used });
+        self.ring.push_back(id);
+    }
+
+    fn shrink_to(&mut self, len: usize) {
+        while self.entries.len() > len
+            && let Some(id) = self.ring.pop_front()
+        {
+            match self.entries.get(&id) {
+                Some(slot) if slot.used.swap(false, Relaxed) => self.ring.push_back(id),
+                Some(_) => {
+                    self.entries.remove(&id);
+                }
+                None => {}
+            }
+        }
     }
 }
 
@@ -75,7 +82,7 @@ impl DocCache {
 /// [`DocumentStore::open_lazy`].
 pub(crate) struct LazySource {
     storage: Mutex<Storage>,
-    cache: Mutex<DocCache>,
+    cache: RwLock<DocCache>,
     /// Persisted index bytes are only trusted for current-format files.
     persisted_index: bool,
 }
@@ -85,11 +92,10 @@ impl LazySource {
         Self {
             persisted_index: storage.file_version().has_current_index(),
             storage: Mutex::new(storage),
-            cache: Mutex::new(DocCache {
+            cache: RwLock::new(DocCache {
                 capacity: usize::MAX,
-                tick: 0,
                 entries: FxHashMap::default(),
-                by_age: BTreeMap::new(),
+                ring: VecDeque::new(),
                 #[cfg(test)]
                 loads: 0,
             }),
@@ -136,7 +142,7 @@ impl LazySource {
         doc: &Document,
         tokenizer: TokenizerKind,
     ) -> Result<(Vec<Block>, DocumentIndex), MqdbError> {
-        let data = self.cache.lock().unwrap().take(doc.id).unwrap_or_default();
+        let data = self.cache.write().unwrap().take(doc.id).unwrap_or_default();
         self.blocks(doc, &data)?;
         self.index(doc, &data, tokenizer)?;
 
@@ -170,7 +176,11 @@ impl LazySource {
 
     /// The document's cache entry, and whether it was already cached.
     fn entry(&self, id: DocumentId) -> (Arc<LoadedDoc>, bool) {
-        let mut cache = self.cache.lock().unwrap();
+        if let Some(hit) = self.cache.read().unwrap().get(id) {
+            return (hit, true);
+        }
+
+        let mut cache = self.cache.write().unwrap();
 
         if let Some(hit) = cache.get(id) {
             return (hit, true);
@@ -239,7 +249,7 @@ impl DocView<'_> {
 }
 
 impl DocumentStore {
-    /// Opens a file read-only, loading documents on demand into an LRU (see
+    /// Opens a file read-only, loading documents on demand into a bounded cache (see
     /// [`set_doc_cache_capacity`](Self::set_doc_cache_capacity)), so those ruled out
     /// by zone maps are never read.
     ///
@@ -265,15 +275,11 @@ impl DocumentStore {
     /// stores that are not lazy. Defaults to unbounded.
     pub fn set_doc_cache_capacity(&self, capacity: usize) {
         if let Some(lazy) = &self.docs.lazy {
-            let mut cache = lazy.cache.lock().unwrap();
+            let mut cache = lazy.cache.write().unwrap();
 
             cache.capacity = capacity.max(1);
-
-            while cache.entries.len() > cache.capacity
-                && let Some((_, oldest)) = cache.by_age.pop_first()
-            {
-                cache.entries.remove(&oldest);
-            }
+            let capacity = cache.capacity;
+            cache.shrink_to(capacity);
         }
     }
 
@@ -304,7 +310,7 @@ impl DocumentStore {
         self.docs
             .lazy
             .as_ref()
-            .map_or(0, |l| l.cache.lock().unwrap().entries.len())
+            .map_or(0, |l| l.cache.read().unwrap().entries.len())
     }
 
     /// Documents read from disk so far.
@@ -313,6 +319,6 @@ impl DocumentStore {
         self.docs
             .lazy
             .as_ref()
-            .map_or(0, |l| l.cache.lock().unwrap().loads)
+            .map_or(0, |l| l.cache.read().unwrap().loads)
     }
 }

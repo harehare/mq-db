@@ -90,6 +90,7 @@ pub struct SqlEngine<'a> {
     /// Lazy documents the statement has read, so each counts once in the cache
     /// statistics.
     read_docs: std::cell::RefCell<FxHashSet<usize>>,
+    cache_lookups: std::cell::Cell<(u64, u64)>,
     /// Identifies this engine as a transaction owner; `ThreadId` can't, since
     /// engines may share a thread or a session may move between threads.
     pub(super) session_id: u64,
@@ -131,6 +132,7 @@ impl<'a> SqlEngine<'a> {
             view_stack: std::cell::RefCell::new(Vec::new()),
             subquery_memos: Default::default(),
             read_docs: Default::default(),
+            cache_lookups: Default::default(),
             session_id,
             alive: None,
             pinned: Default::default(),
@@ -217,12 +219,9 @@ impl<'a> SqlEngine<'a> {
                 let (view, cached) = docs.lazy_view(i, self.store.tokenizer())?;
 
                 if self.read_docs.borrow_mut().insert(i) {
-                    let counter = if cached {
-                        &stats::DOC_CACHE_HITS
-                    } else {
-                        &stats::DOC_CACHE_MISSES
-                    };
-                    counter.fetch_add(1, Ordering::Relaxed);
+                    let (hits, misses) = self.cache_lookups.get();
+                    self.cache_lookups
+                        .set((hits + u64::from(cached), misses + u64::from(!cached)));
                 }
 
                 Ok(view)
@@ -340,6 +339,9 @@ impl<'a> SqlEngine<'a> {
             .as_ref()
             .map(|f| CancelScope::enter(Arc::clone(f)));
         let result = self.execute_scoped(parsed);
+        let (hits, misses) = self.cache_lookups.take();
+        stats::DOC_CACHE_HITS.fetch_add(hits, Ordering::Relaxed);
+        stats::DOC_CACHE_MISSES.fetch_add(misses, Ordering::Relaxed);
         // Changes check at their commit point instead.
         if parsed.class() == StatementClass::Read && cancelled() {
             return Err(MqdbError::SqlExec("query cancelled".into()));

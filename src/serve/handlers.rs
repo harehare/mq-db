@@ -26,7 +26,7 @@ use mq_db::{
     DocumentStore, MqdbError, QueryOutput, SqlEngine,
     sql::{GroupedChange, ParsedStatement, StatementClass, integrity_check},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::group::ChangeQueue;
 use super::keys::{Access, Scope};
@@ -204,7 +204,7 @@ pub(crate) async fn serve_transaction(
     Extension(access): Extension<Access>,
     Extension(RequestTimeout(timeout)): Extension<RequestTimeout>,
     Json(req): Json<TransactionRequest>,
-) -> ApiResult {
+) -> Result<Response, Refusal> {
     let count = req.statements.len();
 
     if !(1..=MAX_TRANSACTION_STATEMENTS).contains(&count) {
@@ -274,7 +274,7 @@ pub(crate) async fn serve_transaction(
     if reads_only {
         let lost = |e: &TransactionError| matches!(e.error, MqdbError::ReopenRequired);
         let out = read_shared(&state, deadline, run, lost).await?;
-        return transaction_response(out);
+        return transaction_response(out).await;
     }
 
     // Before the slot, so changes waiting for each other leave slots to reads.
@@ -294,7 +294,7 @@ pub(crate) async fn serve_transaction(
         .await
         .map_err(panicked)?;
 
-    transaction_response(out)
+    transaction_response(out).await
 }
 
 /// Runs `run` on the current version of the store, beside other reads and changes.
@@ -336,7 +336,9 @@ async fn read_shared<T: Send + 'static, E: Send + 'static>(
     Ok(out)
 }
 
-fn transaction_response(out: Result<Vec<QueryOutput>, TransactionError>) -> ApiResult {
+async fn transaction_response(
+    out: Result<Vec<QueryOutput>, TransactionError>,
+) -> Result<Response, Refusal> {
     let results = out.map_err(|e| {
         if e.error.is_timeout() {
             statement_err(
@@ -348,9 +350,35 @@ fn transaction_response(out: Result<Vec<QueryOutput>, TransactionError>) -> ApiR
             statement_err(failure_status(&e.error), e.statement, e.error)
         }
     })?;
-    let results: Vec<_> = results.iter().map(|o| o.to_json_value()).collect();
+    let rows = results.iter().map(|o| o.rows.len()).sum();
 
-    Ok(Json(serde_json::json!({ "results": results })))
+    json_response(rows, move || {
+        #[derive(Serialize)]
+        struct Results<T> {
+            results: Vec<T>,
+        }
+
+        serde_json::to_vec(&Results {
+            results: results.iter().map(QueryOutput::json_rows).collect(),
+        })
+    })
+    .await
+}
+
+const ROWS_TO_SERIALIZE_ASIDE: usize = 512;
+
+async fn json_response(
+    rows: usize,
+    write: impl FnOnce() -> serde_json::Result<Vec<u8>> + Send + 'static,
+) -> Result<Response, Refusal> {
+    let body = if rows < ROWS_TO_SERIALIZE_ASIDE {
+        write()
+    } else {
+        tokio::task::spawn_blocking(write).await.map_err(panicked)?
+    };
+    let body = body.map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
 }
 
 pub(crate) async fn serve_sql(
@@ -427,7 +455,7 @@ pub(crate) async fn serve_sql(
         });
         let joined = before(deadline, task).await.ok_or_else(timed_out)?;
 
-        return respond(joined.map_err(panicked)?, &headers);
+        return respond(joined.map_err(panicked)?, &headers).await;
     }
 
     if parsed.is_short_change() {
@@ -436,7 +464,7 @@ pub(crate) async fn serve_sql(
             limits,
             cancel: flag,
         };
-        return respond(change_in_group(state, deadline, change).await?, &headers);
+        return respond(change_in_group(state, deadline, change).await?, &headers).await;
     }
 
     // Held by the work until it ends, not just until the client is answered.
@@ -457,7 +485,7 @@ pub(crate) async fn serve_sql(
     if class == StatementClass::Read {
         let lost = |e: &MqdbError| matches!(e, MqdbError::ReopenRequired);
         let out = read_shared(&state, deadline, run, lost).await?;
-        return respond(out, &headers);
+        return respond(out, &headers).await;
     }
 
     // Before the slot, so changes waiting for each other leave slots to reads.
@@ -480,7 +508,7 @@ pub(crate) async fn serve_sql(
         .await
         .map_err(panicked)?;
 
-    respond(out, &headers)
+    respond(out, &headers).await
 }
 
 /// Applies the change when its turn comes, together with those waiting behind it, or
@@ -520,7 +548,7 @@ async fn change_in_group(
     (&mut ticket.outcome).await.map_err(lost)
 }
 
-fn respond(
+async fn respond(
     out: Result<mq_db::QueryOutput, mq_db::MqdbError>,
     headers: &HeaderMap,
 ) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
@@ -533,7 +561,8 @@ fn respond(
     })?;
 
     if !accepts_ndjson(headers) {
-        return Ok(Json(out.to_json_value()).into_response());
+        let rows = out.rows.len();
+        return json_response(rows, move || serde_json::to_vec(&out.json_rows())).await;
     }
 
     // The query is done and the lock released, so a slow client blocks nobody.

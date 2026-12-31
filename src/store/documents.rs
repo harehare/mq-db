@@ -4,6 +4,7 @@
 use super::lazy::{DocView, LazySource};
 use super::*;
 use crate::indexes::CorpusStats;
+use rustc_hash::FxHashSet;
 use std::ops::{Deref, DerefMut};
 use std::sync::OnceLock;
 
@@ -21,6 +22,18 @@ pub(crate) struct DocumentVersion {
     pub lazy: Option<Arc<LazySource>>,
     /// Counted by the first query that ranks with BM25.
     pub corpus: OnceLock<Arc<CorpusStats>>,
+    /// Located by the first scan that names documents.
+    pub positions: OnceLock<Arc<Positions>>,
+}
+
+pub(crate) type Positions = FxHashMap<DocumentId, BlockSlot>;
+
+/// Where a document is in its version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BlockSlot {
+    pub position: usize,
+    /// The `id` of the document's first block in `blocks`.
+    pub first_block: u32,
 }
 
 impl DocumentVersion {
@@ -28,7 +41,36 @@ impl DocumentVersion {
     pub fn edit(version: &mut Arc<Self>) -> &mut Self {
         let version = Arc::make_mut(version);
         version.corpus = OnceLock::new();
+        version.positions = OnceLock::new();
         version
+    }
+
+    /// Every document's slot, in scan order.
+    pub fn slots(&self) -> impl Iterator<Item = BlockSlot> + '_ {
+        (0..self.documents.len()).scan(0u32, |next, position| {
+            let first_block = *next;
+            *next += self.block_len(position) as u32;
+            Some(BlockSlot {
+                position,
+                first_block,
+            })
+        })
+    }
+
+    /// The slots of the documents `ids` names, in scan order.
+    pub fn slots_of(&self, ids: &FxHashSet<i64>) -> Vec<BlockSlot> {
+        let positions = self.positions.get_or_init(|| {
+            let slots = self.slots();
+            Arc::new(slots.map(|s| (self.documents[s.position].id, s)).collect())
+        });
+        let mut slots: Vec<BlockSlot> = ids
+            .iter()
+            .filter_map(|&id| u32::try_from(id).ok())
+            .filter_map(|id| positions.get(&DocumentId::new(id)).copied())
+            .collect();
+
+        slots.sort_unstable_by_key(|s| s.position);
+        slots
     }
 
     /// Whether document `i` has no blocks in memory and must be read on demand.
