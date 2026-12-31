@@ -1784,3 +1784,31 @@ fn write_back_rejects_a_misspelled_column(#[case] sql: &str) {
     assert!(error.contains("unknown column"), "{sql}: {error}");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "{sql}");
 }
+
+#[rstest]
+#[case::wraps_to_document_0(
+    "(4294967296, 'paragraph', 'x', NULL, NULL)",
+    "document_id is out of range"
+)]
+#[case::negative_document("(-1, 'paragraph', 'x', NULL, NULL)", "document_id is out of range")]
+#[case::fraction(
+    "(0.5, 'paragraph', 'x', NULL, NULL)",
+    "document_id must be an integer"
+)]
+#[case::wraps_to_depth_2("(0, 'heading', 'x', 258, NULL)", "depth is out of range")]
+#[case::wraps_after_title("(0, 'paragraph', 'x', NULL, 4294967297)", "after_pre is out of range")]
+fn insert_rejects_a_number_it_would_have_to_truncate(#[case] row: &str, #[case] error: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_md(&dir, "doc.md", "# Title\n\nBody\n");
+    let mut store = DocumentStore::new();
+    store.add_file(&path).unwrap();
+
+    let err = store
+        .execute_sql_mut(&format!(
+            "INSERT INTO blocks (document_id, block_type, content, depth, after_pre) VALUES {row}"
+        ))
+        .unwrap_err();
+
+    assert!(err.to_string().contains(error), "{err}");
+    assert_eq!(read(&path), "# Title\n\nBody\n");
+}

@@ -15,7 +15,7 @@ use super::parsed::{Kind, ParsedStatement};
 use super::rewrite::fold_constants;
 use super::source_file;
 use super::text_edit;
-use super::value::Value;
+use super::value::{Value, float_to_i64};
 use crate::block::DocumentId;
 use crate::block::{Block, BlockType};
 use crate::indexes::IndexHint;
@@ -682,14 +682,43 @@ struct NewBlockSpec {
     row_index: usize,
 }
 
-const INSERT_BLOCKS_COLUMNS: [&str; 6] = [
-    "document_id",
-    "block_type",
-    "content",
-    "depth",
-    "after_pre",
-    "lang",
-];
+#[derive(Clone, Copy)]
+enum InsertColumn {
+    DocumentId,
+    BlockType,
+    Content,
+    Depth,
+    AfterPre,
+    Lang,
+}
+
+impl InsertColumn {
+    fn parse(name: &str) -> Result<Self, MqdbError> {
+        match name {
+            "document_id" => Ok(Self::DocumentId),
+            "block_type" => Ok(Self::BlockType),
+            "content" => Ok(Self::Content),
+            "depth" => Ok(Self::Depth),
+            "after_pre" => Ok(Self::AfterPre),
+            "lang" => Ok(Self::Lang),
+            _ => Err(MqdbError::SqlExec(format!(
+                "write-back INSERT INTO blocks does not support column '{name}'"
+            ))),
+        }
+    }
+}
+
+/// Rejects rather than truncates, so a wrong number never names another document or block.
+fn integer<T: TryFrom<i64>>(value: &Value, column: &str) -> Result<T, MqdbError> {
+    let whole = match *value {
+        Value::Int(n) => Some(n),
+        Value::Float(f) if f.fract() == 0.0 => float_to_i64(f),
+        _ => None,
+    };
+    let n = whole.ok_or_else(|| MqdbError::SqlExec(format!("{column} must be an integer")))?;
+
+    T::try_from(n).map_err(|_| MqdbError::SqlExec(format!("{column} is out of range: {n}")))
+}
 
 /// Parses `INSERT INTO blocks`; needs a column list and literal `VALUES`.
 fn collect_new_blocks(ins: &Insert) -> Result<Vec<NewBlockSpec>, MqdbError> {
@@ -699,18 +728,14 @@ fn collect_new_blocks(ins: &Insert) -> Result<Vec<NewBlockSpec>, MqdbError> {
         ));
     }
 
-    let col_names: Vec<String> = ins
+    let columns = ins
         .columns
         .iter()
-        .map(|c| c.0.last().map(ident_value).unwrap_or("").to_lowercase())
-        .collect();
-    for name in &col_names {
-        if !INSERT_BLOCKS_COLUMNS.contains(&name.as_str()) {
-            return Err(MqdbError::SqlExec(format!(
-                "write-back INSERT INTO blocks does not support column '{name}'"
-            )));
-        }
-    }
+        .map(|c| {
+            let name = c.0.last().map(ident_value).unwrap_or("").to_lowercase();
+            InsertColumn::parse(&name)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
 
     let source = ins
         .source
@@ -725,22 +750,22 @@ fn collect_new_blocks(ins: &Insert) -> Result<Vec<NewBlockSpec>, MqdbError> {
     rows.iter()
         .enumerate()
         .map(|(row_index, row)| {
-            if row.len() != col_names.len() {
+            if row.len() != columns.len() {
                 return Err(MqdbError::SqlExec(format!(
                     "expected {} values, got {}",
-                    col_names.len(),
+                    columns.len(),
                     row.len()
                 )));
             }
 
-            let mut document_id: Option<i64> = None;
+            let mut document_id: Option<u32> = None;
             let mut block_type: Option<BlockType> = None;
             let mut content: Option<String> = None;
             let mut depth: Option<u8> = None;
             let mut after_pre: Option<u32> = None;
             let mut lang: Option<String> = None;
 
-            for (name, expr) in col_names.iter().zip(row.iter()) {
+            for (&column, expr) in columns.iter().zip(row.iter()) {
                 validate_expr_columns(expr, &[])?;
 
                 if expr_has_subquery(expr) {
@@ -750,14 +775,13 @@ fn collect_new_blocks(ins: &Insert) -> Result<Vec<NewBlockSpec>, MqdbError> {
                 }
 
                 let value = eval_const(expr);
+                let text = || (!value.is_null()).then(|| value.display());
 
-                match name.as_str() {
-                    "document_id" => {
-                        document_id = Some(value.as_i64().ok_or_else(|| {
-                            MqdbError::SqlExec("document_id must be an integer".into())
-                        })?);
+                match column {
+                    InsertColumn::DocumentId => {
+                        document_id = Some(integer(&value, "document_id")?);
                     }
-                    "block_type" => {
+                    InsertColumn::BlockType => {
                         let s = value.as_str().ok_or_else(|| {
                             MqdbError::SqlExec("block_type must be a string".into())
                         })?;
@@ -770,43 +794,26 @@ fn collect_new_blocks(ins: &Insert) -> Result<Vec<NewBlockSpec>, MqdbError> {
                             })?;
                         block_type = Some(bt);
                     }
-                    "content" => {
-                        content = match value {
-                            Value::Null => None,
-                            other => Some(other.display()),
-                        };
-                    }
-                    "depth" => {
+                    InsertColumn::Content => content = text(),
+                    InsertColumn::Depth => {
                         depth = match value {
                             Value::Null => None,
-                            other => Some(other.as_i64().ok_or_else(|| {
-                                MqdbError::SqlExec("depth must be an integer".into())
-                            })? as u8),
+                            _ => Some(integer(&value, "depth")?),
                         };
                     }
-                    "lang" => {
-                        lang = match value {
-                            Value::Null => None,
-                            other => Some(other.display()),
-                        };
-                    }
-                    "after_pre" => {
+                    InsertColumn::Lang => lang = text(),
+                    InsertColumn::AfterPre => {
                         after_pre = match value {
                             Value::Null => None,
-                            other => Some(other.as_i64().ok_or_else(|| {
-                                MqdbError::SqlExec("after_pre must be an integer".into())
-                            })? as u32),
+                            _ => Some(integer(&value, "after_pre")?),
                         };
                     }
-                    _ => unreachable!("column names validated above"),
                 }
             }
 
-            let document_id = DocumentId::new(
-                document_id.ok_or_else(|| {
-                    MqdbError::SqlExec("INSERT INTO blocks requires document_id".into())
-                })? as u32,
-            );
+            let document_id = DocumentId::new(document_id.ok_or_else(|| {
+                MqdbError::SqlExec("INSERT INTO blocks requires document_id".into())
+            })?);
             let block_type = block_type
                 .ok_or_else(|| MqdbError::SqlExec("INSERT INTO blocks requires block_type".into()))?;
             let content = content.ok_or_else(|| {

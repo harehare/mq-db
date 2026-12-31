@@ -45,6 +45,30 @@ fn read_csv_supports_numeric_where_and_arithmetic() {
     );
 }
 
+#[rstest]
+#[case("007", "007")]
+#[case("-012", "-012")]
+#[case("nan", "nan")]
+#[case("Inf", "Inf")]
+#[case("123456789012345678901234567890", "123456789012345678901234567890")]
+#[case("1.50", "1.5")]
+#[case("0.5", "0.5")]
+#[case("-3", "-3")]
+#[case("0.1234567890123456789", "0.1234567890123456789")]
+#[case("1e-999", "1e-999")]
+#[case("3.14159265358979", "3.14159265358979")]
+#[case("0.0", "0")]
+fn read_csv_keeps_text_a_number_would_change(#[case] field: &str, #[case] shown: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_md(&dir, "codes.csv", &format!("code\n{field}\n"));
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    let out = engine
+        .execute(&format!("SELECT code FROM read_csv('{}')", path.display()))
+        .unwrap();
+    assert_eq!(out.text_rows(), vec![vec![shown.to_string()]]);
+}
+
 #[test]
 fn read_csv_pads_ragged_rows_with_null() {
     let dir = tempfile::tempdir().unwrap();
@@ -511,4 +535,103 @@ fn read_csv_reads_a_pipe_only_once(#[case] sql: &str) {
     let out = SqlEngine::new(&store).unwrap().execute(&sql).unwrap();
 
     assert_eq!(out.rows, vec![vec![Value::str("From pipe")]]);
+}
+
+#[rstest]
+#[case("002")]
+#[case("nan")]
+#[case("123456789012345678901234567890")]
+#[case("0.1234567890123456789")]
+fn create_table_from_csv_keeps_text_and_numbers_apart(#[case] kept: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_md(&dir, "amounts.csv", &format!("amount\n-16\n{kept}\n"));
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    engine
+        .execute(&format!(
+            "CREATE TABLE amounts AS SELECT * FROM read_csv('{}')",
+            path.display()
+        ))
+        .unwrap();
+    engine
+        .execute("CREATE TABLE copied AS SELECT amount FROM amounts")
+        .unwrap();
+
+    for table in ["amounts", "copied"] {
+        let out = engine
+            .execute(&format!("SELECT amount, ABS(amount) FROM {table} LIMIT 1"))
+            .unwrap();
+        assert_eq!(out.rows, vec![vec![Value::Int(-16), Value::Int(16)]]);
+
+        let out = engine
+            .execute(&format!("SELECT amount FROM {table} LIMIT 1 OFFSET 1"))
+            .unwrap();
+        assert_eq!(out.rows, vec![vec![Value::str(kept)]]);
+    }
+}
+
+#[rstest]
+#[case("1000000000000000100")]
+#[case("9007199254740993")]
+#[case("9223372036854775807")]
+#[case("1152921504606846976")]
+fn create_table_from_csv_keeps_large_integers_beside_decimals(#[case] large: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_md(&dir, "amounts.csv", &format!("amount\n{large}\n0.5\n002\n"));
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    engine
+        .execute(&format!(
+            "CREATE TABLE amounts AS SELECT * FROM read_csv('{}')",
+            path.display()
+        ))
+        .unwrap();
+
+    let out = engine
+        .execute("SELECT amount, CAST(amount AS BIGINT) FROM amounts LIMIT 1")
+        .unwrap();
+    let large = Value::Int(large.parse().unwrap());
+    assert_eq!(out.rows, vec![vec![large.clone(), large]]);
+
+    let out = engine
+        .execute("SELECT amount FROM amounts LIMIT 2 OFFSET 1")
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        vec![vec![Value::Float(0.5)], vec![Value::str("002")]]
+    );
+}
+
+#[rstest]
+#[case("16\n002")]
+#[case("0.5\n002")]
+#[case("16")]
+fn appending_csv_keeps_leading_zeros(#[case] first: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let first = write_md(&dir, "first.csv", &format!("code\n{first}\n"));
+    let second = write_md(&dir, "second.csv", "code\n003\n17\n");
+    let db = dir.path().join("t.mq-db");
+    DocumentStore::new().save(&db).unwrap();
+    let mut store = DocumentStore::open(&db).unwrap();
+    store
+        .execute_sql_mut(&format!(
+            "CREATE TABLE codes AS SELECT * FROM read_csv('{}')",
+            first.display()
+        ))
+        .unwrap();
+    drop(store);
+
+    // The policy has to survive reopening.
+    let mut store = DocumentStore::open(&db).unwrap();
+    store
+        .execute_sql_mut(&format!(
+            "INSERT INTO codes SELECT * FROM read_csv('{}')",
+            second.display()
+        ))
+        .unwrap();
+    let out = store
+        .execute_sql_mut("SELECT code FROM codes WHERE code = '003' OR code = 17")
+        .unwrap();
+
+    assert_eq!(out.text_rows(), [["003"], ["17"]]);
 }

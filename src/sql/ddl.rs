@@ -11,7 +11,7 @@ use super::output::ok_result;
 use super::output::{QueryOutput, text_cells};
 use super::rows::{Cell, cell_is_missing, typed_cell};
 use super::upsert::{self, OnClash};
-use super::value::Value;
+use super::value::{Value, canonical_float, canonical_int};
 use super::wildcard::Wildcard;
 use crate::MqdbError;
 use crate::storage::catalog::ColumnType;
@@ -110,7 +110,7 @@ pub(super) fn declared_type(column: &ColumnDef) -> ColumnType {
 }
 
 /// The types of `CREATE TABLE AS`: those `copied` from the source, else numeric
-/// for a column holding only numbers.
+/// for a column of numbers and number-like text such as `002`.
 fn result_types(copied: &[Option<ColumnType>], rows: &[Vec<Value>]) -> Vec<ColumnType> {
     let types = copied.iter().enumerate().map(|(i, copied)| {
         if let Some(ty) = copied {
@@ -123,18 +123,24 @@ fn result_types(copied: &[Option<ColumnType>], rows: &[Vec<Value>]) -> Vec<Colum
                 .filter(|v| !v.is_null())
         };
 
-        if values().next().is_none() {
+        let numeric = |v: &Value| matches!(v, Value::Int(_) | Value::Float(_));
+
+        if !values().any(numeric) || !values().all(|v| numeric(v) || is_kept_number(v)) {
             ColumnType::Text
-        } else if values().all(|v| matches!(v, Value::Int(_))) {
-            ColumnType::Integer
-        } else if values().all(|v| matches!(v, Value::Int(_) | Value::Float(_))) {
-            ColumnType::Real
+        } else if values().any(|v| matches!(v, Value::Float(_))) {
+            ColumnType::InferredReal
         } else {
-            ColumnType::Text
+            ColumnType::InferredInteger
         }
     });
 
     typed_or_empty(types.collect())
+}
+
+fn is_kept_number(value: &Value) -> bool {
+    matches!(value, Value::Str(s) if s.parse::<f64>().is_ok()
+        && canonical_int(s).is_none()
+        && canonical_float(s).is_none())
 }
 
 pub(super) fn typed_or_empty(types: Vec<ColumnType>) -> Vec<ColumnType> {
@@ -305,8 +311,8 @@ impl<'a> SqlEngine<'a> {
                     let default = state.defaults.iter().find(|(at, _)| *at == i);
                     let ty = match state.types.get(i).copied().unwrap_or_default() {
                         ColumnType::Text => "text",
-                        ColumnType::Integer => "integer",
-                        ColumnType::Real => "real",
+                        ColumnType::Integer | ColumnType::InferredInteger => "integer",
+                        ColumnType::Real | ColumnType::InferredReal => "real",
                     };
                     let mut row = vec![Value::str(c.as_str()), Value::str(ty)];
 

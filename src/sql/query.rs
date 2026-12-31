@@ -1,6 +1,5 @@
 //! `SELECT` execution: CTEs, set expressions and subqueries.
 
-use super::aggregate::Aggregator;
 use super::aggregate::{
     AggPlan, Projector, group_by_of, group_keys, has_aggregate, projection_columns,
     resolve_order_expr_alias,
@@ -17,18 +16,14 @@ use super::compiled::{CompiledExpr, eval_const, eval_once};
 use super::compiled::{in_values, retain_matching};
 use super::context::{self, ContextScope};
 use super::engine::SqlEngine;
-use super::expand::{expanded_columns, is_expansion};
+use super::expand::expanded_columns;
 use super::external::{csv_columns, table_factor_ident};
-use super::plan::flatten_and_conjuncts;
-use super::scan::prune_to_referenced;
-use sqlparser::ast::BinaryOperator;
 
-use super::join::{EMPTY_SCHEMA, HashProbe};
+use super::join::EMPTY_SCHEMA;
 use super::limits;
 use super::output::QueryOutput;
-use super::plan::{candidate_hints_for_where, equi_join_keys, from_names_unshadowed_blocks};
+use super::plan::{candidate_hints_for_where, from_names_unshadowed_blocks};
 use super::profile;
-use super::pushdown::Pushdown;
 use super::result_ops::{
     SortDir, TopK, apply_limit_offset, combine_set_operation, limit_expr_of, limit_offset_counts,
     offset_expr_of, reorder, sorted_order, unwrap_nested, validate_limit_offset,
@@ -45,10 +40,10 @@ use crate::indexes::IndexHint;
 use rustc_hash::FxHashMap;
 use sqlparser::ast::{
     CaseWhen, Distinct, Expr, FunctionArg, FunctionArgExpr, FunctionArgumentClause,
-    FunctionArguments, Ident, InTarget, JoinConstraint, JoinOperator, LimitClause, OrderByExpr,
-    OrderByKind, Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier, Statement,
-    TableFactor, TableWithJoins, Value as SqlValue, Values, Visit, VisitMut, Visitor, VisitorMut,
-    WindowType, visit_expressions, visit_expressions_mut,
+    FunctionArguments, Ident, InTarget, LimitClause, OrderByExpr, OrderByKind, Query, Select,
+    SelectItem, SetExpr, SetOperator, SetQuantifier, Statement, TableFactor, TableWithJoins,
+    Value as SqlValue, Values, Visit, VisitMut, Visitor, VisitorMut, WindowType, visit_expressions,
+    visit_expressions_mut,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
@@ -121,36 +116,6 @@ fn single_use_ctes(query: &Query, views: &FxHashMap<String, String>) -> Vec<Stri
                 })
         })
         .collect()
-}
-
-/// One join of a streamed chain.
-struct Stage<'e> {
-    probe: HashProbe<'e>,
-    /// Rows it has made.
-    produced: usize,
-}
-
-/// Feeds `row` through each join in turn, ending at `emit`. If `limited`, stops
-/// once a join has made more rows than allowed, which its `produced` then tells.
-fn probe_chain(
-    stages: &mut [Stage],
-    row: &Row,
-    limited: bool,
-    emit: &mut dyn FnMut(&Row) -> ControlFlow<()>,
-) -> ControlFlow<()> {
-    let Some((Stage { probe, produced }, rest)) = stages.split_first_mut() else {
-        return emit(row);
-    };
-
-    probe.probe(row, &mut |joined| {
-        *produced += 1;
-
-        if limited && limits::check_rows(*produced).is_err() {
-            return ControlFlow::Break(());
-        }
-
-        probe_chain(rest, joined, limited, emit)
-    })
 }
 
 /// How often each table name is referenced anywhere in `query`.
@@ -508,7 +473,7 @@ fn capped_derived_from(
     Some(twj)
 }
 
-fn project_ranked(
+pub(super) fn project_ranked(
     select: &Select,
     top: TopK,
     limit: Option<&Expr>,
@@ -532,17 +497,6 @@ fn project_ranked(
     });
 
     QueryOutput { columns, rows }
-}
-
-/// Where the rows of a streamed join go.
-enum Sink<'p> {
-    Groups(Aggregator<'p>),
-    Best(TopK<'p>),
-    Rows {
-        seen: Option<rustc_hash::FxHashSet<Vec<ValueKey>>>,
-        out: Vec<Vec<Value>>,
-        passed: usize,
-    },
 }
 
 fn projected_expr(item: &SelectItem) -> Option<&Expr> {
@@ -1625,341 +1579,6 @@ impl<'a> SqlEngine<'a> {
         })?;
         self.project_and_aggregate(select, rows, order_by, limit, offset, known_columns)
             .map(Some)
-    }
-
-    /// Runs equi-joins without holding the joined rows: each goes on to the
-    /// aggregate, the best rows or the output as it is made. Also runs a query of
-    /// one custom table, and a `LIMIT` of any. `None` falls back to materialising.
-    fn select_streaming(
-        &self,
-        select: &Select,
-        pushdown: Option<&Pushdown>,
-        order_by: &Option<sqlparser::ast::OrderBy>,
-        limit: Option<&Expr>,
-        offset: Option<&Expr>,
-    ) -> Result<Option<QueryOutput>, MqdbError> {
-        let (skip, take) = limit_offset_counts(limit, offset);
-        let keep = take.map(|t| t.saturating_add(skip));
-        if keep == Some(0) {
-            return Ok(None);
-        }
-        let [twj] = select.from.as_slice() else {
-            return Ok(None);
-        };
-        let TableFactor::Table {
-            name,
-            alias,
-            args: None,
-            ..
-        } = &twj.relation
-        else {
-            return Ok(None);
-        };
-        let [ident] = name.0.as_slice() else {
-            return Ok(None);
-        };
-        let table = ident_value(ident).to_lowercase();
-        let grouped = !group_by_of(select).is_empty() || has_aggregate(&select.projection);
-        // Sorting every row needs them all.
-        let sorts_all = order_by.is_some() && !grouped;
-        let best_only = sorts_all
-            && keep.is_some()
-            && select.distinct.is_none()
-            && !sorts_by_volatile_output(select, order_by);
-        // Alone, only a custom table gains from streaming more than a `LIMIT`.
-        if twj.joins.is_empty()
-            && (order_by.is_some() || grouped || keep.is_none())
-            && !self.catalog().tables.contains_key(&table)
-        {
-            return Ok(None);
-        }
-        let shadowed = self
-            .cte_scopes
-            .borrow()
-            .iter()
-            .any(|scope| scope.contains_key(&table));
-        if shadowed
-            || (sorts_all && !best_only)
-            || (!grouped && select.having.is_some())
-            || select.selection.as_ref().is_some_and(expr_has_subquery)
-        {
-            return Ok(None);
-        }
-
-        let mut joins = Vec::with_capacity(twj.joins.len());
-
-        for join in &twj.joins {
-            let (on, outer) = match &join.join_operator {
-                JoinOperator::Inner(JoinConstraint::On(on))
-                | JoinOperator::Join(JoinConstraint::On(on)) => (on, false),
-                JoinOperator::Left(JoinConstraint::On(on))
-                | JoinOperator::LeftOuter(JoinConstraint::On(on)) => (on, true),
-                _ => return Ok(None),
-            };
-            // An expansion needs its left row, which a hashed side never sees.
-            if !matches!(join.relation, TableFactor::Table { .. }) || is_expansion(&join.relation) {
-                return Ok(None);
-            }
-
-            let on = self.resolve_on(on, &select.from)?;
-            let equates = flatten_and_conjuncts(&on).iter().any(|c| {
-                matches!(
-                    c,
-                    Expr::BinaryOp {
-                        op: BinaryOperator::Eq,
-                        ..
-                    }
-                )
-            });
-            if !equates {
-                return Ok(None);
-            }
-
-            joins.push((&join.relation, on, outer));
-        }
-
-        // Each join's keys are found against the columns joined so far.
-        let alias = alias.as_ref().map(|a| a.name.value.as_str());
-        let mut left_cols: Option<Columns> = None;
-        self.scan_table_counted(
-            &table,
-            alias,
-            &IndexHint::FullScan,
-            None,
-            false,
-            &mut |row| {
-                left_cols = Some(Arc::clone(&row.columns));
-                ControlFlow::Break(())
-            },
-        )?;
-        let Some(mut columns) = left_cols else {
-            return Ok(None);
-        };
-        // Only narrows the base scan: `emit` applies the whole WHERE.
-        let base = pushdown.and_then(|p| p.tables.first());
-        let base_hint = match base {
-            Some(t) => self.pushed_hint_with(t, false)?,
-            None => IndexHint::FullScan,
-        };
-        let base_filter = match base {
-            Some(t) => t.filter.as_ref(),
-            None => select.selection.as_ref().filter(|_| joins.is_empty()),
-        };
-        let mut stages = Vec::with_capacity(joins.len());
-
-        for (i, (relation, on, outer)) in joins.iter().enumerate() {
-            // A CTE's rows can only be taken once, so leave them to the fallback.
-            if table_factor_ident(relation).is_some_and(|n| {
-                self.cte_scopes
-                    .borrow()
-                    .iter()
-                    .any(|scope| scope.contains_key(&n))
-            }) {
-                return Ok(None);
-            }
-            let pushed = pushdown.and_then(|p| p.tables.get(i + 1));
-            let mut right = match pushed.and_then(|t| Some((t, t.filter.as_ref()?))) {
-                Some((table, filter)) => self.pushed_rows(table, filter)?,
-                None => self.materialise_from_with_hint(
-                    &[TableWithJoins {
-                        relation: (*relation).clone(),
-                        joins: Vec::new(),
-                    }],
-                    &IndexHint::FullScan,
-                    None,
-                    None,
-                )?,
-            };
-            // A pushed filter may empty the right side; its planned schema remains.
-            let Some(right_cols) = right
-                .first()
-                .map(|r| Arc::clone(&r.columns))
-                .or_else(|| pushed.map(|t| t.columns.clone()))
-            else {
-                return Ok(None);
-            };
-            prune_to_referenced(&mut right);
-            let right_cols = right.first().map_or(right_cols, |r| Arc::clone(&r.columns));
-            let keys = equi_join_keys(on, &columns, &right_cols);
-
-            if keys.is_empty() {
-                return Ok(None);
-            }
-
-            let probe = HashProbe::new(&columns, right, &right_cols, &keys, on, *outer);
-            columns = Arc::clone(probe.columns());
-            validate_expr_columns(on, &columns)?;
-            stages.push(Stage { probe, produced: 0 });
-        }
-
-        let filter = match &select.selection {
-            Some(we) => Some(fold_constants(&self.resolve_subqueries(we, None)?)),
-            None => None,
-        };
-        let predicate = filter.as_ref().map(|e| CompiledExpr::new(e, &columns));
-        let joined = !stages.is_empty();
-        let validate = || {
-            select
-                .selection
-                .as_ref()
-                .map_or(Ok(()), |we| validate_expr_columns(we, &columns))
-                .and_then(|()| validate_projection_columns(&select.projection, &columns))
-        };
-        let group_by_exprs = group_keys(select, &columns);
-        let plan = match grouped {
-            true => {
-                validate()?;
-
-                for e in &group_by_exprs {
-                    validate_expr_columns(e, &columns)?;
-                }
-
-                Some(AggPlan::new(select, &group_by_exprs, order_by, &columns)?)
-            }
-            false => None,
-        };
-        let resolved_order: Vec<OrderByExpr> = match order_by.as_ref().map(|o| &o.kind) {
-            Some(OrderByKind::Expressions(exprs)) if best_only => exprs
-                .iter()
-                .map(|oe| OrderByExpr {
-                    expr: resolve_order_expr_alias(&oe.expr, &select.projection),
-                    ..oe.clone()
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
-        let projector = Projector::new(&select.projection, &columns);
-        let mut sink = match (&plan, keep) {
-            (Some(plan), _) => Sink::Groups(plan.aggregator()),
-            (None, Some(keep)) if best_only => {
-                for oe in &resolved_order {
-                    validate_expr_columns(&oe.expr, &columns)?;
-                }
-
-                Sink::Best(TopK::new(&resolved_order, &columns, keep))
-            }
-            (None, _) => Sink::Rows {
-                seen: select.distinct.is_some().then(Default::default),
-                out: Vec::new(),
-                passed: 0,
-            },
-        };
-        let mut joined_any = false;
-        let mut invalid = None;
-        let mut capped = Ok(());
-        let (mut produced, mut matched) = (0usize, 0u64);
-        let filter_timer = profile::Timer::start();
-        let mut emit = |row: &Row| {
-            if !joined_any {
-                joined_any = true;
-
-                if let Err(e) = validate() {
-                    invalid = Some(e);
-                    return ControlFlow::Break(());
-                }
-            }
-
-            produced += 1;
-
-            if predicate.as_ref().is_some_and(|p| !p.is_truthy(row)) {
-                return ControlFlow::Continue(());
-            }
-
-            matched += 1;
-
-            match &mut sink {
-                Sink::Groups(agg) => agg.push(row),
-                Sink::Best(top) => top.offer(row),
-                Sink::Rows { seen, out, passed } => {
-                    let cells = match seen {
-                        Some(seen) => {
-                            let cells = projector.project(row);
-
-                            if !seen.insert(row_key(&cells)) {
-                                return ControlFlow::Continue(());
-                            }
-
-                            Some(cells)
-                        }
-                        None => None,
-                    };
-                    *passed += 1;
-
-                    if *passed > skip {
-                        out.push(cells.unwrap_or_else(|| projector.project(row)));
-
-                        if joined {
-                            capped = limits::check_rows(out.len());
-                        }
-                    }
-
-                    if keep.is_some_and(|n| *passed >= n) || capped.is_err() {
-                        return ControlFlow::Break(());
-                    }
-                }
-            }
-
-            ControlFlow::Continue(())
-        };
-        let reads_all = grouped || best_only || keep.is_none();
-        // Joined rows count against the limit, held or not. A `LIMIT` alone holds
-        // only what it returns.
-        let mut drive = |row: &Row| {
-            if limits::stop() {
-                return ControlFlow::Break(());
-            }
-
-            probe_chain(&mut stages, row, reads_all, &mut emit)
-        };
-        // Reading every row anyway, so read only those the pushed filter keeps.
-        match base.and_then(|t| Some((t, t.filter.as_ref()?))) {
-            Some((table, filter)) if reads_all => {
-                let _ = self
-                    .pushed_rows(table, filter)?
-                    .iter()
-                    .try_for_each(&mut drive);
-            }
-            _ => {
-                self.scan_table(&table, alias, &base_hint, base_filter, &mut drive)?;
-            }
-        }
-        if let Some(e) = invalid {
-            return Err(e);
-        }
-
-        if reads_all {
-            for stage in &stages {
-                limits::check_rows(stage.produced)?;
-            }
-        }
-
-        capped?;
-        limits::check()?;
-
-        if !joined_any {
-            // Under a `LIMIT` alone the fallback names the columns.
-            if !reads_all {
-                return Ok(None);
-            }
-
-            validate()?;
-        }
-
-        if predicate.is_some() {
-            filter_timer.finish("filter", matched, || format!("{produced} in, streamed"));
-        }
-
-        let timer = profile::Timer::start();
-        let out = match sink {
-            Sink::Groups(agg) => agg.finish(limit, offset),
-            Sink::Best(top) => Ok(project_ranked(select, top, limit, offset, &columns)),
-            Sink::Rows { out, .. } => Ok(QueryOutput {
-                columns: projection_columns(&select.projection, &columns),
-                rows: out,
-            }),
-        }?;
-        timer.finish("project", out.rows.len() as u64, String::new);
-        Ok(Some(out))
     }
 
     /// Whether some subquery references outer columns. Only column names matter,

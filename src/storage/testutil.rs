@@ -123,7 +123,9 @@ fn arb_custom_table(name: String) -> impl Strategy<Value = CustomTableEntry> {
                         prop_oneof![
                             Just(ColumnType::Text),
                             Just(ColumnType::Integer),
-                            Just(ColumnType::Real)
+                            Just(ColumnType::Real),
+                            Just(ColumnType::InferredInteger),
+                            Just(ColumnType::InferredReal)
                         ],
                         width
                     ),

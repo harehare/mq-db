@@ -39,7 +39,7 @@
 //!
 //! Sections follow in this order. A reader treats a section whose bytes are
 //! missing as empty, so a file written before a section existed still opens;
-//! that is why new sections may only be appended. The last seven are written
+//! that is why new sections may only be appended. The last eight are written
 //! only when they have content, so other stores stay byte-identical.
 //!
 //! ```text
@@ -63,7 +63,12 @@
 //! next document:  id u32                  (absent = one after the largest id)
 //! unique indexes: count u32 | count x (table name: len u16 | utf-8,
 //!                     count u16 | count x index name: len u16 | utf-8)
+//! inferred types: count u32 | count x (table name: len u16 | utf-8, columns)
 //! ```
+//!
+//! Inferred types mark numeric columns of the column types section. They are kept
+//! apart so that a reader without them still opens the file, taking those columns
+//! as declared.
 //!
 //! A page link of 0 means "none": page 0 is the file header, so no chain starts there.
 
@@ -131,6 +136,25 @@ pub enum ColumnType {
     Text,
     Integer,
     Real,
+    /// `Integer` inferred from values by `CREATE TABLE AS`; text is stored as written.
+    InferredInteger,
+    /// `Real`, inferred likewise; an integer that a float would round stays one.
+    InferredReal,
+}
+
+impl ColumnType {
+    fn is_inferred(self) -> bool {
+        matches!(self, Self::InferredInteger | Self::InferredReal)
+    }
+
+    /// The inferred form of a declared numeric type.
+    fn inferred(self) -> Option<Self> {
+        match self {
+            Self::Integer => Some(Self::InferredInteger),
+            Self::Real => Some(Self::InferredReal),
+            _ => None,
+        }
+    }
 }
 
 /// A persisted `CREATE VIEW`.
@@ -391,8 +415,14 @@ fn serialize_tail(out: &mut Vec<u8>, catalog: &CatalogRef) {
         .copied()
         .filter(|t| t.indexes.iter().any(|i| i.unique))
         .collect();
-    // The section after it can only be found if it is there.
-    let writes_next = has_next || !unique_indexed.is_empty();
+    let inferred: Vec<&CustomTableEntry> = typed
+        .iter()
+        .copied()
+        .filter(|t| t.types.iter().any(|ty| ty.is_inferred()))
+        .collect();
+    // A section can only be found if those before it are there.
+    let has_unique_indexes = !unique_indexed.is_empty() || !inferred.is_empty();
+    let writes_next = has_next || has_unique_indexes;
     let has_indexes = !indexed.is_empty() || writes_next;
     let has_defaults = !defaulted.is_empty() || has_indexes;
     let has_types = !typed.is_empty() || has_defaults;
@@ -435,8 +465,8 @@ fn serialize_tail(out: &mut Vec<u8>, catalog: &CatalogRef) {
             for ty in &ct.types {
                 out.put_u8(match ty {
                     ColumnType::Text => 0,
-                    ColumnType::Integer => 1,
-                    ColumnType::Real => 2,
+                    ColumnType::Integer | ColumnType::InferredInteger => 1,
+                    ColumnType::Real | ColumnType::InferredReal => 2,
                 });
             }
         }
@@ -474,7 +504,7 @@ fn serialize_tail(out: &mut Vec<u8>, catalog: &CatalogRef) {
         out.put_u32(next_document_id.get());
     }
 
-    if !unique_indexed.is_empty() {
+    if has_unique_indexes {
         out.put_len_u32(unique_indexed.len(), "table with unique indexes count");
 
         for ct in unique_indexed {
@@ -490,6 +520,18 @@ fn serialize_tail(out: &mut Vec<u8>, catalog: &CatalogRef) {
             for name in names {
                 out.put_str_u16(name, "index name length");
             }
+        }
+    }
+
+    if !inferred.is_empty() {
+        out.put_len_u32(inferred.len(), "table with inferred types count");
+
+        for ct in inferred {
+            out.put_str_u16(&ct.name, "table name length");
+            let columns: Vec<usize> = (0..ct.types.len())
+                .filter(|&i| ct.types[i].is_inferred())
+                .collect();
+            encode_columns(out, &columns);
         }
     }
 }
@@ -931,6 +973,9 @@ pub fn read_catalog_segments(
                     0 => ColumnType::Text,
                     1 => ColumnType::Integer,
                     2 => ColumnType::Real,
+                    // Only written by development builds before the inferred types section.
+                    3 => ColumnType::InferredInteger,
+                    4 => ColumnType::InferredReal,
                     _ => return Err(invalid_data("unknown column type")),
                 });
             }
@@ -1010,6 +1055,28 @@ pub fn read_catalog_segments(
                     .find(|i| i.name == name)
                     .ok_or_else(|| invalid_data("an unknown index is unique"))?;
                 index.unique = true;
+            }
+        }
+    }
+
+    if decoder.remaining() >= 4 {
+        let count = decoder.read_u32()?;
+
+        for _ in 0..count {
+            let name = decoder.read_str_u16()?;
+            let table = custom_tables
+                .iter_mut()
+                .find(|t| t.name == name)
+                .ok_or_else(|| invalid_data("inferred types name an unknown table"))?;
+
+            for column in decode_columns(&mut decoder, table.columns.len())? {
+                let ty = table
+                    .types
+                    .get_mut(column)
+                    .ok_or_else(|| invalid_data("an inferred column has no type"))?;
+                *ty = ty
+                    .inferred()
+                    .ok_or_else(|| invalid_data("an inferred column is not numeric"))?;
             }
         }
     }
@@ -1429,6 +1496,54 @@ mod golden {
         assert_eq!(
             hex(&serialize_catalog(&borrowed(&data))),
             "0200000001000000010400612e6d6403000000000046000000020000000200000009080300000046005a0000000200000000000000000000000000000000000000000100000001007402000200696404006e616d650600000006000000040000000100000001000000080706050403020101000000010076080053454c454354203101010000000200697801007404006e616d65080000000400000001000000010074010000000100020000000100"
+        );
+    }
+
+    /// Inferred types only add a section at the end, so v10 readers without it open the file.
+    #[test]
+    fn inferred_types_only_append_a_section() {
+        let mut data = fixed_catalog();
+        // Makes the declared catalog write every earlier section too.
+        data.custom_tables[0].indexes = vec![TableIndex {
+            name: "u".to_string(),
+            columns: vec![0, 1],
+            unique: true,
+        }];
+        data.custom_tables[0].types = vec![ColumnType::Integer, ColumnType::Real];
+        let declared = hex(&serialize_catalog(&borrowed(&data)));
+
+        data.custom_tables[0].types = vec![ColumnType::InferredInteger, ColumnType::InferredReal];
+        let inferred = hex(&serialize_catalog(&borrowed(&data)));
+
+        assert_eq!(
+            inferred.strip_prefix(&declared),
+            Some("01000000010074020000000100")
+        );
+    }
+
+    /// Some development builds wrote inferred types as column type tags 3 and 4.
+    #[test]
+    fn reads_inferred_type_tags() {
+        let mut data = fixed_catalog();
+        data.custom_tables[0].types = vec![ColumnType::Integer, ColumnType::Real];
+        let mut bytes = serialize_catalog(&borrowed(&data));
+        let section = [1, 0, b't', 2, 0, 1, 2];
+        let at = bytes
+            .windows(section.len())
+            .position(|w| w == section)
+            .unwrap();
+        bytes[at + 5..at + 7].copy_from_slice(&[3, 4]);
+
+        let path = test_file_path("golden-inferred-tags");
+        cleanup(&path);
+        let mut pf = PageFile::create(&path).unwrap();
+        let root = append_chain(&mut pf, &bytes).unwrap();
+        let read = read_catalog_from(&mut pf, root).unwrap();
+        cleanup(&path);
+
+        assert_eq!(
+            read.custom_tables[0].types,
+            [ColumnType::InferredInteger, ColumnType::InferredReal]
         );
     }
 

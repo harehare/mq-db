@@ -101,6 +101,7 @@ mod scalar;
 mod scan;
 mod series;
 pub(crate) mod source_file;
+mod streaming;
 mod summarize;
 mod supported;
 mod table_function;

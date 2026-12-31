@@ -147,13 +147,16 @@ The catalog holds document entries, custom tables, content hashes, view definiti
 | Tokenizer        | `tokenizer: u8` (`0=Word`, `1=Bigram`, `2=Trigram`)                                               |
 | Vector indexes   | `num_indexes: u32`, then per index: `name`, `table`, `column` (each `len: u16` + bytes), `first_page: u32`, `table_rows: u32`. Only written when at least one index or constraint exists. |
 | Constraints      | `num_tables: u32`, then per table: `name` (`len: u16` + bytes), the `NOT NULL` columns, `num_unique_groups: u16` and each group's columns. A column list is `len: u16` + `u16` positions. Only written when a table has a constraint, type, default or index. |
-| Column types     | `num_tables: u32`, then per table: `name`, `num_columns: u16`, and a `u8` per column (`0` text, `1` integer, `2` real). Only written when a table has a type, default or index. |
-| Defaults         | `num_tables: u32`, then per table: `name`, `num_defaults: u16`, and per default the column's position (`u16`) and its SQL text (`len: u16` + bytes). Only written when a table has a default or index. |
-| Table indexes    | `num_tables: u32`, then per table: `name`, `num_indexes: u16`, and per index its name (`len: u16` + bytes) and columns (`len: u16` + `u16` positions). Only written when a table has an index. |
+| Column types     | `num_tables: u32`, then per table: `name`, `num_columns: u16`, and a `u8` per column (`0` text, `1` integer, `2` real). `3` and `4`, an inferred integer and real, are read but no longer written. Only written when a table has a type, default or index. |
+| Defaults         | `num_tables: u32`, then per table: `name`, `num_defaults: u16`, and per default the column's position (`u16`) and its SQL text (`len: u16` + bytes). Only written when a table has a default, or when a later section is. |
+| Table indexes    | `num_tables: u32`, then per table: `name`, `num_indexes: u16`, and per index its name (`len: u16` + bytes) and columns (`len: u16` + `u16` positions). Only written when a table has an index, or when a later section is. |
+| Next document    | `id: u32`, the id for the next new document. Only written when it is not one after the largest id, or when a later section is. |
+| Unique indexes   | `num_tables: u32`, then per table: `name`, `num_indexes: u16`, and the name (`len: u16` + bytes) of each index that is `UNIQUE`. Only written when a table has such an index or an inferred type. |
+| Inferred types   | `num_tables: u32`, then per table: `name` and the columns (`len: u16` + `u16` positions) whose numeric type `CREATE TABLE AS` inferred. Only written when a table has one. |
 
 A `ref` says where bytes are stored: `page: u32`, then, unless `page` is `0` (nothing stored), `offset: u16` and `len: u32`. See [Record pages](#record-pages). Before v10 it is the `page: u32` alone, the first page of a chain that holds nothing else.
 
-`index` is `0` when no secondary index is persisted for that document. Every trailing section (custom tables onward) is optional: a catalog blob written by an older `mq-db` version simply ends early, and readers default the missing sections to empty (tokenizer defaults to `Word`). A reader that predates a section stops before it, and drops it the next time it writes the catalog. A section that can be rebuilt, such as the vector indexes, can be added without a version bump; one that must survive, such as constraints, needs one.
+`index` is `0` when no secondary index is persisted for that document. Every trailing section (custom tables onward) is optional: a catalog blob written by an older `mq-db` version simply ends early, and readers default the missing sections to empty (tokenizer defaults to `Word`). A reader that predates a section stops before it, and drops it the next time it writes the catalog. A section that can be rebuilt, such as the vector indexes, can be added without a version bump; one that must survive, such as constraints, needs one. Inferred types need none: without them the columns act as declared `INTEGER` or `REAL` ones, and the stored text is unchanged.
 
 ### Vector index blob
 
