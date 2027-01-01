@@ -7,9 +7,9 @@
 
   <h1>mq-db</h1>
 
-[![ci](https://img.shields.io/github/actions/workflow/status/harehare/mq-db/ci.yml?style=flat-square&logo=github-actions&label=ci)](https://github.com/harehare/mq-db/actions/workflows/ci.yml)
-[![crates.io](https://img.shields.io/crates/v/mq-db?style=flat-square&logo=rust)](https://crates.io/crates/mq-db)
-[![license](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](LICENSE)
+[![ci](https://img.shields.io/github/actions/workflow/status/harehare/mq-db/ci.yml?style=flat-square&logo=github-actions&label=ci&labelColor=0d1220&color=f97316)](https://github.com/harehare/mq-db/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/mq-db?style=flat-square&logo=rust&labelColor=0d1220&color=f97316)](https://crates.io/crates/mq-db)
+[![license](https://img.shields.io/badge/license-MIT-f97316.svg?style=flat-square&labelColor=0d1220)](LICENSE)
 
 </div>
 
