@@ -1,7 +1,7 @@
 //! Pre-filtering joined tables by the `WHERE` conjuncts that name only them.
 //! The whole `WHERE` still runs after the join, so this only drops rows.
 
-use super::aggregate::{group_by_of, has_aggregate};
+use super::aggregate::{group_by_of, has_aggregate, projection_col_name};
 use super::analysis::ident_value;
 use super::column::{Column, ColumnRef, Columns, qualified_columns};
 use super::compiled::{CompiledExpr, columns_read};
@@ -211,13 +211,15 @@ fn view_outputs(select: &Select, base: &[Column]) -> Option<Vec<(String, Option<
     select
         .projection
         .iter()
-        .map(|item| match item {
-            SelectItem::UnnamedExpr(e) => {
-                let name = ColumnRef::of(e).map_or_else(|| e.to_string(), |c| c.name.to_string());
-                Some((name, copied(e)))
-            }
-            SelectItem::ExprWithAlias { expr, alias } => Some((alias.value.clone(), copied(expr))),
-            _ => None,
+        .enumerate()
+        .map(|(i, item)| {
+            let (SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }) = item
+            else {
+                return None;
+            };
+
+            // Named as the executor does, or a repeated name goes unseen.
+            Some((projection_col_name(item, i), copied(expr)))
         })
         .collect()
 }

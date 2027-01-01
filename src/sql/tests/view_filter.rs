@@ -47,6 +47,12 @@ fn store() -> DocumentStore {
 #[case("SELECT document_id, document_id FROM blocks", "document_id = 1")]
 #[case("SELECT content, document_id FROM blocks", "document_id = 99")]
 #[case("SELECT content FROM blocks", "content = \"content\"")]
+#[case("SELECT lower(content), id AS lower FROM blocks", "lower = 'doc 0'")]
+#[case(
+    "SELECT upper(content), document_id AS upper FROM blocks",
+    "upper = 'TEXT 1'"
+)]
+#[case("SELECT 1 + 1, id AS col0 FROM blocks", "col0 = 2")]
 #[case("SELECT * FROM t", "name = 'b'")]
 #[case("SELECT * FROM t", "name = 3")]
 #[case("SELECT id AS k, n FROM t", "k = 2 AND n IS NULL")]
