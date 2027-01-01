@@ -104,7 +104,8 @@ impl DocumentStore {
     /// Serializes `session`'s change with other writers. Hold until
     /// [`store_catalog`](Self::store_catalog) returns.
     pub(crate) fn lock_catalog(&self, session: u64) -> Result<CatalogGuard<'_>, MqdbError> {
-        let deadline = Instant::now() + self.busy_timeout;
+        // `None` for a timeout too long to reach.
+        let deadline = Instant::now().checked_add(self.busy_timeout);
 
         loop {
             match self.check_not_busy(session) {
@@ -117,9 +118,10 @@ impl DocumentStore {
                         }
                     }
                 }
-                Err(MqdbError::Busy) if Instant::now() < deadline => {
+                Err(MqdbError::Busy) if deadline.is_none_or(|d| Instant::now() < d) => {
                     let open = self.transaction.lock().unwrap();
-                    let left = deadline.saturating_duration_since(Instant::now());
+                    let left =
+                        deadline.map_or(BUSY_POLL, |d| d.saturating_duration_since(Instant::now()));
 
                     if open.is_some() {
                         let _ = self
