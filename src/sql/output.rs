@@ -4,6 +4,7 @@ use super::value::Value;
 use crate::MqdbError;
 use rustc_hash::FxHashMap;
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
+use std::borrow::Cow;
 
 /// Single-row `("ok")` result for statements with no natural row output
 /// (`ATTACH`/`DETACH`).
@@ -61,6 +62,19 @@ fn object_keys(columns: &[String]) -> Vec<(&str, usize)> {
     keys
 }
 
+/// `keys`, or those of the cells `row` has if it is short, as under a `*`
+/// without `FROM`.
+fn row_keys<'a, 'k>(
+    columns: &'a [String],
+    keys: &'k [(&'a str, usize)],
+    row: &[Value],
+) -> Cow<'k, [(&'a str, usize)]> {
+    match columns.get(..row.len()) {
+        Some(present) if present.len() < columns.len() => Cow::Owned(object_keys(present)),
+        _ => Cow::Borrowed(keys),
+    }
+}
+
 struct JsonRow<'a> {
     keys: &'a [(&'a str, usize)],
     row: &'a [Value],
@@ -101,6 +115,7 @@ impl Serialize for JsonRows<'_> {
         let mut seq = serializer.serialize_seq(Some(self.0.rows.len()))?;
 
         for row in &self.0.rows {
+            let keys = row_keys(&self.0.columns, &keys, row);
             seq.serialize_element(&JsonRow { keys: &keys, row })?;
         }
 
@@ -108,8 +123,9 @@ impl Serialize for JsonRows<'_> {
     }
 }
 
-fn push_ndjson_line(out: &mut String, keys: &[(&str, usize)], row: &[Value]) {
-    let object = serde_json::to_string(&JsonRow { keys, row });
+fn push_ndjson_line(out: &mut String, columns: &[String], keys: &[(&str, usize)], row: &[Value]) {
+    let keys = row_keys(columns, keys, row);
+    let object = serde_json::to_string(&JsonRow { keys: &keys, row });
     out.push_str(&object.expect("text keys and plain values always serialize"));
     out.push('\n');
 }
@@ -370,7 +386,7 @@ impl QueryOutput {
         let keys = object_keys(&self.columns);
 
         for row in &self.rows {
-            push_ndjson_line(&mut out, &keys, row);
+            push_ndjson_line(&mut out, &self.columns, &keys, row);
         }
 
         out
@@ -386,7 +402,7 @@ impl QueryOutput {
             let keys = object_keys(&columns);
 
             for row in rows.by_ref().take(rows_per_chunk.max(1)) {
-                push_ndjson_line(&mut out, &keys, &row);
+                push_ndjson_line(&mut out, &columns, &keys, &row);
             }
 
             (!out.is_empty()).then_some(out)
@@ -620,6 +636,23 @@ fn tsv_escape(cell: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_rows_keep_only_the_columns_they_have() {
+        let out = QueryOutput {
+            columns: ["*", "a", "*"].map(String::from).to_vec(),
+            rows: vec![
+                vec![Value::Int(1)],
+                vec![],
+                vec![Value::Int(1), Value::Int(2)],
+            ],
+        };
+        let expected = r#"[{"*":1},{},{"*":1,"a":2}]"#;
+
+        assert_eq!(serde_json::to_string(&out.json_rows()).unwrap(), expected);
+        assert_eq!(out.to_json_value().to_string(), expected);
+        assert_eq!(out.to_ndjson(), "{\"*\":1}\n{}\n{\"*\":1,\"a\":2}\n");
+    }
 
     #[rstest::rstest]
     #[case(&["a", "b"])]
