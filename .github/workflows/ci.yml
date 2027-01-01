@@ -47,6 +47,8 @@ jobs:
         env:
           NEXTEST_RETRIES: 3
       - name: Build benchmarks
+        # Too slow on Windows: it pushes the job past the timeout.
+        if: runner.os != 'Windows'
         run: cargo bench --no-run
 
   format-check:
