@@ -2725,6 +2725,26 @@ fn input_the_store_cannot_hold_does_not_stop_the_server() {
     assert!(paths_in(&srv.addr).contains(&"deep.md".to_string()));
 }
 
+/// The store cannot record so many columns; writing them once stopped the server.
+#[test]
+fn too_many_columns_in_a_constraint_do_not_stop_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let srv = start(&db, |c| {
+        c.args(["--port", "0", "--writable"]);
+    });
+    let columns = vec!["a"; 70_000].join(",");
+
+    let sql = format!("CREATE TABLE t (a TEXT, UNIQUE ({columns}))");
+    let (code, body) = post_sql(&srv.addr, &sql);
+    assert_eq!(code, 400, "{body}");
+
+    assert_eq!(post_sql(&srv.addr, "CREATE TABLE u (a TEXT)").0, 200);
+    let (code, body) = post_sql(&srv.addr, &format!("CREATE INDEX i ON u ({columns})"));
+    assert_eq!(code, 400, "{body}");
+    assert_eq!(post_sql(&srv.addr, "INSERT INTO u VALUES ('x')").0, 200);
+}
+
 #[test]
 fn a_page_of_another_site_cannot_merge_a_branch() {
     let dir = tempfile::tempdir().unwrap();

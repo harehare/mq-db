@@ -239,6 +239,12 @@ fn check_catalog_encodable(catalog: &CatalogRef) -> Result<(), MqdbError> {
         count("columns", table.columns.len())?;
         count("unique constraints", table.unique.len())?;
 
+        for group in &table.unique {
+            count("columns in a unique constraint", group.len())?;
+        }
+
+        count("column defaults", table.defaults.len())?;
+
         for column in &table.columns {
             text("column name", column)?;
         }
@@ -251,6 +257,7 @@ fn check_catalog_encodable(catalog: &CatalogRef) -> Result<(), MqdbError> {
 
         for index in &table.indexes {
             text("index name", &index.name)?;
+            count("columns in an index", index.columns.len())?;
         }
     }
 
