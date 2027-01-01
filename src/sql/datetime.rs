@@ -425,7 +425,8 @@ impl IntervalSpan {
     }
 
     fn add(&mut self, amount: i64, unit: &str) -> Option<()> {
-        if amount.abs() > MAX_AMOUNT {
+        // `abs` would overflow for the smallest integer.
+        if amount.unsigned_abs() > MAX_AMOUNT.unsigned_abs() {
             return None;
         }
 

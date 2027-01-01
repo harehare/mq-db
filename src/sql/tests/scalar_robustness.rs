@@ -171,6 +171,7 @@ fn out_of_range_arguments(#[case] expr: &str, #[case] expected: &str) {
     "SELECT sum(x), avg(x), var_pop(x) FROM (VALUES (9223372036854775807), (9223372036854775807)) AS t(x)"
 )]
 #[case("SELECT '999999-12-31' + INTERVAL '1000000 years'")]
+#[case("SELECT '2026-01-01' + INTERVAL '-9223372036854775808 days'")]
 #[case("SELECT x FROM (VALUES (1), (2)) AS t(x) LIMIT 9223372036854775807 OFFSET 1")]
 #[case(
     "SELECT ntile(9223372036854775807) OVER (), lag(x, 9223372036854775807) OVER () FROM (VALUES (1)) AS t(x)"
@@ -187,6 +188,18 @@ fn extreme_expressions_do_not_panic(#[case] sql: &str) {
 
     // A result or an error are both fine.
     let _ = SqlEngine::new(&store).unwrap().execute(sql);
+}
+
+#[rstest::rstest]
+#[case("-1 PRECEDING")]
+#[case("-1 FOLLOWING")]
+fn a_negative_frame_offset_is_an_error(#[case] bound: &str) {
+    let store = DocumentStore::new();
+    let sql = format!(
+        "SELECT sum(x) OVER (ROWS BETWEEN {bound} AND UNBOUNDED FOLLOWING) FROM (VALUES (1)) AS t(x)"
+    );
+    let e = SqlEngine::new(&store).unwrap().execute(&sql).unwrap_err();
+    assert!(e.to_string().contains("must not be negative"), "{e}");
 }
 
 fn run(sql: &str) -> String {

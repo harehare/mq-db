@@ -271,6 +271,24 @@ fn const_int(e: Option<&Expr>, default: i64) -> Result<i64, MqdbError> {
         .ok_or_else(|| MqdbError::SqlExec(format!("expected an integer constant, got {e}")))
 }
 
+/// `n` as a count, at least 1; more than any partition holds if it does not fit.
+fn positive_count(n: i64) -> usize {
+    usize::try_from(n.max(1)).unwrap_or(usize::MAX)
+}
+
+/// The offset of a `ROWS` frame bound.
+fn frame_offset(e: &Expr) -> Result<usize, MqdbError> {
+    let offset = const_int(Some(e), 0)?;
+
+    if offset < 0 {
+        return Err(MqdbError::SqlExec(format!(
+            "a window frame offset must not be negative, got {offset}"
+        )));
+    }
+
+    Ok(usize::try_from(offset).unwrap_or(usize::MAX))
+}
+
 /// One partition, its rows in window order, and where each peer group ends.
 struct Partition {
     order: Vec<usize>,
@@ -392,7 +410,7 @@ fn frame_bounds(
                 }
             }
             (WindowFrameBound::Preceding(Some(k)), WindowFrameUnits::Rows) => {
-                let k = usize::try_from(const_int(Some(k), 0)?).unwrap_or(0);
+                let k = frame_offset(k)?;
 
                 if is_start {
                     pos.saturating_sub(k)
@@ -401,12 +419,12 @@ fn frame_bounds(
                 }
             }
             (WindowFrameBound::Following(Some(k)), WindowFrameUnits::Rows) => {
-                let k = usize::try_from(const_int(Some(k), 0)?).unwrap_or(0);
+                let k = frame_offset(k)?;
 
                 if is_start {
-                    (pos + k).min(n)
+                    pos.saturating_add(k).min(n)
                 } else {
-                    (pos + k + 1).min(n)
+                    pos.saturating_add(k).saturating_add(1).min(n)
                 }
             }
             _ => {
@@ -483,7 +501,7 @@ fn compute(
                 }
             }
             "ntile" => {
-                let buckets = const_int(arg_expr(f, 0), 1)?.max(1) as usize;
+                let buckets = positive_count(const_int(arg_expr(f, 0), 1)?);
 
                 for (pos, &i) in part.order.iter().enumerate() {
                     // Earlier buckets take the remainder, as in PostgreSQL.
@@ -514,7 +532,7 @@ fn compute(
             }
             "first_value" | "last_value" | "nth_value" => {
                 let nth = if name == "nth_value" {
-                    Some(const_int(arg_expr(f, 1), 1)?.max(1) as usize)
+                    Some(positive_count(const_int(arg_expr(f, 1), 1)?))
                 } else {
                     None
                 };
@@ -523,7 +541,7 @@ fn compute(
                     let target = match (name.as_str(), nth) {
                         ("first_value", _) => (s < e).then_some(s),
                         ("last_value", _) => (s < e).then(|| e - 1),
-                        (_, Some(k)) => (s + k - 1 < e).then(|| s + k - 1),
+                        (_, Some(k)) => s.checked_add(k - 1).filter(|&at| at < e),
                         _ => None,
                     };
                     out[part.order[pos]] = target.map_or(Value::Null, |t| eval0(part.order[t]));
