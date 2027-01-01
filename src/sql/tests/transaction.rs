@@ -1052,7 +1052,7 @@ fn waiting_ends_at_the_timeout_or_the_statements_deadline() {
     store.set_busy_timeout(Duration::from_secs(60));
     let limits = QueryLimits {
         deadline: Some(Instant::now() + Duration::from_millis(60)),
-        max_intermediate_rows: None,
+        ..Default::default()
     };
     let limited = SqlEngine::new(&store).unwrap().with_limits(limits);
     let error = limited.execute("CREATE TABLE t (x INT)").unwrap_err();

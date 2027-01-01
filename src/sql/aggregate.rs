@@ -106,13 +106,16 @@ impl<'e> Projector<'e> {
     }
 
     pub(super) fn project(&self, row: &Row) -> Vec<Value> {
-        self.items
+        let cells: Vec<Value> = self
+            .items
             .iter()
             .map(|item| match item {
                 ProjItem::Expr(e) => e.eval(row),
                 ProjItem::Column(i) => row.values.get(*i).cloned().unwrap_or(Value::Null),
             })
-            .collect()
+            .collect();
+        limits::hold_built(&cells);
+        cells
     }
 }
 
@@ -632,11 +635,17 @@ impl Acc {
             Acc::Count(n) => *n += i64::from(!v.is_null()),
             Acc::CountIf(n) => *n += i64::from(v.is_truthy()),
             Acc::Distinct(seen, inner) => {
+                let built = limits::built_len(&v);
+
                 if seen.insert(value_key(&v)) {
+                    limits::hold(built);
                     inner.push(v);
                 }
             }
-            Acc::Array(items) => items.push(v.to_json()),
+            Acc::Array(items) => {
+                limits::hold(v.as_str().map_or(0, str::len));
+                items.push(v.to_json());
+            }
             // Takes two arguments, through `push_pair`.
             Acc::Object(_) => {}
             Acc::Median(median) => {
@@ -649,6 +658,7 @@ impl Acc {
             }
             Acc::DiscretePercentile { values, .. } => {
                 if !v.is_null() {
+                    limits::hold_built([&v]);
                     values.push(v);
                 }
             }
@@ -656,15 +666,20 @@ impl Acc {
             Acc::Extreme { .. } => {}
             Acc::AnyValue(seen) => {
                 if seen.is_none() && !v.is_null() {
+                    limits::hold_built([&v]);
                     *seen = Some(v);
                 }
             }
             Acc::Mode(index, counts, leader) => {
                 if !v.is_null() {
+                    let built = limits::built_len(&v);
                     let at = *index.entry(value_key(&v)).or_insert(counts.len());
                     match counts.get_mut(at) {
                         Some((_, n)) => *n += 1,
-                        None => counts.push((v, 1)),
+                        None => {
+                            limits::hold(built);
+                            counts.push((v, 1));
+                        }
                     }
 
                     // Of equally frequent values, the one seen first leads.
@@ -699,7 +714,9 @@ impl Acc {
                         out.push_str(sep);
                     }
 
-                    out.push_str(&v.display());
+                    let text = v.display();
+                    limits::hold(text.len());
+                    out.push_str(&text);
                     *any = true;
                 }
             }
@@ -720,6 +737,7 @@ impl Acc {
                 let keep = cur.as_ref().is_some_and(|c| c.sort_cmp(&v).is_le());
 
                 if !keep {
+                    hold_growth(cur.as_ref(), &v);
                     *cur = Some(v);
                 }
             }
@@ -727,6 +745,7 @@ impl Acc {
                 let keep = cur.as_ref().is_some_and(|c| c.sort_cmp(&v).is_gt());
 
                 if !keep {
+                    hold_growth(cur.as_ref(), &v);
                     *cur = Some(v);
                 }
             }
@@ -754,11 +773,15 @@ impl Acc {
                         if *max { order.is_gt() } else { order.is_lt() }
                     });
                 if wins {
+                    hold_growth(best.as_ref().map(|b| &b.0), &value);
+                    hold_growth(best.as_ref().map(|b| &b.1), &key);
                     *best = Some((value, key));
                 }
             }
             Acc::Object(map) if !first.is_null() => {
-                map.insert(first.display(), second.to_json());
+                let key = first.display();
+                limits::hold(key.len() + second.as_str().map_or(0, str::len));
+                map.insert(key, second.to_json());
             }
             Acc::Distinct(_, inner) => inner.push_pair(first, second),
             _ => {}
@@ -775,6 +798,7 @@ impl Acc {
 
     fn push_ordered(&mut self, sort_keys: Vec<Value>, arg: Value, second: Option<Value>) {
         if let Acc::Ordered { keys, args, .. } = self {
+            limits::hold_built(sort_keys.iter().chain([&arg]).chain(&second));
             keys.extend(sort_keys);
             args.push((arg, second));
         }
@@ -1158,6 +1182,26 @@ pub(super) struct OrderedInput {
     second: Option<Value>,
 }
 
+impl AggInput {
+    /// The bytes of text built for it.
+    pub(super) fn built_len(&self) -> usize {
+        match self {
+            Self::One(value) => limits::built_len(value),
+            Self::Pair(first, second) => limits::built_len(first) + limits::built_len(second),
+            Self::Ordered(input) => {
+                let values = input.keys.iter().chain([&input.first]).chain(&input.second);
+                values.map(limits::built_len).sum()
+            }
+        }
+    }
+}
+
+/// Counts what `new` holds beyond the value it replaces.
+fn hold_growth(old: Option<&Value>, new: &Value) {
+    let freed = old.map_or(0, limits::built_len);
+    limits::hold(limits::built_len(new).saturating_sub(freed));
+}
+
 /// An aggregate call compiled against the columns of its input rows.
 pub(super) struct AggCall<'f> {
     function: &'f Function,
@@ -1263,18 +1307,26 @@ impl<'p> Aggregator<'p> {
             // The group's key values are built only for a new group.
             let (found, key) = if let [k] = compiled.keys.as_slice() {
                 let value = k.eval(row);
+                let built = limits::built_len(&value);
                 let found = *self.single.entry(value_key(&value)).or_insert(next);
+
+                if found == next {
+                    limits::hold(built);
+                }
+
                 (found, (found == next).then(|| vec![value]))
             } else {
                 // Evaluated once: a key such as `random()` differs each time.
                 self.val_buf.clear();
                 self.val_buf
                     .extend(compiled.keys.iter().map(|e| e.eval(row)));
+                let built: usize = self.val_buf.iter().map(limits::built_len).sum();
                 self.key_buf.clear();
                 self.key_buf.extend(self.val_buf.iter().map(value_key));
                 match self.multi.get(self.key_buf.as_slice()) {
                     Some(&found) => (found, None),
                     None => {
+                        limits::hold(built);
                         self.multi.insert(self.key_buf.clone(), next);
                         (next, Some(std::mem::take(&mut self.val_buf)))
                     }
@@ -1336,7 +1388,11 @@ impl<'p> Aggregator<'p> {
         let mut out_rows: Vec<Vec<Value>> = kept
             .iter()
             .take_while(|_| !limits::stop())
-            .map(|g| projection.iter().map(|o| o.eval(plan, g)).collect())
+            .map(|g| {
+                let cells: Vec<Value> = projection.iter().map(|o| o.eval(plan, g)).collect();
+                limits::hold_built(&cells);
+                cells
+            })
             .collect();
 
         if !plan.order_by.is_empty() {

@@ -4,7 +4,7 @@ use super::aggregate::PERCENTILE_FRACTION;
 use super::cancel::{CancelScope, CommitScope, cancelled};
 use super::context::ContextScope;
 use super::fts::BM25_CACHE;
-use super::limits::{LimitScope, QueryLimits};
+use super::limits::{self, LimitScope, QueryLimits};
 use super::memo::SubqueryMemo;
 use super::output::QueryOutput;
 use super::output::ok_result;
@@ -153,7 +153,7 @@ impl<'a> SqlEngine<'a> {
         self
     }
 
-    /// Bound the time and intermediate rows of each statement.
+    /// Bound the time, intermediate rows and text of each statement.
     #[must_use]
     pub fn with_limits(mut self, limits: QueryLimits) -> Self {
         self.limits = Some(limits);
@@ -382,7 +382,7 @@ impl<'a> SqlEngine<'a> {
         });
 
         match stmt {
-            Statement::Query(q) => self.exec_query(q),
+            Statement::Query(q) => self.exec_query(q).and_then(limits::check_result),
             Statement::CreateTable(ct) => self.exec_create_table(ct),
             Statement::AlterTable(alter) => self.exec_alter_table(alter),
             Statement::Insert(ins) => self.exec_insert(ins),

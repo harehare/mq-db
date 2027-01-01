@@ -3,6 +3,8 @@
 use super::cancel::{
     CancelScope, cancelled, committed, current_flag, seen_cancelled, set_committed,
 };
+use super::output::QueryOutput;
+use super::value::Value;
 use crate::MqdbError;
 use crate::error::TIME_LIMIT_EXCEEDED;
 use crate::platform::Instant;
@@ -17,6 +19,9 @@ pub struct QueryLimits {
     pub deadline: Option<Instant>,
     /// Most rows a join, `UNNEST` or recursive CTE may produce.
     pub max_intermediate_rows: Option<usize>,
+    /// Most bytes of text a statement may build and hold at once, and its result
+    /// may contain. Text that is only read from the store counts in the result.
+    pub max_result_bytes: Option<usize>,
 }
 
 /// How many `stop()` calls share one clock read.
@@ -29,13 +34,19 @@ thread_local! {
     static TICKS: Cell<u32> = const { Cell::new(0) };
     // Sticky, so a loop that stopped early can never pass off its partial result.
     static EXPIRED: Cell<bool> = const { Cell::new(false) };
+    /// Bytes of text the statement has built and holds.
+    static HELD: Cell<usize> = const { Cell::new(0) };
 }
 
-pub(super) struct LimitScope(QueryLimits, bool);
+pub(super) struct LimitScope(QueryLimits, bool, usize);
 
 impl LimitScope {
     pub(super) fn enter(limits: QueryLimits) -> Self {
-        let scope = Self(LIMITS.replace(limits), EXPIRED.replace(false));
+        let scope = Self(
+            LIMITS.replace(limits),
+            EXPIRED.replace(false),
+            HELD.replace(0),
+        );
         TICKS.set(0);
         scope
     }
@@ -45,6 +56,7 @@ impl Drop for LimitScope {
     fn drop(&mut self) {
         LIMITS.set(self.0);
         EXPIRED.set(self.1);
+        HELD.set(self.2);
     }
 }
 
@@ -95,7 +107,7 @@ pub(crate) fn stop() -> bool {
         return false;
     }
 
-    if seen_cancelled() {
+    if seen_cancelled() || holds_too_much() {
         return true;
     }
 
@@ -124,7 +136,91 @@ pub(crate) fn check() -> Result<(), MqdbError> {
         return Err(MqdbError::SqlExec(TIME_LIMIT_EXCEEDED.into()));
     }
 
+    if holds_too_much() {
+        return Err(too_much_text());
+    }
+
     Ok(())
+}
+
+fn holds_too_much() -> bool {
+    exceeds_bytes(HELD.get())
+}
+
+fn exceeds_bytes(bytes: usize) -> bool {
+    LIMITS.get().max_result_bytes.is_some_and(|max| bytes > max)
+}
+
+fn too_much_text() -> MqdbError {
+    let max = LIMITS.get().max_result_bytes.unwrap_or_default();
+
+    MqdbError::SqlExec(format!(
+        "query exceeded the limit of {max} bytes of text; select fewer or shorter values"
+    ))
+}
+
+/// Counts `bytes` of text that the statement goes on holding. The caller must then
+/// reach [`stop`] or [`check`].
+pub(super) fn hold(bytes: usize) {
+    HELD.set(HELD.get().saturating_add(bytes));
+}
+
+/// The bytes only `v` holds: a value read from the store shares its text.
+pub(super) fn built_len(v: &Value) -> usize {
+    match v {
+        Value::Str(s) if Arc::strong_count(s) == 1 => s.len(),
+        _ => 0,
+    }
+}
+
+/// [`hold`] for the text of values just evaluated.
+pub(super) fn hold_built<'v>(values: impl IntoIterator<Item = &'v Value>) {
+    hold(values.into_iter().map(built_len).sum());
+}
+
+/// Runs `query`, after which only its result is still held.
+pub(super) fn holding_only_result<E>(
+    query: impl FnOnce() -> Result<QueryOutput, E>,
+) -> Result<QueryOutput, E> {
+    let before = HELD.get();
+    let out = query()?;
+
+    if HELD.get() > before && !holds_too_much() {
+        HELD.set(before);
+        hold_built(out.rows.iter().flatten());
+    }
+
+    Ok(out)
+}
+
+/// Runs `query`, whose result is dropped or bounded by the caller.
+pub(super) fn holding_nothing<T>(query: impl FnOnce() -> T) -> T {
+    let before = HELD.get();
+    let out = query();
+
+    if !holds_too_much() {
+        HELD.set(before);
+    }
+
+    out
+}
+
+/// The bytes of text in `out`, shared or not.
+pub(super) fn result_bytes(out: &QueryOutput) -> usize {
+    let texts = out.rows.iter().flatten().filter_map(Value::as_str);
+
+    texts.fold(0, |sum, s| sum.saturating_add(s.len()))
+}
+
+/// Errors if `out` is too large to answer with.
+pub(super) fn check_result(out: QueryOutput) -> Result<QueryOutput, MqdbError> {
+    check()?;
+
+    if LIMITS.get().max_result_bytes.is_some() && exceeds_bytes(result_bytes(&out)) {
+        return Err(too_much_text());
+    }
+
+    Ok(out)
 }
 
 /// Call right before applying a change: the last chance to abort it. After this

@@ -59,7 +59,7 @@ fn an_aborted_change_leaves_nothing_behind(#[case] sql: &str) {
         .unwrap()
         .with_limits(QueryLimits {
             deadline: Some(Instant::now()),
-            max_intermediate_rows: None,
+            ..Default::default()
         })
         .execute(sql)
         .unwrap_err();

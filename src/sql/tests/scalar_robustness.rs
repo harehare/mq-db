@@ -171,7 +171,11 @@ fn out_of_range_arguments(#[case] expr: &str, #[case] expected: &str) {
     "SELECT sum(x), avg(x), var_pop(x) FROM (VALUES (9223372036854775807), (9223372036854775807)) AS t(x)"
 )]
 #[case("SELECT '999999-12-31' + INTERVAL '1000000 years'")]
+#[case("SELECT '2026-01-01' + INTERVAL '-9223372036854775808 days'")]
 #[case("SELECT x FROM (VALUES (1), (2)) AS t(x) LIMIT 9223372036854775807 OFFSET 1")]
+#[case(
+    "SELECT nth_value(x, 9223372036854775807) OVER (ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) FROM (VALUES (1), (2)) AS t(x)"
+)]
 #[case(
     "SELECT ntile(9223372036854775807) OVER (), lag(x, 9223372036854775807) OVER () FROM (VALUES (1)) AS t(x)"
 )]
@@ -187,6 +191,62 @@ fn extreme_expressions_do_not_panic(#[case] sql: &str) {
 
     // A result or an error are both fine.
     let _ = SqlEngine::new(&store).unwrap().execute(sql);
+}
+
+#[rstest::rstest]
+#[case("-1 PRECEDING")]
+#[case("-1 FOLLOWING")]
+fn a_negative_frame_offset_is_an_error(#[case] bound: &str) {
+    let store = DocumentStore::new();
+    let sql = format!(
+        "SELECT sum(x) OVER (ROWS BETWEEN {bound} AND UNBOUNDED FOLLOWING) FROM (VALUES (1)) AS t(x)"
+    );
+    let e = SqlEngine::new(&store).unwrap().execute(&sql).unwrap_err();
+    assert!(e.to_string().contains("must not be negative"), "{e}");
+}
+
+/// Quadratic work in one value took hours, and no timeout could stop it.
+#[rstest::rstest]
+#[case(
+    "SELECT length(translate(repeat('x', 5000000), repeat('a', 5000000) || 'x', repeat('b', 5000000) || 'y'))",
+    "5000000"
+)]
+#[case(
+    "SELECT length(trim(BOTH repeat('a', 5000000) || 'x' FROM repeat('x', 5000000)))",
+    "0"
+)]
+#[case(
+    "SELECT length(ltrim(repeat('x', 5000000), repeat('a', 5000000) || 'x'))",
+    "0"
+)]
+fn long_character_lists_take_linear_time(#[case] sql: &str, #[case] expected: &str) {
+    assert_eq!(run(sql), expected);
+}
+
+#[rstest::rstest]
+#[case("SELECT translate('hello', 'lol', 'xy')", "hexxy")]
+#[case("SELECT translate('abc', 'abc', 'x')", "x")]
+#[case("SELECT rtrim('日本語語', '語')", "日本")]
+fn character_lists_keep_their_meaning(#[case] sql: &str, #[case] expected: &str) {
+    assert_eq!(run(sql), expected);
+}
+
+#[test]
+fn a_deadline_stops_a_slow_like() {
+    let store = DocumentStore::new();
+    let started = std::time::Instant::now();
+    let deadline = started + std::time::Duration::from_millis(100);
+    let sql = "SELECT count(*) FROM (VALUES (1)) AS t(x) \
+               WHERE repeat('a', 400000) LIKE '%' || repeat('a', 200000) || '_b%'";
+    let e = SqlEngine::new(&store)
+        .unwrap()
+        .with_limits(crate::QueryLimits {
+            deadline: Some(deadline),
+            ..Default::default()
+        })
+        .execute(sql)
+        .unwrap_err();
+    assert!(e.is_timeout(), "{e}");
 }
 
 fn run(sql: &str) -> String {

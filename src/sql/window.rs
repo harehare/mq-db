@@ -271,6 +271,24 @@ fn const_int(e: Option<&Expr>, default: i64) -> Result<i64, MqdbError> {
         .ok_or_else(|| MqdbError::SqlExec(format!("expected an integer constant, got {e}")))
 }
 
+/// `n` as a count, at least 1; more than any partition holds if it does not fit.
+fn positive_count(n: i64) -> usize {
+    usize::try_from(n.max(1)).unwrap_or(usize::MAX)
+}
+
+/// The offset of a `ROWS` frame bound.
+fn frame_offset(e: &Expr) -> Result<usize, MqdbError> {
+    let offset = const_int(Some(e), 0)?;
+
+    if offset < 0 {
+        return Err(MqdbError::SqlExec(format!(
+            "a window frame offset must not be negative, got {offset}"
+        )));
+    }
+
+    Ok(usize::try_from(offset).unwrap_or(usize::MAX))
+}
+
 /// One partition, its rows in window order, and where each peer group ends.
 struct Partition {
     order: Vec<usize>,
@@ -290,8 +308,14 @@ fn partitions(spec: &WindowSpec, rows: &[Row], columns: &Columns) -> Vec<Partiti
     let mut members: Vec<Vec<usize>> = Vec::new();
 
     for (i, row) in rows.iter().enumerate() {
+        if limits::stop() {
+            return Vec::new();
+        }
+
         let key: Vec<Value> = part_exprs.iter().map(|e| e.eval(row)).collect();
+        let built: usize = key.iter().map(limits::built_len).sum();
         let g = *groups.entry(row_key(&key)).or_insert_with(|| {
+            limits::hold(built);
             members.push(Vec::new());
             members.len() - 1
         });
@@ -309,10 +333,14 @@ fn partitions(spec: &WindowSpec, rows: &[Row], columns: &Columns) -> Vec<Partiti
             let keys: FxHashMap<usize, Vec<Value>> = order
                 .iter()
                 .map(|&i| {
-                    (
-                        i,
-                        order_exprs.iter().map(|(e, _)| e.eval(&rows[i])).collect(),
-                    )
+                    if limits::stop() {
+                        return (i, vec![Value::Null; order_exprs.len()]);
+                    }
+
+                    let key: Vec<Value> =
+                        order_exprs.iter().map(|(e, _)| e.eval(&rows[i])).collect();
+                    limits::hold_built(&key);
+                    (i, key)
                 })
                 .collect();
             let cmp = |a: &usize, b: &usize| {
@@ -392,7 +420,7 @@ fn frame_bounds(
                 }
             }
             (WindowFrameBound::Preceding(Some(k)), WindowFrameUnits::Rows) => {
-                let k = usize::try_from(const_int(Some(k), 0)?).unwrap_or(0);
+                let k = frame_offset(k)?;
 
                 if is_start {
                     pos.saturating_sub(k)
@@ -401,12 +429,12 @@ fn frame_bounds(
                 }
             }
             (WindowFrameBound::Following(Some(k)), WindowFrameUnits::Rows) => {
-                let k = usize::try_from(const_int(Some(k), 0)?).unwrap_or(0);
+                let k = frame_offset(k)?;
 
                 if is_start {
-                    (pos + k).min(n)
+                    pos.saturating_add(k).min(n)
                 } else {
-                    (pos + k + 1).min(n)
+                    pos.saturating_add(k).saturating_add(1).min(n)
                 }
             }
             _ => {
@@ -434,7 +462,14 @@ fn compute(
     let aggregate = agg_kind(f)
         .filter(|kind| kind.takes_window())
         .map(|_| AggCall::new(f, columns));
-    let eval0 = |i: usize| arg0.as_ref().map_or(Value::Null, |e| e.eval(&rows[i]));
+    let eval0 = |i: usize| {
+        let Some(e) = arg0.as_ref().filter(|_| !limits::stop()) else {
+            return Value::Null;
+        };
+        let value = e.eval(&rows[i]);
+        limits::hold_built([&value]);
+        value
+    };
 
     let mut out = vec![Value::Null; rows.len()];
     let mut text_len = 0;
@@ -483,7 +518,7 @@ fn compute(
                 }
             }
             "ntile" => {
-                let buckets = const_int(arg_expr(f, 0), 1)?.max(1) as usize;
+                let buckets = positive_count(const_int(arg_expr(f, 0), 1)?);
 
                 for (pos, &i) in part.order.iter().enumerate() {
                     // Earlier buckets take the remainder, as in PostgreSQL.
@@ -508,13 +543,17 @@ fn compute(
                     };
                     out[i] = match usize::try_from(target).ok().filter(|&t| t < n) {
                         Some(t) => eval0(part.order[t]),
-                        None => default.as_ref().map_or(Value::Null, |d| d.eval(&rows[i])),
+                        None => default.as_ref().map_or(Value::Null, |d| {
+                            let value = d.eval(&rows[i]);
+                            limits::hold_built([&value]);
+                            value
+                        }),
                     };
                 }
             }
             "first_value" | "last_value" | "nth_value" => {
                 let nth = if name == "nth_value" {
-                    Some(const_int(arg_expr(f, 1), 1)?.max(1) as usize)
+                    Some(positive_count(const_int(arg_expr(f, 1), 1)?))
                 } else {
                     None
                 };
@@ -523,7 +562,7 @@ fn compute(
                     let target = match (name.as_str(), nth) {
                         ("first_value", _) => (s < e).then_some(s),
                         ("last_value", _) => (s < e).then(|| e - 1),
-                        (_, Some(k)) => (s + k - 1 < e).then(|| s + k - 1),
+                        (_, Some(k)) => s.checked_add(k - 1).filter(|&at| at < e),
                         _ => None,
                     };
                     out[part.order[pos]] = target.map_or(Value::Null, |t| eval0(part.order[t]));
@@ -535,8 +574,19 @@ fn compute(
                         "unsupported window function: {other}"
                     )));
                 };
-                let inputs: Vec<Option<AggInput>> =
-                    part.order.iter().map(|&i| call.input(&rows[i])).collect();
+                let inputs: Vec<Option<AggInput>> = part
+                    .order
+                    .iter()
+                    .map(|&i| {
+                        if limits::stop() {
+                            return None;
+                        }
+
+                        let input = call.input(&rows[i])?;
+                        limits::hold(input.built_len());
+                        Some(input)
+                    })
+                    .collect();
                 let frames = (0..n)
                     .map(|pos| frame_bounds(spec.window_frame.as_ref(), has_order, &part, pos));
                 let values = running_aggregate(call, &inputs, frames, &mut text_len)?;

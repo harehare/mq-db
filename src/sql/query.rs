@@ -521,6 +521,10 @@ impl<'a> SqlEngine<'a> {
 
     /// Materialises `WITH` CTEs into a new scope, then runs the body.
     pub(super) fn exec_query(&self, query: &Query) -> Result<QueryOutput, MqdbError> {
+        limits::holding_only_result(|| self.exec_query_scoped(query))
+    }
+
+    fn exec_query_scoped(&self, query: &Query) -> Result<QueryOutput, MqdbError> {
         validate_limit_offset(query)?;
 
         let Some(with) = &query.with else {
@@ -747,7 +751,13 @@ impl<'a> SqlEngine<'a> {
             SetExpr::Values(Values { rows, .. }) => {
                 let out: Vec<Vec<Value>> = rows
                     .iter()
-                    .map(|row| row.iter().map(|e| self.eval_inserted(e)).collect())
+                    .map(|row| {
+                        let cells = row.iter().map(|e| self.eval_inserted(e));
+                        let cells = cells.collect::<Result<Vec<_>, _>>()?;
+                        limits::hold_built(&cells);
+                        limits::check()?;
+                        Ok(cells)
+                    })
                     .collect::<Result<_, MqdbError>>()?;
                 let width = out.first().map_or(0, Vec::len);
 

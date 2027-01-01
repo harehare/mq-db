@@ -278,6 +278,11 @@ impl SqlEngine<'_> {
             let mut updated = Vec::clone(cells);
 
             if edit(&row, &mut updated) {
+                let built = updated
+                    .iter()
+                    .flatten()
+                    .filter(|s| Arc::strong_count(s) == 1);
+                limits::hold(built.map(|s| s.len()).sum());
                 change.set(i, updated.clone());
             } else {
                 change.delete(i);

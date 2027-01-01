@@ -126,7 +126,13 @@ impl SqlEngine<'_> {
             .enumerate()
             .map(|(i, s)| {
                 self.execute_parsed(s)
-                    .and_then(|out| s.check_expected_rows(&out).map(|()| out))
+                    .and_then(|out| {
+                        s.check_expected_rows(&out)?;
+                        // All the results are held until the end.
+                        limits::hold(limits::result_bytes(&out));
+                        limits::check()?;
+                        Ok(out)
+                    })
                     .map_err(|e| at(Some(i), e))
             })
             .collect::<Result<Vec<_>, _>>()

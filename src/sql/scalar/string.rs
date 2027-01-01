@@ -3,10 +3,11 @@
 use crate::indexes::is_cjk;
 use crate::sql::limits::{MAX_BUILT_LEN, join_within_limit};
 use crate::sql::links::github_slug;
-use crate::sql::pattern::compile_regex;
+use crate::sql::pattern::{CharSet, compile_regex};
 use crate::sql::value::Value;
 use md5::Md5;
 use regex::Regex;
+use rustc_hash::FxHashMap;
 use sha2::{Digest, Sha256};
 
 pub(super) fn lower(args: &[Value]) -> Value {
@@ -30,20 +31,20 @@ pub(super) fn trim(args: &[Value]) -> Value {
 
 pub(super) fn btrim(args: &[Value]) -> Value {
     let chars = trim_char_set(args, 1);
-    str_fn(args, |s| s.trim_matches(|c| chars.contains(&c)).to_string())
+    str_fn(args, |s| s.trim_matches(|c| chars.contains(c)).to_string())
 }
 
 pub(super) fn ltrim(args: &[Value]) -> Value {
     let chars = trim_char_set(args, 1);
     str_fn(args, |s| {
-        s.trim_start_matches(|c| chars.contains(&c)).to_string()
+        s.trim_start_matches(|c| chars.contains(c)).to_string()
     })
 }
 
 pub(super) fn rtrim(args: &[Value]) -> Value {
     let chars = trim_char_set(args, 1);
     str_fn(args, |s| {
-        s.trim_end_matches(|c| chars.contains(&c)).to_string()
+        s.trim_end_matches(|c| chars.contains(c)).to_string()
     })
 }
 
@@ -394,13 +395,18 @@ pub(super) fn translate(args: &[Value]) -> Value {
     let (Some(s), Some(from), Some(to)) = (s.as_text(), from.as_text(), to.as_text()) else {
         return Value::Null;
     };
-    let to: Vec<char> = to.chars().collect();
+    let mut to = to.chars();
+    let mut replacements: FxHashMap<char, Option<char>> = FxHashMap::default();
+
+    for c in from.chars() {
+        let replacement = to.next();
+        // The first of a repeated character counts.
+        replacements.entry(c).or_insert(replacement);
+    }
+
     let replaced = s
         .chars()
-        .filter_map(|c| match from.chars().position(|f| f == c) {
-            Some(i) => to.get(i).copied(),
-            None => Some(c),
-        });
+        .filter_map(|c| replacements.get(&c).copied().unwrap_or(Some(c)));
 
     Value::str(replaced.collect::<String>())
 }
@@ -636,13 +642,11 @@ fn str_int_fn(args: &[Value], f: impl for<'s> Fn(&'s str, usize) -> &'s str) -> 
     }
 }
 
-/// Builds the set of characters TRIM/LTRIM/RTRIM should strip, defaulting to
-/// whitespace when no explicit character argument is given.
-fn trim_char_set(args: &[Value], chars_idx: usize) -> Vec<char> {
-    args.get(chars_idx)
-        .and_then(Value::as_text)
-        .map(|s| s.chars().collect())
-        .unwrap_or_else(|| vec![' ', '\t', '\n', '\r'])
+/// The characters TRIM/LTRIM/RTRIM strip, whitespace unless given.
+fn trim_char_set(args: &[Value], chars_idx: usize) -> CharSet {
+    let given = args.get(chars_idx).and_then(Value::as_text);
+
+    CharSet::new(given.map_or_else(|| vec![' ', '\t', '\n', '\r'], |s| s.chars().collect()))
 }
 
 fn pad_fn(args: &[Value], left: bool) -> Value {

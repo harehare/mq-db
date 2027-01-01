@@ -2,6 +2,7 @@
 
 use super::analysis::collect_subqueries;
 use super::engine::SqlEngine;
+use super::limits;
 use super::output::QueryOutput;
 use super::value::Value;
 use super::volatile::calls_random;
@@ -52,7 +53,8 @@ impl<'a> SqlEngine<'a> {
             return Ok(Rc::clone(out));
         }
 
-        let out = Rc::new(self.exec_query(&query)?);
+        // The memo has a bound of its own.
+        let out = Rc::new(limits::holding_nothing(|| self.exec_query(&query))?);
 
         if let Some(memo) = self.subquery_memos.borrow_mut().last_mut()
             && !memo.volatile

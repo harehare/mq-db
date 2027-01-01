@@ -25,6 +25,7 @@ fuzz_target!(|sql: &str| {
     let limits = QueryLimits {
         deadline: None,
         max_intermediate_rows: Some(1000),
+        max_result_bytes: Some(64 << 20),
     };
     if let Ok(engine) = SqlEngine::new(&store) {
         let _ = engine.deny_files().with_limits(limits).execute_parsed(&parsed);

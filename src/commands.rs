@@ -29,6 +29,6 @@ pub(crate) async fn run(command: Commands) -> anyhow::Result<()> {
         Commands::Restore(a) => backup::restore(a),
         Commands::Wal(a) => backup::wal(a),
         Commands::Key(a) => keys::key(a),
-        Commands::Serve(a) => crate::serve::run(a).await,
+        Commands::Serve(a) => crate::serve::run(*a).await,
     }
 }

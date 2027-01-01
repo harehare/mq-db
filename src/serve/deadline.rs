@@ -16,7 +16,7 @@ pub(crate) struct Deadline(Option<Instant>);
 
 impl Deadline {
     pub(crate) fn after(timeout: Option<Duration>) -> Self {
-        Self(timeout.map(|d| Instant::now() + d))
+        Self(timeout.and_then(|d| Instant::now().checked_add(d)))
     }
 
     /// What `future` resolves to, unless the deadline passes first.
@@ -34,10 +34,10 @@ impl Deadline {
             .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))
     }
 
-    pub(crate) fn limits(self, max_intermediate_rows: Option<usize>) -> QueryLimits {
+    pub(crate) fn limits(self, bounds: QueryLimits) -> QueryLimits {
         QueryLimits {
             deadline: self.0,
-            max_intermediate_rows,
+            ..bounds
         }
     }
 }

@@ -16,13 +16,14 @@ use axum::{
     middleware::{self},
     routing::{get, post},
 };
-use mq_db::DocumentStore;
+use mq_db::{DocumentStore, QueryLimits};
 
 use crate::{cli::*, open::*};
 
 mod deadline;
 mod group;
 mod handlers;
+mod hosts;
 pub(crate) mod keys;
 mod limits;
 #[cfg(feature = "watch")]
@@ -32,7 +33,9 @@ mod security;
 mod shared;
 mod tls;
 
-use self::{deadline::before, handlers::*, limits::*, security::*, shared::SharedStore};
+use self::{
+    deadline::before, handlers::*, hosts::AllowedHosts, limits::*, security::*, shared::SharedStore,
+};
 
 /// Print the bound address as the first stdout line, machine-readable, so a
 /// supervisor can start with `--port 0`.
@@ -211,6 +214,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         max_connections,
         max_concurrent_queries,
         max_intermediate_rows,
+        max_result_bytes,
         rate_limit,
         shutdown_timeout,
         writable,
@@ -226,6 +230,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         tls_client_ca,
         attach,
         auto_vacuum,
+        allow_host,
         #[cfg(feature = "watch")]
         watch,
         #[cfg(feature = "watch")]
@@ -246,7 +251,11 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         sql_slots: Arc::new(Semaphore::new(
             max_concurrent_queries.map_or(Semaphore::MAX_PERMITS, |n| n.get().into()),
         )),
-        max_intermediate_rows: max_intermediate_rows.map(Into::into),
+        bounds: QueryLimits {
+            max_intermediate_rows: max_intermediate_rows.map(Into::into),
+            max_result_bytes: Some(max_result_bytes.into()),
+            ..Default::default()
+        },
         recovering: recovering.clone(),
         db: db.clone(),
     };
@@ -265,7 +274,19 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         Some(path) => fixed.clone().with_file_at(path)?,
         None => fixed.clone(),
     };
+    let open = initial.is_empty() && basic_auth.is_none() && tls_client_ca.is_none();
+
+    if open && !addr.ip().is_loopback() {
+        eprintln!(
+            "mq-db: warning: listening on {addr} without authentication; anyone who can reach it can use the store. \
+             Use --api-key, --keys-file, --basic-auth or --tls-client-ca"
+        );
+    }
+
+    // Beyond loopback without a list, any name may be a legitimate one.
+    let check_hosts = !allow_host.is_empty() || (open && addr.ip().is_loopback());
     let security = Arc::new(ServeSecurity {
+        hosts: check_hosts.then(|| AllowedHosts::new(&allow_host)),
         keys: std::sync::RwLock::new(Arc::new(initial)),
         basic_auth,
         rate_limiter: rate_limit.map(RateLimiter::new),

@@ -1,6 +1,6 @@
 //! `list`, `find`, `sql`, `repl`, `show`, `tui` commands.
 
-use std::{io::IsTerminal, path::Path};
+use std::{borrow::Cow, io::IsTerminal, path::Path};
 
 use mq_db::{
     DocumentStore, QueryOutput, SqlEngine,
@@ -9,6 +9,18 @@ use mq_db::{
 };
 
 use crate::{cli::*, open::*, render::*, repl::*};
+
+/// `s`, or its end behind an ellipsis if it is longer than `width` characters.
+fn keep_end(s: &str, width: usize) -> Cow<'_, str> {
+    let extra = s.chars().count().saturating_sub(width);
+
+    if extra == 0 {
+        return s.into();
+    }
+
+    let tail: String = s.chars().skip(extra + 1).collect();
+    format!("…{tail}").into()
+}
 
 pub(crate) fn list(args: ListArgs) -> anyhow::Result<()> {
     let ListArgs { db, format } = args;
@@ -46,7 +58,7 @@ pub(crate) fn list(args: ListArgs) -> anyhow::Result<()> {
                 .map(|d| {
                     d.path
                         .as_ref()
-                        .map(|p| p.to_string_lossy().len())
+                        .map(|p| p.to_string_lossy().chars().count())
                         .unwrap_or(10)
                         .min(52)
                 })
@@ -56,7 +68,7 @@ pub(crate) fn list(args: ListArgs) -> anyhow::Result<()> {
             let tag_width = store
                 .documents()
                 .iter()
-                .map(|d| d.zone_maps.tags.join(", ").len())
+                .map(|d| d.zone_maps.tags.join(", ").chars().count())
                 .max()
                 .unwrap_or(0)
                 .max(4); // "Tags" header
@@ -89,11 +101,7 @@ pub(crate) fn list(args: ListArgs) -> anyhow::Result<()> {
                             .clone()
                             .unwrap_or_else(|| format!("<doc {}>", doc.id))
                     });
-                let path_display = if path_str.len() > path_width {
-                    format!("…{}", &path_str[path_str.len() - path_width + 1..])
-                } else {
-                    path_str.clone()
-                };
+                let path_display = keep_end(&path_str, path_width);
                 let tags = doc.zone_maps.tags.join(", ");
                 println!(
                     "│ {:>4} │ {:<path_width$} │ {:>6} │ {:<tag_w$} │",
@@ -462,4 +470,18 @@ pub(crate) fn tui(args: TuiArgs) -> anyhow::Result<()> {
     mq_db::tui::run(store).map_err(|e| anyhow::anyhow!("{}", e))?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[rstest::rstest]
+    #[case("notes.md", 8, "notes.md")]
+    #[case("notes/a.md", 6, "…/a.md")]
+    #[case("日本語のメモ.md", 9, "日本語のメモ.md")]
+    #[case("日本語のメモ.md", 6, "…メモ.md")]
+    fn a_long_path_keeps_its_end(#[case] path: &str, #[case] width: usize, #[case] expected: &str) {
+        assert_eq!(keep_end(path, width), expected);
+    }
 }

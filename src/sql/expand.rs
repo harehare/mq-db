@@ -134,6 +134,7 @@ pub(super) fn expand_lateral(
             .collect::<Result<Vec<_>, MqdbError>>()?;
 
         for values in expansion.rows(&inputs)? {
+            limits::hold_built(&values);
             let right = Row {
                 columns: Arc::clone(&expansion.columns),
                 values,
