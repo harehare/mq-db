@@ -10,13 +10,13 @@ use super::limits::{self, StatementBounds};
 use super::plan::ZoneFilter;
 use super::profile;
 use super::rows::{BlockPaths, BlockRowBuilder};
+use super::scan::ScanCounts;
 use super::value::Row;
 use crate::block::{Block, DocumentId};
 use crate::indexes::IndexHint;
-use crate::{MqdbError, parallel, stats};
+use crate::{MqdbError, parallel};
 use sqlparser::ast::Expr;
 use std::ops::ControlFlow;
-use std::sync::atomic::Ordering::Relaxed;
 
 /// Below this, starting threads costs more than they save.
 pub(super) const MIN_PARALLEL_BLOCKS: usize = 16_384;
@@ -109,39 +109,31 @@ impl<'a> SqlEngine<'a> {
         let timer = profile::Timer::start();
         let docs = self.docs();
         let mut builder = BlockRowBuilder::new(columns.clone());
-        let zone = ZoneFilter::new(zone_filter, "document_id");
-        let (mut visited, mut pruned, mut scanned) = (0u64, 0u64, 0u64);
-        let (mut parts, mut pending, mut first) = (Vec::new(), 0, 0u32);
+        let zone = ZoneFilter::for_blocks(zone_filter);
+        let (mut counts, mut scanned) = (ScanCounts::default(), 0u64);
+        let (mut parts, mut pending) = (Vec::new(), 0);
         let batch = threads * BLOCKS_PER_THREAD.min(self.parallel_min_blocks);
         let mut flow = ControlFlow::Continue(());
 
-        for i in 0..docs.documents.len() {
-            visited += 1;
-            let len = docs.block_len(i) as u32;
-            let skip = zone_filter.is_some() && zone.skips(&docs.documents[i]);
+        for slot in zone.slots(&docs) {
+            let i = slot.position;
+            counts.visited = i as u64 + 1;
 
-            if zone_filter.is_some() {
-                stats::ZONE_MAP_CHECKED.fetch_add(1, Relaxed);
-                stats::ZONE_MAP_PRUNED.fetch_add(u64::from(skip), Relaxed);
-                pruned += u64::from(skip);
-            }
-
-            if !skip {
+            if zone_filter.is_none() || !zone.skips(&docs.documents[i]) {
+                counts.read += 1;
                 let picked = self.doc_view(&docs, i)?.candidates(hint)?;
 
                 if picked.as_ref().is_none_or(|p| !p.is_empty()) {
-                    pending += picked.as_ref().map_or(len as usize, Vec::len);
+                    pending += picked.as_ref().map_or(docs.block_len(i), Vec::len);
                     let doc = &docs.documents[i];
                     parts.push(Part {
                         id: doc.id,
                         blocks: &doc.blocks,
                         picked,
-                        first,
+                        first: slot.first_block,
                     });
                 }
             }
-
-            first += len;
 
             if pending >= batch {
                 flow = filter_parts(&parts, &mut builder, filter, threads, &mut scanned, sink)?;
@@ -155,7 +147,12 @@ impl<'a> SqlEngine<'a> {
         }
 
         if flow.is_continue() {
+            counts.visited = docs.documents.len() as u64;
             let _ = filter_parts(&parts, &mut builder, filter, threads, &mut scanned, sink)?;
+        }
+
+        if zone_filter.is_some() {
+            counts.record_zone_maps();
         }
 
         timer.finish("scan", scanned, || {
@@ -163,7 +160,9 @@ impl<'a> SqlEngine<'a> {
 
             if zone_filter.is_some() {
                 detail.push_str(&format!(
-                    "; {pruned}/{visited} document(s) skipped by zone map"
+                    "; {}/{} document(s) skipped by zone map",
+                    counts.pruned(),
+                    counts.visited
                 ));
             }
 

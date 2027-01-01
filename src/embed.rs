@@ -403,50 +403,8 @@ pub fn sync_embeddings(
     }
 
     let engine = SqlEngine::new(store)?;
-    engine.execute(&format!(
-        "CREATE TABLE IF NOT EXISTS {table} (content_hash TEXT, embedding TEXT, model TEXT)"
-    ))?;
-
-    if cfg.rebuild {
-        engine.execute(&format!("DELETE FROM {table}"))?;
-    } else {
-        let models = engine.execute(&format!("SELECT DISTINCT model FROM {table}"))?;
-
-        if let Some(other) = models.text_rows().iter().find(|r| r[0] != cfg.model) {
-            return Err(MqdbError::Embed(format!(
-                "table '{table}' holds embeddings from model '{}', not '{}'; \
-                 use --rebuild to replace them or a different --table",
-                other[0], cfg.model
-            )));
-        }
-    }
-
-    // Vectors of different lengths cannot share an index or be compared.
-    let mut dims = engine
-        .execute(&format!("SELECT embedding FROM {table} LIMIT 1"))?
-        .text_rows()
-        .first()
-        .and_then(|r| crate::vector::parse_vector_text(&r[0]))
-        .map(|v| v.len());
-    // Checked up front: with nothing new to embed, no response would reveal it.
-    if let (Some(have), Some(want)) = (dims, cfg.dimensions)
-        && have != want
-    {
-        return Err(MqdbError::Embed(format!(
-            "table '{table}' holds {have}-dimensional embeddings, not {want}; \
-             use --rebuild to replace them or a different --table"
-        )));
-    }
-
-    let removed = engine
-        .execute(&format!(
-            "DELETE FROM {table} WHERE content_hash NOT IN (SELECT content_hash FROM blocks)"
-        ))?
-        .text_rows()
-        .first()
-        .and_then(|r| r.first())
-        .and_then(|n| n.parse::<usize>().ok())
-        .unwrap_or(0);
+    let mut dims = prepare_table(&engine, cfg, table)?;
+    let removed = delete_stale_rows(&engine, table)?;
 
     let total_blocks = engine
         .execute(
@@ -470,24 +428,7 @@ pub fn sync_embeddings(
         index_built: false,
     };
 
-    // Each INSERT leaves dead pages until `vacuum`, so buffer rows into few large
-    // ones, flushing before errors to keep paid-for work.
-    let mut pending: Vec<String> = Vec::new();
-    let mut pending_bytes = 0usize;
-    let flush = |pending: &mut Vec<String>, pending_bytes: &mut usize| -> Result<(), MqdbError> {
-        if pending.is_empty() {
-            return Ok(());
-        }
-
-        engine.execute(&format!(
-            "INSERT INTO {table} (content_hash, embedding, model) VALUES {}",
-            pending.join(", ")
-        ))?;
-        pending.clear();
-        *pending_bytes = 0;
-        Ok(())
-    };
-
+    let mut rows = RowBuffer::new(&engine, table, &cfg.model);
     let cache = cfg.cache_dir.as_deref().map(|dir| VectorCache {
         dir,
         endpoint: &cfg.endpoint,
@@ -498,28 +439,14 @@ pub fn sync_embeddings(
     // Rows to write: (hash, vector).
     let mut ready: Vec<(&str, Vec<f32>)> = Vec::new();
     let mut missing: Vec<&[String]> = Vec::new();
-    let mut store_rows = |ready: &mut Vec<(&str, Vec<f32>)>,
-                          pending: &mut Vec<String>,
-                          pending_bytes: &mut usize|
-     -> Result<(), MqdbError> {
+    let mut store_rows = |ready: &mut Vec<(&str, Vec<f32>)>, rows: &mut RowBuffer<'_, '_>| {
         for (hash, v) in ready.drain(..) {
-            let tuple = format!(
-                "({}, {}, {})",
-                sql_quote(hash),
-                sql_quote(&vector_json(&v)),
-                sql_quote(&cfg.model)
-            );
-            *pending_bytes += tuple.len();
-            pending.push(tuple);
+            rows.push(hash, &v)?;
             report.embedded += 1;
-
-            if *pending_bytes >= FLUSH_BYTES {
-                flush(pending, pending_bytes)?;
-            }
         }
 
         progress(report.embedded, todo.len());
-        Ok(())
+        Ok::<_, MqdbError>(())
     };
 
     // Cached vectors are used only if they agree on one length. With no length
@@ -550,14 +477,14 @@ pub fn sync_embeddings(
                 cached += 1;
                 // Bounded groups keep memory flat on a warm rebuild.
                 if ready.len() >= CACHE_GROUP {
-                    store_rows(&mut ready, &mut pending, &mut pending_bytes)?;
+                    store_rows(&mut ready, &mut rows)?;
                 }
             }
             None => missing.push(row),
         }
     }
 
-    store_rows(&mut ready, &mut pending, &mut pending_bytes)?;
+    store_rows(&mut ready, &mut rows)?;
     report.cached = cached;
 
     let agent = new_agent(cfg);
@@ -566,27 +493,7 @@ pub fn sync_embeddings(
     // At most `concurrency` requests run at once; their results are stored in
     // order, and nothing new starts after a failure.
     for wave in ranges.chunks(cfg.concurrency) {
-        let results: Vec<Result<Vec<Vec<f32>>, MqdbError>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = wave
-                .iter()
-                .map(|range| {
-                    let inputs: Vec<String> = texts[range.clone()]
-                        .iter()
-                        .map(|t| (*t).to_string())
-                        .collect();
-                    let agent = &agent;
-                    scope.spawn(move || embed_batch_with(agent, cfg, &inputs))
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| {
-                    h.join().unwrap_or_else(|_| {
-                        Err(MqdbError::Embed("embedding worker panicked".into()))
-                    })
-                })
-                .collect()
-        });
+        let results = embed_wave(&agent, cfg, &texts, wave);
         // Finished batches are kept even when another in the wave failed.
         for (range, result) in wave.iter().zip(results) {
             let vectors = match result {
@@ -618,7 +525,7 @@ pub fn sync_embeddings(
                 ready.push((&row[0], v));
             }
 
-            store_rows(&mut ready, &mut pending, &mut pending_bytes)?;
+            store_rows(&mut ready, &mut rows)?;
         }
 
         if failure.is_some() {
@@ -626,28 +533,179 @@ pub fn sync_embeddings(
         }
     }
 
-    flush(&mut pending, &mut pending_bytes)?;
+    // Before reporting a failure, to keep paid-for work.
+    rows.flush()?;
 
     if let Some(e) = failure {
         return Err(e);
     }
 
-    if cfg.build_index && store.find_vector_index(table, "embedding").is_none() {
-        let has_rows = engine
-            .execute(&format!("SELECT count(*) FROM {table}"))?
-            .text_rows()[0][0]
-            != "0";
-        if has_rows {
-            let index = format!("{table}_hnsw");
-            engine.execute(&format!("DROP INDEX IF EXISTS {index}"))?;
-            engine.execute(&format!(
-                "CREATE INDEX {index} ON {table} USING hnsw (embedding)"
-            ))?;
-            report.index_built = true;
-        }
+    if cfg.build_index {
+        report.index_built = build_missing_index(store, &engine, table)?;
     }
 
     Ok(report)
+}
+
+fn prepare_table(
+    engine: &SqlEngine<'_>,
+    cfg: &EmbedConfig,
+    table: &str,
+) -> Result<Option<usize>, MqdbError> {
+    engine.execute(&format!(
+        "CREATE TABLE IF NOT EXISTS {table} (content_hash TEXT, embedding TEXT, model TEXT)"
+    ))?;
+
+    if cfg.rebuild {
+        engine.execute(&format!("DELETE FROM {table}"))?;
+    } else {
+        let models = engine.execute(&format!("SELECT DISTINCT model FROM {table}"))?;
+
+        if let Some(other) = models.text_rows().iter().find(|r| r[0] != cfg.model) {
+            return Err(MqdbError::Embed(format!(
+                "table '{table}' holds embeddings from model '{}', not '{}'; \
+                 use --rebuild to replace them or a different --table",
+                other[0], cfg.model
+            )));
+        }
+    }
+
+    // Vectors of different lengths cannot share an index or be compared.
+    let dims = engine
+        .execute(&format!("SELECT embedding FROM {table} LIMIT 1"))?
+        .text_rows()
+        .first()
+        .and_then(|r| crate::vector::parse_vector_text(&r[0]))
+        .map(|v| v.len());
+    // Checked up front: with nothing new to embed, no response would reveal it.
+    if let (Some(have), Some(want)) = (dims, cfg.dimensions)
+        && have != want
+    {
+        return Err(MqdbError::Embed(format!(
+            "table '{table}' holds {have}-dimensional embeddings, not {want}; \
+             use --rebuild to replace them or a different --table"
+        )));
+    }
+
+    Ok(dims)
+}
+
+fn delete_stale_rows(engine: &SqlEngine<'_>, table: &str) -> Result<usize, MqdbError> {
+    Ok(engine
+        .execute(&format!(
+            "DELETE FROM {table} WHERE content_hash NOT IN (SELECT content_hash FROM blocks)"
+        ))?
+        .text_rows()
+        .first()
+        .and_then(|r| r.first())
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or(0))
+}
+
+// Each INSERT leaves dead pages until `vacuum`, so rows are gathered into few
+// large ones.
+struct RowBuffer<'e, 's> {
+    engine: &'e SqlEngine<'s>,
+    table: &'e str,
+    model: &'e str,
+    tuples: Vec<String>,
+    bytes: usize,
+}
+
+impl<'e, 's> RowBuffer<'e, 's> {
+    fn new(engine: &'e SqlEngine<'s>, table: &'e str, model: &'e str) -> Self {
+        Self {
+            engine,
+            table,
+            model,
+            tuples: Vec::new(),
+            bytes: 0,
+        }
+    }
+
+    fn push(&mut self, hash: &str, vector: &[f32]) -> Result<(), MqdbError> {
+        let tuple = format!(
+            "({}, {}, {})",
+            sql_quote(hash),
+            sql_quote(&vector_json(vector)),
+            sql_quote(self.model)
+        );
+        self.bytes += tuple.len();
+        self.tuples.push(tuple);
+
+        if self.bytes >= FLUSH_BYTES {
+            self.flush()?;
+        }
+
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), MqdbError> {
+        if self.tuples.is_empty() {
+            return Ok(());
+        }
+
+        self.engine.execute(&format!(
+            "INSERT INTO {} (content_hash, embedding, model) VALUES {}",
+            self.table,
+            self.tuples.join(", ")
+        ))?;
+        self.tuples.clear();
+        self.bytes = 0;
+        Ok(())
+    }
+}
+
+fn embed_wave(
+    agent: &ureq::Agent,
+    cfg: &EmbedConfig,
+    texts: &[&str],
+    wave: &[std::ops::Range<usize>],
+) -> Vec<Result<Vec<Vec<f32>>, MqdbError>> {
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = wave
+            .iter()
+            .map(|range| {
+                let inputs: Vec<String> = texts[range.clone()]
+                    .iter()
+                    .map(|t| (*t).to_string())
+                    .collect();
+                scope.spawn(move || embed_batch_with(agent, cfg, &inputs))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(MqdbError::Embed("embedding worker panicked".into())))
+            })
+            .collect()
+    })
+}
+
+fn build_missing_index(
+    store: &DocumentStore,
+    engine: &SqlEngine<'_>,
+    table: &str,
+) -> Result<bool, MqdbError> {
+    if store.find_vector_index(table, "embedding").is_some() {
+        return Ok(false);
+    }
+
+    let has_rows = engine
+        .execute(&format!("SELECT count(*) FROM {table}"))?
+        .text_rows()[0][0]
+        != "0";
+
+    if has_rows {
+        let index = format!("{table}_hnsw");
+        engine.execute(&format!("DROP INDEX IF EXISTS {index}"))?;
+        engine.execute(&format!(
+            "CREATE INDEX {index} ON {table} USING hnsw (embedding)"
+        ))?;
+    }
+
+    Ok(has_rows)
 }
 
 /// The `limit` blocks most similar to `query`. Uses the table's recorded model;

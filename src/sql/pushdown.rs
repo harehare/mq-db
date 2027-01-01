@@ -1,6 +1,7 @@
 //! Pre-filtering joined tables by the `WHERE` conjuncts that name only them.
 //! The whole `WHERE` still runs after the join, so this only drops rows.
 
+use super::aggregate::{group_by_of, has_aggregate, projection_col_name};
 use super::analysis::ident_value;
 use super::column::{Column, ColumnRef, Columns, qualified_columns};
 use super::compiled::{CompiledExpr, columns_read};
@@ -13,12 +14,14 @@ use super::rewrite::fold_constants;
 use super::rows::{DocumentColumn, LINK_COLUMNS, ReadColumns, block_columns};
 use super::scan::referenced_mask;
 use super::value::{Row, Value};
+use super::window::has_window_or_qualify;
 use crate::MqdbError;
 use crate::document::Document;
 use crate::indexes::IndexHint;
 use sqlparser::ast::{
-    BinaryOperator, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, InTarget,
-    JoinConstraint, JoinOperator, TableFactor, TableWithJoins,
+    BinaryOperator, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident,
+    InTarget, JoinConstraint, JoinOperator, Query, Select, SelectItem, SetExpr, TableFactor,
+    TableWithJoins, WildcardAdditionalOptions, visit_expressions_mut,
 };
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -183,6 +186,44 @@ fn pushable_function<'e>(f: &'e Function, out: &mut Vec<ColumnRef<'e>>) -> bool 
         })
 }
 
+/// Each output column of `select`, with the column of `base` it copies, if it
+/// only copies one.
+fn view_outputs(select: &Select, base: &[Column]) -> Option<Vec<(String, Option<Expr>)>> {
+    if let [SelectItem::Wildcard(options)] = select.projection.as_slice() {
+        let plain = *options == WildcardAdditionalOptions::default();
+
+        return plain.then(|| {
+            base.iter()
+                .map(|c| {
+                    let name = c.name().to_string();
+                    (name.clone(), Some(Expr::Identifier(Ident::new(name))))
+                })
+                .collect()
+        });
+    }
+
+    let copied = |e: &Expr| {
+        ColumnRef::of(e)
+            .and_then(|c| c.find(base))
+            .map(|_| e.clone())
+    };
+
+    select
+        .projection
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let (SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }) = item
+            else {
+                return None;
+            };
+
+            // Named as the executor does, or a repeated name goes unseen.
+            Some((projection_col_name(item, i), copied(expr)))
+        })
+        .collect()
+}
+
 struct Factor<'q> {
     relation: &'q TableFactor,
     /// Whether a `LEFT JOIN` may NULL-extend it.
@@ -255,6 +296,83 @@ impl<'q> Factors<'q> {
 }
 
 impl SqlEngine<'_> {
+    /// A view's `query` with the conjuncts of `filter` it can apply itself, so that
+    /// indexes and zone maps serve them; the caller still applies all of `filter`.
+    /// `None` unless filtering first gives the same rows.
+    pub(super) fn narrowed_view(
+        &self,
+        query: &Query,
+        prefix: &str,
+        filter: &Expr,
+    ) -> Option<Query> {
+        let (select, base) = self.row_by_row_select(query)?;
+        let outputs = view_outputs(select, &base)?;
+        let columns = qualified_columns(prefix, outputs.iter().map(|(name, _)| name.as_str()));
+        let source_of = |column: &ColumnRef| {
+            let at = column.find(&columns)?;
+            let named_once = columns.iter().filter(|c| c.is_named(column.name)).count() == 1;
+            outputs[at].1.as_ref().filter(|_| named_once)
+        };
+        let mut narrowed = query.clone();
+        let SetExpr::Select(body) = narrowed.body.as_mut() else {
+            return None;
+        };
+        let mut added = false;
+
+        for conjunct in flatten_and_conjuncts(filter) {
+            let mut conjunct = fold_constants(conjunct);
+            let mut names = Vec::new();
+
+            if !pushable_columns(&conjunct, &mut names)
+                || names.is_empty()
+                || !names.iter().all(|n| source_of(n).is_some())
+            {
+                continue;
+            }
+
+            let _ = visit_expressions_mut(&mut conjunct, |e| {
+                if let Some(source) = ColumnRef::of(e).and_then(|c| source_of(&c)) {
+                    *e = source.clone();
+                }
+
+                ControlFlow::<()>::Continue(())
+            });
+            add_conjunct(&mut body.selection, conjunct);
+            added = true;
+        }
+
+        added.then_some(narrowed)
+    }
+
+    /// The `SELECT` of `query` and its table's columns, if each row of the table
+    /// gives at most one row of the result, whatever the other rows are.
+    fn row_by_row_select<'q>(&self, query: &'q Query) -> Option<(&'q Select, Columns)> {
+        let SetExpr::Select(select) = query.body.as_ref() else {
+            return None;
+        };
+        let [from] = select.from.as_slice() else {
+            return None;
+        };
+        let row_by_row = query.with.is_none()
+            && query.limit_clause.is_none()
+            && query.fetch.is_none()
+            && select.distinct.is_none()
+            && select.top.is_none()
+            && select.having.is_none()
+            && from.joins.is_empty()
+            && group_by_of(select).is_empty()
+            && !has_aggregate(&select.projection)
+            && !has_window_or_qualify(select, &query.order_by);
+
+        if !row_by_row {
+            return None;
+        }
+
+        let (name, alias) = plain_table(&from.relation)?;
+
+        Some((select, self.static_columns(&name, &alias)?))
+    }
+
     /// `None` unless every table has a schema known before scanning and
     /// something can be pushed.
     pub(super) fn plan_pushdown(

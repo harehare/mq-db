@@ -46,11 +46,11 @@ impl Bm25Corpus {
     /// Shares the counts of the documents the engine reads, made on first use.
     pub(super) fn from_engine(engine: &SqlEngine<'_>) -> Result<Self, MqdbError> {
         let docs = engine.docs();
-        let stats = match docs.corpus.get() {
+        let stats = match docs.derived.corpus.get() {
             Some(stats) => Arc::clone(stats),
             None => {
                 let stats = Arc::new(count_corpus(engine)?);
-                Arc::clone(docs.corpus.get_or_init(|| stats))
+                Arc::clone(docs.derived.corpus.get_or_init(|| stats))
             }
         };
 

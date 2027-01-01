@@ -189,3 +189,26 @@ fn a_streamed_table_minds_the_deadline() {
             .is_err()
     );
 }
+
+#[test]
+fn counting_a_table_follows_its_rows() {
+    let store = DocumentStore::new();
+    let engine = SqlEngine::new(&store).unwrap();
+    let run = |sql: &str| engine.execute(sql).unwrap().text_rows();
+
+    run("CREATE TABLE t (id INTEGER)");
+    assert_eq!(run("SELECT count(*) FROM t"), [["0"]]);
+
+    run("INSERT INTO t VALUES (1), (2), (NULL)");
+    assert_eq!(run("SELECT count(*), count(*) + 1 FROM t"), [["3", "4"]]);
+    assert_eq!(run("SELECT count(id) FROM t"), [["2"]]);
+    assert!(run("SELECT count(*) FROM t LIMIT 1 OFFSET 1").is_empty());
+
+    run("DELETE FROM t WHERE id = 1");
+    assert_eq!(run("SELECT count(*) FROM t"), [["2"]]);
+
+    let plan = run("EXPLAIN ANALYZE SELECT count(*) FROM t")
+        .concat()
+        .join("\n");
+    assert!(plan.contains("row count only"), "{plan}");
+}

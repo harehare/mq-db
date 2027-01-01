@@ -4,7 +4,9 @@
 use super::lazy::{DocView, LazySource};
 use super::*;
 use crate::indexes::CorpusStats;
+use rustc_hash::FxHashSet;
 use std::ops::{Deref, DerefMut};
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
 /// One version. Cloning is cheap: documents and indexes are shared.
@@ -19,16 +21,92 @@ pub(crate) struct DocumentVersion {
     /// Set by [`DocumentStore::open_lazy`]: documents with no blocks in memory are
     /// read from here on demand.
     pub lazy: Option<Arc<LazySource>>,
-    /// Counted by the first query that ranks with BM25.
+    pub derived: Derived,
+}
+
+/// What queries work out from a version's documents, each on first use.
+#[derive(Clone, Default)]
+pub(crate) struct Derived {
+    /// For ranking with BM25.
     pub corpus: OnceLock<Arc<CorpusStats>>,
+    /// Normalized path to position, for resolving relative links.
+    pub link_paths: OnceLock<Arc<FxHashMap<PathBuf, usize>>>,
+    positions: OnceLock<Arc<Positions>>,
+}
+
+#[derive(Default)]
+struct Positions {
+    by_id: FxHashMap<DocumentId, BlockSlot>,
+    /// In scan order, so sorted by `first_block` too.
+    slots: Vec<BlockSlot>,
+}
+
+/// Where a document is in its version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BlockSlot {
+    pub position: usize,
+    /// The `id` of the document's first block in `blocks`.
+    pub first_block: u32,
 }
 
 impl DocumentVersion {
     /// `version` to change, copied first if it is shared.
     pub fn edit(version: &mut Arc<Self>) -> &mut Self {
         let version = Arc::make_mut(version);
-        version.corpus = OnceLock::new();
+        version.derived = Derived::default();
         version
+    }
+
+    /// Every document's slot, in scan order.
+    pub fn slots(&self) -> impl Iterator<Item = BlockSlot> + '_ {
+        (0..self.documents.len()).scan(0u32, |next, position| {
+            let first_block = *next;
+            *next += self.block_len(position) as u32;
+            Some(BlockSlot {
+                position,
+                first_block,
+            })
+        })
+    }
+
+    /// The slots of the documents `ids` names, in scan order.
+    pub fn slots_of(&self, ids: &FxHashSet<i64>) -> Vec<BlockSlot> {
+        let by_id = &self.positions().by_id;
+        let mut slots: Vec<BlockSlot> = ids
+            .iter()
+            .filter_map(|&id| u32::try_from(id).ok())
+            .filter_map(|id| by_id.get(&DocumentId::new(id)).copied())
+            .collect();
+
+        slots.sort_unstable_by_key(|s| s.position);
+        slots
+    }
+
+    /// The slots that can hold a block `ids` names, in scan order.
+    pub fn slots_holding(&self, ids: &FxHashSet<i64>) -> Vec<BlockSlot> {
+        let all = &self.positions().slots;
+        let mut slots: Vec<BlockSlot> = ids
+            .iter()
+            .filter_map(|&id| u32::try_from(id).ok())
+            // The last to start at or before `id`: empty documents share a start.
+            .filter_map(|id| all.partition_point(|s| s.first_block <= id).checked_sub(1))
+            .map(|i| all[i])
+            .collect();
+
+        slots.sort_unstable_by_key(|s| s.position);
+        slots.dedup();
+        slots
+    }
+
+    fn positions(&self) -> &Positions {
+        self.derived.positions.get_or_init(|| {
+            let slots: Vec<BlockSlot> = self.slots().collect();
+            let by_id = slots
+                .iter()
+                .map(|s| (self.documents[s.position].id, *s))
+                .collect();
+            Arc::new(Positions { by_id, slots })
+        })
     }
 
     /// Whether document `i` has no blocks in memory and must be read on demand.

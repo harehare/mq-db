@@ -280,7 +280,7 @@ impl DocumentStore {
             let mut next = Catalog::clone(&catalog);
             sources.prepare(self)?;
 
-            if let Err(e) = self.write_catalog(&mut next, true, &sources) {
+            if let Err(e) = self.write_catalog(&mut next, &sources) {
                 if matches!(e, MqdbError::CommitUncertain(_)) {
                     // Only reopening tells whether it applied.
                     self.end_transaction();

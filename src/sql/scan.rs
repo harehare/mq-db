@@ -35,10 +35,21 @@ use std::sync::atomic::Ordering::Relaxed;
 
 /// What one scan of `blocks` did, for `EXPLAIN ANALYZE`.
 #[derive(Default)]
-struct ScanCounts {
-    visited: u64,
-    pruned: u64,
+pub(super) struct ScanCounts {
+    pub visited: u64,
+    pub read: u64,
     emitted: u64,
+}
+
+impl ScanCounts {
+    pub fn pruned(&self) -> u64 {
+        self.visited - self.read
+    }
+
+    pub fn record_zone_maps(&self) {
+        stats::ZONE_MAP_CHECKED.fetch_add(self.visited, Relaxed);
+        stats::ZONE_MAP_PRUNED.fetch_add(self.pruned(), Relaxed);
+    }
 }
 
 impl<'a> SqlEngine<'a> {
@@ -402,14 +413,20 @@ impl<'a> SqlEngine<'a> {
             profile::Timer::disabled()
         };
         let mut counts = ScanCounts::default();
-        let result = self.scan_blocks_inner(columns, hint, zone_filter, count, sink, &mut counts);
+        let result = self.scan_blocks_inner(columns, hint, zone_filter, sink, &mut counts);
+
+        if count && zone_filter.is_some() {
+            counts.record_zone_maps();
+        }
+
         timer.finish("scan", counts.emitted, || {
             let mut d = super::explain::describe_hint(hint);
 
             if zone_filter.is_some() {
                 d.push_str(&format!(
                     "; {}/{} document(s) skipped by zone map",
-                    counts.pruned, counts.visited
+                    counts.pruned(),
+                    counts.visited
                 ));
             }
 
@@ -423,40 +440,28 @@ impl<'a> SqlEngine<'a> {
         columns: &Columns,
         hint: &IndexHint,
         zone_filter: Option<&Expr>,
-        count: bool,
         sink: &mut dyn FnMut(&Row) -> ControlFlow<()>,
         counts: &mut ScanCounts,
     ) -> Result<(), MqdbError> {
         let docs = self.docs();
         let mut builder = BlockRowBuilder::new(Arc::clone(columns));
         let mut row = builder.scratch();
-        let mut global_idx: u32 = 0;
-        let zone = ZoneFilter::new(zone_filter, "document_id");
+        let zone = ZoneFilter::for_blocks(zone_filter);
 
-        for i in 0..docs.documents.len() {
-            counts.visited += 1;
-            let doc_len = docs.block_len(i) as u32;
+        for slot in zone.slots(&docs) {
+            let i = slot.position;
+            counts.visited = i as u64 + 1;
             // Checked before `doc_view`, so a skipped document is never read.
-            if zone_filter.is_some() {
-                let skip = zone.skips(&docs.documents[i]);
-
-                if count {
-                    stats::ZONE_MAP_CHECKED.fetch_add(1, Relaxed);
-                    stats::ZONE_MAP_PRUNED.fetch_add(u64::from(skip), Relaxed);
-                }
-
-                if skip {
-                    counts.pruned += 1;
-                    global_idx += doc_len;
-                    continue;
-                }
+            if zone_filter.is_some() && zone.skips(&docs.documents[i]) {
+                continue;
             }
 
+            counts.read += 1;
+            let doc_len = docs.block_len(i) as u32;
             let view = self.doc_view(&docs, i)?;
             let picked = view.candidates(hint)?;
 
             if picked.as_ref().is_some_and(Vec::is_empty) {
-                global_idx += doc_len;
                 continue;
             }
 
@@ -474,7 +479,7 @@ impl<'a> SqlEngine<'a> {
                     &mut row,
                     doc.id,
                     block,
-                    global_idx + local_i,
+                    slot.first_block + local_i,
                     &paths,
                     local_i as usize,
                 );
@@ -488,10 +493,9 @@ impl<'a> SqlEngine<'a> {
             if flow.is_break() {
                 return Ok(());
             }
-
-            global_idx += doc_len;
         }
 
+        counts.visited = docs.documents.len() as u64;
         Ok(())
     }
 
@@ -514,7 +518,7 @@ impl<'a> SqlEngine<'a> {
 
         if let Some(sql_text) = self.catalog().views.get(table_name).cloned() {
             let prefix = alias.unwrap_or(table_name).to_string();
-            return self.resolve_view(table_name, &sql_text, &prefix);
+            return self.resolve_view(table_name, &sql_text, &prefix, zone_filter);
         }
 
         Err(MqdbError::SqlExec(format!("unknown table: {table_name}")))
@@ -554,16 +558,11 @@ impl<'a> SqlEngine<'a> {
             "links" => {
                 let docs = self.docs();
                 let columns = qualified_columns(prefix, LINK_COLUMNS);
-                let mut resolver = LinkResolver::new(self);
-                let mut global_idx: u32 = 0;
+                let mut resolver = LinkResolver::default();
                 let zone = ZoneFilter::new(zone_filter, "document_id");
 
-                for (di, doc) in docs.documents.iter().enumerate() {
-                    if zone.skips_id(doc) {
-                        global_idx += docs.block_len(di) as u32;
-                        continue;
-                    }
-
+                for slot in zone.slots(&docs) {
+                    let di = slot.position;
                     let view = self.doc_view(&docs, di)?;
                     let blocks = view.blocks()?;
                     let definitions = definitions(blocks);
@@ -585,7 +584,7 @@ impl<'a> SqlEngine<'a> {
                                 columns: Arc::clone(&columns),
                                 values: vec![
                                     Value::Int(i64::from(view.doc().id.get())),
-                                    Value::Int(i64::from(global_idx) + i as i64),
+                                    Value::Int(i64::from(slot.first_block) + i as i64),
                                     Value::str(kind),
                                     Value::str(url),
                                     Value::str(text),
@@ -600,8 +599,6 @@ impl<'a> SqlEngine<'a> {
                             }
                         }
                     }
-
-                    global_idx += blocks.len() as u32;
                 }
             }
             "documents" => {
@@ -661,6 +658,7 @@ impl<'a> SqlEngine<'a> {
         &self,
         name: &str,
         sql_text: &str,
+        filter: Option<(&str, &Expr)>,
     ) -> Result<QueryOutput, MqdbError> {
         if self.view_stack.borrow().iter().any(|n| n == name) {
             let mut cycle = self.view_stack.borrow().clone();
@@ -692,7 +690,9 @@ impl<'a> SqlEngine<'a> {
                 c.needs = c.needs.merge(facts.needs);
                 c.has_bm25 |= facts.uses_bm25;
             });
-            self.exec_query(query)
+            let narrowed =
+                filter.and_then(|(prefix, filter)| self.narrowed_view(query, prefix, filter));
+            self.exec_query(narrowed.as_ref().unwrap_or(query))
         })();
         self.view_stack.borrow_mut().pop();
         result
@@ -703,8 +703,14 @@ impl<'a> SqlEngine<'a> {
         name: &str,
         sql_text: &str,
         prefix: &str,
+        filter: Option<&Expr>,
     ) -> Result<Vec<Row>, MqdbError> {
-        Ok(into_rows(self.exec_view_query(name, sql_text)?, prefix))
+        let filter = filter.map(|f| (prefix, f));
+
+        Ok(into_rows(
+            self.exec_view_query(name, sql_text, filter)?,
+            prefix,
+        ))
     }
 }
 

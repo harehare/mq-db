@@ -99,7 +99,7 @@ impl DocumentStore {
     }
 
     /// Makes `next` the version `session` sees: published at once, or inside its
-    /// transaction only written out, to be published by `COMMIT`. On failure
+    /// transaction only held, to be written and published by `COMMIT`. On failure
     /// nothing changes. The caller holds [`lock_catalog`](Self::lock_catalog).
     pub(crate) fn store_catalog(&self, session: u64, next: Catalog) -> Result<(), MqdbError> {
         self.store_catalog_and_files(session, next, SourceChanges::default())
@@ -116,10 +116,13 @@ impl DocumentStore {
         self.check_not_busy(session)?;
         let in_transaction = self.transaction.lock().unwrap().is_some();
 
+        // A transaction's rows are written once, by `COMMIT`.
         if in_transaction {
-            self.write_catalog(&mut next, false, &SourceChanges::default())?;
+            if let Some(storage) = self.storage.lock().unwrap().as_ref() {
+                storage.check_commit_certain()?;
+            }
         } else {
-            self.write_catalog(&mut next, true, &sources)?;
+            self.write_catalog(&mut next, &sources)?;
         }
 
         let next = Arc::new(next);
@@ -142,12 +145,11 @@ impl DocumentStore {
         self.store_catalog(self.write_session, next)
     }
 
-    /// Writes unsaved rows and indexes; with `publish`, also catalog, superblock and
-    /// the Markdown files in `sources`.
+    /// Writes unsaved rows and indexes, the catalog, superblock and the Markdown
+    /// files in `sources`.
     pub(super) fn write_catalog(
         &self,
         next: &mut Catalog,
-        publish: bool,
         sources: &SourceChanges,
     ) -> Result<(), MqdbError> {
         let mut guard = self.storage.lock().unwrap();
@@ -160,18 +162,16 @@ impl DocumentStore {
         let custom = persist_unsaved_table_rows(storage, &mut next.tables)?;
         let vector = persist_unsaved_vector_indexes(storage, next)?;
 
-        if publish {
-            let catalog = CatalogRef {
-                entries: &self.catalog_entries(),
-                custom_tables: &custom,
-                content_hashes: &content_hash_pairs(&self.docs),
-                views: &next.view_entries(),
-                tokenizer: self.tokenizer,
-                vector_indexes: &vector,
-                next_document_id: self.next_doc_id,
-            };
-            storage.flush_catalog_and_files(&catalog, sources)?;
-        }
+        let catalog = CatalogRef {
+            entries: &self.catalog_entries(),
+            custom_tables: &custom,
+            content_hashes: &content_hash_pairs(&self.docs),
+            views: &next.view_entries(),
+            tokenizer: self.tokenizer,
+            vector_indexes: &vector,
+            next_document_id: self.next_doc_id,
+        };
+        storage.flush_catalog_and_files(&catalog, sources)?;
 
         Ok(())
     }

@@ -20,6 +20,7 @@ use mq_db::DocumentStore;
 
 use crate::{cli::*, open::*};
 
+mod deadline;
 mod group;
 mod handlers;
 pub(crate) mod keys;
@@ -31,7 +32,7 @@ mod security;
 mod shared;
 mod tls;
 
-use self::{handlers::*, limits::*, security::*, shared::SharedStore};
+use self::{deadline::before, handlers::*, limits::*, security::*, shared::SharedStore};
 
 /// Print the bound address as the first stdout line, machine-readable, so a
 /// supervisor can start with `--port 0`.
@@ -84,6 +85,118 @@ async fn start_up(
     ready.store(true, Ordering::SeqCst);
     announce(addr, tls);
     std::future::pending().await
+}
+
+fn check_credentials(
+    api_key: Option<&str>,
+    read_api_key: Option<&str>,
+    basic_auth: Option<&str>,
+) -> anyhow::Result<()> {
+    if read_api_key.is_some() && read_api_key == api_key {
+        anyhow::bail!("--read-api-key must differ from --api-key, or it would not be read-only");
+    }
+
+    if basic_auth.is_some_and(|c| {
+        c.split_once(':')
+            .is_none_or(|(_, password)| password.is_empty())
+    }) {
+        anyhow::bail!("--basic-auth must be user:password with a password");
+    }
+
+    for (flag, key) in [("--api-key", api_key), ("--read-api-key", read_api_key)] {
+        // An unset variable often arrives as an empty one.
+        if key.is_some_and(str::is_empty) {
+            anyhow::bail!("{flag} must not be empty");
+        }
+
+        if key.is_some_and(|k| k.len() < keys::MIN_KEY_LEN) {
+            eprintln!(
+                "mq-db: warning: {flag} is shorter than {} characters and easy to guess; \
+                 generate one with `mq-db key new`",
+                keys::MIN_KEY_LEN
+            );
+        }
+    }
+
+    Ok(())
+}
+
+/// Keys given on the command line, which a reload of the keys file leaves alone.
+fn command_line_keys(api_key: Option<&str>, read_api_key: Option<&str>) -> keys::KeySet {
+    let mut set = keys::KeySet::default();
+
+    if let Some(k) = api_key {
+        set = set.with_key("api-key", k, keys::Scopes::all());
+    }
+
+    if let Some(k) = read_api_key {
+        set = set.with_key(
+            "read-api-key",
+            k,
+            keys::Scopes::of(&[keys::Scope::Read, keys::Scope::Metrics]),
+        );
+    }
+
+    set
+}
+
+fn routes(state: ServeState, health: HealthState) -> Router {
+    Router::new()
+        .route("/sql", post(serve_sql))
+        .route("/sql/transaction", post(serve_transaction))
+        .route("/health", get(serve_health))
+        .route("/branches", post(serve_create_branch))
+        .route("/branches/{name}/reset", post(serve_reset_branch))
+        .route("/branches/{name}/merge", post(serve_merge_branch))
+        .route(
+            "/documents",
+            get(serve_get_document)
+                .put(serve_put_document)
+                .delete(serve_delete_document),
+        )
+        .with_state(state)
+        .merge(
+            Router::new()
+                .route("/health/live", get(serve_live))
+                .route("/health/ready", get(serve_ready))
+                .route("/healthz", get(serve_live))
+                .route("/readyz", get(serve_ready))
+                .route("/version", get(serve_version))
+                .route("/metrics", get(serve_metrics))
+                .with_state(health),
+        )
+}
+
+struct StoreSource {
+    db: std::path::PathBuf,
+    writable: bool,
+    doc_cache: usize,
+    auto_vacuum: bool,
+    attach: Vec<String>,
+}
+
+impl StoreSource {
+    /// Writable: keeps the file open and locked. Read-only: reads on demand.
+    fn load(self) -> anyhow::Result<DocumentStore> {
+        #[cfg(debug_assertions)]
+        if let Ok(ms) = std::env::var("MQ_DB_TEST_LOAD_DELAY_MS") {
+            std::thread::sleep(Duration::from_millis(ms.parse()?));
+        }
+
+        let mut store = if self.writable {
+            open_store_deferred(&self.db)?
+        } else {
+            let store = open_store_lazy(&self.db)?;
+            store.set_doc_cache_capacity(self.doc_cache);
+            store
+        };
+        if self.auto_vacuum {
+            store.set_auto_vacuum(mq_db::AutoVacuum::enabled());
+        }
+
+        attach_all(&store, &self.attach)?;
+        Ok(store)
+    }
 }
 
 pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
@@ -141,46 +254,12 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         .parse()
         .map_err(|e| anyhow::anyhow!("Invalid address {}:{}: {}", host, port, e))?;
 
-    if read_api_key.is_some() && read_api_key == api_key {
-        anyhow::bail!("--read-api-key must differ from --api-key, or it would not be read-only");
-    }
-
-    if basic_auth.as_deref().is_some_and(|c| {
-        c.split_once(':')
-            .is_none_or(|(_, password)| password.is_empty())
-    }) {
-        anyhow::bail!("--basic-auth must be user:password with a password");
-    }
-
-    for (flag, key) in [("--api-key", &api_key), ("--read-api-key", &read_api_key)] {
-        // An unset variable often arrives as an empty one.
-        if key.as_ref().is_some_and(String::is_empty) {
-            anyhow::bail!("{flag} must not be empty");
-        }
-
-        if key.as_ref().is_some_and(|k| k.len() < keys::MIN_KEY_LEN) {
-            eprintln!(
-                "mq-db: warning: {flag} is shorter than {} characters and easy to guess; \
-                 generate one with `mq-db key new`",
-                keys::MIN_KEY_LEN
-            );
-        }
-    }
-
-    // Keys given on the command line, which a reload of the keys file leaves alone.
-    let mut fixed = keys::KeySet::default();
-
-    if let Some(k) = &api_key {
-        fixed = fixed.with_key("api-key", k, keys::Scopes::all());
-    }
-
-    if let Some(k) = &read_api_key {
-        fixed = fixed.with_key(
-            "read-api-key",
-            k,
-            keys::Scopes::of(&[keys::Scope::Read, keys::Scope::Metrics]),
-        );
-    }
+    check_credentials(
+        api_key.as_deref(),
+        read_api_key.as_deref(),
+        basic_auth.as_deref(),
+    )?;
+    let fixed = command_line_keys(api_key.as_deref(), read_api_key.as_deref());
 
     let initial = match &keys_file {
         Some(path) => fixed.clone().with_file_at(path)?,
@@ -214,30 +293,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
 
     let retries = tokio::spawn(retry_recovery(store.clone(), recovering)).abort_handle();
     let draining = health.draining.clone();
-    let app = Router::new()
-        .route("/sql", post(serve_sql))
-        .route("/sql/transaction", post(serve_transaction))
-        .route("/health", get(serve_health))
-        .route("/branches", post(serve_create_branch))
-        .route("/branches/{name}/reset", post(serve_reset_branch))
-        .route("/branches/{name}/merge", post(serve_merge_branch))
-        .route(
-            "/documents",
-            get(serve_get_document)
-                .put(serve_put_document)
-                .delete(serve_delete_document),
-        )
-        .with_state(state)
-        .merge(
-            Router::new()
-                .route("/health/live", get(serve_live))
-                .route("/health/ready", get(serve_ready))
-                .route("/healthz", get(serve_live))
-                .route("/readyz", get(serve_ready))
-                .route("/version", get(serve_version))
-                .route("/metrics", get(serve_metrics))
-                .with_state(health),
-        )
+    let app = routes(state, health)
         .layer(DefaultBodyLimit::max(max_body_bytes.get()))
         .layer(middleware::from_fn_with_state(
             security.clone(),
@@ -268,26 +324,12 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
     }
 
     let signal = shutdown_signal();
-    // Writable: keep the file open and locked. Read-only: read on demand.
-    let load = move || -> anyhow::Result<DocumentStore> {
-        #[cfg(debug_assertions)]
-        if let Ok(ms) = std::env::var("MQ_DB_TEST_LOAD_DELAY_MS") {
-            std::thread::sleep(Duration::from_millis(ms.parse()?));
-        }
-
-        let mut store = if writable {
-            open_store_deferred(&db)?
-        } else {
-            let store = open_store_lazy(&db)?;
-            store.set_doc_cache_capacity(doc_cache.get());
-            store
-        };
-        if auto_vacuum {
-            store.set_auto_vacuum(mq_db::AutoVacuum::enabled());
-        }
-
-        attach_all(&store, &attach)?;
-        Ok(store)
+    let source = StoreSource {
+        db,
+        writable,
+        doc_cache: doc_cache.get(),
+        auto_vacuum,
+        attach,
     };
     let tls_files = match (tls_cert, tls_key) {
         (Some(cert), Some(key)) => Some(tls::TlsFiles {
@@ -326,7 +368,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
     let local = listener.local_addr()?;
     let idle = store.clone();
     let startup = start_up(
-        tokio::task::spawn_blocking(load),
+        tokio::task::spawn_blocking(move || source.load()),
         store,
         ready.clone(),
         local,

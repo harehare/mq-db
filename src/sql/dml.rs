@@ -412,10 +412,11 @@ impl TableChange {
     }
 }
 
-/// Segment layout after a statement: untouched segments stay clean. Empty
-/// (rewrite all) if `old` doesn't match the previous rows.
+/// Segment layout after a statement: untouched segments stay clean. `old` may
+/// stop short of the rows, those a transaction appended; empty (rewrite all) if
+/// it runs past them.
 fn surviving_segments(old: &[RowSegment], fates: &[Fate]) -> Vec<RowSegment> {
-    if old.iter().map(|s| s.len as usize).sum::<usize>() != fates.len() {
+    if old.iter().map(|s| s.len as usize).sum::<usize>() > fates.len() {
         return Vec::new();
     }
 

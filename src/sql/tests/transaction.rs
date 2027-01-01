@@ -1133,3 +1133,63 @@ fn a_read_only_transaction_keeps_the_attached_databases() {
     engine.execute(&attach("more")).unwrap();
     engine.execute("COMMIT").unwrap();
 }
+
+#[test]
+fn a_transaction_writes_each_changed_row_segment_once() {
+    let (_dir, path) = empty_store_file();
+    let store = DocumentStore::open(&path).unwrap();
+    let engine = SqlEngine::new(&store).unwrap();
+    let run = |sql: &str| engine.execute(sql).unwrap().text_rows();
+    let size = || std::fs::metadata(&path).unwrap().len();
+
+    run("CREATE TABLE t (id INTEGER, n INTEGER)");
+    let values: Vec<_> = (0..2000).map(|i| format!("({i}, 0)")).collect();
+    run(&format!("INSERT INTO t VALUES {}", values.join(",")));
+    let before = size();
+
+    run("BEGIN");
+    for i in 0..50 {
+        run(&format!("UPDATE t SET n = n + 1 WHERE id = {}", i % 3));
+    }
+    assert_eq!(size(), before);
+    run("COMMIT");
+
+    // One row segment, the directory and the catalog.
+    assert_eq!(size() - before, 3 * 8192);
+}
+
+#[test]
+fn rows_changed_in_a_transaction_are_there_after_reopening() {
+    let (_dir, path) = empty_store_file();
+    let expected = {
+        let store = DocumentStore::open(&path).unwrap();
+        let engine = SqlEngine::new(&store).unwrap();
+        let run = |sql: &str| engine.execute(sql).unwrap().text_rows();
+
+        run("CREATE TABLE t (id INTEGER, n INTEGER)");
+        let values: Vec<_> = (0..700).map(|i| format!("({i}, 0)")).collect();
+        run(&format!("INSERT INTO t VALUES {}", values.join(",")));
+
+        run("BEGIN");
+        run("INSERT INTO t VALUES (1000, 1), (1001, 1)");
+        run("UPDATE t SET n = 2 WHERE id IN (5, 1000)");
+        run("SAVEPOINT s");
+        run("DELETE FROM t WHERE id < 300");
+        run("ROLLBACK TO s");
+        run("DELETE FROM t WHERE id IN (6, 699, 1001)");
+        run("INSERT INTO t VALUES (1002, 3)");
+        run("UPDATE t SET n = 4 WHERE id = 1002");
+        run("COMMIT");
+        run("SELECT * FROM t")
+    };
+
+    let store = DocumentStore::open(&path).unwrap();
+    let rows = SqlEngine::new(&store)
+        .unwrap()
+        .execute("SELECT * FROM t")
+        .unwrap()
+        .text_rows();
+
+    assert_eq!(rows.len(), 700);
+    assert_eq!(rows, expected);
+}

@@ -29,6 +29,7 @@ Built once per document and stored in the `.mq-db` file. Checked before any bloc
 | --- | --- |
 | `lang = 'X'` | `code_languages` doesn't contain `X` |
 | `depth = N` (`N > 0`) | `N` exceeds `max_heading_depth` |
+| `id = N` or `id IN (...)` on `blocks` | The document's blocks don't include that `id` |
 | `block_type = 'heading' AND content = 'X'` | `heading_contents` has no case-insensitive match for `X` |
 
 ## Layer 2: Interval Index (section hierarchy)
@@ -88,3 +89,30 @@ SELECT d.path, b.content
 FROM blocks b JOIN documents d ON d.id = b.document_id
 WHERE b.block_type = 'code' AND b.lang = 'rust';
 ```
+
+### Views
+
+A `WHERE` on a view, in a `FROM` without joins, is also applied inside the view, so that indexes and zone maps serve it. This applies when the view is a `SELECT` from one table (not a CTE or another view) without joins, `DISTINCT`, aggregates, window functions, `LIMIT` or `WITH`, and was created without column names. A condition moves in when it has the form listed under [Joins](#joins) and reads only columns that the view copies unchanged.
+
+```sql
+CREATE VIEW headings AS SELECT content, document_id FROM blocks WHERE block_type = 'heading';
+
+-- reads the headings of one document, not of all of them
+SELECT content FROM headings WHERE document_id = 5;
+```
+
+### Correlated subqueries
+
+A subquery that names a column of the outer query runs once for each outer row. When the outer query reads many rows, an uncorrelated form runs the subquery once and is usually faster:
+
+```sql
+-- once per document
+SELECT path FROM documents d
+WHERE EXISTS (SELECT 1 FROM blocks b WHERE b.document_id = d.id AND b.block_type = 'code');
+
+-- once
+SELECT path FROM documents
+WHERE id IN (SELECT document_id FROM blocks WHERE block_type = 'code');
+```
+
+When the outer query keeps only a few rows, such as with `id = 5`, the `EXISTS` form can be the faster one.

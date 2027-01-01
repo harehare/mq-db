@@ -327,7 +327,7 @@ impl<'a> SqlEngine<'a> {
         }
 
         if let Some(sql_text) = catalog.views.get(table_name) {
-            let out = self.exec_view_query(table_name, sql_text)?;
+            let out = self.exec_view_query(table_name, sql_text, None)?;
             let rows = out
                 .columns
                 .iter()
