@@ -1,5 +1,6 @@
 //! Regex and `LIKE` matching.
 
+use super::limits;
 use memchr::memmem::Finder;
 use regex::Regex;
 use rustc_hash::FxHashMap;
@@ -84,6 +85,24 @@ fn with_lowercase<R>(s: &str, f: impl FnOnce(&str) -> R) -> R {
     })
 }
 
+/// The characters a trim strips, looked up without going through them all.
+pub(super) struct CharSet(Vec<char>);
+
+impl CharSet {
+    pub(super) fn new(mut chars: Vec<char>) -> Self {
+        chars.sort_unstable();
+        chars.dedup();
+        Self(chars)
+    }
+
+    pub(super) fn contains(&self, c: char) -> bool {
+        self.0.binary_search(&c).is_ok()
+    }
+}
+
+/// Past this many characters, each place a segment is tried at may be slow.
+const LONG_SEGMENT: usize = 64;
+
 /// The part of a `LIKE` pattern between two `%`.
 enum Segment {
     Text(Box<Finder<'static>>),
@@ -126,9 +145,22 @@ impl Segment {
     fn find_end(&self, s: &str) -> Option<usize> {
         match self {
             Self::Text(text) => text.find(s.as_bytes()).map(|at| at + text.needle().len()),
-            Self::Chars(_) => s
-                .char_indices()
-                .find_map(|(at, _)| Some(at + self.match_start(&s[at..])?)),
+            Self::Chars(chars) => {
+                let long = chars.len() > LONG_SEGMENT;
+
+                for (at, _) in s.char_indices() {
+                    // The row loop then reports why it stopped.
+                    if long && limits::stop() {
+                        return None;
+                    }
+
+                    if let Some(len) = self.match_start(&s[at..]) {
+                        return Some(at + len);
+                    }
+                }
+
+                None
+            }
         }
     }
 

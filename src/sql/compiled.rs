@@ -10,7 +10,7 @@ use super::datetime::{cast_datetime, eval_date, extract_value};
 use super::function::{function_arg_exprs, function_name};
 use super::limits;
 use super::limits::join_within_limit;
-use super::pattern::{LikePattern, compile_regex, similar_to_regex};
+use super::pattern::{CharSet, LikePattern, compile_regex, similar_to_regex};
 use super::scalar::{ScalarFn, json_arrow, round_to_scale, scalar_function};
 use super::user_function::Body;
 use super::value::{JoinKey, Row, Value, numeric, value_join_key};
@@ -957,7 +957,8 @@ fn trim_value(
     } else {
         vec![' ', '\t', '\n', '\r']
     };
-    let is_trim_char = |c: char| chars.contains(&c);
+    let chars = CharSet::new(chars);
+    let is_trim_char = |c: char| chars.contains(c);
     let trimmed = match trim_where {
         Some(TrimWhereField::Leading) => s.trim_start_matches(is_trim_char),
         Some(TrimWhereField::Trailing) => s.trim_end_matches(is_trim_char),
