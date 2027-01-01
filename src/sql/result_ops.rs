@@ -3,6 +3,7 @@
 use super::analysis::{expr_has_subquery, validate_expr_columns};
 use super::column::Columns;
 use super::compiled::{CompiledExpr, eval_const};
+use super::limits;
 use super::output::QueryOutput;
 use super::value::{Row, Value, ValueKey, row_key};
 use crate::MqdbError;
@@ -78,10 +79,19 @@ pub(super) fn apply_order_by(
     dirs: &[SortDir],
     keep: Option<usize>,
 ) {
-    let values: Vec<Value> = rows
-        .iter()
-        .flat_map(|row| keys.iter().map(|k| k.eval(row)))
-        .collect();
+    let mut values: Vec<Value> = Vec::with_capacity(rows.len().saturating_mul(keys.len()));
+
+    for row in rows.iter() {
+        // The caller then reports why it stopped.
+        if limits::stop() {
+            return;
+        }
+
+        let first = values.len();
+        values.extend(keys.iter().map(|k| k.eval(row)));
+        limits::hold_built(&values[first..]);
+    }
+
     let order = sorted_order(&values, dirs, rows.len(), keep);
     reorder(rows, order);
 }
@@ -178,6 +188,8 @@ impl<'e> TopK<'e> {
             self.scratch = keys;
             return;
         }
+
+        limits::hold_built(&keys);
         self.buf.push((keys, self.seq, row.clone()));
 
         if self.buf.len() >= (2 * self.k).max(64) {

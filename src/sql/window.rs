@@ -308,8 +308,14 @@ fn partitions(spec: &WindowSpec, rows: &[Row], columns: &Columns) -> Vec<Partiti
     let mut members: Vec<Vec<usize>> = Vec::new();
 
     for (i, row) in rows.iter().enumerate() {
+        if limits::stop() {
+            return Vec::new();
+        }
+
         let key: Vec<Value> = part_exprs.iter().map(|e| e.eval(row)).collect();
+        let built: usize = key.iter().map(limits::built_len).sum();
         let g = *groups.entry(row_key(&key)).or_insert_with(|| {
+            limits::hold(built);
             members.push(Vec::new());
             members.len() - 1
         });
@@ -327,10 +333,14 @@ fn partitions(spec: &WindowSpec, rows: &[Row], columns: &Columns) -> Vec<Partiti
             let keys: FxHashMap<usize, Vec<Value>> = order
                 .iter()
                 .map(|&i| {
-                    (
-                        i,
-                        order_exprs.iter().map(|(e, _)| e.eval(&rows[i])).collect(),
-                    )
+                    if limits::stop() {
+                        return (i, vec![Value::Null; order_exprs.len()]);
+                    }
+
+                    let key: Vec<Value> =
+                        order_exprs.iter().map(|(e, _)| e.eval(&rows[i])).collect();
+                    limits::hold_built(&key);
+                    (i, key)
                 })
                 .collect();
             let cmp = |a: &usize, b: &usize| {
@@ -452,7 +462,14 @@ fn compute(
     let aggregate = agg_kind(f)
         .filter(|kind| kind.takes_window())
         .map(|_| AggCall::new(f, columns));
-    let eval0 = |i: usize| arg0.as_ref().map_or(Value::Null, |e| e.eval(&rows[i]));
+    let eval0 = |i: usize| {
+        let Some(e) = arg0.as_ref().filter(|_| !limits::stop()) else {
+            return Value::Null;
+        };
+        let value = e.eval(&rows[i]);
+        limits::hold_built([&value]);
+        value
+    };
 
     let mut out = vec![Value::Null; rows.len()];
     let mut text_len = 0;
@@ -526,7 +543,11 @@ fn compute(
                     };
                     out[i] = match usize::try_from(target).ok().filter(|&t| t < n) {
                         Some(t) => eval0(part.order[t]),
-                        None => default.as_ref().map_or(Value::Null, |d| d.eval(&rows[i])),
+                        None => default.as_ref().map_or(Value::Null, |d| {
+                            let value = d.eval(&rows[i]);
+                            limits::hold_built([&value]);
+                            value
+                        }),
                     };
                 }
             }
@@ -553,8 +574,19 @@ fn compute(
                         "unsupported window function: {other}"
                     )));
                 };
-                let inputs: Vec<Option<AggInput>> =
-                    part.order.iter().map(|&i| call.input(&rows[i])).collect();
+                let inputs: Vec<Option<AggInput>> = part
+                    .order
+                    .iter()
+                    .map(|&i| {
+                        if limits::stop() {
+                            return None;
+                        }
+
+                        let input = call.input(&rows[i])?;
+                        limits::hold(input.built_len());
+                        Some(input)
+                    })
+                    .collect();
                 let frames = (0..n)
                     .map(|pos| frame_bounds(spec.window_frame.as_ref(), has_order, &part, pos));
                 let values = running_aggregate(call, &inputs, frames, &mut text_len)?;

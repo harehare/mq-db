@@ -189,7 +189,7 @@ fn explain_propagates_deadline_error_while_pricing(#[case] prefix: &str) {
         .unwrap()
         .with_limits(crate::QueryLimits {
             deadline: Some(std::time::Instant::now()),
-            max_intermediate_rows: None,
+            ..Default::default()
         });
     let err = engine
         .execute(&format!(

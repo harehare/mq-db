@@ -1454,6 +1454,30 @@ fn a_join_over_the_row_cap_is_refused() {
 }
 
 #[test]
+fn a_result_over_the_byte_cap_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let srv = start(&db, |c| {
+        c.args(["--port", "0", "--max-result-bytes", "1000000"]);
+    });
+    let select = |rows: u32| {
+        format!("SELECT repeat('a', 300000 + x * 0) AS r FROM generate_series(1, {rows}) AS s(x)")
+    };
+    assert_eq!(post_sql(&srv.addr, &select(3)).0, 200);
+
+    let (code, body) = post_sql(&srv.addr, &select(4));
+    assert_eq!(code, 400);
+    assert!(
+        body["error"].as_str().unwrap().contains("1000000 bytes"),
+        "{body}"
+    );
+
+    let statements = serde_json::json!({ "statements": [select(2), select(2)] });
+    let (code, body) = post_json(&srv.addr, "/sql/transaction", &statements);
+    assert_eq!((code, &body["statement"]), (400, &2.into()), "{body}");
+}
+
+#[test]
 fn a_timed_out_query_stops_and_frees_its_slot() {
     let dir = tempfile::tempdir().unwrap();
     let db = make_store(dir.path());

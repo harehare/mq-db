@@ -23,7 +23,7 @@ use axum::{
 };
 use futures_util::stream;
 use mq_db::{
-    DocumentStore, MqdbError, QueryOutput, SqlEngine,
+    DocumentStore, MqdbError, QueryLimits, QueryOutput, SqlEngine,
     sql::{GroupedChange, ParsedStatement, StatementClass, integrity_check},
 };
 use serde::{Deserialize, Serialize};
@@ -43,7 +43,8 @@ pub(crate) struct ServeState {
     pub(crate) writable: bool,
     /// Bounds how many `/sql` statements run at once; the rest wait.
     pub(crate) sql_slots: Arc<Semaphore>,
-    pub(crate) max_intermediate_rows: Option<usize>,
+    /// Bounds on every `/sql` statement, without its deadline.
+    pub(crate) bounds: QueryLimits,
     pub(crate) metrics: Arc<mq_db::metrics::Metrics>,
     /// The store is being reopened, or could not be.
     pub(crate) recovering: Arc<AtomicBool>,
@@ -240,7 +241,7 @@ pub(crate) async fn serve_transaction(
     }
 
     let deadline = Deadline::after(timeout);
-    let limits = deadline.limits(state.max_intermediate_rows);
+    let limits = deadline.limits(state.bounds);
     let cancel = CancelOnDrop::default();
     let flag = Arc::clone(&cancel.0);
     let metrics = Arc::clone(&state.metrics);
@@ -384,7 +385,7 @@ pub(crate) async fn serve_sql(
     }
 
     let deadline = Deadline::after(timeout);
-    let limits = deadline.limits(state.max_intermediate_rows);
+    let limits = deadline.limits(state.bounds);
     // Dropped with this future: on client disconnect, or at a read's deadline.
     let cancel = CancelOnDrop::default();
     let flag = Arc::clone(&cancel.0);
@@ -1021,7 +1022,7 @@ mod tests {
             changes: Default::default(),
             writable: true,
             sql_slots: Arc::new(Semaphore::new(1)),
-            max_intermediate_rows: None,
+            bounds: QueryLimits::default(),
             metrics: Default::default(),
             recovering: Default::default(),
             db: PathBuf::from("test.mq-db"),

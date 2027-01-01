@@ -34,10 +34,10 @@ impl Deadline {
             .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))
     }
 
-    pub(crate) fn limits(self, max_intermediate_rows: Option<usize>) -> QueryLimits {
+    pub(crate) fn limits(self, bounds: QueryLimits) -> QueryLimits {
         QueryLimits {
             deadline: self.0,
-            max_intermediate_rows,
+            ..bounds
         }
     }
 }

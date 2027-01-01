@@ -103,6 +103,7 @@ impl OutputValues {
 
         for row in rows.iter_mut().take_while(|_| !limits::stop()) {
             let values: Vec<_> = compiled.iter().map(|c| c.eval(row)).collect();
+            limits::hold_built(&values);
             row.values.resize(width, Value::Null);
             row.values.extend(values);
         }

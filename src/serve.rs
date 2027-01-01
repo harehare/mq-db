@@ -16,7 +16,7 @@ use axum::{
     middleware::{self},
     routing::{get, post},
 };
-use mq_db::DocumentStore;
+use mq_db::{DocumentStore, QueryLimits};
 
 use crate::{cli::*, open::*};
 
@@ -214,6 +214,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         max_connections,
         max_concurrent_queries,
         max_intermediate_rows,
+        max_result_bytes,
         rate_limit,
         shutdown_timeout,
         writable,
@@ -250,7 +251,11 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<()> {
         sql_slots: Arc::new(Semaphore::new(
             max_concurrent_queries.map_or(Semaphore::MAX_PERMITS, |n| n.get().into()),
         )),
-        max_intermediate_rows: max_intermediate_rows.map(Into::into),
+        bounds: QueryLimits {
+            max_intermediate_rows: max_intermediate_rows.map(Into::into),
+            max_result_bytes: Some(max_result_bytes.into()),
+            ..Default::default()
+        },
         recovering: recovering.clone(),
         db: db.clone(),
     };

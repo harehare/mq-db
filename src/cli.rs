@@ -583,6 +583,10 @@ pub(crate) struct ServeArgs {
     #[arg(long, env = "MQ_DB_MAX_INTERMEDIATE_ROWS")]
     pub(crate) max_intermediate_rows: Option<std::num::NonZeroUsize>,
 
+    /// Most bytes of text a `/sql` statement may build and hold, or return
+    #[arg(long, default_value = "268435456", env = "MQ_DB_MAX_RESULT_BYTES")]
+    pub(crate) max_result_bytes: std::num::NonZeroUsize,
+
     /// Rate limit: max requests per second per IP
     #[arg(long, env = "MQ_DB_RATE_LIMIT")]
     pub(crate) rate_limit: Option<u32>,
