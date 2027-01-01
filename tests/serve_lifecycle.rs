@@ -65,7 +65,7 @@ fn get(addr: &str, path: &str, key: Option<&str>) -> (u16, String) {
     let auth = key.map(|k| format!("Api-Key: {k}\r\n")).unwrap_or_default();
     write!(
         s,
-        "GET {path} HTTP/1.1\r\nHost: x\r\n{auth}Connection: close\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Connection: close\r\n\r\n"
     )
     .unwrap();
     let mut out = String::new();
@@ -84,7 +84,7 @@ fn post_json(addr: &str, route: &str, body: &serde_json::Value) -> (u16, serde_j
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     write!(
         s,
-        "POST {route} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "POST {route} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
         body
     )
@@ -196,7 +196,7 @@ fn a_running_request_finishes_before_the_process_exits() {
     // server must wait for it rather than cut it off.
     let mut s = TcpStream::connect(&srv.addr).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    s.write_all(b"GET /health/live HTTP/1.1\r\nHost: x\r\n")
+    s.write_all(b"GET /health/live HTTP/1.1\r\nHost: localhost\r\n")
         .unwrap();
     std::thread::sleep(Duration::from_millis(200));
     term(&srv.child);
@@ -222,7 +222,7 @@ fn requests_that_outlast_the_grace_period_make_it_exit_with_one() {
         c.args(["--port", "0", "--shutdown-timeout", "1"]);
     });
     let mut s = TcpStream::connect(&srv.addr).unwrap();
-    s.write_all(b"GET /health/live HTTP/1.1\r\nHost: x\r\n")
+    s.write_all(b"GET /health/live HTTP/1.1\r\nHost: localhost\r\n")
         .unwrap(); // never finished
     std::thread::sleep(Duration::from_millis(200));
     term(&srv.child);
@@ -333,7 +333,7 @@ fn send(
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     write!(
         s,
-        "{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
     .unwrap();
@@ -522,7 +522,7 @@ fn metrics_count_requests_by_route_and_status_and_need_the_key() {
         let mut s = TcpStream::connect(&srv.addr).unwrap();
         write!(
             s,
-            "POST /sql HTTP/1.1\r\nHost: x\r\nApi-Key: secret\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST /sql HTTP/1.1\r\nHost: localhost\r\nApi-Key: secret\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
         .unwrap();
@@ -701,7 +701,7 @@ fn json_request_logs_carry_the_trace_id_and_never_the_sql() {
         let mut s = TcpStream::connect(addr).unwrap();
         write!(
             s,
-            "POST /sql HTTP/1.1\r\nHost: x\r\ntraceparent: 00-{trace}-00f067aa0ba902b7-01\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST /sql HTTP/1.1\r\nHost: localhost\r\ntraceparent: 00-{trace}-00f067aa0ba902b7-01\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
         .unwrap();
@@ -713,7 +713,7 @@ fn json_request_logs_carry_the_trace_id_and_never_the_sql() {
         let mut s = TcpStream::connect(addr).unwrap();
         write!(
             s,
-            "GET /version HTTP/1.1\r\nHost: x\r\ntraceparent: nope\r\nConnection: close\r\n\r\n"
+            "GET /version HTTP/1.1\r\nHost: localhost\r\ntraceparent: nope\r\nConnection: close\r\n\r\n"
         )
         .unwrap();
         let mut o = String::new();
@@ -957,7 +957,7 @@ fn send_as(
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     write!(
         s,
-        "{method} {path} HTTP/1.1\r\nHost: x\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
     .unwrap();
@@ -1422,7 +1422,7 @@ fn a_slow_upload_is_cut_off_at_the_request_timeout() {
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     write!(
         s,
-        "POST /sql HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{head}",
+        "POST /sql HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{head}",
         body.len()
     )
     .unwrap();
@@ -1522,7 +1522,7 @@ fn a_disconnect_cancels_the_read_and_frees_the_store() {
     let mut s = TcpStream::connect(&srv.addr).unwrap();
     write!(
         s,
-        "POST /sql HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        "POST /sql HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     )
     .unwrap();
@@ -1548,7 +1548,7 @@ fn sql_streams_ndjson_when_accepted() {
         s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         write!(
             s,
-            "POST /sql HTTP/1.1\r\nHost: x\r\nAccept: {accept}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST /sql HTTP/1.1\r\nHost: localhost\r\nAccept: {accept}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
         .unwrap();
@@ -1704,8 +1704,8 @@ fn read_until_closed(s: &mut TcpStream) -> String {
 
 #[rstest::rstest]
 #[case::silent("")]
-#[case::partial_headers("GET /health HTTP/1.1\r\nHost: x\r\n")]
-#[case::idle_after_a_request("GET /health HTTP/1.1\r\nHost: x\r\n\r\n")]
+#[case::partial_headers("GET /health HTTP/1.1\r\nHost: localhost\r\n")]
+#[case::idle_after_a_request("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")]
 fn a_connection_that_stalls_on_headers_is_closed(#[case] sent: &str) {
     let dir = tempfile::tempdir().unwrap();
     let db = make_store(dir.path());
@@ -1726,7 +1726,7 @@ fn a_stalled_body_is_cut_off_without_a_request_timeout() {
     });
     let mut s = TcpStream::connect(&srv.addr).unwrap();
     s.write_all(
-        b"POST /sql HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\
+        b"POST /sql HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
           Content-Length: 100\r\nConnection: close\r\n\r\n{",
     )
     .unwrap();
@@ -1751,7 +1751,8 @@ fn connections_over_the_cap_are_closed_until_one_is_freed() {
 
     loop {
         let mut s = TcpStream::connect(&srv.addr).unwrap();
-        let _ = s.write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        let _ =
+            s.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
 
         if read_until_closed(&mut s).starts_with("HTTP/1.1 200") {
             break;
@@ -1773,7 +1774,7 @@ fn a_body_over_the_default_limit_is_refused() {
     let limit = 2 << 20;
     write!(
         s,
-        "POST /sql HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        "POST /sql HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
         limit * 2
     )
     .unwrap();
@@ -1821,7 +1822,7 @@ fn integrity_check_over_http_needs_the_metrics_scope() {
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     write!(
         s,
-        "POST /sql HTTP/1.1\r\nHost: x\r\nApi-Key: {secret}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST /sql HTTP/1.1\r\nHost: localhost\r\nApi-Key: {secret}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
     .unwrap();
@@ -1837,7 +1838,7 @@ fn post_transaction(addr: &str, key: Option<&str>, statements: &[&str]) -> (u16,
     let auth = key.map(|k| format!("Api-Key: {k}\r\n")).unwrap_or_default();
     write!(
         s,
-        "POST /sql/transaction HTTP/1.1\r\nHost: x\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST /sql/transaction HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
     .unwrap();
@@ -2195,7 +2196,7 @@ fn a_client_ca_makes_the_server_refuse_clients_without_a_certificate() {
     let probe = |extra: &[&std::ffi::OsStr]| {
         let mut c = Command::new("sh");
         c.arg("-c")
-            .arg(r#"printf 'GET /health/live HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n' | openssl s_client -connect "$0" -quiet "$@" 2>/dev/null"#)
+            .arg(r#"printf 'GET /health/live HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' | openssl s_client -connect "$0" -quiet "$@" 2>/dev/null"#)
             .arg(&server.addr)
             .args(extra);
         String::from_utf8_lossy(&c.output().unwrap().stdout).into_owned()
@@ -2344,7 +2345,7 @@ fn removing_a_client_ca_closes_the_connections_it_authenticated() {
         }
     });
     let mut get = || {
-        let request = b"GET /health/live HTTP/1.1\r\nHost: x\r\n\r\n";
+        let request = b"GET /health/live HTTP/1.1\r\nHost: localhost\r\n\r\n";
         std::io::Write::write_all(&mut input, request).unwrap();
     };
     let wait = Duration::from_secs(5);
@@ -2413,8 +2414,12 @@ fn binding_beyond_loopback_without_tls_warns() {
         let _ = child.wait();
         err
     };
-    assert!(run("0.0.0.0").contains("without TLS"));
-    assert!(!run("127.0.0.1").contains("without TLS"));
+    let exposed = run("0.0.0.0");
+    assert!(exposed.contains("without TLS"), "{exposed}");
+    assert!(exposed.contains("without authentication"), "{exposed}");
+
+    let local = run("127.0.0.1");
+    assert!(!local.contains("without"), "{local}");
 }
 
 fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
@@ -2745,6 +2750,51 @@ fn too_many_columns_in_a_constraint_do_not_stop_the_server() {
     assert_eq!(post_sql(&srv.addr, "INSERT INTO u VALUES ('x')").0, 200);
 }
 
+/// As after DNS rebinding, when the page's own name leads here.
+#[rstest::rstest]
+#[case::open(&[], "evil.example", 403)]
+#[case::open_by_address(&[], "127.0.0.1", 200)]
+#[case::named(&["--allow-host", "docs.internal"], "docs.internal", 200)]
+#[case::not_named(&["--allow-host", "docs.internal"], "evil.example", 403)]
+// The page has no credentials, so it gets no further than any stranger.
+#[case::with_a_key(&["--api-key", "secret"], "proxy.example", 401)]
+fn an_unknown_host_is_refused(#[case] args: &[&str], #[case] host: &str, #[case] expected: u16) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_store(dir.path());
+    let srv = start(&db, |c| {
+        c.args(["--port", "0"]).args(args);
+    });
+    let status = |path: &str| -> u16 {
+        let mut s = TcpStream::connect(&srv.addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        write!(
+            s,
+            "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out[9..12].parse().unwrap()
+    };
+
+    assert_eq!(status("/version"), expected);
+    assert_eq!(status("/health/live"), 200);
+}
+
+#[rstest::rstest]
+#[case("--timeout")]
+#[case("--header-read-timeout")]
+#[case("--body-read-timeout")]
+#[case("--shutdown-timeout")]
+fn a_timeout_the_clock_cannot_hold_is_refused(#[case] flag: &str) {
+    let out = Command::new(BIN)
+        .args(["serve", flag, "18446744073709551615"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains(flag));
+}
+
 #[test]
 fn a_page_of_another_site_cannot_merge_a_branch() {
     let dir = tempfile::tempdir().unwrap();
@@ -2760,7 +2810,7 @@ fn a_page_of_another_site_cannot_merge_a_branch() {
         s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         write!(
             s,
-            "POST /branches/exp/merge HTTP/1.1\r\nHost: x\r\nSec-Fetch-Site: {site}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            "POST /branches/exp/merge HTTP/1.1\r\nHost: localhost\r\nSec-Fetch-Site: {site}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         )
         .unwrap();
         let mut out = String::new();
@@ -2809,7 +2859,7 @@ fn document(
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     write!(
         s,
-        "{method} {target} HTTP/1.1\r\nHost: x\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "{method} {target} HTTP/1.1\r\nHost: localhost\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
     .unwrap();

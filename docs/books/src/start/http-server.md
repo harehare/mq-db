@@ -30,6 +30,7 @@ mq-db serve --db store.mq-db --host 0.0.0.0 \
 | `--max-concurrent-queries <N>` | Run at most this many `/sql` statements at once (default: unlimited). Others wait; the wait counts toward `--timeout` (env `MQ_DB_MAX_CONCURRENT_QUERIES`) |
 | `--max-intermediate-rows <N>` | Fail a statement with `400` if a join, `UNNEST` or recursive CTE would produce more rows than this (default: unlimited; env `MQ_DB_MAX_INTERMEDIATE_ROWS`) |
 | `--rate-limit <N>` | Max requests per second per client IP (an IPv6 client counts by its /64); excess requests get `429`. Health probes are exempt. Behind a reverse proxy every client shares the proxy's IP, so this caps the server as a whole; limit individual clients at the proxy |
+| `--allow-host <NAME>` | Host name that requests may use, besides `localhost` and IP addresses; any other gets `403`. Repeatable, or separated by commas. Without it, names are checked only on a loopback address without authentication (env `MQ_DB_ALLOW_HOST`) |
 | `--api-key <KEY>` | Require `Api-Key: <KEY>` or `Authorization: Bearer <KEY>` (env `MQ_DB_API_KEY`) |
 | `--read-api-key <KEY>` | A second key that can only read: it may query but never change data (SQL writes, `PUT`/`DELETE /documents` get `403`). Must differ from `--api-key` and needs it (env `MQ_DB_READ_API_KEY`) |
 | `--keys-file <PATH>` | JSON file of keys, each with its own scopes (below). Reloaded on `SIGHUP`; a file that fails the checks leaves the working keys in place (env `MQ_DB_KEYS_FILE`) |
@@ -109,9 +110,11 @@ With `--port 0` the OS picks a free port. The first line on stdout is then a JSO
 
 The port is bound before the store is loaded, so liveness answers during a long recovery while every other request gets `503`. The listening line is printed once the server is ready.
 
-If both `--api-key` and `--basic-auth` are set, either credential grants access. Keys are compared in constant time. Keys are stored and checked as plain SHA-256, which is safe only for long random values: use `mq-db key new` to make them. A `--api-key` or `--read-api-key` shorter than 16 characters prints a warning at startup. An empty key stops the server from starting. `--tls-cert` and `--tls-key` must be provided together. Binding to a non-loopback address without TLS prints a warning at startup.
+If both `--api-key` and `--basic-auth` are set, either credential grants access. Keys are compared in constant time. Keys are stored and checked as plain SHA-256, which is safe only for long random values: use `mq-db key new` to make them. A `--api-key` or `--read-api-key` shorter than 16 characters prints a warning at startup. An empty key stops the server from starting. `--tls-cert` and `--tls-key` must be provided together. Binding to a non-loopback address without TLS, or without authentication, prints a warning at startup.
 
 A change that a browser sends from another site's page (`Sec-Fetch-Site`) without a JSON body is refused with `403`.
+
+A server on a loopback address without authentication answers only requests for `localhost` or an IP address, so a web page cannot reach it under its own name (DNS rebinding). If a proxy or container passes another `Host` on, name it with `--allow-host`.
 
 ## Endpoints
 

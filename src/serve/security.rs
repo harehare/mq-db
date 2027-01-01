@@ -20,6 +20,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use mq_db::metrics::AuthFailure;
 
+use super::hosts::AllowedHosts;
 use super::keys::{Access, KeySet, hash_secret, same_hash};
 
 const RATE_WINDOW: Duration = Duration::from_secs(1);
@@ -29,6 +30,8 @@ pub(crate) struct ServeSecurity {
     /// The keys accepted now; replaced as a whole when the keys file is reloaded.
     pub(crate) keys: RwLock<Arc<KeySet>>,
     pub(crate) basic_auth: Option<String>,
+    /// The hosts a request may name; `None` accepts any.
+    pub(crate) hosts: Option<AllowedHosts>,
     pub(crate) rate_limiter: Option<RateLimiter>,
     pub(crate) timeout: Option<Duration>,
     /// Longest a client may take to send a request body.
@@ -164,6 +167,14 @@ pub(crate) async fn serve_security(
     }
     if !probe && !security.ready.load(Ordering::SeqCst) {
         return (StatusCode::SERVICE_UNAVAILABLE, "Starting").into_response();
+    }
+
+    if !probe && security.hosts.as_ref().is_some_and(|h| !h.allows(&request)) {
+        return (
+            StatusCode::FORBIDDEN,
+            "Unknown host; name it with --allow-host",
+        )
+            .into_response();
     }
 
     if is_forged_by_a_page(&request) {
@@ -331,6 +342,7 @@ mod serve_security_tests {
             ready: Arc::new(AtomicBool::new(true)),
             keys: RwLock::new(Arc::new(keys)),
             basic_auth: basic_auth.map(str::to_owned),
+            hosts: None,
             rate_limiter: None,
             timeout: None,
             body_read_timeout: Duration::from_secs(30),

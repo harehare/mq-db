@@ -16,7 +16,7 @@ pub(crate) struct Deadline(Option<Instant>);
 
 impl Deadline {
     pub(crate) fn after(timeout: Option<Duration>) -> Self {
-        Self(timeout.map(|d| Instant::now() + d))
+        Self(timeout.and_then(|d| Instant::now().checked_add(d)))
     }
 
     /// What `future` resolves to, unless the deadline passes first.

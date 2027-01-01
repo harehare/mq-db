@@ -87,7 +87,7 @@ pub(crate) enum Commands {
     /// Launch the interactive TUI
     Tui(TuiArgs),
     /// Start an HTTP server that accepts SQL and mq queries
-    Serve(ServeArgs),
+    Serve(Box<ServeArgs>),
 }
 
 #[derive(Args)]
@@ -490,6 +490,19 @@ pub(crate) struct TuiArgs {
     pub(crate) allow_roots: Vec<PathBuf>,
 }
 
+/// Longest timeout taken, a year: adding a much longer one to a clock overflows.
+const MAX_SECONDS: u64 = 365 * 86_400;
+
+fn nonzero_seconds(s: &str) -> Result<std::num::NonZeroU64, String> {
+    let seconds: std::num::NonZeroU64 = s.parse().map_err(|e| format!("{e}"))?;
+
+    if seconds.get() > MAX_SECONDS {
+        return Err(format!("must be at most {MAX_SECONDS}"));
+    }
+
+    Ok(seconds)
+}
+
 #[derive(Args)]
 pub(crate) struct ServeArgs {
     /// Compact the store file automatically once it has doubled in size
@@ -528,17 +541,28 @@ pub(crate) struct ServeArgs {
     #[arg(short, long, default_value_t = 7878, env = "MQ_DB_PORT")]
     pub(crate) port: u16,
 
+    /// Host name that requests may use besides `localhost` and IP addresses
+    /// (repeatable, or separated by commas). Others get a 403. Without it, names
+    /// are checked only on a loopback address without authentication.
+    #[arg(
+        long,
+        value_name = "NAME",
+        env = "MQ_DB_ALLOW_HOST",
+        value_delimiter = ','
+    )]
+    pub(crate) allow_host: Vec<String>,
+
     /// Request timeout in seconds
-    #[arg(long, env = "MQ_DB_TIMEOUT")]
+    #[arg(long, env = "MQ_DB_TIMEOUT", value_parser = clap::value_parser!(u64).range(..=MAX_SECONDS))]
     pub(crate) timeout: Option<u64>,
 
     /// Close a connection that takes longer than this many seconds to send
     /// its request headers, or stays idle that long between requests
-    #[arg(long, default_value = "30", env = "MQ_DB_HEADER_READ_TIMEOUT")]
+    #[arg(long, default_value = "30", env = "MQ_DB_HEADER_READ_TIMEOUT", value_parser = nonzero_seconds)]
     pub(crate) header_read_timeout: std::num::NonZeroU64,
 
     /// Return 408 if a request body takes longer than this many seconds to arrive
-    #[arg(long, default_value = "30", env = "MQ_DB_BODY_READ_TIMEOUT")]
+    #[arg(long, default_value = "30", env = "MQ_DB_BODY_READ_TIMEOUT", value_parser = nonzero_seconds)]
     pub(crate) body_read_timeout: std::num::NonZeroU64,
 
     /// Largest request body accepted, in bytes
@@ -588,7 +612,7 @@ pub(crate) struct ServeArgs {
 
     /// On SIGTERM/SIGINT stop accepting connections and wait up to this many
     /// seconds for running requests; exit with status 1 if they do not finish
-    #[arg(long, default_value_t = 30, env = "MQ_DB_SHUTDOWN_TIMEOUT")]
+    #[arg(long, default_value_t = 30, env = "MQ_DB_SHUTDOWN_TIMEOUT", value_parser = clap::value_parser!(u64).range(..=MAX_SECONDS))]
     pub(crate) shutdown_timeout: u64,
 
     /// Required API key (via Api-Key header or Authorization: Bearer <key>)
