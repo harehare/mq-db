@@ -1955,7 +1955,7 @@ dependencies = [
 
 [[package]]
 name = "mq-db"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1998,7 +1998,7 @@ dependencies = [
 
 [[package]]
 name = "mq-db-wasm"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "getrandom 0.4.4",
  "mq-db",
